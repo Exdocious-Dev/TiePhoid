@@ -1,0 +1,38 @@
+Tiephoid Community License, version 0.1 (DRAFT: wording to be finalised)
+
+Copyright (c) 2026 Exdocious. All rights reserved except as granted below.
+
+1. Free for everyone
+   Anyone may use, copy, study, change and share Tiephoid and its source code, and
+   use it for any purpose, including making and selling videos, free of charge,
+   subject to the conditions below.
+
+2. Established organisations buy a license
+   An established organisation or brand (for example a company, studio or channel
+   business with sufficient revenue; the exact threshold is to be defined) that uses
+   Tiephoid in its work must buy a Tiephoid license. A license may be a document
+   that proves ownership of its copy. Individuals, hobbyists, students, small
+   creators and non-profits do not need one.
+
+3. Keep the name and credit honest
+   You may not claim to own Tiephoid, sell it as your own product, or use the
+   Tiephoid name, logo or wordmark for your own product or a changed version. A
+   changed version must say it is based on Tiephoid and must use its own name.
+
+4. Keep the way to support the project
+   Every copy and every changed version must keep the original Support (donation)
+   button in Help > About, opening the original link unchanged, reached the same
+   way. You may add your own support links, but must not remove, hide or change
+   the original one.
+
+5. Keep this license
+   Copies and changed versions must include this license text.
+
+6. No warranty
+   Tiephoid is provided "as is", without warranty of any kind. The authors are not
+   liable for any damage or loss from its use.
+
+NOTE: this is a draft written for discussion. Because conditions 2 and 4 restrict
+some uses, this is "source-available" rather than "open source" as the Open Source
+Initiative defines it. Have the final wording reviewed by a lawyer before
+publishing the repository.

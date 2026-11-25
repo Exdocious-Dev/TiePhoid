@@ -1,0 +1,686 @@
+//! ISO-BMFF (MP4 / MOV) demuxer. Builds a per-track sample table from
+//! stts/ctts/stsc/stsz/stco/co64/stss and interleaves packets by time.
+//! Fragmented MP4 (moof) is detected and reported as unsupported for now.
+
+use super::{err, Codec, Container, Demuxer, MediaInfo, Packet, Result, StreamInfo, StreamKind};
+use std::fs::File;
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::path::Path;
+
+#[derive(Clone, Copy)]
+struct Sample {
+    offset: u64,
+    size: u32,
+    dts: i64,
+    cts: i32,
+    key: bool,
+}
+
+struct Track {
+    stream: usize,
+    track_id: u32,
+    timescale: u32,
+    /// Edit-list media start (in timescale units): presentation time 0
+    /// corresponds to this media time (e.g. AAC encoder priming).
+    media_start: i64,
+    samples: Vec<Sample>,
+    cursor: usize,
+}
+
+pub struct Mp4Demuxer {
+    f: BufReader<super::Input>,
+    info: MediaInfo,
+    tracks: Vec<Track>,
+}
+
+fn be16(b: &[u8], o: usize) -> u16 {
+    u16::from_be_bytes([b[o], b[o + 1]])
+}
+fn be32(b: &[u8], o: usize) -> u32 {
+    u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
+}
+fn be64(b: &[u8], o: usize) -> u64 {
+    ((be32(b, o) as u64) << 32) | be32(b, o + 4) as u64
+}
+
+/// Iterate child boxes of a box body: yields (type, body).
+fn boxes(mut d: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    while d.len() >= 8 {
+        let mut size = be32(d, 0) as u64;
+        let typ = [d[4], d[5], d[6], d[7]];
+        let mut hdr = 8;
+        if size == 1 {
+            if d.len() < 16 {
+                break;
+            }
+            size = be64(d, 8);
+            hdr = 16;
+        } else if size == 0 {
+            size = d.len() as u64;
+        }
+        if size < hdr as u64 || size > d.len() as u64 {
+            break;
+        }
+        out.push((typ, &d[hdr..size as usize]));
+        d = &d[size as usize..];
+    }
+    out
+}
+
+fn find<'a>(d: &'a [u8], t: &[u8; 4]) -> Option<&'a [u8]> {
+    boxes(d).into_iter().find(|(ty, _)| ty == t).map(|(_, b)| b)
+}
+
+/// Check the slice has at least `n` bytes.
+fn need(b: &[u8], n: usize) -> Result<()> {
+    if b.len() < n {
+        err("truncated MP4 box")
+    } else {
+        Ok(())
+    }
+}
+
+impl Mp4Demuxer {
+    pub fn open(path: &Path) -> Result<Self> {
+        let f = File::open(path)?;
+        let len = f.metadata()?.len();
+        Self::open_input(Box::new(f), len, path)
+    }
+
+    /// From any source (a file, or bytes in memory); `path` only names it.
+    pub fn open_input(mut f: super::Input, len: u64, path: &Path) -> Result<Self> {
+
+        // Locate moov among top-level boxes (it may be at the end).
+        let mut pos = 0u64;
+        let mut moov = None;
+        let mut moofs: Vec<(u64, u64)> = Vec::new(); // (box start, body size)
+        while pos + 8 <= len {
+            f.seek(SeekFrom::Start(pos))?;
+            let mut h = [0u8; 16];
+            f.read_exact(&mut h[..8])?;
+            let mut size = be32(&h, 0) as u64;
+            let typ = [h[4], h[5], h[6], h[7]];
+            let mut hdr = 8;
+            if size == 1 {
+                f.read_exact(&mut h[8..16])?;
+                size = be64(&h, 8);
+                hdr = 16;
+            } else if size == 0 {
+                size = len - pos;
+            }
+            if size < hdr {
+                return err("corrupt MP4 box header");
+            }
+            if &typ == b"moov" {
+                if size > 512 * 1024 * 1024 {
+                    return err("moov box too large");
+                }
+                let mut body = vec![0u8; (size - hdr) as usize];
+                f.read_exact(&mut body)?;
+                moov = Some(body);
+            } else if &typ == b"moof" {
+                moofs.push((pos, size - hdr));
+            }
+            pos += size;
+        }
+        let Some(moov) = moov else { return err("no moov box (incomplete recording?)") };
+
+        let mut info = MediaInfo {
+            path: path.to_path_buf(),
+            container: Container::Mp4,
+            file_size: len,
+            duration: 0.0,
+            title: String::new(),
+            streams: Vec::new(),
+        };
+        if let Some(mvhd) = find(&moov, b"mvhd") {
+            need(mvhd, 20)?;
+            let (ts, dur) = if mvhd[0] == 1 {
+                need(mvhd, 32)?;
+                (be32(mvhd, 20), be64(mvhd, 24))
+            } else {
+                (be32(mvhd, 12), be32(mvhd, 16) as u64)
+            };
+            if ts > 0 {
+                info.duration = dur as f64 / ts as f64;
+            }
+        }
+
+        let mut tracks = Vec::new();
+        for (ty, trak) in boxes(&moov) {
+            if &ty != b"trak" {
+                continue;
+            }
+            if let Some(t) = parse_trak(trak, info.streams.len(), &mut info.streams)? {
+                tracks.push(t);
+            }
+        }
+        if info.streams.is_empty() {
+            return err("MP4 contains no tracks");
+        }
+        if !moofs.is_empty() {
+            let trex = find(&moov, b"mvex").map(parse_trex).unwrap_or_default();
+            for (start, body) in moofs {
+                if body > 64 * 1024 * 1024 {
+                    return err("moof box too large");
+                }
+                let hdr = if body + 8 > u32::MAX as u64 { 16 } else { 8 };
+                f.seek(SeekFrom::Start(start + hdr))?;
+                let mut buf = vec![0u8; body as usize];
+                f.read_exact(&mut buf)?;
+                parse_moof(&buf, start, &trex, &mut tracks)?;
+            }
+        }
+        // Track durations may exceed mvhd (or mvhd may be zero).
+        for t in &tracks {
+            if let Some(last) = t.samples.last() {
+                let end = (last.dts + last.cts as i64 - t.media_start) as f64 / t.timescale as f64;
+                info.duration = info.duration.max(end);
+            }
+        }
+        for s in &mut info.streams {
+            s.finalize();
+        }
+        Ok(Mp4Demuxer { f: BufReader::with_capacity(256 * 1024, f), info, tracks })
+    }
+}
+
+/// Per-track fragment defaults from `mvex/trex`: track_id -> (duration, size, flags).
+fn parse_trex(mvex: &[u8]) -> Vec<(u32, u32, u32, u32)> {
+    boxes(mvex)
+        .into_iter()
+        .filter(|(t, b)| t == b"trex" && b.len() >= 24)
+        .map(|(_, b)| (be32(b, 4), be32(b, 12), be32(b, 16), be32(b, 20)))
+        .collect()
+}
+
+/// Parse one `moof` (ISO/IEC 14496-12 8.8): append its samples to tracks.
+/// `moof_start` is the file offset of the moof box (default data base).
+fn parse_moof(moof: &[u8], moof_start: u64, trex: &[(u32, u32, u32, u32)], tracks: &mut [Track]) -> Result<()> {
+    for (ty, traf) in boxes(moof) {
+        if &ty != b"traf" {
+            continue;
+        }
+        let Some(tfhd) = find(traf, b"tfhd") else { continue };
+        need(tfhd, 8)?;
+        let flags = be32(tfhd, 0) & 0xFF_FFFF;
+        let track_id = be32(tfhd, 4);
+        let Some(tr) = tracks.iter_mut().find(|t| t.track_id == track_id) else { continue };
+        let defaults = trex.iter().find(|t| t.0 == track_id).copied().unwrap_or((track_id, 0, 0, 0));
+        let mut o = 8;
+        let mut base = moof_start;
+        if flags & 0x1 != 0 {
+            need(tfhd, o + 8)?;
+            base = be64(tfhd, o);
+            o += 8;
+        }
+        if flags & 0x2 != 0 {
+            o += 4; // sample_description_index
+        }
+        let mut def_dur = defaults.1;
+        let mut def_size = defaults.2;
+        let mut def_flags = defaults.3;
+        if flags & 0x8 != 0 {
+            need(tfhd, o + 4)?;
+            def_dur = be32(tfhd, o);
+            o += 4;
+        }
+        if flags & 0x10 != 0 {
+            need(tfhd, o + 4)?;
+            def_size = be32(tfhd, o);
+            o += 4;
+        }
+        if flags & 0x20 != 0 {
+            need(tfhd, o + 4)?;
+            def_flags = be32(tfhd, o);
+        }
+        // Decode time of the first sample in this fragment.
+        let mut dts = match find(traf, b"tfdt") {
+            Some(t) if t.len() >= 8 => {
+                if t[0] == 1 && t.len() >= 12 {
+                    be64(t, 4) as i64
+                } else {
+                    be32(t, 4) as i64
+                }
+            }
+            _ => tr.samples.last().map(|s| s.dts + tr_last_dur(tr)).unwrap_or(0),
+        };
+        let mut next_data = base;
+        for (ty, trun) in boxes(traf) {
+            if &ty != b"trun" {
+                continue;
+            }
+            need(trun, 8)?;
+            let tf = be32(trun, 0) & 0xFF_FFFF;
+            let count = be32(trun, 4) as usize;
+            let mut o = 8;
+            let mut data = next_data;
+            if tf & 0x1 != 0 {
+                need(trun, o + 4)?;
+                data = (base as i64 + be32(trun, o) as i32 as i64) as u64;
+                o += 4;
+            }
+            let mut first_flags = None;
+            if tf & 0x4 != 0 {
+                need(trun, o + 4)?;
+                first_flags = Some(be32(trun, o));
+                o += 4;
+            }
+            let per = 4 * ((tf & 0x100 != 0) as usize + (tf & 0x200 != 0) as usize + (tf & 0x400 != 0) as usize + (tf & 0x800 != 0) as usize);
+            need(trun, o + per * count)?;
+            for i in 0..count {
+                let mut dur = def_dur;
+                let mut size = def_size;
+                let mut sflags = if i == 0 { first_flags.unwrap_or(def_flags) } else { def_flags };
+                let mut cts = 0i32;
+                if tf & 0x100 != 0 {
+                    dur = be32(trun, o);
+                    o += 4;
+                }
+                if tf & 0x200 != 0 {
+                    size = be32(trun, o);
+                    o += 4;
+                }
+                if tf & 0x400 != 0 {
+                    sflags = be32(trun, o);
+                    o += 4;
+                }
+                if tf & 0x800 != 0 {
+                    let v = be32(trun, o);
+                    // Unsigned in version 0, signed in 1: offsets never reach 2^31, so one reading serves both.
+                    cts = v as i32;
+                    o += 4;
+                }
+                // sample_is_non_sync_sample is bit 16 of the sample flags.
+                tr.samples.push(Sample { offset: data, size, dts, cts, key: sflags & 0x1_0000 == 0 });
+                data += size as u64;
+                dts += dur as i64;
+            }
+            next_data = data;
+        }
+    }
+    Ok(())
+}
+
+fn tr_last_dur(t: &Track) -> i64 {
+    let n = t.samples.len();
+    if n >= 2 {
+        t.samples[n - 1].dts - t.samples[n - 2].dts
+    } else {
+        0
+    }
+}
+
+fn parse_trak(trak: &[u8], index: usize, streams: &mut Vec<StreamInfo>) -> Result<Option<Track>> {
+    let track_id = match find(trak, b"tkhd") {
+        Some(t) if t.len() >= 24 => {
+            if t[0] == 1 {
+                be32(t, 20) as u64
+            } else {
+                be32(t, 12) as u64
+            }
+        }
+        _ => 0,
+    };
+    let Some(mdia) = find(trak, b"mdia") else { return Ok(None) };
+    let Some(mdhd) = find(mdia, b"mdhd") else { return Ok(None) };
+    need(mdhd, 24)?;
+    let (timescale, lang_off) = if mdhd[0] == 1 { (be32(mdhd, 20), 32) } else { (be32(mdhd, 12), 20) };
+    if timescale == 0 {
+        return Ok(None);
+    }
+    let language = if mdhd.len() >= lang_off + 2 {
+        let l = be16(mdhd, lang_off);
+        let c = |s: u16| (((l >> s) & 0x1F) as u8 + 0x60) as char;
+        let s: String = [c(10), c(5), c(0)].iter().collect();
+        if s == "und" || l == 0 {
+            String::new()
+        } else {
+            s
+        }
+    } else {
+        String::new()
+    };
+    let handler = find(mdia, b"hdlr").filter(|h| h.len() >= 12).map(|h| [h[8], h[9], h[10], h[11]]);
+    let kind = match handler.as_ref() {
+        Some(b"vide") => StreamKind::Video,
+        Some(b"soun") => StreamKind::Audio,
+        Some(b"subt") | Some(b"text") | Some(b"sbtl") => StreamKind::Subtitle,
+        _ => StreamKind::Other,
+    };
+    let Some(stbl) = find(mdia, b"minf").and_then(|m| find(m, b"stbl")) else { return Ok(None) };
+
+    let mut s = StreamInfo::new(index, track_id, kind);
+    s.language = language;
+    s.default = true;
+    // Track title from udta/name if present.
+    if let Some(name) = find(trak, b"udta").and_then(|u| find(u, b"name")) {
+        s.name = String::from_utf8_lossy(name).trim_matches('\0').to_string();
+    }
+
+    if let Some(stsd) = find(stbl, b"stsd") {
+        need(stsd, 8)?;
+        if let Some((fmt, entry)) = boxes(&stsd[8..]).into_iter().next() {
+            s.codec_tag = String::from_utf8_lossy(&fmt).into_owned();
+            parse_sample_entry(&mut s, &fmt, entry);
+        }
+    }
+
+    // --- sample table --------------------------------------------------------
+    let stts = find(stbl, b"stts");
+    let stsz = find(stbl, b"stsz");
+    let stsc = find(stbl, b"stsc");
+    let (co, co64) = match (find(stbl, b"stco"), find(stbl, b"co64")) {
+        (Some(c), _) => (Some(c), false),
+        (None, Some(c)) => (Some(c), true),
+        _ => (None, false),
+    };
+    let mut samples = Vec::new();
+    if let (Some(stts), Some(stsz), Some(stsc), Some(co)) = (stts, stsz, stsc, co) {
+        need(stsz, 12)?;
+        let fixed = be32(stsz, 4);
+        let count = be32(stsz, 8) as usize;
+        if fixed == 0 {
+            need(stsz, 12 + count * 4)?;
+        }
+        let size_of = |i: usize| if fixed != 0 { fixed } else { be32(stsz, 12 + i * 4) };
+
+        need(co, 8)?;
+        let nchunks = be32(co, 4) as usize;
+        need(co, 8 + nchunks * if co64 { 8 } else { 4 })?;
+        let chunk_off = |i: usize| if co64 { be64(co, 8 + i * 8) } else { be32(co, 8 + i * 4) as u64 };
+
+        need(stsc, 8)?;
+        let nstsc = be32(stsc, 4) as usize;
+        need(stsc, 8 + nstsc * 12)?;
+        let stsc_e: Vec<(usize, usize)> =
+            (0..nstsc).map(|i| (be32(stsc, 8 + i * 12) as usize, be32(stsc, 12 + i * 12) as usize)).collect();
+
+        samples.reserve(count);
+        let mut si = 0usize;
+        for (ei, (first, per)) in stsc_e.iter().enumerate() {
+            let next_first = stsc_e.get(ei + 1).map(|e| e.0).unwrap_or(nchunks + 1);
+            for chunk in *first..next_first {
+                if chunk == 0 || chunk > nchunks {
+                    break;
+                }
+                let mut off = chunk_off(chunk - 1);
+                for _ in 0..*per {
+                    if si >= count {
+                        break;
+                    }
+                    let sz = size_of(si);
+                    samples.push(Sample { offset: off, size: sz, dts: 0, cts: 0, key: true });
+                    off += sz as u64;
+                    si += 1;
+                }
+            }
+        }
+
+        // Decode timestamps
+        need(stts, 8)?;
+        let n = be32(stts, 4) as usize;
+        need(stts, 8 + n * 8)?;
+        let mut i = 0;
+        let mut t: i64 = 0;
+        for e in 0..n {
+            let (c, d) = (be32(stts, 8 + e * 8), be32(stts, 12 + e * 8));
+            for _ in 0..c {
+                if i < samples.len() {
+                    samples[i].dts = t;
+                    i += 1;
+                }
+                t += d as i64;
+            }
+        }
+        // Composition offsets
+        if let Some(ctts) = find(stbl, b"ctts") {
+            if ctts.len() >= 8 {
+                let n = be32(ctts, 4) as usize;
+                let mut i = 0;
+                for e in 0..n.min((ctts.len() - 8) / 8) {
+                    let c = be32(ctts, 8 + e * 8);
+                    let off = be32(ctts, 12 + e * 8) as i32; // v0 unsigned / v1 signed: same bits
+                    for _ in 0..c {
+                        if i < samples.len() {
+                            samples[i].cts = off;
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+        // Sync samples
+        if let Some(stss) = find(stbl, b"stss") {
+            if stss.len() >= 8 {
+                for smp in samples.iter_mut() {
+                    smp.key = false;
+                }
+                let n = be32(stss, 4) as usize;
+                for e in 0..n.min((stss.len() - 8) / 4) {
+                    let k = be32(stss, 8 + e * 4) as usize;
+                    if k >= 1 && k <= samples.len() {
+                        samples[k - 1].key = true;
+                    }
+                }
+            }
+        }
+    }
+
+    if s.kind == StreamKind::Video && samples.len() > 1 {
+        let span = (samples.last().unwrap().dts - samples[0].dts) as f64 / timescale as f64;
+        if span > 0.0 {
+            s.fps = (samples.len() - 1) as f64 / span;
+            s.fps = snap_fps(s.fps);
+        }
+    }
+    // Edit list: first non-empty edit gives the media time shown at t=0.
+    let mut media_start = 0i64;
+    if let Some(elst) = find(trak, b"edts").and_then(|e| find(e, b"elst")) {
+        if elst.len() >= 8 {
+            let v1 = elst[0] == 1;
+            let n = be32(elst, 4) as usize;
+            let es = if v1 { 20 } else { 12 };
+            for i in 0..n {
+                let o = 8 + i * es;
+                if elst.len() < o + es {
+                    break;
+                }
+                let mt = if v1 { be64(elst, o + 8) as i64 } else { be32(elst, o + 4) as i32 as i64 };
+                if mt >= 0 {
+                    media_start = mt;
+                    break;
+                }
+            }
+        }
+    }
+    streams.push(s);
+    Ok(Some(Track { stream: index, track_id: track_id as u32, timescale, media_start, samples, cursor: 0 }))
+}
+
+/// Snap measured rates to the standard ones (23.976, 29.97, 59.94, ...).
+pub fn snap_fps(f: f64) -> f64 {
+    const STD: [f64; 13] = [
+        24000.0 / 1001.0, 24.0, 25.0, 30000.0 / 1001.0, 30.0, 48.0, 50.0,
+        60000.0 / 1001.0, 60.0, 100.0, 120000.0 / 1001.0, 120.0, 144.0,
+    ];
+    let best = STD
+        .iter()
+        .copied()
+        .min_by(|a, b| (f - a).abs().partial_cmp(&(f - b).abs()).unwrap())
+        .unwrap_or(f);
+    if (f - best).abs() / best < 0.004 {
+        best
+    } else {
+        f
+    }
+}
+
+fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
+    match s.kind {
+        StreamKind::Video => {
+            if e.len() < 78 {
+                return;
+            }
+            s.width = be16(e, 24) as u32;
+            s.height = be16(e, 26) as u32;
+            let kids = &e[78..];
+            s.codec = match fmt {
+                b"av01" => Codec::Av1,
+                b"avc1" | b"avc3" => Codec::H264,
+                b"hvc1" | b"hev1" => Codec::Hevc,
+                b"vp09" => Codec::Vp9,
+                b"vp08" => Codec::Vp8,
+                _ => Codec::Unknown,
+            };
+            let cfg = match s.codec {
+                Codec::Av1 => find(kids, b"av1C"),
+                Codec::H264 => find(kids, b"avcC"),
+                Codec::Hevc => find(kids, b"hvcC"),
+                Codec::Vp9 | Codec::Vp8 => find(kids, b"vpcC"),
+                _ => None,
+            };
+            if let Some(c) = cfg {
+                s.extradata = c.to_vec();
+            }
+        }
+        StreamKind::Audio => {
+            if e.len() < 28 {
+                return;
+            }
+            let version = be16(e, 8);
+            s.channels = be16(e, 16);
+            s.sample_rate = be32(e, 24) >> 16;
+            let kids_at = match version {
+                1 => 28 + 16,
+                2 => 28 + 36,
+                _ => 28,
+            };
+            let kids = e.get(kids_at..).unwrap_or(&[]);
+            s.codec = match fmt {
+                b"mp4a" => Codec::Aac,
+                b"Opus" => Codec::Opus,
+                b"fLaC" => Codec::Flac,
+                b"ac-3" => Codec::Ac3,
+                b"ec-3" => Codec::Eac3,
+                b".mp3" => Codec::Mp3,
+                b"lpcm" | b"sowt" | b"twos" | b"ipcm" => Codec::Pcm,
+                _ => Codec::Unknown,
+            };
+            if s.codec == Codec::Aac {
+                if let Some(esds) = find(kids, b"esds") {
+                    if let Some((oti, dsi)) = parse_esds(esds) {
+                        if oti == 0x6B || oti == 0x69 {
+                            s.codec = Codec::Mp3;
+                        }
+                        s.extradata = dsi;
+                    }
+                }
+            }
+        }
+        _ => {
+            s.codec = Codec::Text;
+        }
+    }
+}
+
+/// Returns (objectTypeIndication, DecoderSpecificInfo).
+fn parse_esds(d: &[u8]) -> Option<(u8, Vec<u8>)> {
+    let mut p = 4; // version + flags
+    let read_desc = |p: &mut usize| -> Option<(u8, usize)> {
+        let tag = *d.get(*p)?;
+        *p += 1;
+        let mut len = 0usize;
+        for _ in 0..4 {
+            let b = *d.get(*p)?;
+            *p += 1;
+            len = (len << 7) | (b & 0x7F) as usize;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        Some((tag, len))
+    };
+    let (tag, _) = read_desc(&mut p)?;
+    if tag != 0x03 {
+        return None;
+    }
+    p += 2; // ES_ID
+    let flags = *d.get(p)?;
+    p += 1;
+    if flags & 0x80 != 0 {
+        p += 2;
+    }
+    if flags & 0x40 != 0 {
+        p += 1 + *d.get(p)? as usize;
+    }
+    if flags & 0x20 != 0 {
+        p += 2;
+    }
+    let (tag, _) = read_desc(&mut p)?;
+    if tag != 0x04 {
+        return None;
+    }
+    let oti = *d.get(p)?;
+    p += 13;
+    let (tag, len) = read_desc(&mut p)?;
+    if tag != 0x05 {
+        return Some((oti, Vec::new()));
+    }
+    Some((oti, d.get(p..p + len)?.to_vec()))
+}
+
+impl Demuxer for Mp4Demuxer {
+    fn info(&self) -> &MediaInfo {
+        &self.info
+    }
+
+    fn next_packet(&mut self) -> Result<Option<Packet>> {
+        // Pick the track whose next sample is earliest in time.
+        let mut best: Option<(usize, f64)> = None;
+        for (ti, t) in self.tracks.iter().enumerate() {
+            if let Some(smp) = t.samples.get(t.cursor) {
+                let ts = smp.dts as f64 / t.timescale as f64;
+                if best.is_none_or(|(_, b)| ts < b) {
+                    best = Some((ti, ts));
+                }
+            }
+        }
+        let Some((ti, _)) = best else { return Ok(None) };
+        let t = &mut self.tracks[ti];
+        let smp = t.samples[t.cursor];
+        let dur = t
+            .samples
+            .get(t.cursor + 1)
+            .map(|n| (n.dts - smp.dts) as f64 / t.timescale as f64)
+            .unwrap_or(0.0);
+        t.cursor += 1;
+        let (stream, ts, ms) = (t.stream, t.timescale, t.media_start);
+        if smp.size as u64 > 256 * 1024 * 1024 {
+            return err("sample too large");
+        }
+        self.f.seek(SeekFrom::Start(smp.offset))?;
+        let mut data = vec![0u8; smp.size as usize];
+        self.f.read_exact(&mut data)?;
+        Ok(Some(Packet {
+            stream,
+            pts: (smp.dts + smp.cts as i64 - ms) as f64 / ts as f64,
+            dur,
+            key: smp.key,
+            data,
+        }))
+    }
+
+    fn seek(&mut self, t: f64) -> Result<()> {
+        for tr in &mut self.tracks {
+            let target = (t.max(0.0) * tr.timescale as f64) as i64 + tr.media_start;
+            let mut i = tr.samples.partition_point(|s| s.dts <= target).saturating_sub(1);
+            while i > 0 && !tr.samples[i].key {
+                i -= 1;
+            }
+            tr.cursor = i;
+        }
+        Ok(())
+    }
+}

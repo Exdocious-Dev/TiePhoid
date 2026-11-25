@@ -1,0 +1,2409 @@
+//! Editor (project / sequence) state shared by the panels: media pool,
+//! tracks, clips, transport, tools, selection and undo history.
+
+use crate::media::{MediaInfo, StreamKind};
+use std::collections::HashSet;
+use std::time::Instant;
+
+pub mod areas;
+mod ops;
+pub use ops::fmt_speed;
+pub mod project;
+pub use ops::{Copied, Edge, Marker, MarkerKind};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Razor,
+    Ripple,
+    Slip,
+    /// Drag to flag an area to cut.
+    Area,
+    /// Drag to suggest a cut (a reviewer's cut, open).
+    Suggest,
+    /// Drag across an audio track for a volume zone there; click for a level point.
+    Duck,
+    /// Drag across the timeline to highlight that stretch.
+    Highlight,
+}
+
+impl Tool {
+    pub fn name(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Razor => "Split",
+            Tool::Ripple => "Ripple trim",
+            Tool::Slip => "Slip",
+            Tool::Area => "Cut area",
+            Tool::Suggest => "Suggest cut",
+            Tool::Duck => "Volume zone",
+            Tool::Highlight => "Highlight",
+        }
+    }
+    /// The short name under its icon.
+    pub fn short(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Razor => "Split",
+            Tool::Ripple => "Ripple",
+            Tool::Slip => "Slip",
+            Tool::Area => "Cut area",
+            Tool::Suggest => "Suggest",
+            Tool::Duck => "Volume",
+            Tool::Highlight => "Highlight",
+        }
+    }
+    /// What it does, for its tooltip.
+    pub fn help(self) -> &'static str {
+        match self {
+            Tool::Select => "Select, move and trim clips. Drag empty space to box-select; Ctrl adds to the selection.",
+            Tool::Razor => "Click a clip to split it there (the linked clips too). Shift: no snapping.",
+            Tool::Ripple => "Press anywhere on a clip and drag: its end moves and everything after it follows. Alt+drag picks the nearer edge instead.",
+            Tool::Slip => "Drag inside a clip to change which part of the footage plays, without moving it.",
+            Tool::Area => "Drag across the timeline to flag an area to cut. It's left out when playing and exporting; Finish cuts it for good.",
+            Tool::Suggest => "Drag across the timeline to suggest a cut (open: nothing changes until someone closes its flag).",
+            Tool::Duck => "Drag across an audio track for a volume zone there (-12 dB to start; drag its middle up to +12 dB); click for a level point.",
+            Tool::Highlight => "Drag across the timeline to highlight that stretch (kept for previews and replays; it shows in the Media Library).",
+        }
+    }
+    /// The default key (before Preferences are read; tests).
+    pub fn key(self) -> char {
+        match self {
+            Tool::Select => 'v',
+            Tool::Razor => 'c',
+            Tool::Ripple => 'b',
+            Tool::Slip => 'y',
+            Tool::Area => 'a',
+            Tool::Suggest => 'r',
+            Tool::Duck => 'u',
+            Tool::Highlight => 'd',
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+}
+
+#[derive(Clone, Debug)]
+pub struct Track {
+    /// Short id shown in the header: "V1", "A3".
+    pub name: String,
+    /// Optional descriptive label, e.g. the source stream name "Microphone".
+    pub label: String,
+    pub kind: TrackKind,
+    pub enabled: bool, // eye (video) / speaker (audio)
+    pub locked: bool,
+    /// Solo (audio): while any track is soloed, only soloed tracks play.
+    pub solo: bool,
+    /// Track colour (0xFFRRGGBB): the header bar and every clip on the track.
+    pub color: u32,
+    /// Mixer fader (audio), linear gain: 1.0 = 0 dB.
+    pub volume: f32,
+    /// Mixer pan (audio): -1 = left, 0 = centre, 1 = right.
+    pub pan: f32,
+    /// Someone speaks on this track (quiet-time detection listens to these).
+    pub voice: bool,
+    /// Make closed captions from this track's speech.
+    pub cc: bool,
+    /// No captions from this track inside quiet areas.
+    pub cc_skip_quiet: bool,
+    /// Whether the track is cut with the media (split of everything at the
+    /// playhead now; flagged stretch removal later).
+    pub follow: Follow,
+    /// The Titles track: only titles go here (media dropped on it goes to Main).
+    pub titles: bool,
+    /// Level points (audio): (timeline time, level; negative = back to the
+    /// fader), by time. The mixer follows them while playing.
+    pub levels: Vec<(f64, f32)>,
+    /// Ducks (audio), by start time: the Duck tool's dips with their own fades.
+    pub ducks: Vec<super::audio::Duck>,
+    /// Effects placed over part of the track (sound effects on audio tracks,
+    /// picture effects and colour floaters on video tracks), by start time.
+    pub fx: Vec<super::fxregion::FxRegion>,
+}
+
+/// How a drop places media (held keys while dropping).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Place {
+    /// Ctrl: onto tracks that are free there (or new ones); nothing else moves.
+    pub new_track: bool,
+    /// Alt: cut what is at the drop point and make room there.
+    pub split_insert: bool,
+}
+
+/// "Cut with media" choice of a track.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Follow {
+    /// Video tracks, voice tracks and audio linked to video are cut; others not.
+    #[default]
+    Auto,
+    /// Always cut with the media.
+    Cuts,
+    /// Left alone: music, ambience keep running underneath.
+    Never,
+    /// Does what the named track (same kind) does.
+    Track(String),
+}
+
+/// What to bring in when a file goes onto the timeline (the audio track picker).
+#[derive(Clone, Debug, Default)]
+pub struct AddPlan {
+    pub video: bool,
+    pub audio: Vec<AddRow>,
+}
+
+/// One audio stream of a file being placed.
+#[derive(Clone, Debug)]
+pub struct AddRow {
+    pub stream: usize,
+    pub chosen: bool,
+    /// Destination: index among the audio tracks (A1 = 0); past the end = new tracks.
+    pub dest: usize,
+    /// Name a new or empty track gets ("" = the stream's own name).
+    pub name: String,
+    pub voice: bool,
+    pub cc: bool,
+}
+
+/// A file waiting in the audio track picker before going onto the timeline.
+#[derive(Clone, Debug)]
+pub struct PendingAdd {
+    pub media: u64,
+    pub at: f64,
+    pub target: Option<usize>,
+    pub plan: AddPlan,
+    pub place: Place,
+    /// Text being edited in the picker: (row, field).
+    pub editing: Option<usize>,
+    pub field: crate::ui::textfield::TextField,
+    /// How far the track list is scrolled (files with many tracks).
+    pub scroll: i32,
+}
+
+/// Default colours for new tracks, in creation order.
+pub const VIDEO_COLORS: [u32; 4] = [0xFF28_B4E6, 0xFF96_5AE6, 0xFF2E_C8B4, 0xFF5A_78F0];
+pub const AUDIO_COLORS: [u32; 8] = [0xFF46_C85A, 0xFF3C_6EE6, 0xFFE6_4646, 0xFFF0_962A, 0xFFE6_D23C, 0xFFE6_5AB4, 0xFF8C_D23C, 0xFF3C_C8DC];
+
+/// Open colour picker: (track index, anchor x, anchor y) in window pixels.
+pub type ColorPicker = (usize, i32, i32);
+
+/// A media file in the project pool.
+#[derive(Clone, Debug)]
+pub struct MediaItem {
+    pub id: u64,
+    pub info: MediaInfo,
+    /// Which streams are used (chosen in the import dialog / inspector).
+    pub enabled: Vec<bool>,
+    /// Shown in the Media Library (false: removed from it, but clips on the
+    /// timeline still use it).
+    pub in_library: bool,
+    /// The folder it came in with ("Root/Sub"): imported folders keep their
+    /// structure in the library.
+    pub folder: Option<String>,
+}
+
+impl MediaItem {
+    pub fn is_enabled(&self, stream: usize) -> bool {
+        self.enabled.get(stream).copied().unwrap_or(false)
+    }
+}
+
+/// How the timeline looks and responds (from Preferences).
+#[derive(Clone, Copy, Debug)]
+pub struct ViewPrefs {
+    pub invert_h: bool,
+    pub invert_v: bool,
+    /// Wheel step multiplier.
+    pub scroll_speed: f64,
+    /// Snap distance in pixels (at UI scale 1).
+    pub snap_px: f64,
+    pub filmstrips: bool,
+    pub waveforms: bool,
+    /// Track row height multiplier.
+    pub row_scale: f64,
+    /// Show "A1" / "V1" beside named tracks.
+    pub track_ids: bool,
+}
+
+impl Default for ViewPrefs {
+    fn default() -> Self {
+        ViewPrefs { invert_h: false, invert_v: false, scroll_speed: 1.0, snap_px: 8.0, filmstrips: true, waveforms: true, row_scale: 1.0, track_ids: false }
+    }
+}
+
+/// Stream selection: video on, the first audio stream (or all audio) on, others off.
+pub fn default_enabled_with(info: &MediaInfo, all_audio: bool) -> Vec<bool> {
+    default_enabled_list(info, all_audio, "1")
+}
+
+/// Stream selection: video on; audio as listed (`list` as in `ticked_audio`),
+/// or all of it; others off.
+pub fn default_enabled_list(info: &MediaInfo, all_audio: bool, list: &str) -> Vec<bool> {
+    let ticked = ticked_audio(info, list);
+    let mut k = 0;
+    info.streams
+        .iter()
+        .map(|s| match s.kind {
+            StreamKind::Video => true,
+            StreamKind::Audio => {
+                k += 1;
+                all_audio || ticked.get(k - 1).copied().unwrap_or(false)
+            }
+            _ => false,
+        })
+        .collect()
+}
+
+/// Which of a file's audio tracks (in order) start ticked, from a list like
+/// "1", "5, 14, 38" or "Microphone, 2": a number is a track's place among the
+/// audio tracks (1 = the first), a word picks the tracks whose name has it
+/// (any case). Nothing matching: the first track.
+pub fn ticked_audio(info: &MediaInfo, list: &str) -> Vec<bool> {
+    let audio: Vec<&crate::media::StreamInfo> = info.audio().collect();
+    let mut on = vec![false; audio.len()];
+    for item in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match item.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= on.len() => on[n - 1] = true,
+            Ok(_) => {}
+            Err(_) => {
+                let want = item.to_lowercase();
+                for (k, st) in audio.iter().enumerate() {
+                    if st.name.to_lowercase().contains(&want) {
+                        on[k] = true;
+                    }
+                }
+            }
+        }
+    }
+    if !on.iter().any(|b| *b) {
+        if let Some(f) = on.first_mut() {
+            *f = true;
+        }
+    }
+    on
+}
+
+#[derive(Clone, Debug)]
+pub struct Clip {
+    pub id: u64,
+    pub media: u64,
+    /// Stream index inside the media file.
+    pub stream: usize,
+    /// Index into `Editor::tracks`.
+    pub track: usize,
+    /// Position on the timeline (seconds).
+    pub start: f64,
+    /// Source in-point (seconds).
+    pub in_point: f64,
+    pub dur: f64,
+    /// Length of the source footage (limits trims and slips).
+    pub src_len: f64,
+    /// Clips sharing a link id (video + its audio streams) move/select together.
+    pub link: u64,
+    pub label: String,
+    pub kind: TrackKind,
+    /// Transition at the start (centred on the cut; from black with nothing before).
+    pub tin: Option<super::transitions::Transition>,
+    /// Transition at the end with nothing after it (to black).
+    pub tout: Option<super::transitions::Transition>,
+    /// Audio effects (audio clips).
+    pub afx: super::audiofx::AudioFx,
+    /// Video effects (video clips).
+    pub vfx: super::videofx::VideoFx,
+    /// Position, size, crop and opacity (video clips; layered over the tracks below).
+    pub xf: super::compose::Transform,
+    /// Playback speed (1 = normal, 0.25..4; 0 = a freeze frame of `in_point`).
+    /// `dur` is time on the timeline; the clip uses `dur * speed` of footage.
+    pub speed: f64,
+    /// Played backwards: the same footage (from `in_point`, `dur * speed`
+    /// long), its end first.
+    pub reverse: bool,
+    /// Sped up / slowed down sound keeps its pitch (time-stretched) instead
+    /// of going higher / lower like tape.
+    pub keep_pitch: bool,
+    /// Placement keyframes (position, size, opacity, crop), on moments of the
+    /// source, sorted; empty = the placement in `xf` all the way.
+    pub keys: Vec<super::compose::XfKey>,
+    /// A placed copy of a highlight: (highlight id, placement id, where the
+    /// placement starts, the track this clip had in the highlight); id 0 = not one.
+    pub hl: (u64, u64, f64, usize),
+}
+
+impl Clip {
+    pub fn end(&self) -> f64 {
+        self.start + self.dur
+    }
+    /// Source time at timeline time `t` (also past the clip's ends, e.g. for
+    /// transitions). Reversed: from the footage's end back to `in_point`, a
+    /// hair early so the first moment shows the last picture inside it.
+    pub fn src_at(&self, t: f64) -> f64 {
+        if self.reverse {
+            self.in_point + (self.end() - t) * self.speed - 1e-4
+        } else {
+            self.in_point + (t - self.start) * self.speed
+        }
+    }
+    /// Timeline time showing source time `src` (the inverse of `src_at`).
+    pub fn t_at(&self, src: f64) -> f64 {
+        let sp = self.speed.max(1e-6);
+        if self.reverse {
+            self.end() - (src + 1e-4 - self.in_point) / sp
+        } else {
+            self.start + (src - self.in_point) / sp
+        }
+    }
+    /// The in-point for the part [a, b] of the timeline, so every moment in it
+    /// shows what it shows now (trims, splits, cuts). Reversed clips take their
+    /// footage from the other end.
+    pub fn piece_in(&self, a: f64, b: f64) -> f64 {
+        let off = if self.reverse { self.end() - b } else { a - self.start };
+        (self.in_point + self.src_span(off)).max(0.0)
+    }
+    /// Footage (seconds) behind `d` seconds of timeline.
+    pub fn src_span(&self, d: f64) -> f64 {
+        d * self.speed
+    }
+    /// Timeline seconds the clip could grow at its start before running out of footage.
+    pub fn room_before(&self) -> f64 {
+        if self.speed <= 0.0 {
+            f64::INFINITY
+        } else if self.reverse {
+            self.footage_after() / self.speed
+        } else {
+            self.in_point / self.speed
+        }
+    }
+    /// Footage (seconds) after the part the clip uses.
+    fn footage_after(&self) -> f64 {
+        (self.src_len - self.in_point - self.dur * self.speed).max(0.0)
+    }
+    /// Timeline seconds the clip could grow at its end before running out of footage.
+    pub fn room_after(&self) -> f64 {
+        if self.speed <= 0.0 {
+            f64::INFINITY
+        } else if self.reverse {
+            self.in_point / self.speed
+        } else {
+            self.footage_after() / self.speed
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Snapshot {
+    label: String,
+    tracks: Vec<Track>,
+    clips: Vec<Clip>,
+    markers: Vec<Marker>,
+    marks: (Option<f64>, Option<f64>),
+    areas: Vec<areas::Area>,
+    invalid: Vec<areas::Area>,
+    captions: Vec<super::captions::Caption>,
+    titles: Vec<super::titles::Title>,
+    highlights: Vec<super::highlights::Highlight>,
+}
+
+/// A transport (play head + play state) - used by both monitors.
+#[derive(Clone, Debug)]
+pub struct Transport {
+    pub position: f64,
+    pub playing: bool,
+    pub looping: bool,
+    /// Playing speed and direction: 1 normal; 2, 4, 8 fast forward (L);
+    /// -1, -2, -4, -8 backwards (J). The sound plays only at 1.
+    pub rate: f64,
+}
+
+impl Transport {
+    fn new() -> Self {
+        Transport { position: 0.0, playing: false, looping: false, rate: 1.0 }
+    }
+}
+
+/// Media being dragged out of the library (one or more files, in order).
+#[derive(Clone, Debug)]
+pub struct MediaDrag {
+    pub media: Vec<u64>,
+    /// One track of a file only (dragged from an opened "File:" entry).
+    pub stream: Option<usize>,
+    pub start: (i32, i32),
+    pub active: bool,
+}
+
+/// What a timeline drag does.
+#[derive(Clone, Debug)]
+pub enum DragKind {
+    /// Move clips (by time and, for clips of `kind`, by tracks).
+    Move { kind: TrackKind },
+    /// Trim one edge (linked mates sharing that edge trim too).
+    Trim(Edge),
+    /// Ripple trim: later clips follow the edge.
+    Ripple(Edge),
+    /// Roll the cut between `left` (ending there) and `right` (starting there).
+    Roll { left: Vec<Clip>, right: Vec<Clip> },
+    /// Slip the footage inside the clips.
+    Slip,
+    /// Slide the clips between their neighbours.
+    Slide { left: Vec<Clip>, right: Vec<Clip> },
+    /// Selection rectangle; `base` = selection kept (Ctrl).
+    Box { base: Vec<u64> },
+}
+
+/// A timeline drag in progress.
+#[derive(Clone, Debug)]
+pub struct EditDrag {
+    pub kind: DragKind,
+    /// Mouse position and track at the press.
+    pub start: (i32, i32),
+    pub start_track: Option<usize>,
+    /// Mouse button holding the drag (0 left, 2 middle).
+    pub button: usize,
+    /// The clips being edited, as they were at the press.
+    pub orig: Vec<Clip>,
+    /// Every clip at the press (ripple trims rebuild from it).
+    pub all: Vec<Clip>,
+    pub moved: bool,
+    before: Snapshot,
+}
+
+pub struct Editor {
+    pub fps: f64,
+    pub width: u32,
+    pub height: u32,
+    pub sample_rate: u32,
+    /// Visible sequence length (seconds) - grows with content.
+    pub duration: f64,
+    pub program: Transport,
+    pub source: Transport,
+    pub source_duration: f64,
+    pub tool: Tool,
+    /// Each tool's key as bound in Preferences (shown on the tool tiles).
+    pub tool_keys: Vec<(Tool, String)>,
+    pub snapping: bool,
+    /// Timeline zoom in pixels per second at UI scale 1.
+    pub zoom: f64,
+    /// Timeline horizontal scroll in seconds.
+    pub scroll: f64,
+    /// Bring this time into view on the timeline at the next frame.
+    pub reveal: Option<f64>,
+    /// Timeline vertical scroll in pixels.
+    /// Timeline vertical scroll per section (video, audio), in pixels.
+    pub vscroll: [i32; 2],
+    /// Timeline scroll bar being dragged: (bar id, mouse at press, value at press).
+    pub bar_anchor: Option<(u64, i32, f64)>,
+    /// Share of the timeline height given to the video section, once the
+    /// divider has been dragged (None = automatic).
+    pub tl_split: Option<f32>,
+    /// The zoom corner's buttons are pinned open.
+    pub zoom_pinned: bool,
+    /// The zoom buttons are showing (the pointer went to the magnifier).
+    pub zoom_open: bool,
+    /// Timeline look and wheel behaviour (Preferences).
+    pub view: ViewPrefs,
+    /// Undo steps kept.
+    pub undo_limit: usize,
+    /// Width of the timeline lanes last frame (for keyboard zoom).
+    pub lanes_w: i32,
+    pub tracks: Vec<Track>,
+    pub media: Vec<MediaItem>,
+    pub clips: Vec<Clip>,
+    pub selected: Vec<u64>,
+    /// The office episode this project is (saved with it), if any.
+    pub episode: Option<super::office::EpisodeInfo>,
+    /// A message from a panel for the status bar (taken each frame).
+    pub notice: Option<String>,
+    /// "Even out loudness" measuring in the background.
+    pub loudness_job: Option<super::loudness::LoudnessJob>,
+    pub selected_media: Option<u64>,
+    pub media_drag: Option<MediaDrag>,
+    /// A title preset dragged from the Titles panel: (design, press point, moved far enough).
+    pub title_new_drag: Option<(Box<super::design::Design>, (i32, i32), bool)>,
+    pub drag: Option<EditDrag>,
+    /// Markers on the sequence (sorted by time).
+    pub markers: Vec<Marker>,
+    pub mark_in: Option<f64>,
+    pub mark_out: Option<f64>,
+    /// Keep the playhead in view while playing.
+    pub follow: bool,
+    /// Copied clips (whole linked groups).
+    pub clipboard: Vec<Copied>,
+    /// Files dropped onto the window this frame: (media ids, x, y).
+    pub dropped: Option<(Vec<u64>, i32, i32)>,
+    pub history: Vec<String>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    pub sections: [bool; 8],
+    pub volume: f32,
+    pub muted: bool,
+    /// Decoded audio per (media, stream).
+    pub audio: super::audio::AudioCache,
+    /// When the media files were last checked for being missing.
+    offline_checked: Option<std::time::Instant>,
+    /// Decoded video key frames per (media, stream).
+    pub video: super::video::VideoCache,
+    /// GPU compositing active (video drawn by the GPU under the UI).
+    pub gpu: bool,
+    /// Video pictures queued for the GPU compositor this frame.
+    pub overlays: Vec<crate::platform::VideoOverlay>,
+    /// Track colour picker popup, when open.
+    pub color_picker: Option<ColorPicker>,
+    /// Output meter levels (linear, decaying) for the meters panel.
+    pub meter: [f32; 2],
+    /// Per-track meter levels [left, right] (index = track), decaying like `meter`.
+    pub track_meter: Vec<[f32; 2]>,
+    /// Mixer panel horizontal scroll (pixels).
+    pub mixer_scroll: i32,
+    /// Media Library view state (selection, folders, filter, thumbnails).
+    pub lib: super::library::LibState,
+    /// Ask which audio tracks to bring in for files with several (Preferences).
+    pub add_ask: bool,
+    /// All audio tracks ticked by default in the picker (else the first).
+    pub add_all_audio: bool,
+    /// The file in the audio track picker, and files waiting behind it.
+    pub pending_add: Option<PendingAdd>,
+    pub add_queue: std::collections::VecDeque<(u64, f64, Option<usize>, Place)>,
+    /// Track options popup: (track, x, y).
+    pub track_menu: Option<(usize, i32, i32)>,
+    /// How the media being dropped is placed (keys held while dropping).
+    pub place: Place,
+    /// Markers list popup position, its scroll, and the marker being renamed.
+    pub markers_menu: Option<(i32, i32)>,
+    pub markers_scroll: i32,
+    pub marker_edit: Option<usize>,
+    pub marker_field: crate::ui::textfield::TextField,
+    /// Flagged areas (quiet times, cuts by hand, reviewer's cuts), by start.
+    pub areas: Vec<areas::Area>,
+    /// Detected areas deleted as not valid (finding again won't bring them back).
+    pub invalid: Vec<areas::Area>,
+    pub area_drag: Option<areas::AreaDrag>,
+    /// Area / Duck tool drag: where it started (timeline time).
+    pub area_new: Option<f64>,
+    /// Duck tool: the audio track being ducked.
+    pub duck_track: Option<usize>,
+    /// Clip right-click menu: (x, y, clip, timeline time).
+    pub clip_menu: Option<(i32, i32, u64, f64)>,
+    /// Track right-click menu (empty part of a lane): (x, y, track, timeline time).
+    pub lane_menu: Option<(i32, i32, usize, f64)>,
+    /// A running "captions from speech".
+    pub speech: Option<super::captions::SpeechJob>,
+    /// The Transcript panel's own state (not part of undo).
+    pub transcript: super::transcript::TranscriptView,
+    /// Closed captions (by start time).
+    pub captions: Vec<super::captions::Caption>,
+    /// Titles (by start time), the one being edited in the title builder, its
+    /// text field, and the builder's scroll / content height.
+    pub titles: Vec<super::titles::Title>,
+    pub title_sel: Option<usize>,
+    pub title_field: crate::ui::textfield::TextField,
+    /// A title being moved / trimmed on the timeline: (index, part 0 start / 1 end / 2 body, grab offset).
+    pub title_drag: Option<(usize, u8, f64)>,
+    /// Last click on a title (for double-click), and its right-click menu (x, y, index).
+    pub title_click: Option<(usize, std::time::Instant)>,
+    pub title_menu: Option<(i32, i32, usize)>,
+    /// Highlights; one being dragged from the library (id, press point, moved),
+    /// and a strip end being dragged on the timeline (id, 0 = start / 1 = end).
+    pub highlights: Vec<super::highlights::Highlight>,
+    pub highlight_drag: Option<(u64, (i32, i32), bool)>,
+    pub hl_edge: Option<(u64, u8)>,
+    pub hl_click: Option<(u64, std::time::Instant)>,
+    /// Captions over the preview / burned into exports.
+    pub cap_show: bool,
+    /// New volume zones start at this level (dB; Preferences).
+    pub zone_db: f32,
+    /// The program playhead is being dragged this frame (sound scrubs along).
+    pub scrubbing: bool,
+    /// The Colour tab's copied grade.
+    pub grade_clipboard: Option<super::videofx::VideoFx>,
+    /// Colour tab "Before": the preview shows clips without their grade.
+    pub grade_bypass: bool,
+    /// The Colour tab's picture: 0 the sample scene, 1 waveform, 2 vectorscope, 3 histogram.
+    pub colour_view: u8,
+    /// Colour tab "Pick white": the next click on the preview samples a colour.
+    pub pick_white: bool,
+    /// The warmth / tint that make the picked colour neutral (the Colour tab takes it).
+    pub picked_white: Option<(f32, f32)>,
+    /// Proxies being made.
+    pub proxy_jobs: Vec<super::proxy::Job>,
+    /// Preview quality picked under the preview (0 = source) and its list open.
+    pub preview_size: usize,
+    pub preview_menu: bool,
+    /// Make proxies with the graphics card's encoder when there is one (Preferences).
+    pub proxy_hw: bool,
+    pub cap_burn: bool,
+    /// The Captions lane on the timeline, between video and audio (Transcript panel switch).
+    pub cap_timeline: bool,
+    /// A caption being dragged in the Captions lane: (index, part 0 start /
+    /// 1 end / 2 whole, mouse time minus its start at the press, undo step made).
+    pub cap_drag: Option<(usize, u8, f64, bool)>,
+    /// How burned-in captions look.
+    pub cap_style: super::captions::CaptionStyle,
+    /// Full screen: Some(true) the timeline preview, Some(false) the media preview.
+    pub fullscreen: Option<bool>,
+    /// When the monitor picture was last clicked (double-click: full screen).
+    pub last_pic_click: Option<Instant>,
+    /// Full-screen player: when the pointer last moved and where it was;
+    /// a frame-step button held (direction, since when).
+    pub fs_moved: Option<Instant>,
+    pub fs_mouse: (i32, i32),
+    pub fs_hold: Option<(f64, Instant)>,
+    /// The pointer was over the full-screen controls (last frame): the picture
+    /// leaves clicks there to them (no double-click exit on a button).
+    pub fs_over: bool,
+    /// Area right-click menu: (x, y, area index).
+    pub area_menu: Option<(i32, i32, usize)>,
+    /// Transition right-click menu: (x, y, clip, at its start (else its end)).
+    pub tr_menu: Option<(i32, i32, u64, bool)>,
+    /// The transition menu's full list open: 0 = transitions, 1 = sounds.
+    pub tr_sub: Option<u8>,
+    /// The selected transition (clip, at its start) and a handle being dragged (0 = left, 1 = right).
+    pub tr_sel: Option<(u64, bool)>,
+    /// The selected placed effect (sound effect / picture effect / colour floater on a track).
+    pub fx_sel: Option<u64>,
+    /// A placed effect being dragged: (id, part 0 start / 1 end / 2 body / 3 fade in / 4 fade out, grab offset).
+    /// (The last: an undo step was recorded for this drag.)
+    pub fx_rdrag: Option<(u64, u8, f64, bool)>,
+    /// A placed effect's right-click menu: (x, y, id).
+    pub fx_menu: Option<(i32, i32, u64)>,
+    /// A volume zone's right-click menu: (x, y, track, index).
+    pub zone_menu: Option<(i32, i32, usize, usize)>,
+    pub tr_drag: Option<u8>,
+    /// The clip menu's open group (Edit, Transitions, ...).
+    pub clip_sub: Option<u8>,
+    /// A Quiet times dropdown open: (0 = transition, 1 = sound, x, y).
+    pub quiet_dd: Option<(u8, i32, i32)>,
+    /// The Transitions panel's "every cut" dropdown open: (0 = transition, 1 = sound, x, y).
+    pub cuts_dd: Option<(u8, i32, i32)>,
+    /// A level point being dragged: (track, index).
+    pub level_drag: Option<(usize, usize)>,
+    /// A duck handle being dragged: (track, duck, part 0 start / 1 end / 2 level, fades with Ctrl).
+    pub duck_drag: Option<(usize, usize, u8, bool)>,
+    /// Where a press on an area banner began (a click toggles only if it stayed put).
+    pub banner_press: Option<i32>,
+    /// "Add transitions to the cuts" (Quiet times / Finish).
+    pub smooth: super::quiet::SmoothCuts,
+    /// Varies "random favourite" between sessions.
+    pub smooth_seed: u64,
+    /// Starred effects and transitions (Effects panel), by id.
+    pub fav_fx: Vec<String>,
+    /// Quiet-time detection: settings, the running listen, measured levels.
+    pub quiet: super::quiet::QuietState,
+    /// A running audio sync.
+    pub sync: Option<super::sync::SyncJob>,
+    /// Effects panel: tab (0 video, 1 audio), closed sub-categories, scroll.
+    pub fx_tab: u8,
+    pub fx_closed: HashSet<String>,
+    pub fx_scroll: i32,
+    /// The Transitions panel's scroll and content height.
+    pub tr_scroll: i32,
+    pub tr_total: i32,
+    /// The Titles panel's scroll.
+    pub titles_scroll: i32,
+    /// The Areas panel's scroll.
+    pub areas_scroll: i32,
+    /// Areas panel tab: 0 areas, 1 Quiet times.
+    pub areas_tab: u8,
+    /// What Finish acts on: [quiet times, cut areas, editor's recommendations, markers (not chapters)].
+    pub finish_kinds: [bool; 4],
+    /// An editor's recommendation note being typed: (area, its text box).
+    pub area_note: Option<(usize, crate::ui::textfield::TextField)>,
+    /// Height of the Effects panel's content last frame (for scrolling).
+    pub fx_total: i32,
+    /// Tools panel: one wrapping flow (true) or each group on its own row; its scroll.
+    pub tools_flow: bool,
+    /// Fades: the open Fades box, the default fades, a bumper being dragged
+    /// (clip, 0 = in / 1 = out), and where a Listen stops.
+    pub fade_box: Option<super::fades::FadeBox>,
+    pub fade_preset: super::fades::FadePreset,
+    pub fade_drag: Option<(u64, u8)>,
+    pub listen_stop: Option<f64>,
+    /// Where the playhead was before a Listen (it goes back there after).
+    pub listen_return: Option<f64>,
+    pub tools_scroll: i32,
+    /// An effect or transition being dragged from the Effects panel: (id, press point, active).
+    pub fx_drag: Option<(String, (i32, i32), bool)>,
+    /// Ruler right-click menu: (x, y, timeline time).
+    pub ruler_menu: Option<(i32, i32, f64)>,
+    /// New transitions last this long (seconds).
+    pub tr_dur: f64,
+    next_id: u64,
+    adopted_format: bool,
+    last_tick: Option<Instant>,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        let mut e = Editor {
+            fps: 30.0,
+            width: 1920,
+            height: 1080,
+            sample_rate: 48_000,
+            duration: 60.0,
+            program: Transport::new(),
+            source: Transport::new(),
+            source_duration: 0.0,
+            tool: Tool::Select,
+            tool_keys: Vec::new(),
+            snapping: true,
+            zoom: 20.0,
+            scroll: 0.0,
+            vscroll: [0, 0],
+            bar_anchor: None,
+            tl_split: None,
+            zoom_pinned: false,
+            zoom_open: false,
+            view: ViewPrefs::default(),
+            undo_limit: 200,
+            lanes_w: 800,
+            reveal: None,
+            tracks: Vec::new(),
+            media: Vec::new(),
+            clips: Vec::new(),
+            selected: Vec::new(),
+            loudness_job: None,
+            notice: None,
+            episode: None,
+            selected_media: None,
+            media_drag: None,
+            title_new_drag: None,
+            drag: None,
+            markers: Vec::new(),
+            mark_in: None,
+            mark_out: None,
+            follow: true,
+            clipboard: Vec::new(),
+            dropped: None,
+            history: vec!["New Project".into()],
+            undo: Vec::new(),
+            redo: Vec::new(),
+            sections: [true; 8],
+            volume: 0.8,
+            muted: false,
+            audio: Default::default(),
+            offline_checked: None,
+            video: Default::default(),
+            gpu: false,
+            overlays: Vec::new(),
+            color_picker: None,
+            meter: [0.0; 2],
+            track_meter: Vec::new(),
+            mixer_scroll: 0,
+            lib: Default::default(),
+            add_ask: true,
+            add_all_audio: false,
+            pending_add: None,
+            add_queue: Default::default(),
+            track_menu: None,
+            place: Place::default(),
+            markers_menu: None,
+            markers_scroll: 0,
+            marker_edit: None,
+            marker_field: Default::default(),
+            areas: Vec::new(),
+            invalid: Vec::new(),
+            area_drag: None,
+            area_new: None,
+            duck_track: None,
+            clip_menu: None,
+            lane_menu: None,
+            level_drag: None,
+            duck_drag: None,
+            banner_press: None,
+            area_menu: None,
+            fullscreen: None,
+            captions: Vec::new(),
+            titles: Vec::new(),
+            title_sel: None,
+            title_field: Default::default(),
+            title_drag: None,
+            title_click: None,
+            title_menu: None,
+            highlights: Vec::new(),
+            highlight_drag: None,
+            hl_edge: None,
+            hl_click: None,
+            speech: None,
+            transcript: Default::default(),
+            cap_show: true,
+            zone_db: -12.0,
+            scrubbing: false,
+            grade_clipboard: None,
+            grade_bypass: false,
+            colour_view: 0,
+            pick_white: false,
+            picked_white: None,
+            proxy_jobs: Vec::new(),
+            preview_size: 0,
+            preview_menu: false,
+            proxy_hw: true,
+            cap_burn: false,
+            cap_timeline: true,
+            cap_drag: None,
+            cap_style: Default::default(),
+            last_pic_click: None,
+            fs_moved: None,
+            fs_mouse: (0, 0),
+            fs_hold: None,
+            fs_over: false,
+            tr_menu: None,
+            tr_sub: None,
+            tr_sel: None,
+            fx_sel: None,
+            fx_rdrag: None,
+            fx_menu: None,
+            zone_menu: None,
+            tr_drag: None,
+            clip_sub: None,
+            quiet_dd: None,
+            cuts_dd: None,
+            smooth: Default::default(),
+            smooth_seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+            fav_fx: Vec::new(),
+            quiet: Default::default(),
+            sync: None,
+            fx_tab: 0,
+            fx_closed: HashSet::new(),
+            fx_scroll: 0,
+            tr_scroll: 0,
+            tr_total: 0,
+            titles_scroll: 0,
+            areas_scroll: 0,
+            areas_tab: 0,
+            finish_kinds: [true, true, true, false],
+            area_note: None,
+            fx_total: 0,
+            tools_flow: true,
+            fade_box: None,
+            fade_preset: Default::default(),
+            fade_drag: None,
+            listen_stop: None,
+            listen_return: None,
+            tools_scroll: 0,
+            fx_drag: None,
+            ruler_menu: None,
+            tr_dur: 1.0,
+            next_id: 1,
+            adopted_format: false,
+            last_tick: None,
+        };
+        // Top down: Titles (titles only), Main video; audio Main, Ambiance.
+        e.add_track(TrackKind::Video, "Main");
+        let t = e.add_track(TrackKind::Video, "Titles");
+        e.tracks[t].titles = true;
+        e.add_track(TrackKind::Audio, "Main");
+        e.add_track(TrackKind::Audio, "Ambiance");
+        e
+    }
+}
+
+impl Editor {
+    /// The key shown for `tool`: as bound in Preferences, else its default.
+    pub fn tool_key(&self, tool: Tool) -> String {
+        match self.tool_keys.iter().find(|(t, _)| *t == tool) {
+            Some((_, k)) => k.clone(),
+            None => tool.key().to_ascii_uppercase().to_string(),
+        }
+    }
+
+    pub(crate) fn new_id(&mut self) -> u64 {
+        self.next_id += 1;
+        self.next_id
+    }
+
+    // ----- transport -------------------------------------------------------
+
+    /// Advance playback. `audio_clock` names the transport whose position is
+    /// driven by the audio device (Some(true) = program, Some(false) = source);
+    /// that one is not advanced by wall-clock time. Returns true while playing.
+    pub fn tick(&mut self, audio_clock: Option<bool>) -> bool {
+        let now = Instant::now();
+        let dt = self.last_tick.map(|t| (now - t).as_secs_f64()).unwrap_or(0.0).min(0.25);
+        let any = self.program.playing || self.source.playing;
+        self.last_tick = if any { Some(now) } else { None };
+        let (dur, sdur) = (self.program_duration(), self.source_duration);
+        // The program loops between In and Out (the whole edit without marks).
+        let (lo, hi) = self.in_out();
+        let cuts = if self.program.playing { self.cut_ranges() } else { Vec::new() };
+        for (is_prog, tr, d) in [(true, &mut self.program, dur), (false, &mut self.source, sdur)] {
+            if !tr.playing {
+                continue;
+            }
+            if audio_clock != Some(is_prog) || tr.rate != 1.0 {
+                tr.position += dt * tr.rate;
+            }
+            if tr.rate < 0.0 {
+                // Backwards: closed flags are skipped the other way; it stops at the start.
+                if is_prog {
+                    if let Some(&(a, _)) = cuts.iter().find(|(a, b)| tr.position > *a + 1e-6 && tr.position <= *b + 1e-6) {
+                        tr.position = a;
+                    }
+                }
+                if tr.position <= 0.0 {
+                    tr.position = 0.0;
+                    tr.playing = false;
+                    tr.rate = 1.0;
+                }
+                continue;
+            }
+            // Closed flags are skipped while playing (they're cut on export too).
+            if is_prog {
+                if let Some(&(_, b)) = cuts.iter().find(|(a, b)| tr.position >= *a - 1e-6 && tr.position < *b - 1e-6) {
+                    tr.position = b;
+                }
+            }
+            if is_prog && tr.looping && hi > lo && tr.position >= hi {
+                tr.position = lo;
+                continue;
+            }
+            if tr.position >= d {
+                if tr.looping && d > 0.0 {
+                    tr.position %= d;
+                } else {
+                    tr.position = d.max(0.0);
+                    tr.playing = false;
+                    tr.rate = 1.0;
+                }
+            }
+        }
+        any
+    }
+
+    pub fn toggle_play(tr: &mut Transport, duration: f64) {
+        if duration <= 0.0 {
+            return;
+        }
+        if !tr.playing && tr.position >= duration {
+            tr.position = 0.0;
+        }
+        tr.playing = !tr.playing;
+        tr.rate = 1.0;
+    }
+
+    /// Shuttle: play forwards (`dir` 1) or backwards (-1); again in the same
+    /// direction doubles the speed, up to 8x. Returns a status message.
+    pub fn shuttle(tr: &mut Transport, dir: f64, duration: f64) -> String {
+        if duration <= 0.0 {
+            return String::new();
+        }
+        if tr.playing && tr.rate * dir > 0.0 {
+            tr.rate = (tr.rate * 2.0).clamp(-8.0, 8.0);
+        } else {
+            if dir > 0.0 && tr.position >= duration {
+                tr.position = 0.0;
+            }
+            if dir < 0.0 && tr.position <= 0.0 {
+                return "At the start".into();
+            }
+            tr.playing = true;
+            tr.rate = dir;
+        }
+        match tr.rate {
+            1.0 => "Playing".into(),
+            r if r > 0.0 => format!("Fast forward {r}x (sound off; L faster, K stops)"),
+            r => format!("Playing backwards {}x (sound off; J faster, K stops)", -r),
+        }
+    }
+
+    pub fn step(tr: &mut Transport, frames: f64, fps: f64, duration: f64) {
+        tr.playing = false;
+        tr.rate = 1.0;
+        let f = (tr.position * fps).round() + frames;
+        tr.position = (f / fps).clamp(0.0, duration.max(0.0));
+    }
+
+    pub fn timecode(&self, t: f64) -> String {
+        timecode(t, self.fps)
+    }
+
+    /// End of the last clip (0 when empty).
+    pub fn content_end(&self) -> f64 {
+        self.clips.iter().map(|c| c.end()).fold(0.0, f64::max)
+    }
+
+    /// Playable length of the sequence.
+    pub fn program_duration(&self) -> f64 {
+        let e = self.content_end();
+        if e > 0.0 {
+            e
+        } else {
+            self.duration
+        }
+    }
+
+    /// The visible length grows with the content (for edits made outside this module).
+    pub fn update_duration_pub(&mut self) {
+        self.update_duration();
+    }
+
+    fn update_duration(&mut self) {
+        self.duration = (self.content_end() * 1.25).max(60.0);
+    }
+
+    pub fn snap_frame(&self, t: f64) -> f64 {
+        (t * self.fps).round() / self.fps
+    }
+
+    // ----- history ---------------------------------------------------------
+
+    pub fn push_history(&mut self, s: impl Into<String>) {
+        self.history.push(s.into());
+        if self.history.len() > 200 {
+            self.history.remove(0);
+        }
+    }
+
+    fn snapshot(&self, label: &str) -> Snapshot {
+        Snapshot {
+            label: label.into(),
+            tracks: self.tracks.clone(),
+            clips: self.clips.clone(),
+            markers: self.markers.clone(),
+            marks: (self.mark_in, self.mark_out),
+            areas: self.areas.clone(),
+            invalid: self.invalid.clone(),
+            captions: self.captions.clone(),
+            titles: self.titles.clone(),
+            highlights: self.highlights.clone(),
+        }
+    }
+
+    fn restore(&mut self, s: Snapshot) {
+        self.tracks = s.tracks;
+        self.clips = s.clips;
+        self.markers = s.markers;
+        (self.mark_in, self.mark_out) = s.marks;
+        self.areas = s.areas;
+        self.invalid = s.invalid;
+        self.captions = s.captions;
+        self.titles = s.titles;
+        self.highlights = s.highlights;
+    }
+
+    /// An undo step for an edit made by the caller (panels, effects).
+    pub fn record_edit(&mut self, label: &str) {
+        self.begin_edit(label);
+    }
+
+    /// Record the current state before an edit.
+    fn begin_edit(&mut self, label: &str) {
+        let s = self.snapshot(label);
+        self.commit(s);
+    }
+
+    fn commit(&mut self, before: Snapshot) {
+        self.push_history(before.label.clone());
+        self.undo.push(before);
+        while self.undo.len() > self.undo_limit.max(10) {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo(&mut self) -> Option<String> {
+        let s = self.undo.pop()?;
+        let cur = self.snapshot(&s.label);
+        self.redo.push(cur);
+        let label = s.label.clone();
+        self.restore(s);
+        self.after_restore();
+        self.history.pop();
+        Some(label)
+    }
+
+    pub fn redo(&mut self) -> Option<String> {
+        let s = self.redo.pop()?;
+        let cur = self.snapshot(&s.label);
+        self.undo.push(cur);
+        let label = s.label.clone();
+        self.restore(s);
+        self.after_restore();
+        self.push_history(label.clone());
+        Some(label)
+    }
+
+    fn after_restore(&mut self) {
+        let ids: Vec<u64> = self.clips.iter().map(|c| c.id).collect();
+        self.selected.retain(|s| ids.contains(s));
+        self.update_duration();
+    }
+
+    // ----- media pool ------------------------------------------------------
+
+    /// Add a file to the pool with the given stream selection (re-importing
+    /// a file updates its selection) and start decoding its enabled audio.
+    pub fn add_media(&mut self, info: MediaInfo, enabled: Vec<bool>) -> u64 {
+        let id = match self.media.iter_mut().find(|m| m.info.path == info.path) {
+            Some(m) => {
+                m.enabled = enabled;
+                m.in_library = true;
+                m.id
+            }
+            None => {
+                let id = self.new_id();
+                let name = info.file_name();
+                self.media.push(MediaItem { id, info, enabled, in_library: true, folder: None });
+                self.push_history(format!("Import {name}"));
+                id
+            }
+        };
+        self.request_audio(id);
+        id
+    }
+
+    /// Queue background decoding for every enabled audio stream of a media item.
+    pub fn request_audio(&mut self, id: u64) {
+        let Some(m) = self.media.iter().find(|m| m.id == id) else { return };
+        let path = m.info.path.clone();
+        let streams: Vec<usize> =
+            m.info.streams.iter().filter(|s| s.kind == StreamKind::Audio && m.is_enabled(s.index)).map(|s| s.index).collect();
+        // All of a file's streams in one read of the file.
+        self.audio.request_streams(id, &streams, path);
+    }
+
+    pub fn set_stream_enabled(&mut self, media: u64, stream: usize, on: bool) {
+        if let Some(m) = self.media.iter_mut().find(|m| m.id == media) {
+            if let Some(e) = m.enabled.get_mut(stream) {
+                *e = on;
+            }
+        }
+        if on {
+            self.request_audio(media);
+        }
+    }
+
+    /// Fingerprint of everything that affects audio playback.
+    pub fn audio_signature(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |v: u64| {
+            h ^= v;
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+        for c in &self.clips {
+            mix(c.id);
+            mix(c.start.to_bits());
+            mix(c.in_point.to_bits());
+            mix(c.speed.to_bits());
+            mix(c.reverse as u64 | (c.keep_pitch as u64) << 1);
+            mix(c.dur.to_bits());
+            mix(c.track as u64);
+            for tr in [&c.tin, &c.tout].into_iter().flatten() {
+                if let Some(n) = &tr.sound {
+                    for b in n.bytes() {
+                        mix(b as u64);
+                    }
+                    mix(tr.sound_db.to_bits() as u64);
+                }
+            }
+            if !c.afx.is_empty() {
+                for v in c.afx.summary() {
+                    for b in v.bytes() {
+                        mix(b as u64);
+                    }
+                }
+            }
+        }
+        for (i, t) in self.tracks.iter().enumerate() {
+            mix(t.enabled as u64 | (t.solo as u64) << 1 | (self.follows_cuts(i) as u64) << 2);
+            // Placed sound effects (where, how long, which effect).
+            for g in t.fx.iter().filter(|g| g.is_audio()) {
+                for v in [g.start, g.end, g.fade_in, g.fade_out] {
+                    mix(v.to_bits());
+                }
+                if let super::fxregion::RegionFx::Audio(a) = &g.fx {
+                    for b in a.summary().concat().bytes() {
+                        mix(b as u64);
+                    }
+                }
+            }
+        }
+        // Closed flags are left out of what plays.
+        for (a, b) in self.cut_ranges() {
+            mix(a.to_bits());
+            mix(b.to_bits());
+        }
+        h
+    }
+
+    /// Every track's fader, pan and level points, in played time (`played`:
+    /// closed flags left out) or timeline time.
+    pub fn track_mixes(&self, played: bool) -> Vec<super::audio::TrackMix> {
+        let cuts = if played { self.cut_ranges() } else { Vec::new() };
+        self.tracks
+            .iter()
+            .map(|t| super::audio::TrackMix {
+                vol: t.volume,
+                pan: t.pan,
+                points: t.levels.iter().map(|&(tt, g)| (areas::map_to_play(&cuts, tt), g)).collect(),
+                ducks: t.ducks.iter().map(|d| super::audio::Duck { start: areas::map_to_play(&cuts, d.start), end: areas::map_to_play(&cuts, d.end), ..*d }).filter(|d| d.end - d.start > 0.02).collect(),
+            })
+            .collect()
+    }
+
+    /// A track's level (linear) at timeline time t.
+    pub fn level_at(&self, track: usize, t: f64) -> f32 {
+        self.track_mixes(false).get(track).map_or(1.0, |m| m.level(t))
+    }
+
+    /// The level point in effect on `track` at t (one with its own level), if any.
+    pub fn level_point_at(&self, track: usize, t: f64) -> Option<usize> {
+        let tr = self.tracks.get(track)?;
+        let i = tr.levels.partition_point(|p| p.0 <= t);
+        (i > 0 && tr.levels[i - 1].1 >= 0.0).then(|| i - 1)
+    }
+
+    /// Adds a level point (replacing one at the same frame). Undoable.
+    pub fn add_level_point(&mut self, track: usize, t: f64, level: f32, label: &str) {
+        if track >= self.tracks.len() {
+            return;
+        }
+        self.begin_edit(label);
+        self.put_level_point(track, t, level);
+    }
+
+    fn put_level_point(&mut self, track: usize, t: f64, level: f32) {
+        let t = self.snap_frame(t.max(0.0));
+        let half = 0.5 / self.fps.max(1.0);
+        let l = &mut self.tracks[track].levels;
+        l.retain(|p| (p.0 - t).abs() > half);
+        l.push((t, level));
+        l.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+
+    /// Lowers the track by `db` for `dur` seconds from t, then back to what it was.
+    pub fn duck_level(&mut self, track: usize, t: f64, dur: f64, db: f32) {
+        if track >= self.tracks.len() {
+            return;
+        }
+        let before = self.level_at(track, t);
+        let after_point = self.level_point_at(track, t + dur).map(|i| self.tracks[track].levels[i].1).unwrap_or(-1.0);
+        self.begin_edit("Add volume zone");
+        self.put_level_point(track, t, before * 10f32.powf(db / 20.0));
+        self.put_level_point(track, t + dur, after_point);
+    }
+
+    /// Adds a duck from a to b on an audio track (default fades). Undoable.
+    pub fn add_duck(&mut self, track: usize, a: f64, b: f64, db: f32) {
+        self.add_ducks(&[track], a, b, db);
+    }
+
+    /// A volume zone on each of `tracks` from `a` to `b` at `db` (one undo step).
+    pub fn add_ducks(&mut self, tracks: &[usize], a: f64, b: f64, db: f32) {
+        let tracks: Vec<usize> = tracks.iter().copied().filter(|t| *t < self.tracks.len()).collect();
+        if tracks.is_empty() || b - a < 0.1 {
+            return;
+        }
+        self.begin_edit(if tracks.len() > 1 { "Add volume zones" } else { "Add volume zone" });
+        for track in tracks {
+            self.push_duck(track, a, b, db);
+        }
+    }
+
+    fn push_duck(&mut self, track: usize, a: f64, b: f64, db: f32) {
+        let len = b - a;
+        let d = super::audio::Duck { start: self.snap_frame(a), end: self.snap_frame(b), db, fade_in: (0.15f64).min(len / 3.0), fade_out: (0.3f64).min(len / 3.0) };
+        let ducks = &mut self.tracks[track].ducks;
+        ducks.push(d);
+        ducks.sort_by(|x, y| x.start.total_cmp(&y.start));
+    }
+
+    /// Moves a track up / down past its neighbour of the same kind (Titles stays on top). Undoable.
+    pub fn move_track(&mut self, i: usize, up: bool) -> bool {
+        let Some(kind) = self.tracks.get(i).map(|t| t.kind) else { return false };
+        let j = if up { i.checked_sub(1) } else { Some(i + 1) };
+        let Some(j) = j.filter(|j| self.tracks.get(*j).is_some_and(|t| t.kind == kind && !t.titles) && !self.tracks[i].titles) else { return false };
+        self.begin_edit(if up { "Move track up" } else { "Move track down" });
+        self.tracks.swap(i, j);
+        for c in &mut self.clips {
+            if c.track == i {
+                c.track = j;
+            } else if c.track == j {
+                c.track = i;
+            }
+        }
+        true
+    }
+
+    /// Removes a track's level points.
+    pub fn clear_levels(&mut self, track: usize) {
+        if self.tracks.get(track).is_some_and(|t| !t.levels.is_empty()) {
+            self.begin_edit("Remove level points");
+            self.tracks[track].levels.clear();
+        }
+    }
+
+    /// Live [left, right] gain of every track (index = track), from fader and pan.
+    #[cfg(test)]
+    pub fn track_gains(&self) -> Vec<[f32; 2]> {
+        self.tracks.iter().map(|t| super::audio::track_gains(t.volume, t.pan)).collect()
+    }
+
+    /// Mixer sources for the sequence as it plays (closed flags left out;
+    /// enabled audio tracks, decoded clips). Positions are in played time.
+    pub fn program_sources(&self) -> Vec<super::audio::Source> {
+        self.sources_for(&self.played_clips())
+    }
+
+    /// Mixer sources for these clips.
+    pub fn sources_for(&self, clips: &[Clip]) -> Vec<super::audio::Source> {
+        let r = super::audio::RATE as f64;
+        let any_solo = self.tracks.iter().any(|t| t.kind == TrackKind::Audio && t.solo);
+        // `clips` are as played (closed flags left out): the regions follow.
+        let regions = self.played_regions();
+        clips
+            .iter()
+            .filter(|c| c.kind == TrackKind::Audio && self.tracks[c.track].enabled && (!any_solo || self.tracks[c.track].solo))
+            .filter_map(|c| {
+                Some(super::audio::Source {
+                    pcm: self.audio.pcm(c.media, c.stream)?,
+                    start: (c.start * r).round() as i64,
+                    src_in: (c.in_point * r).round() as i64,
+                    len: (c.dur * r).round() as i64,
+                    track: c.track,
+                    fx: c.afx.clone(),
+                    st: Default::default(),
+                    speed: c.speed,
+                    reverse: c.reverse,
+                    keep_pitch: c.keep_pitch,
+                    grains: Vec::new(),
+                    regions: regions.get(c.track).map_or(Vec::new(), |rs| rs.iter().filter(|g| g.end > c.start && g.start < c.end()).filter_map(super::fxregion::AudioRegion::new).collect()),
+                    env: super::compose::sound_envelope(c),
+                    noise: None,
+                })
+            })
+            .chain(super::sounds::sources(clips, self.fps))
+            .chain(super::sounds::title_sources(&self.played_titles()))
+            .collect()
+    }
+
+    /// Mixer sources for previewing a media item (its enabled audio streams).
+    pub fn media_sources(&self, media: u64) -> Vec<super::audio::Source> {
+        let Some(m) = self.media_item(media) else { return Vec::new() };
+        m.info
+            .streams
+            .iter()
+            .filter(|s| s.kind == StreamKind::Audio && m.is_enabled(s.index))
+            .filter_map(|s| {
+                let pcm = self.audio.pcm(media, s.index)?;
+                let len = pcm.frames() as i64;
+                Some(super::audio::Source { speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm, start: 0, src_in: 0, len, track: usize::MAX, fx: Default::default(), st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None })
+            })
+            .collect()
+    }
+
+    pub fn media_item(&self, id: u64) -> Option<&MediaItem> {
+        self.media.iter().find(|m| m.id == id)
+    }
+
+    /// Whether `media`'s file is missing (moved, renamed or deleted): its clips
+    /// are hatched red, the library crosses it out, and nothing of it plays.
+    pub fn is_offline(&self, media: u64) -> bool {
+        self.video.is_offline(media)
+    }
+
+    /// Marks `media` offline or back online (nothing of it decodes or plays
+    /// while offline).
+    pub fn set_offline(&mut self, media: u64, off: bool) {
+        self.video.set_offline(media, off);
+        self.audio.set_offline(media, off);
+    }
+
+    /// Looks again (every 2 s) whether each media file is still there.
+    /// Returns true when something went offline or came back.
+    pub fn refresh_offline(&mut self) -> bool {
+        // Tests use made-up media paths: they would all look missing.
+        if cfg!(test) {
+            return false;
+        }
+        let now = std::time::Instant::now();
+        if self.offline_checked.is_some_and(|t| now.duration_since(t).as_secs_f32() < 2.0) {
+            return false;
+        }
+        self.offline_checked = Some(now);
+        let found: Vec<(u64, bool)> = self.media.iter().map(|m| (m.id, !m.info.path.is_file())).collect();
+        let mut changed = false;
+        for (id, off) in found {
+            if off != self.is_offline(id) {
+                self.set_offline(id, off);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn select_media(&mut self, id: u64) {
+        self.selected_media = Some(id);
+        let d = self.media_item(id).map(|m| m.info.duration).unwrap_or(0.0);
+        if (self.source_duration - d).abs() > 1e-9 {
+            self.source_duration = d;
+            self.source.position = 0.0;
+            self.source.playing = false;
+        }
+    }
+
+    // ----- tracks ----------------------------------------------------------
+
+    pub fn add_track(&mut self, kind: TrackKind, label: &str) -> usize {
+        let n = self.tracks.iter().filter(|t| t.kind == kind).count() + 1;
+        let color = match kind {
+            TrackKind::Video => VIDEO_COLORS[(n - 1) % VIDEO_COLORS.len()],
+            TrackKind::Audio => AUDIO_COLORS[(n - 1) % AUDIO_COLORS.len()],
+        };
+        let t = Track {
+            color,
+            name: format!("{}{}", if kind == TrackKind::Video { "V" } else { "A" }, n),
+            label: label.into(),
+            kind,
+            enabled: true,
+            locked: false,
+            solo: false,
+            volume: 1.0,
+            pan: 0.0,
+            voice: false,
+            cc: false,
+            cc_skip_quiet: true,
+            follow: Follow::Auto,
+            titles: false,
+            levels: Vec::new(),
+            ducks: Vec::new(),
+            fx: Vec::new(),
+        };
+        match kind {
+            // New video tracks go on top of the media tracks (below Titles; V1
+            // stays the bottom-most video track).
+            TrackKind::Video => {
+                let at = self.tracks.iter().take_while(|t| t.kind == TrackKind::Video && t.titles).count();
+                self.tracks.insert(at, t);
+                for c in &mut self.clips {
+                    if c.track >= at {
+                        c.track += 1;
+                    }
+                }
+                at
+            }
+            TrackKind::Audio => {
+                self.tracks.push(t);
+                self.tracks.len() - 1
+            }
+        }
+    }
+
+    /// Track indices of one kind in V1..Vn / A1..An order.
+    pub fn tracks_of(&self, kind: TrackKind) -> Vec<usize> {
+        let mut v: Vec<usize> = (0..self.tracks.len()).filter(|i| self.tracks[*i].kind == kind).collect();
+        if kind == TrackKind::Video {
+            v.reverse(); // display order is top-down, V1 is the lowest
+        }
+        v
+    }
+
+    // ----- clip editing ----------------------------------------------------
+
+    pub fn clip(&self, id: u64) -> Option<&Clip> {
+        self.clips.iter().find(|c| c.id == id)
+    }
+
+    /// Place every stream of a media item at time `at`. The video stream goes
+    /// to `target` (if it is a video track) or V1; audio stream N goes to the
+    /// Nth audio track counting from `target` (if audio) or A1, creating
+    /// tracks as needed - so each recorded audio source keeps its own track.
+    ///
+    /// Dropped onto a clip, the file goes to that clip's nearer edge. If
+    /// anything is in the way, room is made: everything from that point on
+    /// moves along by the file's length (linked clips stay together). Nothing
+    /// is ever overwritten.
+    /// Put a file on the timeline, through the audio track picker when it has
+    /// several audio streams (and the picker is on). Files asked for while the
+    /// picker is open wait their turn.
+    pub fn request_add(&mut self, media: u64, at: f64, target: Option<usize>) -> bool {
+        if self.pending_add.is_some() {
+            self.add_queue.push_back((media, at, target, self.place));
+            return true;
+        }
+        let Some(item) = self.media_item(media).cloned() else { return false };
+        let n_audio = item.info.audio().count();
+        if !self.add_ask || n_audio < 2 {
+            return self.insert_media(media, at, target);
+        }
+        let plan = self.default_plan(media, target);
+        self.pending_add = Some(PendingAdd { media, at, target, plan, place: self.place, editing: None, field: Default::default(), scroll: 0 });
+        true
+    }
+
+    /// The next waiting file, after the picker closed.
+    pub fn next_add(&mut self) {
+        while self.pending_add.is_none() {
+            let Some((m, at, t, place)) = self.add_queue.pop_front() else { break };
+            self.place = place;
+            self.request_add(m, at, t);
+            self.place = Place::default();
+        }
+    }
+
+    /// Default picker rows: the ticked streams onto the aimed audio tracks in order.
+    pub fn default_plan(&self, media: u64, target: Option<usize>) -> AddPlan {
+        let Some(item) = self.media_item(media) else { return AddPlan::default() };
+        let first = match target {
+            Some(t) => self.tracks_of(TrackKind::Audio).iter().position(|a| *a == t).unwrap_or(0),
+            None => 0,
+        };
+        let audio: Vec<&crate::media::StreamInfo> = item.info.audio().collect();
+        let mut rows = Vec::new();
+        let mut first_ticked = true;
+        for st in &audio {
+            let chosen = self.add_all_audio || item.is_enabled(st.index);
+            // The Voice flag on the first ticked track (the usual microphone).
+            let voice = chosen && std::mem::replace(&mut first_ticked, false);
+            rows.push(AddRow { stream: st.index, chosen, dest: 0, name: String::new(), voice, cc: false });
+        }
+        // Chosen rows first onto consecutive tracks, then the others after them.
+        let order: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].chosen).chain((0..rows.len()).filter(|&i| !rows[i].chosen)).collect();
+        for (k, i) in order.into_iter().enumerate() {
+            rows[i].dest = first + k;
+        }
+        AddPlan { video: item.info.video().is_some(), audio: rows }
+    }
+
+    /// The audio slots (A1 = 0) streams wanting `wants` really go to, placed
+    /// at `at` for `dur`: two never share one (the later takes the next);
+    /// with Ctrl (`ctrl`) each takes the first slot from its own that is free
+    /// there. Slots past the last track are new tracks. The track picker shows
+    /// these, so it says where things end up.
+    pub fn audio_slots(&self, wants: &[usize], at: f64, dur: f64, ctrl: bool) -> Vec<usize> {
+        let atr = self.tracks_of(TrackKind::Audio);
+        let free = |k: usize| atr.get(k).is_none_or(|t| !self.clips.iter().any(|c| c.track == *t && c.start < at + dur - 1e-6 && c.end() > at + 1e-6));
+        let mut taken: Vec<usize> = Vec::new();
+        wants
+            .iter()
+            .map(|&w| {
+                let slot = (w..).find(|k| !taken.contains(k) && (!ctrl || free(*k))).unwrap_or(w);
+                taken.push(slot);
+                slot
+            })
+            .collect()
+    }
+
+    pub fn insert_media(&mut self, media: u64, at: f64, target: Option<usize>) -> bool {
+        self.insert_media_with(media, at, target, None)
+    }
+
+    /// Put a file on the timeline; `plan` says which streams go where (None:
+    /// its enabled streams onto consecutive tracks).
+    pub fn insert_media_with(&mut self, media: u64, at: f64, target: Option<usize>, plan: Option<&AddPlan>) -> bool {
+        let Some(item) = self.media_item(media).cloned() else { return false };
+        let info = &item.info;
+        let dur = info.duration;
+        if dur <= 0.0 {
+            return false;
+        }
+        let place = self.place;
+        // Alt: cut everything at the drop point first (room is made below).
+        if place.split_insert {
+            let t = self.snap_frame(at.max(0.0));
+            self.split_all(t, None);
+        }
+        let before = self.snapshot(&format!("Insert {}", info.file_name()));
+        let free = |e: &Editor, track: usize, a: f64, b: f64| !e.clips.iter().any(|c| c.track == track && c.start < b - 1e-6 && c.end() > a + 1e-6);
+        let at0 = self.snap_frame(at.max(0.0));
+
+        // Tracks for each stream (created first, so indices stay valid).
+        let video = info.video().filter(|v| plan.map_or(item.is_enabled(v.index), |p| p.video)).map(|v| v.index);
+        let media_tracks = |e: &Editor| -> Vec<usize> { e.tracks_of(TrackKind::Video).into_iter().filter(|t| !e.tracks[*t].titles).collect() };
+        if video.is_some() && media_tracks(self).is_empty() {
+            self.add_track(TrackKind::Video, "");
+        }
+        let vtrack = if video.is_some() && place.new_track {
+            // Ctrl: a video track free there (bottom up), else a new one.
+            match media_tracks(self).into_iter().rev().find(|t| free(self, *t, at0, at0 + dur)) {
+                Some(t) => t,
+                None => self.add_track(TrackKind::Video, ""),
+            }
+        } else {
+            match target {
+                // Titles only take titles: media goes to the main video track.
+                Some(t) if self.tracks.get(t).is_some_and(|t| t.kind == TrackKind::Video && !t.titles) => t,
+                _ => media_tracks(self).last().copied().unwrap_or(0),
+            }
+        };
+        let first = match target {
+            Some(t) => self.tracks_of(TrackKind::Audio).iter().position(|a| *a == t).unwrap_or(0),
+            None => 0,
+        };
+        // (stream, label, audio slot, plan row)
+        let mut audio: Vec<(usize, String, usize, Option<AddRow>)> = Vec::new();
+        let streams: Vec<(usize, &crate::media::StreamInfo)> = info.streams.iter().filter(|s| s.kind == StreamKind::Audio).enumerate().collect();
+        match plan {
+            Some(p) => {
+                for row in p.audio.iter().filter(|r| r.chosen) {
+                    let Some((n, st)) = streams.iter().find(|(_, st)| st.index == row.stream) else { continue };
+                    let label = if row.name.trim().is_empty() { st.label(*n) } else { row.name.trim().to_string() };
+                    audio.push((st.index, label, row.dest, Some(row.clone())));
+                }
+            }
+            None => {
+                for (k, (n, st)) in streams.iter().filter(|(_, s)| item.is_enabled(s.index)).enumerate() {
+                    audio.push((st.index, st.label(*n), first + k, None));
+                }
+            }
+        }
+        // Where each really goes (no sharing; Ctrl: free there, or new tracks).
+        let wants: Vec<usize> = audio.iter().map(|a| a.2).collect();
+        for (a, slot) in audio.iter_mut().zip(self.audio_slots(&wants, at0, dur, place.new_track)) {
+            a.2 = slot;
+        }
+        // Missing tracks are made (named after what goes on them).
+        for (_, label, slot, _) in &audio {
+            while self.tracks_of(TrackKind::Audio).len() <= *slot {
+                let l = if self.tracks_of(TrackKind::Audio).len() == *slot { label.clone() } else { String::new() };
+                self.add_track(TrackKind::Audio, &l);
+            }
+        }
+        let atracks: Vec<usize> = audio.iter().map(|(_, _, slot, _)| self.tracks_of(TrackKind::Audio)[*slot]).collect();
+        let mut targets: Vec<usize> = atracks.clone();
+        if video.is_some() {
+            targets.insert(0, vtrack);
+        }
+        if targets.iter().any(|t| self.tracks[*t].locked) {
+            self.restore(before);
+            return false;
+        }
+
+        // Onto a clip: its nearer edge (Alt already cut there; Ctrl chose free tracks).
+        let mut at = at0;
+        if !place.new_track {
+            if let Some(c) = targets.iter().find_map(|t| self.clips.iter().find(|c| c.track == *t && at > c.start + 1e-6 && at < c.end() - 1e-6)) {
+                at = if at - c.start < c.end() - at { c.start } else { c.end() };
+            }
+        }
+        // Make room if anything is in the way on those tracks.
+        let none = HashSet::new();
+        if targets.iter().any(|t| self.conflict(*t, at, at + dur, &none).is_some()) {
+            self.make_room(at, dur);
+            if targets.iter().any(|t| self.conflict(*t, at, at + dur, &none).is_some()) {
+                // a locked clip is in the way
+                self.restore(before);
+                return false;
+            }
+        }
+        self.commit(before);
+
+        if !self.adopted_format && self.clips.is_empty() {
+            if let Some(v) = info.video() {
+                if v.width > 0 && v.fps > 0.0 {
+                    self.width = v.width;
+                    self.height = v.height;
+                    self.fps = v.fps;
+                }
+            }
+            if let Some(a) = info.audio().next() {
+                self.sample_rate = a.sample_rate;
+            }
+            self.adopted_format = true;
+        }
+
+        let link = self.new_id();
+        let mut new_ids = Vec::new();
+        let base = Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0),
+            id: 0,
+            media,
+            stream: 0,
+            track: 0,
+            start: at,
+            in_point: 0.0,
+            dur,
+            src_len: dur,
+            link,
+            label: info.file_name(),
+            kind: TrackKind::Video,
+            tin: None,
+            tout: None,
+            afx: Default::default(),
+            vfx: Default::default(),
+            xf: Default::default(),
+        };
+        if let Some(stream) = video {
+            let id = self.new_id();
+            self.clips.push(Clip { id, stream, track: vtrack, ..base.clone() });
+            new_ids.push(id);
+        }
+        for ((stream, label, _, row), track) in audio.into_iter().zip(atracks) {
+            // A new or empty track takes the stream's name (and the picker's flags);
+            // a track that already has clips keeps its own.
+            let empty = !self.clips.iter().any(|c| c.track == track);
+            if empty || self.tracks[track].label.is_empty() {
+                self.tracks[track].label = label.clone();
+                if let Some(r) = &row {
+                    self.tracks[track].voice = r.voice;
+                    self.tracks[track].cc = r.cc;
+                }
+            }
+            if let Some(m) = self.media.iter_mut().find(|m| m.id == media) {
+                if let Some(e) = m.enabled.get_mut(stream) {
+                    if !*e {
+                        *e = true;
+                    }
+                }
+            }
+            let id = self.new_id();
+            self.clips.push(Clip { id, stream, track, label, kind: TrackKind::Audio, ..base.clone() });
+            new_ids.push(id);
+        }
+        self.selected = new_ids;
+        self.update_duration();
+        self.request_audio(media);
+        true
+    }
+
+    /// Put one stream of a file on the timeline (from an opened "File:" entry):
+    /// video onto the aimed / first video track, audio onto the aimed audio track.
+    pub fn add_stream(&mut self, media: u64, stream: usize, at: f64, target: Option<usize>) -> bool {
+        let Some(item) = self.media_item(media).cloned() else { return false };
+        let Some(st) = item.info.streams.get(stream) else { return false };
+        let plan = if st.kind == StreamKind::Video {
+            AddPlan { video: true, audio: Vec::new() }
+        } else {
+            let slot = match target {
+                Some(t) => self.tracks_of(TrackKind::Audio).iter().position(|a| *a == t).unwrap_or(0),
+                None => 0,
+            };
+            AddPlan { video: false, audio: vec![AddRow { stream, chosen: true, dest: slot, name: String::new(), voice: false, cc: false }] }
+        };
+        let vt = if st.kind == StreamKind::Video { target } else { None };
+        self.insert_media_with(media, at, vt.or(target), Some(&plan))
+    }
+
+    /// Is this track cut with the media (7 levels of "Same as" at most)?
+    pub fn follows_cuts(&self, track: usize) -> bool {
+        let mut t = track;
+        for _ in 0..=self.tracks.len() {
+            let Some(tr) = self.tracks.get(t) else { return true };
+            match &tr.follow {
+                Follow::Cuts => return true,
+                Follow::Never => return false,
+                Follow::Track(name) => match self.tracks.iter().position(|o| o.kind == tr.kind && (o.name == *name || o.label == *name)) {
+                    Some(n) if n != t => t = n,
+                    _ => return self.auto_cuts(t),
+                },
+                Follow::Auto => return self.auto_cuts(t),
+            }
+        }
+        true
+    }
+
+    /// A track on Auto: cut when it is video, a voice track, or holds audio linked to video.
+    pub fn auto_cuts(&self, track: usize) -> bool {
+        let Some(tr) = self.tracks.get(track) else { return true };
+        if tr.kind == TrackKind::Video || tr.voice {
+            return true;
+        }
+        let video_links: HashSet<u64> = self.clips.iter().filter(|c| c.kind == TrackKind::Video).map(|c| c.link).collect();
+        self.clips.iter().any(|c| c.track == track && video_links.contains(&c.link))
+    }
+
+    /// Remove a track and its clips (at least one track of each kind stays).
+    pub fn delete_track(&mut self, track: usize) -> bool {
+        let Some(kind) = self.tracks.get(track).map(|t| t.kind) else { return false };
+        if self.tracks_of(kind).len() <= 1 {
+            return false;
+        }
+        self.begin_edit(&format!("Delete track {}", self.tracks[track].name));
+        // Captions spoken on this track go with it (unless another speech
+        // track holds that moment too).
+        let speech = self.speech_tracks();
+        let is_speech = |t: usize| self.tracks[t].kind == TrackKind::Audio && (speech.is_empty() || speech.contains(&t));
+        if is_speech(track) {
+            let on = |c: &Clip, t: f64| t >= c.start && t < c.end();
+            let gone: Vec<&Clip> = self.clips.iter().filter(|c| c.track == track).collect();
+            let kept: Vec<&Clip> = self.clips.iter().filter(|c| c.track != track && c.kind == TrackKind::Audio && is_speech(c.track)).collect();
+            let drop: Vec<bool> = self
+                .captions
+                .iter()
+                .map(|cap| {
+                    let mid = (cap.start + cap.end) / 2.0;
+                    gone.iter().any(|c| on(c, mid)) && !kept.iter().any(|c| on(c, mid))
+                })
+                .collect();
+            let mut it = drop.into_iter();
+            self.captions.retain(|_| !it.next().unwrap_or(false));
+        }
+        self.clips.retain(|c| c.track != track);
+        for c in self.clips.iter_mut() {
+            if c.track > track {
+                c.track -= 1;
+            }
+        }
+        self.tracks.remove(track);
+        // Names follow the order again: V1.., A1..
+        let mut nv = 0;
+        let mut na = 0;
+        let nvid = self.tracks_of(TrackKind::Video).len();
+        for t in self.tracks.iter_mut() {
+            match t.kind {
+                TrackKind::Video => {
+                    t.name = format!("V{}", nvid - nv);
+                    nv += 1;
+                }
+                TrackKind::Audio => {
+                    na += 1;
+                    t.name = format!("A{na}");
+                }
+            }
+        }
+        self.selected.retain(|id| self.clips.iter().any(|c| c.id == *id));
+        self.update_duration();
+        true
+    }
+
+    /// Everything (unlocked, whole linked groups) starting at or after `at`
+    /// moves later by `d`; so does everything marked from there on (areas,
+    /// markers, captions, titles, highlights, In / Out, and on unlocked tracks
+    /// level points, volume zones and placed effects).
+    fn make_room(&mut self, at: f64, d: f64) {
+        let mut group_start: std::collections::HashMap<u64, f64> = std::collections::HashMap::new();
+        let mut locked: HashSet<u64> = HashSet::new();
+        for c in &self.clips {
+            let e = group_start.entry(c.link).or_insert(c.start);
+            *e = e.min(c.start);
+            if self.tracks[c.track].locked {
+                locked.insert(c.link);
+            }
+        }
+        for c in self.clips.iter_mut() {
+            if group_start[&c.link] >= at - 1e-6 && !locked.contains(&c.link) {
+                c.start += d;
+            }
+        }
+        let mv = |t: f64| if t >= at - 1e-6 { t + d } else { t };
+        for m in self.markers.iter_mut() {
+            m.t = mv(m.t);
+        }
+        for m in [&mut self.mark_in, &mut self.mark_out].into_iter().flatten() {
+            *m = mv(*m);
+        }
+        for c in &mut self.captions {
+            if c.start >= at - 1e-6 {
+                (c.start, c.end) = (c.start + d, c.end + d);
+            }
+        }
+        for t in &mut self.titles {
+            if t.start >= at - 1e-6 {
+                (t.start, t.end) = (t.start + d, t.end + d);
+            }
+        }
+        for h in &mut self.highlights {
+            if h.start >= at - 1e-6 {
+                (h.start, h.end) = (h.start + d, h.end + d);
+            }
+        }
+        for q in &mut self.areas {
+            if q.start >= at - 1e-6 {
+                (q.start, q.end) = (q.start + d, q.end + d);
+            }
+        }
+        for t in self.tracks.iter_mut().filter(|t| !t.locked) {
+            for p in &mut t.levels {
+                p.0 = mv(p.0);
+            }
+            for du in t.ducks.iter_mut().filter(|du| du.start >= at - 1e-6) {
+                (du.start, du.end) = (du.start + d, du.end + d);
+            }
+            for g in t.fx.iter_mut().filter(|g| g.start >= at - 1e-6) {
+                (g.start, g.end) = (g.start + d, g.end + d);
+            }
+        }
+    }
+
+    /// Linked group of a clip (itself when unlinked).
+    pub fn group_of(&self, id: u64) -> Vec<u64> {
+        match self.clip(id) {
+            Some(c) => self.clips.iter().filter(|o| o.link == c.link).map(|o| o.id).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn delete_selected(&mut self) -> usize {
+        let sel = self.selected.clone();
+        self.delete_clips(&sel)
+    }
+
+    /// Split the clip group under `clip` at time `t`.
+    pub fn split_at(&mut self, clip: u64, t: f64) -> bool {
+        let t = self.snap_frame(t);
+        let group = self.group_of(clip);
+        let targets: Vec<u64> = group
+            .into_iter()
+            .filter(|id| {
+                self.clip(*id)
+                    .map(|c| t > c.start + 1e-6 && t < c.end() - 1e-6 && !self.tracks[c.track].locked)
+                    .unwrap_or(false)
+            })
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
+        self.begin_edit("Split");
+        let new_link = self.new_id();
+        let mut new_clips = Vec::new();
+        for id in targets {
+            let nid = self.new_id();
+            if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
+                let mut r = c.clone();
+                r.id = nid;
+                r.link = new_link;
+                r.in_point = c.piece_in(t, c.end());
+                r.dur = c.end() - t;
+                r.start = t;
+                c.in_point = c.piece_in(c.start, t);
+                c.dur = t - c.start;
+                new_clips.push(r);
+            }
+        }
+        self.clips.extend(new_clips);
+        true
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = self.clips.iter().map(|c| c.id).collect();
+    }
+
+    // ----- timeline drags -------------------------------------------------
+
+    /// Start a drag on the timeline. `orig` = the clips it edits (locked
+    /// ones are left out).
+    pub fn begin_drag(&mut self, kind: DragKind, orig: Vec<Clip>, start: (i32, i32), start_track: Option<usize>, button: usize) {
+        let orig: Vec<Clip> = orig.into_iter().filter(|c| !self.is_locked(c)).collect();
+        let label = match &kind {
+            DragKind::Move { .. } => "Move clips",
+            DragKind::Trim(_) => "Trim",
+            DragKind::Ripple(_) => "Ripple trim",
+            DragKind::Roll { .. } => "Roll edit",
+            DragKind::Slip => "Slip",
+            DragKind::Slide { .. } => "Slide",
+            DragKind::Box { .. } => "Select",
+        };
+        let before = self.snapshot(label);
+        let all = self.clips.clone();
+        self.drag = Some(EditDrag { kind, start, start_track, button, orig, all, moved: false, before });
+    }
+
+    /// Apply the drag for a pointer `dt` seconds and `dtrack` tracks from
+    /// where it started. Returns the time change actually applied.
+    pub fn update_drag(&mut self, dt: f64, dtrack: i64, snap_tol: f64) -> f64 {
+        let Some(d) = self.drag.clone() else { return 0.0 };
+        let dt = self.snap_frame(dt);
+        let applied = match &d.kind {
+            DragKind::Move { kind } => {
+                let min_start = d.orig.iter().map(|c| c.start).fold(f64::MAX, f64::min);
+                let dt = self.snap_frame(self.snap_move(&d.orig, dt, snap_tol).max(-min_start));
+                if self.apply_move(&d.orig, dt, *kind, dtrack) {
+                    dt
+                } else {
+                    0.0
+                }
+            }
+            DragKind::Trim(edge) => {
+                let at = if *edge == Edge::Left {
+                    d.orig.iter().map(|c| c.start).fold(f64::MAX, f64::min)
+                } else {
+                    d.orig.iter().map(|c| c.end()).fold(0.0, f64::max)
+                };
+                let skip: HashSet<u64> = d.orig.iter().map(|c| c.id).collect();
+                let dt = self.snap_point(at + dt, &skip, snap_tol) - at;
+                self.apply_trim(&d.orig, *edge, self.snap_frame(dt))
+            }
+            DragKind::Ripple(edge) => self.apply_ripple_trim(&d.all, &d.orig, *edge, dt),
+            DragKind::Roll { left, right } => self.apply_roll(left, right, dt),
+            DragKind::Slip => self.apply_slip(&d.orig, dt),
+            DragKind::Slide { left, right } => self.apply_slide(left, &d.orig, right, dt),
+            DragKind::Box { .. } => 0.0,
+        };
+        if let Some(dr) = self.drag.as_mut() {
+            dr.moved = true;
+        }
+        applied
+    }
+
+    /// Finish the drag; returns the history label if it changed anything.
+    pub fn end_drag(&mut self) -> Option<String> {
+        let d = self.drag.take()?;
+        if matches!(d.kind, DragKind::Box { .. }) || !d.moved {
+            return None;
+        }
+        let changed = self.clips.len() != d.before.clips.len()
+            || self.clips.iter().zip(&d.before.clips).any(|(a, b)| a.id != b.id || a.start != b.start || a.dur != b.dur || a.in_point != b.in_point || a.track != b.track);
+        if !changed {
+            return None;
+        }
+        let label = d.before.label.clone();
+        // Captions follow their speech (moved, trimmed, slipped...).
+        let old = d.before.clips.clone();
+        self.commit(d.before);
+        self.follow_clips(&old);
+        self.update_duration();
+        Some(label)
+    }
+
+    /// Cancel the drag (Escape): everything goes back.
+    pub fn cancel_drag(&mut self) {
+        if let Some(d) = self.drag.take() {
+            if !matches!(d.kind, DragKind::Box { .. }) {
+                self.restore(d.before);
+            }
+        }
+    }
+
+}
+
+/// HH:MM:SS:FF
+pub fn timecode(t: f64, fps: f64) -> String {
+    let fps_i = fps.round().max(1.0) as u64;
+    let total_frames = (t.max(0.0) * fps).round() as u64;
+    let f = total_frames % fps_i;
+    let secs = total_frames / fps_i;
+    format!("{:02}:{:02}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60, f)
+}
+
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+    use crate::media::{Container, MediaInfo, StreamInfo};
+
+    pub fn fake_media(audio: usize, dur: f64) -> MediaInfo {
+        let mut streams = vec![{
+            let mut s = StreamInfo::new(0, 1, StreamKind::Video);
+            s.width = 1920;
+            s.height = 1080;
+            s.fps = 60.0;
+            s
+        }];
+        for i in 0..audio {
+            let mut s = StreamInfo::new(i + 1, i as u64 + 2, StreamKind::Audio);
+            s.name = format!("Src {i}");
+            s.sample_rate = 48000;
+            streams.push(s);
+        }
+        MediaInfo {
+            path: format!("clip{audio}.mkv").into(),
+            container: Container::Matroska,
+            file_size: 0,
+            duration: dur,
+            title: String::new(),
+            streams,
+        }
+    }
+
+    /// Adds a fake file (unique path) with every stream enabled.
+    pub fn add(e: &mut Editor, audio: usize, dur: f64) -> u64 {
+        let mut i = fake_media(audio, dur);
+        i.path = format!("clip{}-{}.mkv", e.media.len(), audio).into();
+        let en = vec![true; i.streams.len()];
+        e.add_media(i, en)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tests_support::*;
+    use super::*;
+
+    #[test]
+    fn shuttle_plays_backwards_and_faster() {
+        let mut e = Editor::default();
+        let m = add(&mut e, 1, 10.0);
+        e.insert_media(m, 0.0, None);
+        let d = e.program_duration();
+        e.program.position = 5.0;
+        // J: backwards at 1x, again 2x; the sound doesn't play meanwhile.
+        Editor::shuttle(&mut e.program, -1.0, d);
+        assert_eq!((e.program.playing, e.program.rate), (true, -1.0));
+        let msg = Editor::shuttle(&mut e.program, -1.0, d);
+        assert!(msg.contains("backwards 2x"), "{msg}");
+        let run = |e: &mut Editor, ms: u64| {
+            e.last_tick = Some(Instant::now() - std::time::Duration::from_millis(ms));
+            e.tick(None);
+        };
+        run(&mut e, 200);
+        assert!((e.program.position - 4.6).abs() < 0.05, "2x back for 0.2 s: {}", e.program.position);
+        // Faster up to 8x, then L turns round to 1x forwards.
+        for _ in 0..4 {
+            Editor::shuttle(&mut e.program, -1.0, d);
+        }
+        assert_eq!(e.program.rate, -8.0);
+        Editor::shuttle(&mut e.program, 1.0, d);
+        assert_eq!(e.program.rate, 1.0);
+        Editor::shuttle(&mut e.program, 1.0, d);
+        assert_eq!(e.program.rate, 2.0);
+        // Space / K: back to normal speed.
+        Editor::toggle_play(&mut e.program, d);
+        assert_eq!((e.program.playing, e.program.rate), (false, 1.0));
+        // Backwards stops at the start.
+        e.program.position = 0.1;
+        Editor::shuttle(&mut e.program, -1.0, d);
+        Editor::shuttle(&mut e.program, -1.0, d);
+        run(&mut e, 200);
+        assert_eq!((e.program.position, e.program.playing, e.program.rate), (0.0, false, 1.0));
+        assert_eq!(Editor::shuttle(&mut e.program, -1.0, d), "At the start");
+    }
+
+    /// Drops: never onto Titles; Ctrl = a free / new track, nothing moves;
+    /// Ctrl with A1 and A2 busy where the file goes: it lands on A3 and A4,
+    /// and the picker is told so (the same `audio_slots`).
+    #[test]
+    fn ctrl_drop_lands_on_the_free_tracks_the_picker_shows() {
+        let mut e = Editor::default();
+        let a = super::tests_support::add(&mut e, 2, 10.0);
+        let b = super::tests_support::add(&mut e, 2, 4.0);
+        assert!(e.insert_media(a, 0.0, None));
+        assert_eq!(e.audio_slots(&[0, 1], 2.0, 4.0, true), vec![2, 3]);
+        assert_eq!(e.audio_slots(&[0, 0], 2.0, 4.0, false), vec![0, 1], "no sharing without Ctrl");
+        e.place = Place { new_track: true, split_insert: false };
+        assert!(e.insert_media(b, 2.0, None));
+        let atr = e.tracks_of(TrackKind::Audio);
+        let landed: Vec<usize> = e.clips.iter().filter(|c| c.media == b && c.kind == TrackKind::Audio).map(|c| atr.iter().position(|t| *t == c.track).unwrap()).collect();
+        assert_eq!(landed, vec![2, 3]);
+    }
+
+    /// Alt = cut at the drop point and make room.
+    #[test]
+    fn drop_modes() {
+        let mut e = Editor::default();
+        let titles = e.tracks.iter().position(|t| t.titles).unwrap();
+        assert_eq!(titles, 0, "Titles is the top track");
+        let a = super::tests_support::add(&mut e, 1, 10.0);
+        let b = super::tests_support::add(&mut e, 1, 4.0);
+        assert!(e.insert_media(a, 0.0, Some(titles)));
+        let ca = e.clips.iter().find(|c| c.media == a && c.kind == TrackKind::Video).unwrap().clone();
+        assert!(!e.tracks[ca.track].titles, "media dropped on Titles goes to Main");
+        // Ctrl at 3 s: onto a free video track, the first clip untouched.
+        e.place = Place { new_track: true, split_insert: false };
+        assert!(e.insert_media(b, 3.0, None));
+        e.place = Place::default();
+        let cb = e.clips.iter().find(|c| c.media == b && c.kind == TrackKind::Video).unwrap().clone();
+        let ca_now = e.clips.iter().find(|c| c.media == a && c.kind == TrackKind::Video).unwrap().track;
+        assert_ne!(cb.track, ca_now, "a track of its own");
+        assert!(!e.tracks[cb.track].titles);
+        assert!((cb.start - 3.0).abs() < 1e-6);
+        assert_eq!(e.clips.iter().filter(|c| c.media == a).count(), 2, "nothing of the first file was cut");
+        // Alt at 5 s onto the first clip: it is cut there and the rest moves later.
+        let mut e2 = Editor::default();
+        let a = super::tests_support::add(&mut e2, 1, 10.0);
+        let b = super::tests_support::add(&mut e2, 1, 4.0);
+        e2.insert_media(a, 0.0, None);
+        e2.place = Place { new_track: false, split_insert: true };
+        assert!(e2.insert_media(b, 5.0, None));
+        let mut parts: Vec<(f64, f64)> = e2.clips.iter().filter(|c| c.media == a && c.kind == TrackKind::Video).map(|c| (c.start, c.dur)).collect();
+        parts.sort_by(|x, y| x.0.total_cmp(&y.0));
+        assert_eq!(parts.len(), 2);
+        assert!((parts[0].1 - 5.0).abs() < 1e-6 && (parts[1].0 - 9.0).abs() < 1e-6, "{parts:?}");
+    }
+
+    #[test]
+    fn each_audio_stream_gets_its_own_track() {
+        let mut e = Editor::default();
+        let m = add(&mut e, 5, 10.0);
+        assert!(e.insert_media(m, 0.0, None));
+        assert_eq!(e.tracks_of(TrackKind::Audio).len(), 5);
+        let mut tracks: Vec<usize> = e.clips.iter().filter(|c| c.kind == TrackKind::Audio).map(|c| c.track).collect();
+        tracks.sort();
+        tracks.dedup();
+        assert_eq!(tracks.len(), 5, "five distinct audio tracks");
+        assert_eq!(e.fps, 60.0, "sequence adopts the first clip's format");
+    }
+
+    #[test]
+    fn default_selection_and_disabled_streams_are_skipped() {
+        let info = fake_media(5, 10.0);
+        let en = default_enabled_with(&info, false);
+        assert_eq!(en, vec![true, true, false, false, false, false], "video + first audio only");
+        let mut e = Editor::default();
+        let mut en2 = en.clone();
+        en2[3] = true; // also pick the 3rd audio stream
+        let m = e.add_media(info, en2);
+        e.insert_media(m, 0.0, None);
+        let audio: Vec<usize> = e.clips.iter().filter(|c| c.kind == TrackKind::Audio).map(|c| c.stream).collect();
+        assert_eq!(audio, vec![1, 3]);
+        assert_eq!(e.clips.len(), 3);
+    }
+
+    #[test]
+    fn drop_onto_a_clip_makes_room_and_undo() {
+        let mut e = Editor::default();
+        let a = add(&mut e, 1, 10.0);
+        let b = add(&mut e, 2, 2.0);
+        e.insert_media(a, 0.0, None);
+        e.insert_media(b, 7.0, None);
+        // dropped at 7 s onto a[0..10]: the nearer edge is 10 s, nothing moves
+        let a1 = e.tracks_of(TrackKind::Audio)[0];
+        let on = |e: &Editor| {
+            let mut v: Vec<(f64, f64)> = e.clips.iter().filter(|c| c.track == a1).map(|c| (c.start, c.end())).collect();
+            v.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+            v
+        };
+        assert_eq!(on(&e), vec![(0.0, 10.0), (10.0, 12.0)]);
+        // dropped at 3 s: the nearer edge is 0 s, everything after moves along by 2 s
+        e.insert_media(b, 3.0, None);
+        assert_eq!(on(&e), vec![(0.0, 2.0), (2.0, 12.0), (12.0, 14.0)]);
+        let n = e.clips.len();
+        assert!(e.undo().is_some());
+        assert!(e.clips.len() < n);
+        assert!(e.redo().is_some());
+        assert_eq!(e.clips.len(), n);
+    }
+
+    #[test]
+    fn split_keeps_source_continuity() {
+        let mut e = Editor::default();
+        let a = add(&mut e, 1, 10.0);
+        e.insert_media(a, 1.0, None);
+        let v = e.clips.iter().find(|c| c.kind == TrackKind::Video).unwrap().id;
+        assert!(e.split_at(v, 4.0));
+        let mut vs: Vec<&Clip> = e.clips.iter().filter(|c| c.kind == TrackKind::Video).collect();
+        vs.sort_by(|x, y| x.start.partial_cmp(&y.start).unwrap());
+        assert_eq!(vs.len(), 2);
+        assert!((vs[1].in_point - 3.0).abs() < 1e-9);
+        assert_eq!(e.clips.len(), 4, "linked audio split too");
+    }
+}
+
+impl Editor {
+    /// Starts making a proxy for media `id` (its first video stream). False
+    /// when it has no video, already has one, or one is being made.
+    /// Preview quality: 0 = the source files; else proxies `h` lines tall for
+    /// every video on the timeline (made in the background, then used by the
+    /// preview; exports always use the originals).
+    pub fn set_preview_size(&mut self, h: usize) -> String {
+        self.preview_size = h;
+        if h == 0 {
+            self.video.use_proxies = false;
+            self.video.forget_proxies();
+            return "Preview: the source files".into();
+        }
+        super::proxy::set_height(h);
+        self.video.use_proxies = true;
+        self.video.forget_proxies();
+        let mut ids: Vec<u64> = self.clips.iter().filter(|c| c.kind == TrackKind::Video).map(|c| c.media).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let made = ids.into_iter().filter(|id| self.make_proxy(*id)).count();
+        if made > 0 { format!("Preview at {h}p: making {made} small cop(ies) in the background") } else { format!("Preview at {h}p") }
+    }
+
+    pub fn make_proxy(&mut self, id: u64) -> bool {
+        let Some(m) = self.media_item(id) else { return false };
+        let Some(st) = m.info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Video) else { return false };
+        let (path, stream, codec, dur) = (m.info.path.clone(), st.index, st.codec, m.info.duration);
+        if self.proxy_jobs.iter().any(|j| j.media == id) || self.video.has_proxy(id, &path) {
+            return false;
+        }
+        self.proxy_jobs.push(super::proxy::start(id, path, stream, codec, dur, self.proxy_hw));
+        true
+    }
+
+    /// Deletes media `id`'s proxy (the preview goes back to the file). Stops one being made.
+    pub fn delete_proxy(&mut self, id: u64) -> bool {
+        if let Some(j) = self.proxy_jobs.iter().find(|j| j.media == id) {
+            j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let Some(path) = self.media_item(id).map(|m| m.info.path.clone()) else { return false };
+        let gone = super::proxy::delete(&path);
+        self.video.set_proxy(id, None);
+        gone
+    }
+
+    /// The share made of media `id`'s proxy, while one is being made.
+    pub fn proxy_progress(&self, id: u64) -> Option<f32> {
+        self.proxy_jobs.iter().find(|j| j.media == id).map(|j| j.fraction())
+    }
+
+    /// Finished proxies go into use; a message for the status bar.
+    pub fn poll_proxies(&mut self) -> Option<String> {
+        let mut msg = None;
+        let mut i = 0;
+        while i < self.proxy_jobs.len() {
+            match self.proxy_jobs[i].finished() {
+                Some(r) => {
+                    let j = self.proxy_jobs.remove(i);
+                    match r {
+                        Ok(p) => {
+                            let st = self.media_item(j.media).and_then(|m| m.info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Video).map(|s| s.index)).unwrap_or(0);
+                            self.video.set_proxy(j.media, Some((p, st)));
+                            msg = Some(format!("Proxy ready for {}: the preview uses it (exports use the original)", j.name));
+                        }
+                        Err(e) if e == "cancelled" => {}
+                        Err(e) => msg = Some(format!("Could not make a proxy for {}: {e}", j.name)),
+                    }
+                }
+                None => i += 1,
+            }
+        }
+        msg
+    }
+}
+
+impl Editor {
+    /// Puts colour table `path` ("" = none) on the selected video clips (and
+    /// their keys); how many. One undo step.
+    pub fn set_lut(&mut self, path: &str) -> usize {
+        let ids: Vec<u64> = self.clips.iter().filter(|c| c.kind == TrackKind::Video && self.selected.contains(&c.id)).map(|c| c.id).collect();
+        if ids.is_empty() {
+            return 0;
+        }
+        self.record_edit(if path.is_empty() { "Remove colour table" } else { "Colour table" });
+        for c in self.clips.iter_mut().filter(|c| ids.contains(&c.id)) {
+            c.vfx.lut = path.to_string();
+            for k in c.keys.iter_mut() {
+                k.fx.lut = path.to_string();
+            }
+        }
+        ids.len()
+    }
+}
+
+#[cfg(test)]
+mod default_tracks_tests {
+    use super::*;
+
+    /// "1", "5, 14, 38", names, numbers out of range and nothing matching.
+    #[test]
+    fn listed_audio_tracks_start_ticked() {
+        let mut info = tests_support::fake_media(40, 5.0);
+        let names = ["Microphone", "Game", "Discord", "Music"];
+        for (k, st) in info.streams.iter_mut().filter(|s| s.kind == StreamKind::Audio).enumerate() {
+            st.name = names.get(k).map_or(format!("Track {}", k + 1), |n| n.to_string());
+        }
+        let on = |list: &str| -> Vec<usize> { ticked_audio(&info, list).iter().enumerate().filter(|(_, b)| **b).map(|(k, _)| k + 1).collect() };
+        assert_eq!(on("1"), vec![1]);
+        assert_eq!(on("5, 14,38"), vec![5, 14, 38]);
+        assert_eq!(on("discord, 2"), vec![2, 3], "names in any case, with numbers");
+        assert_eq!(on("99"), vec![1], "nothing matching: the first track");
+        assert_eq!(on(""), vec![1]);
+        // In the picker: exactly the listed tracks, Voice on the first of them.
+        let mut ed = Editor::default();
+        let id = ed.add_media(info.clone(), default_enabled_list(&info, false, "5, 14, 38"));
+        let plan = ed.default_plan(id, None);
+        let ticked: Vec<usize> = plan.audio.iter().enumerate().filter(|(_, r)| r.chosen).map(|(k, _)| k + 1).collect();
+        assert_eq!(ticked, vec![5, 14, 38]);
+        assert_eq!(plan.audio.iter().filter(|r| r.voice).count(), 1);
+        assert!(plan.audio[4].voice);
+    }
+
+    /// 128 tracks can all come in, each on its own channel.
+    #[test]
+    fn a_file_with_128_audio_tracks_comes_in_whole() {
+        let mut ed = Editor::default();
+        let info = tests_support::fake_media(128, 3.0);
+        let id = ed.add_media(info.clone(), default_enabled_list(&info, true, "1"));
+        assert!(ed.insert_media(id, 0.0, None));
+        let tracks: std::collections::BTreeSet<usize> = ed.clips.iter().filter(|c| c.kind == TrackKind::Audio).map(|c| c.track).collect();
+        assert_eq!(tracks.len(), 128);
+    }
+}
+

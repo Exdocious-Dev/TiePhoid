@@ -1,0 +1,495 @@
+//! HEVC in-loop filters, applied to a whole decoded picture: deblocking
+//! (H.265 8.7.2) then sample adaptive offset (8.7.3). 4:2:0.
+
+use super::hevc::{chroma_qp_420, Pps, Sps};
+use super::hevc_ctu::PicState;
+
+/// β′ (table 8-12) for Q = 0..51.
+const BETA: [u8; 52] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 20, 22, 24, 26, 28, 30, 32, 34, 36, 38, 40, 42, 44, 46, 48, 50, 52, 54, 56, 58, 60, 62, 64,
+];
+/// tC′ (table 8-12) for Q = 0..53.
+const TC: [u8; 54] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 5, 5, 6, 6, 7, 8, 9, 10, 11, 13, 14, 16, 18, 20, 22, 24,
+];
+
+/// Whether the edge between luma units p and q (4x4 indices) is filtered at all
+/// (picture / slice / tile rules, deblocking off in q's slice), and its boundary strength.
+fn edge_bs(st: &PicState, sps: &Sps, pps: &Pps, p: (usize, usize), q: (usize, usize), tu_edge: bool, pu_edge: bool) -> u8 {
+    if !tu_edge && !pu_edge {
+        return 0;
+    }
+    let wc = sps.pic_w_ctb() as usize;
+    let lc = sps.log2_ctb - 2;
+    let (cp, cq) = ((p.1 >> lc) * wc + (p.0 >> lc), (q.1 >> lc) * wc + (q.0 >> lc));
+    let sq = st.slices[st.ctb_sh[cq] as usize];
+    if sq.deblocking_disabled {
+        return 0;
+    }
+    if cp != cq {
+        if st.ctb_slice[cp] != st.ctb_slice[cq] && !sq.across_slices {
+            return 0;
+        }
+        if st.ctb_tile[cp] != st.ctb_tile[cq] && !pps.loop_filter_across_tiles {
+            return 0;
+        }
+    }
+    let (ip, iq) = (p.1 * st.w4 + p.0, q.1 * st.w4 + q.0);
+    if st.intra[ip] || st.intra[iq] {
+        2
+    } else if tu_edge && (st.cbf_l[ip] || st.cbf_l[iq]) {
+        1
+    } else {
+        motion_bs(&st.motion_all()[ip], &st.motion_all()[iq])
+    }
+}
+
+/// Boundary strength 1 when the two sides' motion differs (8.7.2.4): other
+/// reference pictures, another number of MVs, or MVs 4 quarter-samples apart.
+fn motion_bs(p: &super::hevc_inter::Stored, q: &super::hevc_inter::Stored) -> u8 {
+    let far = |a: [i32; 2], b: [i32; 2]| (a[0] - b[0]).abs() >= 4 || (a[1] - b[1]).abs() >= 4;
+    // The MVs used, with their pictures (at most two), without allocating.
+    let refs = |s: &super::hevc_inter::Stored| -> ([(u32, [i32; 2]); 2], usize) {
+        let mut v = [(0u32, [0i32; 2]); 2];
+        let mut n = 0;
+        for l in 0..2 {
+            if s.m.pred[l] {
+                v[n] = (s.ref_id[l], s.m.mv[l]);
+                n += 1;
+            }
+        }
+        (v, n)
+    };
+    let ((rp, np), (rq, nq)) = (refs(p), refs(q));
+    if np != nq {
+        return 1;
+    }
+    match np {
+        1 => (rp[0].0 != rq[0].0 || far(rp[0].1, rq[0].1)) as u8,
+        2 => {
+            let (mut ip, mut iq) = ([rp[0].0, rp[1].0], [rq[0].0, rq[1].0]);
+            ip.sort_unstable();
+            iq.sort_unstable();
+            if ip != iq {
+                return 1;
+            }
+            if rp[0].0 != rp[1].0 {
+                // Two different pictures: compare the MVs pointing at the same one.
+                let (a, b) = if rp[0].0 == rq[0].0 { (rq[0].1, rq[1].1) } else { (rq[1].1, rq[0].1) };
+                (far(rp[0].1, a) || far(rp[1].1, b)) as u8
+            } else {
+                // Both MVs on the same picture: either pairing close enough is fine.
+                ((far(rp[0].1, rq[0].1) || far(rp[1].1, rq[1].1)) && (far(rp[0].1, rq[1].1) || far(rp[1].1, rq[0].1))) as u8
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Filters one 4-sample luma edge segment. `at(i, k)`: index of sample i
+/// across the edge (i < 0: p side, -1 = p0; i >= 0: q side, 0 = q0) on line k.
+fn luma_segment(pl: &mut [u16], at: &dyn Fn(i32, usize) -> usize, bs: u8, qp: i32, beta_off: i32, tc_off: i32, bd: u32, no_p: bool, no_q: bool) {
+    let qb = (qp + beta_off).clamp(0, 51) as usize;
+    let beta = (BETA[qb] as i32) << (bd - 8);
+    let qt = (qp + 2 * (bs as i32 - 1) + tc_off).clamp(0, 53) as usize;
+    let tc = (TC[qt] as i32) << (bd - 8);
+    let v = |pl: &[u16], i: i32, k: usize| pl[at(i, k)] as i32;
+    let (p0, p1, p2, p3) = (|pl: &[u16], k| v(pl, -1, k), |pl: &[u16], k| v(pl, -2, k), |pl: &[u16], k| v(pl, -3, k), |pl: &[u16], k| v(pl, -4, k));
+    let (q0, q1, q2, q3) = (|pl: &[u16], k| v(pl, 0, k), |pl: &[u16], k| v(pl, 1, k), |pl: &[u16], k| v(pl, 2, k), |pl: &[u16], k| v(pl, 3, k));
+    let dp0 = (p2(pl, 0) - 2 * p1(pl, 0) + p0(pl, 0)).abs();
+    let dp3 = (p2(pl, 3) - 2 * p1(pl, 3) + p0(pl, 3)).abs();
+    let dq0 = (q2(pl, 0) - 2 * q1(pl, 0) + q0(pl, 0)).abs();
+    let dq3 = (q2(pl, 3) - 2 * q1(pl, 3) + q0(pl, 3)).abs();
+    let (dpq0, dpq3) = (dp0 + dq0, dp3 + dq3);
+    let (dp, dq) = (dp0 + dp3, dq0 + dq3);
+    let d = dpq0 + dpq3;
+    if d >= beta {
+        return;
+    }
+    let strong_line = |pl: &[u16], k: usize, dpq: i32| -> bool {
+        2 * dpq < (beta >> 2) && (p3(pl, k) - p0(pl, k)).abs() + (q0(pl, k) - q3(pl, k)).abs() < (beta >> 3) && (p0(pl, k) - q0(pl, k)).abs() < ((5 * tc + 1) >> 1)
+    };
+    let strong = strong_line(pl, 0, dpq0) && strong_line(pl, 3, dpq3);
+    let dep = dp < ((beta + (beta >> 1)) >> 3);
+    let deq = dq < ((beta + (beta >> 1)) >> 3);
+    let max = (1i32 << bd) - 1;
+    for k in 0..4 {
+        let (sp0, sp1, sp2, sp3) = (p0(pl, k), p1(pl, k), p2(pl, k), p3(pl, k));
+        let (sq0, sq1, sq2, sq3) = (q0(pl, k), q1(pl, k), q2(pl, k), q3(pl, k));
+        if strong {
+            let c2 = 2 * tc;
+            if !no_p {
+                pl[at(-1, k)] = ((sp2 + 2 * sp1 + 2 * sp0 + 2 * sq0 + sq1 + 4) >> 3).clamp(sp0 - c2, sp0 + c2) as u16;
+                pl[at(-2, k)] = ((sp2 + sp1 + sp0 + sq0 + 2) >> 2).clamp(sp1 - c2, sp1 + c2) as u16;
+                pl[at(-3, k)] = ((2 * sp3 + 3 * sp2 + sp1 + sp0 + sq0 + 4) >> 3).clamp(sp2 - c2, sp2 + c2) as u16;
+            }
+            if !no_q {
+                pl[at(0, k)] = ((sp1 + 2 * sp0 + 2 * sq0 + 2 * sq1 + sq2 + 4) >> 3).clamp(sq0 - c2, sq0 + c2) as u16;
+                pl[at(1, k)] = ((sp0 + sq0 + sq1 + sq2 + 2) >> 2).clamp(sq1 - c2, sq1 + c2) as u16;
+                pl[at(2, k)] = ((sp0 + sq0 + sq1 + 3 * sq2 + 2 * sq3 + 4) >> 3).clamp(sq2 - c2, sq2 + c2) as u16;
+            }
+        } else {
+            let mut delta = (9 * (sq0 - sp0) - 3 * (sq1 - sp1) + 8) >> 4;
+            if delta.abs() >= tc * 10 {
+                continue;
+            }
+            delta = delta.clamp(-tc, tc);
+            if !no_p {
+                pl[at(-1, k)] = (sp0 + delta).clamp(0, max) as u16;
+            }
+            if !no_q {
+                pl[at(0, k)] = (sq0 - delta).clamp(0, max) as u16;
+            }
+            if dep && !no_p {
+                let dp = ((((sp2 + sp0 + 1) >> 1) - sp1 + delta) >> 1).clamp(-(tc >> 1), tc >> 1);
+                pl[at(-2, k)] = (sp1 + dp).clamp(0, max) as u16;
+            }
+            if deq && !no_q {
+                let dq = ((((sq2 + sq0 + 1) >> 1) - sq1 - delta) >> 1).clamp(-(tc >> 1), tc >> 1);
+                pl[at(1, k)] = (sq1 + dq).clamp(0, max) as u16;
+            }
+        }
+    }
+}
+
+/// Runs `f(first_row, rows)` over bands of `plane` (row starts in `bounds`,
+/// ending with the plane height) on several threads; bands never overlap.
+fn par_bands(plane: &mut [u16], w: usize, bounds: &[usize], parallel: bool, f: &(dyn Fn(usize, &mut [u16]) + Sync)) {
+    let mut bands: Vec<(usize, &mut [u16])> = Vec::with_capacity(bounds.len());
+    let mut rest = plane;
+    let mut row = 0;
+    for &b in bounds.iter().skip(1) {
+        let (a, r) = rest.split_at_mut((b - row) * w);
+        bands.push((row, a));
+        rest = r;
+        row = b;
+    }
+    let threads = if parallel { super::pool::threads().min(bands.len().max(1)) } else { 1 };
+    if threads <= 1 {
+        for (r0, b) in bands {
+            f(r0, b);
+        }
+        return;
+    }
+    // Groups of neighbouring bands, one job each (the bands never overlap).
+    let per = bands.len().div_ceil(threads);
+    let mut groups: Vec<std::sync::Mutex<Vec<(usize, &mut [u16])>>> = Vec::new();
+    let mut it = bands.into_iter().peekable();
+    while it.peek().is_some() {
+        groups.push(std::sync::Mutex::new(it.by_ref().take(per).collect()));
+    }
+    super::pool::run(groups.len(), &|i| {
+        if let Ok(mut g) = groups[i].lock() {
+            for (r0, b) in g.iter_mut() {
+                f(*r0, b);
+            }
+        }
+    });
+}
+
+/// Row starts every `step` rows from `first` (plus 0 and the end).
+fn bounds_every(h: usize, first: usize, step: usize) -> Vec<usize> {
+    let mut v = vec![0];
+    let mut r = first;
+    while r < h {
+        if r > 0 {
+            v.push(r);
+        }
+        r += step;
+    }
+    v.push(h);
+    v.dedup();
+    v
+}
+
+/// Deblocks the whole picture: vertical edges first, then horizontal ones
+/// (each stage in parallel bands of rows that don't touch each other).
+pub fn deblock(stm: &mut PicState, sps: &Sps, pps: &Pps) {
+    let mut planes = std::mem::take(&mut stm.pic.planes);
+    let st: &PicState = stm;
+    let (w, h) = (st.pic.w, st.pic.h);
+    let (cw, ch) = (st.pic.cw, st.pic.ch);
+    let (bd, bdc) = (sps.bit_depth, sps.bit_depth_c);
+    let w4 = st.w4;
+    let lc = sps.log2_ctb - 2;
+    let wc = sps.pic_w_ctb() as usize;
+    let slice_of = |x4: usize, y4: usize| st.slices[st.ctb_sh[(y4 >> lc) * wc + (x4 >> lc)] as usize];
+    let t_bs = std::time::Instant::now();
+    // Boundary strengths of every 4-sample segment on the 8x8 grid (they don't depend on samples).
+    let mut bs = [vec![0u8; st.w4 * st.h4], vec![0u8; st.w4 * st.h4]];
+    {
+        // Rows of 4x4 units in chunks, on the workers (each chunk is its own slice).
+        let per = 16usize;
+        let mut chunks: Vec<std::sync::Mutex<(usize, usize, &mut [u8])>> = Vec::new();
+        for (dir, b) in bs.iter_mut().enumerate() {
+            for (k, ch) in b.chunks_mut(w4 * per).enumerate() {
+                chunks.push(std::sync::Mutex::new((dir, k * per, ch)));
+            }
+        }
+        super::pool::run(chunks.len(), &|i| {
+            let Ok(mut g) = chunks[i].lock() else { return };
+            let (dir, y0, ref mut b) = *g;
+            let vertical = dir == 0;
+            for y4 in y0..(y0 + per).min(st.h4) {
+                for x4 in 0..st.w4 {
+                    let on_grid = if vertical { x4 % 2 == 0 && x4 > 0 } else { y4 % 2 == 0 && y4 > 0 };
+                    if !on_grid {
+                        continue;
+                    }
+                    let p = if vertical { (x4 - 1, y4) } else { (x4, y4 - 1) };
+                    let (tu, pu) = if vertical { (st.edge_v[y4 * w4 + x4], st.pu_edge_v[y4 * w4 + x4]) } else { (st.edge_h[y4 * w4 + x4], st.pu_edge_h[y4 * w4 + x4]) };
+                    b[(y4 - y0) * w4 + x4] = edge_bs(st, sps, pps, p, (x4, y4), tu, pu);
+                }
+            }
+        });
+    }
+    if super::hevc_ctu::profiling() { FPROF[0].fetch_add(t_bs.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
+    let t_f = std::time::Instant::now();
+    for dir in 0..2 {
+        let vertical = dir == 0;
+        let bs = &bs[dir];
+        // Luma: vertical edges in 32-row bands; horizontal edges in bands
+        // [8k - 4, 8k + 4) around each edge row.
+        let luma = |r0: usize, band: &mut [u16]| {
+            let rows = band.len() / w;
+            let (y4a, y4b) = (r0 / 4, (r0 + rows) / 4);
+            for y4 in y4a..y4b.min(st.h4) {
+                if !vertical && (y4 * 4 < r0 + 4 || y4 % 2 == 1 || y4 == 0) {
+                    continue;
+                }
+                for x4 in 0..st.w4 {
+                    let b = bs[y4 * w4 + x4];
+                    if b == 0 {
+                        continue;
+                    }
+                    let (pu, qu) = if vertical { (y4 * w4 + x4 - 1, y4 * w4 + x4) } else { ((y4 - 1) * w4 + x4, y4 * w4 + x4) };
+                    let qp = (st.qp_y[pu] as i32 + st.qp_y[qu] as i32 + 1) >> 1;
+                    let sf = slice_of(x4, y4);
+                    let (x, y) = (x4 * 4, y4 * 4 - r0);
+                    let at = |i: i32, k: usize| -> usize {
+                        if vertical {
+                            (y + k) * w + (x as i32 + i) as usize
+                        } else {
+                            ((y as i32 + i) as usize) * w + x + k
+                        }
+                    };
+                    luma_segment(band, &at, b, qp, sf.beta_offset, sf.tc_offset, bd, st.no_filter[pu], st.no_filter[qu]);
+                }
+            }
+        };
+        let lb = if vertical { bounds_every(h, 32, 32) } else { bounds_every(h, 4, 8) };
+        par_bands(&mut planes[0], w, &lb, true, &luma);
+        // Chroma: strength-2 edges on the 8x8 chroma grid (16 luma).
+        for c in 1..3 {
+            let off = if c == 1 { pps.cb_qp_offset } else { pps.cr_qp_offset };
+            let chroma = |r0: usize, band: &mut [u16]| {
+                let rows = band.len() / cw;
+                let max = (1i32 << bdc) - 1;
+                // (edge position, line) pairs inside this band.
+                let mut one = |pos: usize, line: usize| {
+                    let (lx, ly) = if vertical { (pos * 2, ((line >> 2) << 3)) } else { (((line >> 2) << 3), pos * 2) };
+                    if lx >= w || ly >= h {
+                        return;
+                    }
+                    let (x4, y4) = (lx >> 2, ly >> 2);
+                    if bs[y4 * w4 + x4] != 2 {
+                        return;
+                    }
+                    let (ql, pl_) = if vertical { ((line / 2) * w4 + x4, (line / 2) * w4 + x4 - 1) } else { (y4 * w4 + (line / 2), (y4 - 1) * w4 + (line / 2)) };
+                    let qpi = ((st.qp_y[ql] as i32 + st.qp_y[pl_] as i32 + 1) >> 1) + off;
+                    let sf = slice_of(if vertical { x4 } else { line / 2 }, if vertical { line / 2 } else { y4 });
+                    let qpc = chroma_qp_420(qpi);
+                    let qt = (qpc + 2 + sf.tc_offset).clamp(0, 53) as usize;
+                    let tc = (TC[qt] as i32) << (bdc - 8);
+                    let idx = |i: i32| -> usize {
+                        if vertical {
+                            (line - r0) * cw + (pos as i32 + i) as usize
+                        } else {
+                            ((pos as i32 + i) as usize - r0) * cw + line
+                        }
+                    };
+                    let (p0, p1, q0, q1) = (band[idx(-1)] as i32, band[idx(-2)] as i32, band[idx(0)] as i32, band[idx(1)] as i32);
+                    let delta = ((((q0 - p0) << 2) + p1 - q1 + 4) >> 3).clamp(-tc, tc);
+                    if !st.no_filter[pl_] {
+                        band[idx(-1)] = (p0 + delta).clamp(0, max) as u16;
+                    }
+                    if !st.no_filter[ql] {
+                        band[idx(0)] = (q0 - delta).clamp(0, max) as u16;
+                    }
+                };
+                if vertical {
+                    for line in r0..r0 + rows {
+                        let mut pos = 8;
+                        while pos < cw {
+                            one(pos, line);
+                            pos += 8;
+                        }
+                    }
+                } else {
+                    // The edge row of this band (at r0 + 4), across every column.
+                    let pos = r0 + 4;
+                    if r0 > 0 && pos.is_multiple_of(8) && pos < ch {
+                        for line in 0..cw {
+                            one(pos, line);
+                        }
+                    }
+                }
+            };
+            let cb = if vertical { bounds_every(ch, 16, 16) } else { bounds_every(ch, 4, 8) };
+            par_bands(&mut planes[c], cw, &cb, true, &chroma);
+        }
+    }
+    if super::hevc_ctu::profiling() { FPROF[1].fetch_add(t_f.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
+    stm.pic.planes = planes;
+}
+
+/// Profiling: boundary strengths, deblocking filters, SAO (ns).
+pub static FPROF: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
+
+thread_local! {
+    /// SAO's copy of the deblocked plane, reused from picture to picture.
+    static SAO_SRC: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Sample adaptive offset over the whole (deblocked) picture, CTB rows in parallel.
+pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
+    let t_s = std::time::Instant::now();
+    let wc = sps.pic_w_ctb() as usize;
+    let mut planes = std::mem::take(&mut st.pic.planes);
+    let st_ref: &PicState = st;
+    for (c, plane) in planes.iter_mut().enumerate() {
+        if st_ref.sao.iter().all(|s| s.kind[c] == 0) {
+            continue;
+        }
+        let (pw, ph) = if c == 0 { (st_ref.pic.w, st_ref.pic.h) } else { (st_ref.pic.cw, st_ref.pic.ch) };
+        let sub = if c == 0 { 0 } else { 1 };
+        let ctb = (1usize << sps.log2_ctb) >> sub;
+        let bd = if c == 0 { sps.bit_depth } else { sps.bit_depth_c };
+        let max = (1i32 << bd) - 1;
+        // The deblocked picture (neighbours come from here): copied into a buffer kept
+        // between pictures, in parallel pieces.
+        let mut src = SAO_SRC.with(|b| std::mem::take(&mut *b.borrow_mut()));
+        src.resize(plane.len(), 0);
+        {
+            let n = plane.len();
+            let pieces = super::pool::threads().max(1) * 2;
+            let step = n.div_ceil(pieces).max(1);
+            let chunks: Vec<std::sync::Mutex<(&mut [u16], &[u16])>> = src.chunks_mut(step).zip(plane.chunks(step)).map(std::sync::Mutex::new).collect();
+            super::pool::run(chunks.len(), &|i| {
+                if let Ok(mut g) = chunks[i].lock() {
+                    let (d, s) = &mut *g;
+                    d.copy_from_slice(s);
+                }
+            });
+        }
+        let src = src;
+        let st = st_ref;
+        let rows = |r0: usize, band: &mut [u16]| {
+            let cy = r0 / ctb;
+            for cx in 0..wc {
+                let rs = cy * wc + cx;
+                let p = st.sao[rs];
+                let kind = p.kind[c];
+                if kind == 0 {
+                    continue;
+                }
+                let (x0, y0) = (cx * ctb, cy * ctb);
+                let (x1, y1) = ((x0 + ctb).min(pw), (y0 + ctb).min(ph));
+                let offs = p.offsets[c];
+                let this_slice = st.ctb_slice[rs];
+                let this_flag = st.slices[st.ctb_sh[rs] as usize].across_slices;
+                // Any lossless (bypass / PCM) samples in this CTB? Then check each one.
+                let (lx0, ly0) = (x0 << sub, y0 << sub);
+                let (lx1, ly1) = ((x1 << sub).min(st.pic.w), (y1 << sub).min(st.pic.h));
+                let mut lossless = false;
+                'scan: for yy in (ly0..ly1).step_by(4) {
+                    for xx in (lx0..lx1).step_by(4) {
+                        if st.no_filter[st.at4(xx, yy)] {
+                            lossless = true;
+                            break 'scan;
+                        }
+                    }
+                }
+                let skip = |x: usize, y: usize| lossless && st.no_filter[st.at4(x << sub, y << sub)];
+                if kind == 1 {
+                    let shift = bd - 5;
+                    let pos = p.band_or_class[c];
+                    // Offset per band (32 bands; the four coded ones get theirs).
+                    let mut table = [0i32; 32];
+                    for (k, o) in offs.iter().enumerate() {
+                        table[((pos as usize) + k) & 31] = *o;
+                    }
+                    for y in y0..y1 {
+                        let row = &src[y * pw..y * pw + pw];
+                        let dst = &mut band[(y - r0) * pw..(y - r0) * pw + pw];
+                        for x in x0..x1 {
+                            if skip(x, y) {
+                                continue;
+                            }
+                            let v = row[x] as i32;
+                            let o = table[(v >> shift) as usize & 31];
+                            if o != 0 {
+                                dst[x] = (v + o).clamp(0, max) as u16;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let (dx, dy): ([i32; 2], [i32; 2]) = match p.band_or_class[c] {
+                    0 => ([-1, 1], [0, 0]),
+                    1 => ([0, 0], [-1, 1]),
+                    2 => ([-1, 1], [-1, 1]),
+                    _ => ([1, -1], [-1, 1]),
+                };
+                // Offsets by edgeIdx 2 + sum (0, 1, -, 3, 4).
+                let eo = [offs[0], offs[1], 0, offs[2], offs[3]];
+                // Whether the neighbour at (nx, ny) can be used (picture, slice and tile rules).
+                let usable = |x: usize, y: usize, nx: i32, ny: i32| -> bool {
+                    if nx < 0 || ny < 0 || nx as usize >= pw || ny as usize >= ph {
+                        return false;
+                    }
+                    let (nx, ny) = (nx as usize, ny as usize);
+                    let nrs = ((ny << sub) >> sps.log2_ctb) * wc + ((nx << sub) >> sps.log2_ctb);
+                    if nrs == rs {
+                        return true;
+                    }
+                    if st.ctb_slice[nrs] != this_slice {
+                        // Across a slice boundary: the later slice's flag decides.
+                        let n_first = st.zs[st.at4(nx << sub, ny << sub)] < st.zs[st.at4(x << sub, y << sub)];
+                        let flag = if n_first { this_flag } else { st.slices[st.ctb_sh[nrs] as usize].across_slices };
+                        if !flag {
+                            return false;
+                        }
+                    }
+                    !(st.ctb_tile[nrs] != st.ctb_tile[rs] && !pps.loop_filter_across_tiles)
+                };
+                for y in y0..y1 {
+                    let border_row = y == y0 || y + 1 == y1;
+                    for x in x0..x1 {
+                        if skip(x, y) {
+                            continue;
+                        }
+                        // Only samples on the CTB's border can have neighbours outside it.
+                        if border_row || x == x0 || x + 1 == x1 {
+                            let ok = (0..2).all(|k| usable(x, y, x as i32 + dx[k], y as i32 + dy[k]));
+                            if !ok {
+                                continue;
+                            }
+                        }
+                        let v = src[y * pw + x] as i32;
+                        let a = src[(y as i32 + dy[0]) as usize * pw + (x as i32 + dx[0]) as usize] as i32;
+                        let b = src[(y as i32 + dy[1]) as usize * pw + (x as i32 + dx[1]) as usize] as i32;
+                        let e = (2 + (v - a).signum() + (v - b).signum()) as usize;
+                        if e != 2 && eo[e] != 0 {
+                            band[(y - r0) * pw + x] = (v + eo[e]).clamp(0, max) as u16;
+                        }
+                    }
+                }
+            }
+        };
+        par_bands(plane, pw, &bounds_every(ph, ctb, ctb), true, &rows);
+        SAO_SRC.with(|b| *b.borrow_mut() = src);
+    }
+    st.pic.planes = planes;
+    if super::hevc_ctu::profiling() { FPROF[2].fetch_add(t_s.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
+}

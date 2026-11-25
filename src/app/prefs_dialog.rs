@@ -1,0 +1,839 @@
+//! Options > Preferences: a category list on the left, settings on the right
+//! (each with a short description), and the key map editor. Edits a draft;
+//! Apply / OK store it, Cancel throws it away.
+
+use super::prefs::{info, Cmd, Combo, Keymap, Prefs, CMDS};
+use crate::gfx::{font, rgb, with_alpha, Rect};
+use crate::platform::Key;
+use crate::ui::{id, id_n, Ui};
+
+const PAGES: [&str; 9] = ["General", "Timeline", "Playback", "Import", "Export", "Performance", "Quiet & Effects", "Captions & Words", "Keyboard"];
+const QUIET_PAGE: usize = 6;
+const WORDS_PAGE: usize = 7;
+
+pub struct PrefsDialog {
+    pub draft: Prefs,
+    page: usize,
+    scroll: i32,
+    /// Waiting for a key press to add to this command.
+    pub capture: Option<Cmd>,
+    /// The shortcut being changed by that key press (None: a new one).
+    replace: Option<Combo>,
+    /// A shortcut clicked once: x removes it, clicking it again changes it.
+    picked: Option<(Cmd, Combo)>,
+    /// Keyboard page search (action names or keys; ":d" = the D key).
+    search: crate::ui::textfield::TextField,
+    /// What is being typed for the foul / never foul / retake lists.
+    word_fields: [crate::ui::textfield::TextField; 3],
+    /// The audio tracks ticked at first ("1", "5, 14, 38", "Microphone").
+    tracks_field: crate::ui::textfield::TextField,
+    /// The offices folder being typed.
+    offices_field: crate::ui::textfield::TextField,
+    note: Option<String>,
+    /// Drawn in its own popup window (filling it) instead of over the editor.
+    pub detached: bool,
+    /// Its own window stays in front of every window (pinned on top).
+    pub on_top: bool,
+    /// Content height of the page last frame (limits scrolling before drawing).
+    content_h: i32,
+    /// "Delete all" proxies was pressed (the editor stops using them).
+    pub proxies_cleared: bool,
+}
+
+pub enum PrefsResult {
+    None,
+    /// Store and keep the window open.
+    Apply(Prefs),
+    /// Store and close.
+    Ok(Prefs),
+    Cancel,
+}
+
+impl PrefsDialog {
+    /// Its size as a popup window at UI scale `s`, and the strip that drags it (the title).
+    pub fn popup_size(s: i32) -> (i32, i32, (i32, i32, i32, i32)) {
+        let (w, h) = (800 * s, 580 * s);
+        (w, h, (0, 0, w - 160 * s, 14 * s + crate::gfx::font::line_height(2 * s) + 10 * s))
+    }
+
+    pub fn new(p: &Prefs) -> Self {
+        PrefsDialog { draft: p.clone(), page: 0, scroll: 0, capture: None, replace: None, picked: None, search: Default::default(), word_fields: Default::default(), tracks_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.import_tracks); f }, offices_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.offices_dir); f }, note: None, content_h: 0, detached: false, on_top: false, proxies_cleared: false }
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, saved: &Prefs) -> PrefsResult {
+        let th = ui.th;
+        let s = ui.s();
+        let full = ui.c.bounds();
+        let b = if self.detached {
+            full
+        } else {
+            ui.c.fill_rect(full, with_alpha(0, 140));
+            let w = (800 * s).min(full.w - 40 * s);
+            let h = (580 * s).min(full.h - 40 * s);
+            let b = full.center_sized(w, h);
+            b
+        };
+        ui.popup_box_r(b, if self.detached { 0 } else { 8 * s }, !self.detached);
+        ui.c.push_clip(b);
+        let pad = 14 * s;
+        let inner = b.shrink_xy(pad, pad);
+        let (title, rest) = inner.take_top(font::line_height(2 * s) + 10 * s);
+        ui.c.text(title.x, title.y + 2 * s, "Preferences", 2 * s, th.text);
+        if self.detached {
+            super::timeline_popups::pin_top_chip(ui, id("pref-pin"), title, title.right(), &mut self.on_top);
+        }
+        let rh = 24 * s;
+        let (footer, main) = rest.take_bottom(rh + 10 * s);
+        let (nav, body) = main.take_left(150 * s);
+
+        // Category list.
+        for (i, name) in PAGES.iter().enumerate() {
+            let r = Rect::new(nav.x, nav.y + i as i32 * (rh + 4 * s), nav.w - 10 * s, rh);
+            let bh = ui.behave(id_n("pref-page", i), r);
+            let on = self.page == i;
+            // Pages: the open one picked out in deep green with the fade turned round.
+            if on || bh.hovered {
+                ui.c.fill_round_rect(r, ui.radius(), if on { th.accent_dim } else { th.button_hover });
+                ui.outline(r, ui.radius(), true);
+            }
+            ui.text_left(r.shrink_xy(8 * s, 0), name, if on { th.text } else { th.text_dim });
+            if bh.clicked && self.page != i {
+                self.page = i;
+                self.scroll = 0;
+                self.content_h = 0;
+                self.capture = None;
+            }
+        }
+        ui.c.vline(nav.right() - 4 * s, nav.y, nav.bottom(), 1, th.border);
+
+        // Page body (scrolls).
+        let body = Rect::new(body.x + 8 * s, body.y, body.w - 8 * s, body.h - 6 * s);
+        // Limited before drawing, so an over-scroll is never shown.
+        let body = ui.vscroll(id("prefs-bar"), body, &mut self.scroll, self.content_h, 60 * s);
+        ui.c.push_clip(body);
+        let mut y = body.y - self.scroll;
+        let content_top = y;
+        match self.page {
+            0 => self.page_general(ui, body, &mut y),
+            1 => self.page_timeline(ui, body, &mut y),
+            2 => self.page_playback(ui, body, &mut y),
+            3 => self.page_import(ui, body, &mut y),
+            4 => self.page_export(ui, body, &mut y),
+            5 => self.page_performance(ui, body, &mut y),
+            QUIET_PAGE => self.page_quiet(ui, body, &mut y),
+            WORDS_PAGE => self.page_words(ui, body, &mut y),
+            _ => self.page_keys(ui, body, &mut y),
+        }
+        let content_h = y - content_top;
+        self.content_h = content_h;
+        ui.c.pop_clip();
+        // One scroll bar: the draggable one from vscroll above.
+        self.scroll = self.scroll.clamp(0, (content_h - body.h).max(0));
+
+        // Footer.
+        let bw = 96 * s;
+        let ok_r = Rect::new(footer.right() - bw, footer.bottom() - rh, bw, rh);
+        let apply_r = Rect::new(ok_r.x - bw - 8 * s, ok_r.y, bw, rh);
+        let cancel_r = Rect::new(apply_r.x - bw - 8 * s, ok_r.y, bw, rh);
+        let reset_r = Rect::new(footer.x, ok_r.y, 150 * s, rh);
+        let mut result = PrefsResult::None;
+        if ui.button(id("pref-reset"), reset_r, "Restore defaults") {
+            self.restore_page();
+        }
+        let dirty = &self.draft != saved;
+        if let Some(n) = &self.note {
+            ui.text_left(Rect::new(reset_r.right() + 10 * s, ok_r.y, cancel_r.x - reset_r.right() - 20 * s, rh), n, th.text_faint);
+        } else if dirty {
+            ui.text_left(Rect::new(reset_r.right() + 10 * s, ok_r.y, cancel_r.x - reset_r.right() - 20 * s, rh), "Unsaved changes", rgb(240, 180, 40));
+        }
+        if ui.button(id("pref-cancel"), cancel_r, "Cancel") {
+            result = PrefsResult::Cancel;
+        }
+        if ui.button(id("pref-apply"), apply_r, "Apply") && dirty {
+            self.note = Some("Saved".into());
+            result = PrefsResult::Apply(self.draft.clone());
+        }
+        if ui.accent_button(id("pref-ok"), ok_r, "OK") {
+            result = PrefsResult::Ok(self.draft.clone());
+        }
+        if dirty {
+            if let Some(n) = &self.note {
+                if n == "Saved" && !matches!(result, PrefsResult::Apply(_)) {
+                    self.note = None;
+                }
+            }
+        }
+        ui.c.pop_clip();
+        result
+    }
+
+    fn restore_page(&mut self) {
+        let d = Prefs::default();
+        let p = &mut self.draft;
+        match self.page {
+            0 => {
+                p.theme = d.theme.clone();
+                p.offices_dir = d.offices_dir.clone();
+                self.offices_field.set(&d.offices_dir);
+                p.ui_scale = d.ui_scale;
+                p.smooth_text = d.smooth_text;
+                p.status_bar = d.status_bar;
+                p.undo_steps = d.undo_steps;
+                p.autosave_min = d.autosave_min;
+                p.lib_zoom = d.lib_zoom;
+            }
+            1 => {
+                p.invert_scroll_h = d.invert_scroll_h;
+                p.invert_scroll_v = d.invert_scroll_v;
+                p.scroll_speed = d.scroll_speed;
+                p.snap_default = d.snap_default;
+                p.snap_px = d.snap_px;
+                p.follow_default = d.follow_default;
+                p.filmstrips = d.filmstrips;
+                p.waveforms = d.waveforms;
+                p.row_size = d.row_size;
+                p.track_ids = d.track_ids;
+                p.zone_db = d.zone_db;
+            }
+            2 => {
+                p.volume = d.volume;
+                p.loop_default = d.loop_default;
+                p.audio_device = d.audio_device.clone();
+            }
+            3 => {
+                p.import_all_audio = d.import_all_audio;
+                p.import_tracks = d.import_tracks.clone();
+                p.import_ask = d.import_ask;
+            }
+            4 => {
+                p.export_quality = d.export_quality;
+                p.export_size = d.export_size;
+                p.export_folder = d.export_folder;
+            }
+            5 => {
+                p.hw_decode = d.hw_decode;
+                p.hw_encode = d.hw_encode;
+                p.light_preview = d.light_preview;
+                p.gpu_draw = d.gpu_draw;
+                p.use_proxies = d.use_proxies;
+            }
+            QUIET_PAGE => {
+                (p.quiet_threshold, p.quiet_keep, p.quiet_min_speech, p.quiet_min_quiet) = (d.quiet_threshold, d.quiet_keep, d.quiet_min_speech, d.quiet_min_quiet);
+                (p.smooth_cuts, p.smooth_kind, p.smooth_dur) = (d.smooth_cuts, d.smooth_kind.clone(), d.smooth_dur);
+                p.tr_dur = d.tr_dur;
+                p.fav_fx = d.fav_fx.clone();
+            }
+            WORDS_PAGE => {
+                (p.cap_show, p.cap_timeline) = (d.cap_show, d.cap_timeline);
+                p.foul_words = d.foul_words.clone();
+                p.fine_words = d.fine_words.clone();
+                p.retake_phrases = d.retake_phrases.clone();
+            }
+            _ => {
+                p.keys = Keymap::default();
+                self.capture = None;
+            }
+        }
+    }
+
+    // ----- pages -------------------------------------------------------------
+
+    fn page_general(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        heading(ui, r, y, "General");
+        let p = &mut self.draft;
+        let themes = crate::ui::theme::THEMES;
+        let names: Vec<&str> = themes.iter().map(|t| t.name).collect();
+        let mut ti = themes.iter().position(|t| t.id == p.theme).unwrap_or(0) as u8;
+        if choice(ui, r, y, "Theme", "Neon Dark or Neon Light: green to orange outlines on dark or light panels.", "p-theme", &names, &mut ti) {
+            p.theme = themes[ti as usize].id.to_string();
+        }
+        let mut sc = p.ui_scale;
+        if choice(ui, r, y, "Interface scale", "Size of text and controls. Automatic follows the screen's DPI.", "p-scale", &["Automatic", "1x", "2x", "3x", "4x"], &mut sc) {
+            p.ui_scale = sc;
+        }
+        if crate::gfx::font::smooth_available() {
+            let mut t = if p.smooth_text { 0 } else { 1 };
+            if choice(ui, r, y, "Interface text", "Smooth uses your system's interface font, anti-aliased. Pixel is Tiephoid's built-in font.", "p-text", &["Smooth", "Pixel"], &mut t) {
+                p.smooth_text = t == 0;
+            }
+        }
+        toggle(ui, r, y, "Status bar", "The strip at the bottom with messages and sequence info.", "p-status", &mut p.status_bar);
+        let steps = [50usize, 100, 200, 500, 1000];
+        let mut i = steps.iter().position(|v| *v == p.undo_steps).unwrap_or(2) as u8;
+        if choice(ui, r, y, "Undo steps", "How many edits Undo can go back.", "p-undo", &["50", "100", "200", "500", "1000"], &mut i) {
+            p.undo_steps = steps[i as usize];
+        }
+        let mins = [0u8, 1, 2, 5, 10];
+        let mut i = mins.iter().position(|v| *v == p.autosave_min).unwrap_or(2) as u8;
+        if choice(ui, r, y, "Autosave", "Keep a recovery copy of unsaved work. If Tiephoid closes unexpectedly, it offers the copy next time.", "p-autosave", &["Off", "1 min", "2 min", "5 min", "10 min"], &mut i) {
+            p.autosave_min = mins[i as usize];
+        }
+        let zooms = [-2i32, 0, 2, 4, 6];
+        let mut i = zooms.iter().enumerate().min_by_key(|(_, z)| (**z - p.lib_zoom).abs()).map(|(i, _)| i).unwrap_or(1) as u8;
+        if choice(ui, r, y, "Media Library tiles", "Size of the thumbnails in the Media Library (Ctrl+wheel over the library changes it too).", "p-libzoom", &["Small", "Normal", "Large", "Larger", "Largest"], &mut i) {
+            p.lib_zoom = zooms[i as usize];
+        }
+        heading(ui, r, y, "Offices");
+        let s = ui.s();
+        let cr = row_rects(
+            ui,
+            r,
+            y,
+            "Offices folder",
+            "Where offices are kept. Empty: Documents\\Tiephoid\\Offices on this PC. A folder on a shared drive (e.g. \\\\server\\Videos\\Offices) lets a team work in the same offices from their own PCs; renaming and deleting episodes there still needs the office supervisor's pass phrase.",
+            300 * s,
+        );
+        self.offices_field.ui(ui, cr, "Documents\\Tiephoid\\Offices");
+        self.draft.offices_dir = self.offices_field.text.trim().to_string();
+    }
+
+    fn page_timeline(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        let p = &mut self.draft;
+        heading(ui, r, y, "Scrolling");
+        toggle(ui, r, y, "Invert horizontal scroll", "Turn the direction the timeline moves with the tilt wheel / Shift + wheel around.", "p-invh", &mut p.invert_scroll_h);
+        toggle(ui, r, y, "Invert vertical scroll", "Turn the direction the track rows move with the mouse wheel around.", "p-invv", &mut p.invert_scroll_v);
+        choice(ui, r, y, "Scroll speed", "How far one wheel step moves the timeline.", "p-speed", &["Slow", "Normal", "Fast"], &mut p.scroll_speed);
+        heading(ui, r, y, "Editing");
+        toggle(ui, r, y, "Snapping on at start", "Moved, trimmed and dropped clips pull to clip edges, the playhead and markers.", "p-snap", &mut p.snap_default);
+        let dists = [4u8, 8, 12, 16, 24];
+        let mut i = dists.iter().position(|v| *v == p.snap_px).unwrap_or(1) as u8;
+        if choice(ui, r, y, "Snap distance", "How close (in pixels) an edge must come before it snaps.", "p-snappx", &["4 px", "8 px", "12 px", "16 px", "24 px"], &mut i) {
+            p.snap_px = dists[i as usize];
+        }
+        toggle(ui, r, y, "Follow playhead on at start", "Scroll the timeline to keep the playhead in view while playing.", "p-follow", &mut p.follow_default);
+        let dbs = [-24.0f32, -18.0, -12.0, -6.0, 6.0];
+        let mut i = dbs.iter().position(|v| (*v - p.zone_db).abs() < 0.01).unwrap_or(2) as u8;
+        if choice(ui, r, y, "New volume zones", "The level a new volume zone starts at (right-click menus and the Volume zone tool); drag it afterwards to change it.", "p-zonedb", &["-24 dB", "-18 dB", "-12 dB", "-6 dB", "+6 dB"], &mut i) {
+            p.zone_db = dbs[i as usize];
+        }
+        heading(ui, r, y, "Look");
+        toggle(ui, r, y, "Film strips on video clips", "Thumbnails from the clip's footage along video clips.", "p-strips", &mut p.filmstrips);
+        toggle(ui, r, y, "Waveforms on audio clips", "The sound's shape drawn on audio clips.", "p-waves", &mut p.waveforms);
+        choice(ui, r, y, "Track height", "Height of the track rows.", "p-rows", &["Compact", "Normal", "Large"], &mut p.row_size);
+        toggle(ui, r, y, "Show track numbers", "\"A1\" / \"V1\" beside tracks you named (unnamed tracks always show them).", "p-trackids", &mut p.track_ids);
+    }
+
+    fn page_playback(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        let p = &mut self.draft;
+        heading(ui, r, y, "Playback");
+        let vols = [25u8, 50, 80, 100];
+        let mut i = vols.iter().position(|v| *v == p.volume).unwrap_or(2) as u8;
+        if choice(ui, r, y, "Volume at start", "Playback volume when Tiephoid opens.", "p-vol", &["25%", "50%", "80%", "100%"], &mut i) {
+            p.volume = vols[i as usize];
+        }
+        toggle(ui, r, y, "Loop on at start", "Playback starts over at In (or the start) when it reaches Out (or the end).", "p-loop", &mut p.loop_default);
+        heading(ui, r, y, "Output device");
+        let s = ui.s();
+        let th = ui.th;
+        let mut names = vec![String::new()];
+        names.extend(crate::platform::audio_out::devices());
+        if !p.audio_device.is_empty() && !names.contains(&p.audio_device) {
+            names.push(p.audio_device.clone()); // chosen before, not connected now
+        }
+        for (i, n) in names.iter().enumerate() {
+            let row = Rect::new(r.x, *y, r.w, ui.m.row_h);
+            let b = ui.behave(id(&format!("p-dev-{i}")), row);
+            let sel = p.audio_device == *n;
+            if b.hovered {
+                ui.c.fill_round_rect(row, 3 * s, th.button_hover);
+            }
+            let dot = Rect::new(row.x + 8 * s, row.y + row.h / 2 - 5 * s, 10 * s, 10 * s);
+            ui.c.fill_round_rect(dot, 5 * s, if sel { th.accent } else { th.button });
+            let label = if n.is_empty() {
+                "System default (follows Windows' choice)".to_string()
+            } else if i >= names.len() - 1 && !crate::platform::audio_out::devices().contains(n) {
+                format!("{n} (not connected: the default plays meanwhile)")
+            } else {
+                n.clone()
+            };
+            ui.text_left(Rect::new(dot.right() + 8 * s, row.y, row.w - 30 * s, row.h), &label, if sel { th.text } else { th.text_dim });
+            if b.clicked {
+                p.audio_device = n.clone();
+            }
+            *y += ui.m.row_h + 2 * s;
+        }
+    }
+
+    fn page_import(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        let p = &mut self.draft;
+        heading(ui, r, y, "Files with several audio tracks");
+        toggle(ui, r, y, "Ask which audio tracks to use", "When a recording with several audio tracks (OBS, cameras) goes onto the timeline, choose which tracks, onto which channels, with which flags.", "p-ask", &mut p.import_ask);
+        let mut all = p.import_all_audio as u8;
+        if choice(ui, r, y, "Tracks ticked at first", "Which audio tracks start ticked (or come in directly when not asking): the ones listed below, or every one.", "p-all", &["Listed", "All audio"], &mut all) {
+            p.import_all_audio = all == 1;
+        }
+        if !p.import_all_audio {
+            let s = ui.s();
+            let cr = row_rects(
+                ui,
+                r,
+                y,
+                "Audio tracks listed",
+                "Numbers and / or names, separated by commas: 1 = the first audio track; \"5, 14, 38\" for a studio master; a name such as \"Microphone\" picks the tracks called so, wherever they are in the file. When none match, the first track.",
+                220 * s,
+            );
+            self.tracks_field.ui(ui, cr, "1");
+            let t = self.tracks_field.text.trim().to_string();
+            self.draft.import_tracks = if t.is_empty() { "1".into() } else { t };
+        }
+    }
+
+    fn page_export(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        let p = &mut self.draft;
+        heading(ui, r, y, "Export defaults");
+        choice(ui, r, y, "Quality", "Starting choice in the Export window.", "p-q", &["High", "Medium", "Small file"], &mut p.export_quality);
+        choice(ui, r, y, "Size", "Starting output size.", "p-size", &["Sequence", "1080p", "720p", "480p"], &mut p.export_size);
+        choice(ui, r, y, "Save to", "Where a new export starts out; Change... in the Export window picks any folder.", "p-dest", &["Next to the first clip", "Videos folder", "Last used folder"], &mut p.export_folder);
+    }
+
+    fn page_performance(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        let p = &mut self.draft;
+        heading(ui, r, y, "Performance");
+        toggle(
+            ui,
+            r,
+            y,
+            "Hardware video decoding",
+            "Use the graphics card's decoder (AV1 / H.264) for previews and export: H.264 decodes about 2.7x faster than on the CPU, which helps older and slower PCs most. Off = Tiephoid's own decoders only (also used whenever the card has no decoder).",
+            "p-hw",
+            &mut p.hw_decode,
+        );
+        toggle(
+            ui,
+            r,
+            y,
+            "Hardware video encoding",
+            "Export through the graphics card's encoder (Intel Quick Sync, AMD, NVIDIA NVENC): much faster. Off = Windows' software H.264 encoder (slower; use it if a driver misbehaves).",
+            "p-hwenc",
+            &mut p.hw_encode,
+        );
+        heading(ui, r, y, "Older PCs");
+        toggle(
+            ui,
+            r,
+            y,
+            "Light preview",
+            "For older or slower PCs: the preview skips the decoder's smoothing filters (about 10% less work per H.264 frame, 17% per AV1 frame), which helps playback keep up. The picture can look a little blocky while previewing; exports are always full quality.",
+            "p-light",
+            &mut p.light_preview,
+        );
+        toggle(
+            ui,
+            r,
+            y,
+            "Draw with the graphics card",
+            "Uses OpenGL 2.1 (any graphics card from about 2006 on) to draw the interface and video. Turn off if the window flickers, stays black or crashes with an old driver: everything is then drawn on the CPU. Takes effect the next time Tiephoid starts.",
+            "p-gpudraw",
+            &mut p.gpu_draw,
+        );
+        heading(ui, r, y, "Proxies");
+        toggle(
+            ui,
+            r,
+            y,
+            "Preview with proxies",
+            "A proxy is a small copy of a video (Media Library: right-click > Make proxy), made in the background. The preview and scrubbing play it so big files (4K, AV1, HEVC) stay smooth; exports always use the original.",
+            "p-proxy",
+            &mut p.use_proxies,
+        );
+        let (n, bytes) = super::proxy::usage();
+        let s = ui.s();
+        let cr = row_rects(ui, r, y, &format!("Proxies on this PC: {n} ({:.0} MB)", bytes as f64 / 1e6), "Made only when you ask. Deleting them frees the space; the preview then plays the originals.", 100 * s);
+        if ui.button(id("p-proxy-del"), cr, "Delete all") && n > 0 {
+            super::proxy::delete_all();
+            self.proxies_cleared = true;
+            self.note = Some(format!("Deleted {n} proxy file(s)"));
+        }
+        // What this PC has.
+        let th = ui.th;
+        heading(ui, r, y, "Found on this PC");
+        let list = crate::platform::hardware_codecs();
+        if list.is_empty() {
+            ui.text_wrap(Rect::new(r.x, *y, r.w, 2 * ui.m.row_h), "No hardware video codecs found: Tiephoid's own decoders and Windows' software encoder are used.", th.text_faint);
+            *y += 2 * ui.m.row_h;
+        }
+        for (what, name) in list {
+            ui.text_left(Rect::new(r.x, *y, 120 * s, ui.m.row_h), &what, th.text_dim);
+            ui.c.push_clip(Rect::new(r.x + 120 * s, *y, r.w - 120 * s, ui.m.row_h));
+            ui.text_left(Rect::new(r.x + 120 * s, *y, r.w - 120 * s, ui.m.row_h), &name, th.text);
+            ui.c.pop_clip();
+            *y += ui.m.row_h;
+        }
+        ui.text_wrap(Rect::new(r.x, *y + 4 * s, r.w, 3 * ui.m.row_h), "Decoding on the graphics card goes through Windows' own decoders (they use the GPU without being listed here). Hardware is always optional: AV1 and H.264 also decode with Tiephoid's own decoders, so every PC can open your recordings.", th.text_faint);
+        *y += 3 * ui.m.row_h;
+    }
+
+    fn page_keys(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        let th = ui.th;
+        let s = ui.s();
+        // The first key press while capturing becomes a new shortcut (Escape cancels).
+        if let (Some(cmd), Some(&(k, m))) = (self.capture, ui.inp.keys.first()) {
+            if k == Key::Escape {
+                self.capture = None;
+            } else {
+                let combo = Combo::new(k, m);
+                let users = self.draft.keys.users(&combo, Some(cmd));
+                if let Some(old) = self.replace.take() {
+                    self.draft.keys.remove(cmd, &old);
+                }
+                self.draft.keys.add(cmd, combo);
+                self.picked = None;
+                self.note = Some(if users.is_empty() {
+                    format!("{} = {}", info(cmd).label, combo.label())
+                } else {
+                    format!("{} is also used by {}", combo.label(), info(users[0]).label)
+                });
+                self.capture = None;
+            }
+        }
+        let note = "Click a shortcut: x removes it, clicking it again changes it (press the new keys). + adds one. Red = used twice.";
+        ui.text_left(Rect::new(r.x, *y, r.w, 18 * s), note, th.text_faint);
+        *y += 22 * s;
+        let sr = Rect::new(r.x, *y, (r.w - 10 * s).min(360 * s), 24 * s);
+        self.search.ui(ui, sr, "Search actions or keys (:d = the D key, down arrow, page down)");
+        *y += 30 * s;
+        let q = self.search.text.clone();
+        let mut group = "";
+        let rowh = 26 * s;
+        let mut shown = 0;
+        for ci in CMDS {
+            if !crate::app::prefs::key_search(&q, ci, self.draft.keys.combos(ci.cmd)) {
+                continue;
+            }
+            shown += 1;
+            if ci.group != group {
+                group = ci.group;
+                *y += 6 * s;
+                heading(ui, r, y, group);
+            }
+            let row = Rect::new(r.x, *y, r.w - 10 * s, rowh);
+            if row.bottom() > r.y && row.y < r.bottom() {
+                ui.text_left(Rect::new(row.x + 4 * s, row.y, 220 * s, rowh), ci.label, th.text);
+                let mut x = row.x + 230 * s;
+                let combos: Vec<Combo> = self.draft.keys.combos(ci.cmd).to_vec();
+                for (j, combo) in combos.iter().enumerate() {
+                    let label = combo.label();
+                    let cw = ui.measure(&label) + 14 * s;
+                    let cr = Rect::new(x, row.y + 3 * s, cw, rowh - 6 * s);
+                    let clash = !self.draft.keys.users(combo, Some(ci.cmd)).is_empty();
+                    let picked = self.picked == Some((ci.cmd, *combo));
+                    let changing = self.capture == Some(ci.cmd) && self.replace == Some(*combo);
+                    let bh = ui.behave(id_n("key-chip", (ci.cmd as usize) * 16 + j), cr);
+                    let bg = if changing {
+                        th.accent_dim
+                    } else if clash {
+                        rgb(150, 50, 50)
+                    } else if bh.hovered || picked {
+                        th.button_hover
+                    } else {
+                        th.button
+                    };
+                    ui.c.fill_round_rect(cr, 4 * s, bg);
+                    ui.text_center(cr, if changing { "Press keys..." } else { &label }, th.text);
+                    if picked || bh.hovered {
+                        ui.c.stroke_rect(cr, 1, th.accent_hover);
+                    }
+                    ui.tip(cr, if picked { "Click again to change this shortcut; x removes it" } else { "Click to pick this shortcut (then x removes it, another click changes it)" });
+                    if bh.clicked {
+                        if picked {
+                            // Second click: the next key press replaces it.
+                            self.capture = Some(ci.cmd);
+                            self.replace = Some(*combo);
+                        } else {
+                            self.picked = Some((ci.cmd, *combo));
+                            self.capture = None;
+                            self.replace = None;
+                        }
+                    }
+                    x += cw + 4 * s;
+                    if picked {
+                        let xr = Rect::new(x, cr.y, cr.h, cr.h);
+                        let xb = ui.behave(id_n("key-x", (ci.cmd as usize) * 16 + j), xr);
+                        ui.c.fill_round_rect(xr, 4 * s, if xb.hovered { rgb(170, 60, 60) } else { th.button });
+                        ui.text_center(xr, "x", th.text);
+                        ui.tip(xr, "Remove this shortcut");
+                        if xb.clicked {
+                            self.draft.keys.remove(ci.cmd, combo);
+                            self.note = Some(format!("Removed {} from {}", label, ci.label));
+                            self.picked = None;
+                            self.capture = None;
+                            self.replace = None;
+                        }
+                        x += xr.w + 4 * s;
+                    }
+                    x += 2 * s;
+                }
+                let capturing = self.capture == Some(ci.cmd) && self.replace.is_none();
+                let pw = if capturing { ui.measure("Press keys... (Esc)") + 14 * s } else { 24 * s };
+                let pr = Rect::new(x, row.y + 3 * s, pw, rowh - 6 * s);
+                let bh = ui.behave(id_n("key-add", ci.cmd as usize), pr);
+                if capturing {
+                    ui.c.fill_round_rect(pr, ui.radius(), th.accent);
+                } else {
+                    ui.button_face(pr, ui.radius(), &bh, true);
+                }
+                ui.text_center(pr, if capturing { "Press keys... (Esc)" } else { "+" }, if capturing { th.on_accent } else { th.text });
+                if bh.clicked {
+                    self.capture = if capturing { None } else { Some(ci.cmd) };
+                    self.replace = None;
+                    self.picked = None;
+                }
+            }
+            *y += rowh;
+        }
+        if shown == 0 {
+            ui.text_left(Rect::new(r.x, *y, r.w, 18 * s), "No action or key matches the search.", th.text_faint);
+            *y += 24 * s;
+        }
+        *y += 8 * s;
+    }
+}
+
+// ----- widgets ------------------------------------------------------------------
+
+/// A table of words in columns, each with an x that removes it; the index
+/// of the one removed.
+fn word_table(ui: &mut Ui, r: Rect, y: &mut i32, key: &str, words: &[String]) -> Option<usize> {
+    let s = ui.s();
+    let th = ui.th;
+    let rh = ui.m.row_h;
+    let w = r.w - 10 * s;
+    if words.is_empty() {
+        ui.text_left(Rect::new(r.x, *y, w, rh), "(none)", th.text_faint);
+        *y += rh;
+        return None;
+    }
+    let cell_w = (words.iter().map(|t| ui.measure(t)).max().unwrap_or(0) + rh + 20 * s).clamp(110 * s, w.max(110 * s));
+    let cols = (w / cell_w).max(1);
+    let cell_w = w / cols;
+    let rows = (words.len() as i32 + cols - 1) / cols;
+    let tr = Rect::new(r.x, *y, cols * cell_w, rows * rh);
+    ui.c.fill_round_rect(tr, 3 * s, th.panel_alt);
+    let mut gone = None;
+    for (i, t) in words.iter().enumerate() {
+        let (c, row) = (i as i32 % cols, i as i32 / cols);
+        let cr = Rect::new(tr.x + c * cell_w, tr.y + row * rh, cell_w, rh);
+        if row > 0 && c == 0 {
+            ui.c.hline(tr.x, tr.right(), cr.y, 1, th.border);
+        }
+        if c > 0 {
+            ui.c.vline(cr.x, cr.y, cr.bottom(), 1, th.border);
+        }
+        let xr = Rect::new(cr.right() - rh, cr.y, rh, rh).shrink(3 * s);
+        ui.c.push_clip(Rect::new(cr.x, cr.y, cr.w - rh, rh));
+        ui.text_left(Rect::new(cr.x + 8 * s, cr.y, cr.w - rh - 8 * s, rh), t, th.text);
+        ui.c.pop_clip();
+        let b = ui.behave(id_n(key, i), xr);
+        ui.c.fill_round_rect(xr, 3 * s, if b.hovered { rgb(170, 60, 60) } else { th.button });
+        ui.text_center(xr, "x", th.text);
+        ui.tip(xr, "Remove it from the list");
+        if b.clicked {
+            gone = Some(i);
+        }
+    }
+    ui.c.stroke_rect(tr, 1, th.border);
+    *y += tr.h + 4 * s;
+    gone
+}
+
+fn heading(ui: &mut Ui, r: Rect, y: &mut i32, text: &str) {
+    let s = ui.s();
+    let th = ui.th;
+    ui.text_left(Rect::new(r.x, *y, r.w, 20 * s), text, th.accent_hover);
+    ui.c.hline(r.x, r.right() - 10 * s, *y + 20 * s, 1, th.border);
+    *y += 26 * s;
+}
+
+/// Title + description on the left; a control on the right.
+fn row_rects(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, control_w: i32) -> Rect {
+    let s = ui.s();
+    let th = ui.th;
+    let w = r.w - 10 * s;
+    let text_w = (w - control_w - 12 * s).max(60 * s);
+    // The description wraps onto more lines rather than being cut short.
+    let desc_h = ui.wrap_h(text_w, desc);
+    let h = (20 * s + desc_h).max(42 * s);
+    let row = Rect::new(r.x, *y, w, h);
+    ui.text_left(Rect::new(row.x + 4 * s, row.y + 2 * s, text_w, 18 * s), title, th.text);
+    ui.text_wrap(Rect::new(row.x + 4 * s, row.y + 18 * s, text_w, desc_h), desc, th.text_faint);
+    *y += h + 6 * s;
+    Rect::new(row.right() - control_w, row.y + 8 * s, control_w, 24 * s)
+}
+
+fn toggle(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, key: &str, v: &mut bool) {
+    let s = ui.s();
+    let cr = row_rects(ui, r, y, title, desc, 90 * s);
+    let half = cr.w / 2;
+    for (i, (label, on)) in [("Off", false), ("On", true)].into_iter().enumerate() {
+        let br = Rect::new(cr.x + i as i32 * half, cr.y, half - 2 * s, cr.h);
+        let bh = ui.behave(id(&format!("{key}-{i}")), br);
+        let sel = *v == on;
+        let col = ui.choice_face(br, ui.radius(), sel, &bh);
+        ui.text_center(br, label, col);
+        if bh.clicked {
+            *v = on;
+        }
+    }
+}
+
+/// A slider row; Some(new value) when it moved (snapped to `step`).
+fn slider_row(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, key: &str, v: f32, lo: f32, hi: f32, step: f32, unit: &str) -> Option<f32> {
+    let s = ui.s();
+    let th = ui.th;
+    let cr = row_rects(ui, r, y, title, desc, 260 * s);
+    let sr = Rect::new(cr.x, cr.y, cr.w - 70 * s, cr.h);
+    let mut f = (v - lo) / (hi - lo);
+    let moved = ui.slider(id(key), sr, &mut f);
+    let shown = if step >= 1.0 { format!("{v:.0} {unit}") } else { format!("{v:.2} {unit}") };
+    ui.text_right(Rect::new(sr.right(), cr.y, 66 * s, cr.h), &shown, th.text);
+    moved.then(|| ((lo + f * (hi - lo)) / step).round() * step)
+}
+
+/// A row of choice chips; returns true when the choice changed.
+fn choice(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, key: &str, labels: &[&str], v: &mut u8) -> bool {
+    let s = ui.s();
+    let widths: Vec<i32> = labels.iter().map(|l| ui.measure(l) + 16 * s).collect();
+    let total: i32 = widths.iter().sum::<i32>() + 4 * s * (labels.len() as i32 - 1);
+    // Too many choices for beside the text: they go on their own line(s) under it.
+    let below = total > r.w / 2;
+    let cr = if below {
+        row_rects(ui, r, y, title, desc, 0);
+        Rect::new(r.x + 4 * s, *y - 2 * s, r.w - 14 * s, 24 * s)
+    } else {
+        row_rects(ui, r, y, title, desc, total)
+    };
+    let mut x = cr.x;
+    let mut yy = cr.y;
+    let mut changed = false;
+    for (i, label) in labels.iter().enumerate() {
+        if below && x + widths[i] > cr.right() && x > cr.x {
+            x = cr.x;
+            yy += cr.h + 4 * s;
+        }
+        let br = Rect::new(x, yy, widths[i], cr.h);
+        let bh = ui.behave(id(&format!("{key}-{i}")), br);
+        let sel = *v as usize == i;
+        let col = ui.choice_face(br, ui.radius(), sel, &bh);
+        ui.text_center(br, label, col);
+        if bh.clicked && !sel {
+            *v = i as u8;
+            changed = true;
+        }
+        x += widths[i] + 4 * s;
+    }
+    if below {
+        *y = yy + cr.h + 10 * s;
+    }
+    changed
+}
+
+impl PrefsDialog {
+    /// Open on the Keyboard page (Help > Keyboard Shortcuts).
+    pub fn set_page(&mut self, page: usize) {
+        self.page = page.min(PAGES.len() - 1);
+        self.scroll = 0;
+    }
+
+    pub fn show_keyboard(&mut self) {
+        self.set_page(PAGES.len() - 1);
+    }
+
+    fn page_words(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        let s = ui.s();
+        let th = ui.th;
+        let rh = ui.m.row_h;
+        heading(ui, r, y, "Captions");
+        let p = &mut self.draft;
+        toggle(ui, r, y, "Captions on the preview at start", "The caption under the playhead is shown over the picture when Tiephoid opens.", "p-capshow", &mut p.cap_show);
+        toggle(ui, r, y, "Captions lane at start", "The Captions lane on the timeline, between video and audio, when Tiephoid opens.", "p-captl", &mut p.cap_timeline);
+        let lists: [(&str, &str, &str); 3] = [
+            ("Foul words", "Found by Foul words, Find retakes and Censor. End a word with * for every word starting so (\"fuck*\" also finds \"fucking\").", "Add a foul word (word* for word starts)"),
+            ("Never foul", "Ordinary words that start like a foul one (\"cocktail\"): never counted, even when a foul entry matches.", "Add a word that is never foul"),
+            ("Retake phrases", "A line saying one of these (\"let me try that again\") is flagged by Find retakes, with the line before it.", "Add a phrase"),
+        ];
+        for (k, (title, desc, hint)) in lists.iter().enumerate() {
+            heading(ui, r, y, &format!("{title} ({})", self.list(k).len()));
+            ui.text_wrap(Rect::new(r.x, *y, r.w - 10 * s, 2 * ui.m.text_h() + 4 * s), desc, th.text_faint);
+            *y += 2 * ui.m.text_h() + 8 * s;
+            // Add: type, then Enter or Add.
+            let fr = Rect::new(r.x, *y, (r.w - 100 * s).clamp(80 * s, 320 * s), rh);
+            let ev = self.word_fields[k].ui(ui, fr, hint);
+            let ar = Rect::new(fr.right() + 6 * s, *y, 70 * s, rh);
+            let add = ui.button(id_n("p-wadd", k), ar, "Add");
+            if add || ev.enter {
+                let w = super::captions::word_entry(&self.word_fields[k].text);
+                if !w.is_empty() {
+                    let list = self.list(k);
+                    if !list.contains(&w) {
+                        list.push(w);
+                    }
+                    self.word_fields[k].set("");
+                }
+            }
+            *y += rh + 6 * s;
+            let list = self.list(k).clone();
+            if let Some(i) = word_table(ui, r, y, &format!("p-wt{k}"), &list) {
+                self.list(k).remove(i);
+            }
+            *y += 8 * s;
+        }
+    }
+
+    fn list(&mut self, k: usize) -> &mut Vec<String> {
+        match k {
+            0 => &mut self.draft.foul_words,
+            1 => &mut self.draft.fine_words,
+            _ => &mut self.draft.retake_phrases,
+        }
+    }
+
+    /// Open on Quiet & Effects (from the Quiet times window).
+    pub fn show_quiet(&mut self) {
+        self.set_page(QUIET_PAGE);
+    }
+
+    fn page_quiet(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        use super::quiet::{profile_of, QuietSettings, PROFILES};
+        heading(ui, r, y, "Quiet times");
+        let p = &mut self.draft;
+        let cur = QuietSettings { threshold_db: p.quiet_threshold, keep_around: p.quiet_keep, min_speech: p.quiet_min_speech, min_quiet: p.quiet_min_quiet };
+        let names: Vec<&str> = PROFILES.iter().map(|(n, _)| *n).chain(std::iter::once("Custom")).collect();
+        let mut i = profile_of(&cur).unwrap_or(PROFILES.len()) as u8;
+        if choice(ui, r, y, "Profile", "Starting points; moving a setting below makes it Custom.", "p-qprof", &names, &mut i) {
+            if let Some((_, q)) = PROFILES.get(i as usize) {
+                (p.quiet_threshold, p.quiet_keep, p.quiet_min_speech, p.quiet_min_quiet) = (q.threshold_db, q.keep_around, q.min_speech, q.min_quiet);
+            }
+        }
+        if let Some(v) = slider_row(ui, r, y, "Talking above", "Louder than this counts as talking (and 8 dB over the clip's own background).", "p-qthr", p.quiet_threshold, -60.0, -20.0, 1.0, "dB") {
+            p.quiet_threshold = v;
+        }
+        if let Some(v) = slider_row(ui, r, y, "Keep around talking", "Kept before and after every bit of talking, so words aren't clipped.", "p-qkeep", p.quiet_keep as f32, 0.0, 2.0, 0.05, "s") {
+            p.quiet_keep = v as f64;
+        }
+        if let Some(v) = slider_row(ui, r, y, "Shortest talking", "Sounds shorter than this (clicks, bumps) aren't talking.", "p-qspeech", p.quiet_min_speech as f32, 0.05, 1.0, 0.05, "s") {
+            p.quiet_min_speech = v as f64;
+        }
+        if let Some(v) = slider_row(ui, r, y, "Shortest quiet", "Quiet stretches shorter than this stay (the very start may be shorter).", "p-qmin", p.quiet_min_quiet as f32, 0.3, 5.0, 0.05, "s") {
+            p.quiet_min_quiet = v as f64;
+        }
+        {
+            let s = ui.s();
+            let q = QuietSettings { threshold_db: self.draft.quiet_threshold, keep_around: self.draft.quiet_keep, min_speech: self.draft.quiet_min_speech, min_quiet: self.draft.quiet_min_quiet };
+            *y += super::quiet::draw_example(ui, Rect::new(r.x + 4 * s, *y, (r.w - 14 * s).min(640 * s), 0), &q) + 8 * s;
+        }
+        let p = &mut self.draft;
+        toggle(ui, r, y, "Add transitions to the cuts", "Every closed flag plays and exports with a transition where it joins; Confirm / Finish makes them real.", "p-smooth", &mut p.smooth_cuts);
+        if let Some(v) = slider_row(ui, r, y, "Transition on cuts lasts", "Length of the transitions put on the cuts.", "p-sdur", p.smooth_dur as f32, 0.2, 2.0, 0.05, "s") {
+            p.smooth_dur = v as f64;
+        }
+        heading(ui, r, y, "Effects");
+        if let Some(v) = slider_row(ui, r, y, "New transitions last", "Length of a transition clicked or dragged from the Transitions panel.", "p-trdur", p.tr_dur as f32, 0.2, 4.0, 0.1, "s") {
+            p.tr_dur = v as f64;
+        }
+        let s = ui.s();
+        let cr = row_rects(ui, r, y, &format!("Favourites ({})", p.fav_fx.len()), "Starred in the Effects and Transitions panels; Quiet times can use the starred transitions.", 120 * s);
+        if ui.button(id("p-favclear"), cr, "Clear all") {
+            p.fav_fx.clear();
+        }
+    }
+}

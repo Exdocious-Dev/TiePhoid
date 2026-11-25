@@ -1,0 +1,367 @@
+//! Video frame access for the editor: a key-frame index per AV1 stream,
+//! decoding via the in-house AV1 decoder and YUV -> RGB conversion.
+
+use super::av1::SequenceHeader;
+use super::av1_decode::{Av1Decoder, Frame};
+use super::{err, Codec, Result};
+use std::path::Path;
+
+/// 0xFFRRGGBB pixels, matching the Canvas format.
+pub struct Image {
+    pub w: usize,
+    pub h: usize,
+    pub px: Vec<u32>,
+}
+
+/// Every key frame of one stream (key frames decode independently).
+pub struct KeyIndex {
+    pub codec: Codec,
+    /// AV1 sequence header (AV1 streams).
+    pub seq: Option<SequenceHeader>,
+    /// Codec configuration record (avcC for H.264).
+    pub extradata: Vec<u8>,
+    pub color: ColorParams,
+    /// Display size of the stream.
+    pub width: usize,
+    pub height: usize,
+    /// Nominal frame rate (0 if unknown).
+    pub fps: f64,
+    pub times: Vec<f64>,
+    pub data: Vec<Vec<u8>>,
+    /// The file (codecs only the graphics card decodes, like HEVC, read it there).
+    pub path: std::path::PathBuf,
+    /// Proxy files: where each frame's data is in the file (read when needed,
+    /// not kept in `data`).
+    pub offsets: Vec<(u64, u32)>,
+}
+
+impl KeyIndex {
+    /// Index of the last key frame at or before `t`.
+    pub fn key_at(&self, t: f64) -> Option<usize> {
+        if self.times.is_empty() {
+            return None;
+        }
+        let i = self.times.partition_point(|k| *k <= t + 1e-6);
+        Some(i.saturating_sub(1))
+    }
+}
+
+pub fn build_key_index(path: &Path, stream: usize) -> Result<KeyIndex> {
+    if super::tiepx::is_proxy(path) {
+        return proxy_index(path);
+    }
+    let mut dmx = super::open(path)?;
+    let mut idx = empty_index(dmx.info(), stream)?;
+    while let Some(p) = dmx.next_packet()? {
+        if p.stream == stream && p.key {
+            idx.times.push(p.pts.max(0.0));
+            idx.data.push(p.data);
+        }
+    }
+    Ok(idx)
+}
+
+/// One picture for a thumbnail: the key frame at (or after) `t`, found by
+/// seeking with the file's index, so only a little of the file is read.
+pub fn poster_frame(path: &Path, stream: usize, t: f64) -> Result<VideoFrame> {
+    let mut dmx = super::open(path)?;
+    let mut idx = empty_index(dmx.info(), stream)?;
+    dmx.seek(t.max(0.0))?;
+    // A key frame is normally first after a seek; give up after a few seconds' worth.
+    for _ in 0..2000 {
+        match dmx.next_packet()? {
+            Some(p) if p.stream == stream && p.key => {
+                idx.times.push(p.pts.max(0.0));
+                idx.data.push(p.data);
+                return decode_key(&idx, 0);
+            }
+            Some(_) => {}
+            None => break,
+        }
+    }
+    if t > 0.0 {
+        return poster_frame(path, stream, 0.0);
+    }
+    err("no key frame found")
+}
+
+/// A key frame index for `stream` with no frames yet.
+fn empty_index(info: &super::MediaInfo, stream: usize) -> Result<KeyIndex> {
+    let st = info.streams.get(stream).ok_or_else(|| super::MediaError("no such stream".into()))?;
+    let (seq, color) = match st.codec {
+        Codec::Av1 => {
+            let seq = st.av1.clone().ok_or_else(|| super::MediaError("missing AV1 sequence header".into()))?;
+            let color = ColorParams::new(&seq);
+            (Some(seq), color)
+        }
+        Codec::H264 => {
+            let d = super::h264::H264Decoder::new(&st.extradata).map_err(super::MediaError)?;
+            let sps = d.active_sps().cloned().unwrap_or_default();
+            // Unspecified matrix: BT.709 for HD, BT.601 for SD.
+            let matrix = if sps.matrix_coefficients == 2 && st.height < 720 { 6 } else { sps.matrix_coefficients };
+            (None, ColorParams::from_parts(matrix, sps.full_range, 8))
+        }
+        // HEVC (iPhones, cameras): no decoder of our own yet; the graphics card's
+        // decoder (through Windows) plays it when the PC has one.
+        // VP9 / VP8 (WebM from browsers and YouTube) the same way.
+        Codec::Hevc | Codec::Vp9 | Codec::Vp8 => (None, ColorParams::from_parts(if st.height < 720 { 6 } else { 1 }, false, 8)),
+        c => return err(format!("{} video decoding is not supported yet", c.name())),
+    };
+    let idx = KeyIndex {
+        codec: st.codec,
+        seq,
+        extradata: st.extradata.clone(),
+        color,
+        width: st.width as usize,
+        height: st.height as usize,
+        fps: st.fps,
+        times: Vec::new(),
+        data: Vec::new(),
+        path: info.path.clone(),
+        offsets: Vec::new(),
+    };
+    Ok(idx)
+}
+
+/// A proxy file's index: every frame is a key frame (JPEG, full-range BT.601).
+fn proxy_index(path: &Path) -> Result<KeyIndex> {
+    let i = super::tiepx::read_info(path).map_err(|e| super::MediaError(e.to_string()))?;
+    Ok(KeyIndex {
+        codec: Codec::Mjpeg,
+        seq: None,
+        extradata: Vec::new(),
+        color: ColorParams::from_parts(6, true, 8),
+        width: i.width,
+        height: i.height,
+        fps: i.fps,
+        times: i.frames.iter().map(|f| f.2).collect(),
+        data: Vec::new(),
+        path: path.to_path_buf(),
+        offsets: i.frames.iter().map(|f| (f.0, f.1)).collect(),
+    })
+}
+
+/// One proxy frame as a picture (YCbCr 4:2:0, 8-bit).
+fn proxy_frame(idx: &KeyIndex, i: usize) -> Result<Frame> {
+    let (o, l) = *idx.offsets.get(i).ok_or_else(|| super::MediaError("no such frame".into()))?;
+    let jpg = super::tiepx::read_frame(&idx.path, o, l).map_err(|e| super::MediaError(e.to_string()))?;
+    let (w, h, planes) = super::jpeg::decode_420(&jpg)?;
+    let dims = [(w, h), (w.div_ceil(2), h.div_ceil(2)), (w.div_ceil(2), h.div_ceil(2))];
+    let planes = planes
+        .into_iter()
+        .zip(dims)
+        .map(|((pl, stride), (pw, ph))| super::av1_decode::Plane { data: pl.into_iter().map(u16::from).collect(), stride, width: pw, height: ph })
+        .collect();
+    Ok(Frame { planes, width: w, height: h, bit_depth: 8, sub_x: true, sub_y: true })
+}
+
+/// YUV -> RGB conversion parameters (shared by the CPU path and GPU shader).
+#[derive(Clone, Copy, Debug)]
+pub struct ColorParams {
+    /// Value subtracted from luma, then luma scale (to 0..1).
+    pub y_off: f32,
+    pub y_scale: f32,
+    /// Chroma midpoint, and coefficients mapping (U, V) to RGB in 0..1 units.
+    pub half: f32,
+    pub cr_r: f32,
+    pub cb_g: f32,
+    pub cr_g: f32,
+    pub cb_b: f32,
+}
+
+impl ColorParams {
+    pub fn new(seq: &SequenceHeader) -> Self {
+        let c = &seq.color;
+        Self::from_parts(c.matrix_coefficients, c.full_range, c.bit_depth as u32)
+    }
+
+    /// From matrix_coefficients (ISO/IEC 23091-2), range and bit depth.
+    pub fn from_parts(matrix: u8, full_range: bool, bit_depth: u32) -> Self {
+        // (Kr, Kb) per matrix_coefficients; unspecified HD content is treated as BT.709.
+        let (kr, kb) = match matrix {
+            5 | 6 => (0.299f64, 0.114f64),
+            9 | 10 => (0.2627, 0.0593),
+            _ => (0.2126, 0.0722),
+        };
+        let kg = 1.0 - kr - kb;
+        let bd = bit_depth;
+        let maxv = ((1u32 << bd) - 1) as f64;
+        let (y_off, y_scale, c_scale) = if full_range {
+            (0.0, 1.0 / maxv, 1.0 / maxv)
+        } else {
+            let s = (1u32 << (bd - 8)) as f64;
+            (16.0 * s, 1.0 / (219.0 * s), 1.0 / (224.0 * s))
+        };
+        ColorParams {
+            y_off: y_off as f32,
+            y_scale: y_scale as f32,
+            half: (1u32 << (bd - 1)) as f32,
+            cr_r: (2.0 * (1.0 - kr) * c_scale) as f32,
+            cb_g: (-2.0 * (1.0 - kb) * kb / kg * c_scale) as f32,
+            cr_g: (-2.0 * (1.0 - kr) * kr / kg * c_scale) as f32,
+            cb_b: (2.0 * (1.0 - kb) * c_scale) as f32,
+        }
+    }
+}
+
+/// A decoded picture kept in YUV (GPU path) with a lazily built RGB copy
+/// (CPU fallback path).
+pub struct VideoFrame {
+    /// Unique id (lets the GPU renderer cache its textures).
+    pub id: u64,
+    pub frame: Frame,
+    pub color: ColorParams,
+    rgb: std::sync::OnceLock<Image>,
+}
+
+impl VideoFrame {
+    pub fn new(id: u64, frame: Frame, color: ColorParams) -> Self {
+        VideoFrame { id, frame, color, rgb: std::sync::OnceLock::new() }
+    }
+
+    pub fn rgb(&self) -> &Image {
+        self.rgb.get_or_init(|| to_rgb(&self.frame, &self.color))
+    }
+}
+
+/// HEVC key frame `i` with Tiephoid's own decoder.
+fn hevc_key(idx: &KeyIndex, i: usize) -> Result<Frame> {
+    let (nal_len, params) = super::hevc::parse_hvcc(&idx.extradata).map_err(super::MediaError)?;
+    let mut d = super::hevc_dec::HevcDecoder::default();
+    for n in &params {
+        d.decode_nal(n).map_err(super::MediaError)?;
+    }
+    let mut pic = None;
+    for n in super::hevc::split_nals(&idx.data[i], nal_len) {
+        if let Some(p) = d.decode_nal(n).map_err(super::MediaError)? {
+            pic = Some(p);
+        }
+    }
+    let p = d.flush().pop().or(pic).ok_or_else(|| super::MediaError("no picture in the key frame".into()))?;
+    Ok(super::hevc_source::to_frame(&p.pic))
+}
+
+/// Key frame `i` through the graphics card's decoder (codecs we can't decode ourselves).
+fn hw_key(idx: &KeyIndex, i: usize) -> Result<Frame> {
+    let t = idx.times[i];
+    let t0 = std::time::Instant::now();
+    let mut r = crate::platform::hwdec::HwReader::open(&idx.path, idx.width, idx.height)
+        .map_err(|e| super::MediaError(format!("{} needs the graphics card's decoder ({e})", idx.codec.name())))?;
+    let t1 = t0.elapsed();
+    r.seek(t).map_err(super::MediaError)?;
+    if std::env::var_os("TIEPHOID_HWKEY_PROF").is_some() {
+        eprintln!("hw_key: open {:?}, seek {:?}", t1, t0.elapsed() - t1);
+    }
+    let prof = std::env::var_os("TIEPHOID_HWKEY_PROF").is_some();
+    let mut last = None;
+    let mut got = None;
+    let mut n = 0;
+    for _ in 0..600 {
+        n += 1;
+        match r.next().map_err(super::MediaError)? {
+            Some((pts, f)) => {
+                if pts >= t - 1e-3 {
+                    got = Some(f);
+                    break;
+                }
+                last = Some(f);
+            }
+            None => break,
+        }
+    }
+    let t2 = t0.elapsed();
+    drop(r);
+    if prof {
+        eprintln!("hw_key: {n} reads by {:?}, closed by {:?}", t2, t0.elapsed());
+    }
+    got.or(last).ok_or_else(|| super::MediaError("no picture there".into()))
+}
+
+pub fn decode_key(idx: &KeyIndex, i: usize) -> Result<VideoFrame> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let frame = match idx.codec {
+        Codec::H264 => {
+            let mut d = super::h264::H264Decoder::new(&idx.extradata).map_err(super::MediaError)?;
+            d.decode_key(&idx.data[i]).map_err(super::MediaError)?
+        }
+        // HEVC: Tiephoid's own decoder (the key frame's packet alone is a whole picture).
+        Codec::Hevc => hevc_key(idx, i)?,
+        Codec::Vp9 | Codec::Vp8 => hw_key(idx, i)?,
+        Codec::Mjpeg => proxy_frame(idx, i)?,
+        _ => {
+            let seq = idx.seq.clone().ok_or_else(|| super::MediaError("missing sequence header".into()))?;
+            let mut d = Av1Decoder::new(seq);
+            let frames = d.decode_tu(&idx.data[i]).map_err(super::MediaError)?;
+            match frames.last() {
+                Some(f) => (**f).clone(),
+                None => return err("key frame produced no picture"),
+            }
+        }
+    };
+    Ok(VideoFrame { id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), frame, color: idx.color, rgb: std::sync::OnceLock::new() })
+}
+
+/// YUV -> RGB on the CPU (fallback when no GPU), split across threads.
+pub fn to_rgb(f: &Frame, cp: &ColorParams) -> Image {
+    let fx = |v: f32| (v as f64 * 255.0 * 65536.0).round() as i64;
+    let (cr_r, cb_g, cr_g, cb_b) = (fx(cp.cr_r), fx(cp.cb_g), fx(cp.cr_g), fx(cp.cb_b));
+    let ys = fx(cp.y_scale);
+    let (y_off, half) = (cp.y_off as i64, cp.half as i64);
+    let (w, h) = (f.width, f.height);
+    let mut px = vec![0u32; w * h];
+    let sx = f.sub_x as usize;
+    let sy = f.sub_y as usize;
+    let mono = f.planes.len() < 3;
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 16);
+    let rows_per = h.div_ceil(threads).max(1);
+    std::thread::scope(|s| {
+        for (ci, chunk) in px.chunks_mut(rows_per * w).enumerate() {
+            s.spawn(move || {
+                let y0 = ci * rows_per;
+                for (ry, row) in chunk.chunks_mut(w).enumerate() {
+                    let y = y0 + ry;
+                    for (x, out) in row.iter_mut().enumerate() {
+                        let yv = (f.planes[0].at(x, y) as i64 - y_off) * ys;
+                        let (u, v) = if mono {
+                            (0, 0)
+                        } else {
+                            (f.planes[1].at(x >> sx, y >> sy) as i64 - half, f.planes[2].at(x >> sx, y >> sy) as i64 - half)
+                        };
+                        let r = ((yv + cr_r * v) >> 16).clamp(0, 255) as u32;
+                        let g = ((yv + cb_g * u + cr_g * v) >> 16).clamp(0, 255) as u32;
+                        let b = ((yv + cb_b * u) >> 16).clamp(0, 255) as u32;
+                        *out = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                    }
+                }
+            });
+        }
+    });
+    Image { w, h, px }
+}
+
+#[cfg(test)]
+mod hevc_tests {
+    /// TIEPHOID_HEVC_FILE=<file>: an HEVC file indexes and gives thumbnails
+    /// through the graphics card's decoder.
+    #[test]
+    fn hevc_through_the_graphics_card() {
+        let Ok(f) = std::env::var("TIEPHOID_HEVC_FILE") else { return };
+        let p = std::path::Path::new(&f);
+        let info = crate::media::probe(p).unwrap();
+        let v = info.video().unwrap().index;
+        let idx = super::build_key_index(p, v).unwrap();
+        assert!(!idx.times.is_empty());
+        let t0 = std::time::Instant::now();
+        let fr = super::decode_key(&idx, 0).unwrap();
+        assert_eq!((fr.frame.width, fr.frame.height), (idx.width, idx.height));
+        let img = fr.rgb();
+        let mean = img.px.iter().map(|p| (p & 0xFF) as u64).sum::<u64>() / img.px.len() as u64;
+        eprintln!("HEVC key frame {}x{} in {:?}, mean blue {mean}", idx.width, idx.height, t0.elapsed());
+        assert!(mean > 5, "not a black picture");
+        let t1 = std::time::Instant::now();
+        let _ = super::decode_key(&idx, 0).unwrap();
+        eprintln!("again: {:?}", t1.elapsed());
+        let poster = super::poster_frame(p, v, 1.0).unwrap();
+        assert_eq!(poster.frame.width, idx.width);
+    }
+}

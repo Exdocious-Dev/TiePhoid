@@ -1,0 +1,345 @@
+//! Video export encoding through the operating system (hardware where the
+//! GPU has an encoder, e.g. Intel Arc): H.264 / HEVC / AV1 pictures written to
+//! an MP4 file by Windows Media Foundation's sink writer, called through raw
+//! COM vtables (no crates).
+//!
+//! The rest of Tiephoid only sees `Mp4Writer`: open, push I420 frames and
+//! interleaved 16-bit stereo audio, finish. Windows encodes and lays down
+//! only the picture; the sound goes through Tiephoid's own AAC encoder and,
+//! when the picture is finished, Tiephoid's MP4 writer adds it to the file
+//! and writes the index for both (the picture data stays where it is).
+
+use std::path::Path;
+
+/// What to write.
+#[derive(Clone, Debug)]
+pub struct EncodeSettings {
+    pub width: usize,
+    pub height: usize,
+    /// Frame rate as a fraction (e.g. 60000 / 1001).
+    pub fps_num: u32,
+    pub fps_den: u32,
+    /// Video bit rate (bits per second).
+    pub video_bitrate: u32,
+    /// Audio: 48 kHz stereo; bit rate 96 000, 128 000, 160 000 or 192 000.
+    pub audio_bitrate: u32,
+    pub audio: bool,
+    /// Video format: H.264 (plays everywhere), HEVC or AV1 (smaller; need a hardware encoder).
+    pub codec: VideoCodec,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum VideoCodec {
+    #[default]
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl VideoCodec {
+    pub const ALL: [VideoCodec; 3] = [VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Av1];
+    pub fn label(self) -> &'static str {
+        match self {
+            VideoCodec::H264 => "H.264",
+            VideoCodec::Hevc => "HEVC",
+            VideoCodec::Av1 => "AV1",
+        }
+    }
+    /// Bit rate for the same look as H.264 at `h264` bits per second.
+    pub fn bitrate_for(self, h264: u32) -> u32 {
+        match self {
+            VideoCodec::H264 => h264,
+            VideoCodec::Hevc => (h264 as f64 * 0.65) as u32,
+            VideoCodec::Av1 => (h264 as f64 * 0.55) as u32,
+        }
+    }
+    /// Whether this PC has a hardware encoder for it (H.264 always works: Windows has a software one).
+    pub fn available(self) -> bool {
+        let want = match self {
+            VideoCodec::H264 => return true,
+            VideoCodec::Hevc => "HEVC encoder",
+            VideoCodec::Av1 => "AV1 encoder",
+        };
+        super::hardware_codecs().iter().any(|(w, _)| w == want)
+    }
+}
+
+pub struct Mp4Writer {
+    #[cfg(windows)]
+    inner: win::Writer,
+    path: std::path::PathBuf,
+    /// Tiephoid's AAC encoder and the frames it made so far (about 1 MB a minute).
+    sound: Option<Box<(crate::media::aac_enc::AacEncoder, Vec<Vec<u8>>, u32)>>,
+    /// Sound samples (per channel) given so far.
+    sound_len: u64,
+}
+
+impl Mp4Writer {
+    pub fn create(path: &Path, s: &EncodeSettings) -> Result<Mp4Writer, String> {
+        let sound = if s.audio { Some(Box::new((crate::media::aac_enc::AacEncoder::new(48000, 2, s.audio_bitrate)?, Vec::<Vec<u8>>::new(), s.audio_bitrate))) } else { None };
+        #[cfg(windows)]
+        {
+            // Windows writes the picture only.
+            let video_only = EncodeSettings { audio: false, ..s.clone() };
+            Ok(Mp4Writer { inner: win::Writer::create(path, &video_only)?, path: path.to_path_buf(), sound, sound_len: 0 })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (path, sound);
+            Err("export is not available on this platform yet".into())
+        }
+    }
+
+    /// One video frame: I420 (Y, then U, then V, tightly packed), frame number `n`.
+    pub fn video(&mut self, i420: &[u8], n: u64) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            self.inner.video(i420, n)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (i420, n);
+            Err("unavailable".into())
+        }
+    }
+
+    /// Interleaved stereo 16-bit audio at 48 kHz, following on from the last
+    /// (`first` is where it starts, for checking).
+    pub fn audio(&mut self, pcm: &[i16], first: u64) -> Result<(), String> {
+        let Some((enc, frames, _)) = self.sound.as_deref_mut() else { return Ok(()) };
+        if first != self.sound_len {
+            return Err(format!("sound out of order (at {first}, expected {})", self.sound_len));
+        }
+        let f: Vec<f32> = pcm.iter().map(|s| *s as f32 / 32768.0).collect();
+        frames.extend(enc.encode(&f));
+        self.sound_len += (pcm.len() / 2) as u64;
+        Ok(())
+    }
+
+    /// Flush the encoders and close the file: the picture as Windows wrote
+    /// it, then the sound added with Tiephoid's MP4 writer.
+    pub fn finish(self) -> Result<(), String> {
+        #[cfg(windows)]
+        self.inner.finish()?;
+        #[cfg(not(windows))]
+        return Err("unavailable".into());
+        #[allow(unreachable_code)]
+        let Some((mut enc, mut frames, bitrate)) = self.sound.map(|b| *b) else { return Ok(()) };
+        frames.extend(enc.finish());
+        use crate::media::{aac_enc, mp4_write};
+        let spec = mp4_write::TrackSpec::Aac { rate: 48000, channels: 2, asc: enc.asc(), bitrate };
+        let err = |e: std::io::Error| format!("adding the sound to the file: {e}");
+        let mut mux = mp4_write::Mp4Mux::append_to(&self.path, &[spec]).map_err(err)?;
+        for f in &frames {
+            mux.write(0, f, aac_enc::FRAME as u32, 0, true).map_err(err)?;
+        }
+        mux.skip_start(0, aac_enc::PRIMING as u32);
+        mux.show_for(0, self.sound_len);
+        mux.finish().map_err(err)
+    }
+}
+
+#[cfg(windows)]
+mod win {
+    use super::super::mfcom::*;
+    use super::EncodeSettings;
+    use std::path::Path;
+    use std::ptr::null_mut;
+
+    const MF_VIDEO_FORMAT_H264: GUID = guid(0x34363248, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]);
+    const MF_MT_AVG_BITRATE: GUID = guid(0x20332624, 0xfb0d, 0x4d9e, [0xbd, 0x0d, 0xcb, 0xf6, 0x78, 0x6c, 0x10, 0x2e]);
+    const MF_MT_INTERLACE_MODE: GUID = guid(0xe2724bb8, 0xe676, 0x4806, [0xb4, 0xb2, 0xa8, 0xd6, 0xef, 0xb4, 0x4c, 0xcd]);
+    const MF_MT_FRAME_RATE: GUID = guid(0xc459a2e8, 0x3d2c, 0x4e44, [0xb1, 0x32, 0xfe, 0xe5, 0x15, 0x6c, 0x7b, 0xb0]);
+    const MF_MT_PIXEL_ASPECT_RATIO: GUID = guid(0xc6376a1e, 0x8d0a, 0x4027, [0xbe, 0x45, 0x6d, 0x9a, 0x0a, 0xd3, 0x9b, 0xb6]);
+    const MF_MT_MPEG2_PROFILE: GUID = guid(0xad76a80b, 0x2d5c, 0x4e0b, [0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36]);
+
+
+    // IMFAttributes::SetUINT64
+    const SET_UINT64: usize = 22;
+    // IMFSinkWriter slots.
+    const SW_ADD_STREAM: usize = 3;
+    const SW_SET_INPUT_MEDIA_TYPE: usize = 4;
+    const SW_BEGIN_WRITING: usize = 5;
+    const SW_WRITE_SAMPLE: usize = 6;
+    const SW_FINALIZE: usize = 11;
+    // IMFSample slots (after IMFAttributes' 33).
+    const SAMPLE_SET_TIME: usize = 36;
+    const SAMPLE_SET_DURATION: usize = 38;
+    const SAMPLE_ADD_BUFFER: usize = 42;
+    // IMFMediaBuffer slots.
+    const BUF_LOCK: usize = 3;
+    const BUF_UNLOCK: usize = 4;
+    const BUF_SET_CURRENT_LENGTH: usize = 6;
+
+    unsafe fn set_u64(a: P, key: &GUID, v: u64) -> HRESULT {
+        let f: unsafe extern "system" fn(P, *const GUID, u64) -> HRESULT = method(a, SET_UINT64);
+        f(a, key, v)
+    }
+
+    pub struct Writer {
+        w: P,
+        /// Tiephoid's buffered output file (Media Foundation's own writes
+        /// through to the disk in tiny pieces). Dropped after `w`.
+        out: super::super::mfstream::OutputStream,
+        video: u32,
+        width: usize,
+        height: usize,
+        /// Frame duration in 100 ns units (fractional, accumulated exactly).
+        fps: (u32, u32),
+        nv12: Vec<u8>,
+    }
+
+    unsafe impl Send for Writer {}
+
+    impl Drop for Writer {
+        fn drop(&mut self) {
+            unsafe { release(self.w) };
+        }
+    }
+
+    unsafe fn media_type() -> Result<P, String> {
+        let mut t: P = null_mut();
+        check(MFCreateMediaType(&mut t), "MFCreateMediaType")?;
+        Ok(t)
+    }
+
+    impl Writer {
+        pub fn create(path: &Path, s: &EncodeSettings) -> Result<Writer, String> {
+            use std::os::windows::ffi::OsStrExt;
+            if !s.width.is_multiple_of(2) || !s.height.is_multiple_of(2) || s.width == 0 || s.height == 0 {
+                return Err("the export size must be even".into());
+            }
+            unsafe {
+                CoInitializeEx(null_mut(), 0);
+                check(MFStartup(0x0002_0070, 0), "MFStartup")?;
+                let mut attrs: P = null_mut();
+                check(MFCreateAttributes(&mut attrs, 1), "MFCreateAttributes")?;
+                set_u32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, super::super::hw_encode_enabled() as u32);
+                let url: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                // The URL only picks the container (.mp4); the bytes go through `out`.
+                let out = super::super::mfstream::OutputStream::create(path)?;
+                let mut w: P = null_mut();
+                let hr = MFCreateSinkWriterFromURL(url.as_ptr(), out.as_ptr(), attrs, &mut w);
+                release(attrs);
+                check(hr, "creating the output file")?;
+                let mut wr = Writer { w, out, video: 0, width: s.width, height: s.height, fps: (s.fps_num, s.fps_den.max(1)), nv12: Vec::new() };
+                let add: unsafe extern "system" fn(P, P, *mut u32) -> HRESULT = method(w, SW_ADD_STREAM);
+                let input: unsafe extern "system" fn(P, u32, P, P) -> HRESULT = method(w, SW_SET_INPUT_MEDIA_TYPE);
+                let size = ((s.width as u64) << 32) | s.height as u64;
+                let rate = ((s.fps_num as u64) << 32) | s.fps_den.max(1) as u64;
+
+                // Video: H.264 High / HEVC Main / AV1 out, NV12 in.
+                let out = media_type()?;
+                set_guid(out, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
+                let fourcc = |f: &[u8; 4]| guid(u32::from_le_bytes(*f), 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71]);
+                let (subtype, name) = match s.codec {
+                    super::VideoCodec::H264 => (MF_VIDEO_FORMAT_H264, "H.264"),
+                    super::VideoCodec::Hevc => (fourcc(b"HEVC"), "HEVC"),
+                    super::VideoCodec::Av1 => (fourcc(b"AV01"), "AV1"),
+                };
+                set_guid(out, &MF_MT_SUBTYPE, &subtype);
+                set_u32(out, &MF_MT_AVG_BITRATE, s.video_bitrate);
+                set_u32(out, &MF_MT_INTERLACE_MODE, 2); // progressive
+                set_u64(out, &MF_MT_FRAME_SIZE, size);
+                set_u64(out, &MF_MT_FRAME_RATE, rate);
+                set_u64(out, &MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1);
+                match s.codec {
+                    super::VideoCodec::H264 => {
+                        set_u32(out, &MF_MT_MPEG2_PROFILE, 100); // High
+                    }
+                    super::VideoCodec::Hevc => {
+                        set_u32(out, &MF_MT_MPEG2_PROFILE, 1); // Main
+                    }
+                    super::VideoCodec::Av1 => {}
+                }
+                let mut idx = 0u32;
+                let hr = add(w, out, &mut idx);
+                release(out);
+                check(hr, &format!("setting up the {name} encoder"))?;
+                wr.video = idx;
+                let inp = media_type()?;
+                set_guid(inp, &MF_MT_MAJOR_TYPE, &MF_MEDIA_TYPE_VIDEO);
+                set_guid(inp, &MF_MT_SUBTYPE, &MF_VIDEO_FORMAT_NV12);
+                set_u32(inp, &MF_MT_INTERLACE_MODE, 2);
+                set_u64(inp, &MF_MT_FRAME_SIZE, size);
+                set_u64(inp, &MF_MT_FRAME_RATE, rate);
+                set_u64(inp, &MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1);
+                let hr = input(w, idx, inp, null_mut());
+                release(inp);
+                check(hr, &format!("feeding pictures to the {name} encoder"))?;
+
+                let begin: unsafe extern "system" fn(P) -> HRESULT = method(w, SW_BEGIN_WRITING);
+                check(begin(w), "starting the export")?;
+                Ok(wr)
+            }
+        }
+
+        /// A sample holding `bytes`, at time `t` for `d` (100 ns units).
+        unsafe fn write(&mut self, stream: u32, bytes: &[u8], t: i64, d: i64) -> Result<(), String> {
+            let mut buf: P = null_mut();
+            check(MFCreateMemoryBuffer(bytes.len() as u32, &mut buf), "MFCreateMemoryBuffer")?;
+            let lock: unsafe extern "system" fn(P, *mut *mut u8, *mut u32, *mut u32) -> HRESULT = method(buf, BUF_LOCK);
+            let mut p = null_mut();
+            if lock(buf, &mut p, null_mut(), null_mut()) < 0 {
+                release(buf);
+                return Err("could not lock an output buffer".into());
+            }
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+            let unlock: unsafe extern "system" fn(P) -> HRESULT = method(buf, BUF_UNLOCK);
+            unlock(buf);
+            let setlen: unsafe extern "system" fn(P, u32) -> HRESULT = method(buf, BUF_SET_CURRENT_LENGTH);
+            setlen(buf, bytes.len() as u32);
+            let mut sample: P = null_mut();
+            let hr = MFCreateSample(&mut sample);
+            if hr < 0 {
+                release(buf);
+                return check(hr, "MFCreateSample");
+            }
+            let addb: unsafe extern "system" fn(P, P) -> HRESULT = method(sample, SAMPLE_ADD_BUFFER);
+            addb(sample, buf);
+            release(buf);
+            let st: unsafe extern "system" fn(P, i64) -> HRESULT = method(sample, SAMPLE_SET_TIME);
+            st(sample, t);
+            let sd: unsafe extern "system" fn(P, i64) -> HRESULT = method(sample, SAMPLE_SET_DURATION);
+            sd(sample, d);
+            let ws: unsafe extern "system" fn(P, u32, P) -> HRESULT = method(self.w, SW_WRITE_SAMPLE);
+            let hr = ws(self.w, stream, sample);
+            release(sample);
+            check(hr, "encoding")
+        }
+
+        fn frame_time(&self, n: u64) -> i64 {
+            // n * 1e7 * den / num, exact in integers
+            ((n as u128 * 10_000_000u128 * self.fps.1 as u128) / self.fps.0.max(1) as u128) as i64
+        }
+
+        pub fn video(&mut self, i420: &[u8], n: u64) -> Result<(), String> {
+            let (w, h) = (self.width, self.height);
+            let (cw, ch) = (w / 2, h / 2);
+            if i420.len() < w * h + 2 * cw * ch {
+                return Err("frame too small".into());
+            }
+            // I420 -> NV12 (Y as is, U and V interleaved).
+            self.nv12.resize(w * h + 2 * cw * ch, 0);
+            self.nv12[..w * h].copy_from_slice(&i420[..w * h]);
+            let (u, v) = (&i420[w * h..w * h + cw * ch], &i420[w * h + cw * ch..w * h + 2 * cw * ch]);
+            for (i, (a, b)) in u.iter().zip(v).enumerate() {
+                self.nv12[w * h + 2 * i] = *a;
+                self.nv12[w * h + 2 * i + 1] = *b;
+            }
+            let (t, t1) = (self.frame_time(n), self.frame_time(n + 1));
+            let data = std::mem::take(&mut self.nv12);
+            let r = unsafe { self.write(self.video, &data, t, t1 - t) };
+            self.nv12 = data;
+            r
+        }
+
+        pub fn finish(self) -> Result<(), String> {
+            unsafe {
+                let fin: unsafe extern "system" fn(P) -> HRESULT = method(self.w, SW_FINALIZE);
+                check(fin(self.w), "finishing the file")?;
+            }
+            self.out.finish()
+        }
+    }
+}

@@ -1,0 +1,1573 @@
+//! Closed captions (CC): timed lines of text, all Tiephoid's own.
+//!
+//! * Typed and timed in the Captions window (CC on the toolbar), shown on the
+//!   timeline (Titles row) and over the preview.
+//! * Saved with the project, part of undo, moved by Finish cuts like markers.
+//! * Exported as SubRip (.srt) next to the video, or burned into the picture
+//!   (drawn with the interface font into the exported frames).
+//! * Automatic captions from speech come with Tiephoid's own recogniser (in
+//!   development; no operating-system service is used).
+
+use super::editor::Editor;
+use super::timeline_popups::{chip, chip_w};
+use crate::gfx::{with_alpha, Rect};
+#[cfg(test)]
+use crate::gfx::font;
+use crate::ui::textfield::TextField;
+use crate::ui::{id, id_n, Ui};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Caption {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+    /// This line at the top of the frame (out of the way of something below).
+    pub top: bool,
+    /// This line's own text colour (0 = the style's), e.g. one per speaker.
+    pub color: u32,
+    /// The recogniser wasn't sure of a word in it: Check words stops here
+    /// until the line is edited or confirmed.
+    pub check: bool,
+}
+
+/// A line to look at: it has "(inaudible)" (a word the recogniser couldn't
+/// make out) or a word it wasn't sure of, not yet edited or confirmed.
+pub fn needs_check(c: &Caption) -> bool {
+    c.check || c.text.contains("(inaudible)")
+}
+
+/// A line typed into is finished: the new text, and checked (Enter on it as it
+/// is confirms it). One undo step when anything changes.
+pub fn commit_line(ed: &mut super::editor::Editor, i: usize, text: String) {
+    let Some(c) = ed.captions.get(i) else { return };
+    if c.text != text || c.check {
+        ed.record_edit(if c.text != text { "Edit caption" } else { "Line checked" });
+        ed.captions[i].text = text;
+        ed.captions[i].check = false;
+    }
+}
+
+/// The shortest a caption may be (seconds).
+pub const MIN_LEN: f64 = 0.3;
+
+/// "00:01:02,345" (SubRip time).
+fn srt_time(t: f64) -> String {
+    let ms = (t.max(0.0) * 1000.0).round() as u64;
+    format!("{:02}:{:02}:{:02},{:03}", ms / 3_600_000, ms / 60_000 % 60, ms / 1000 % 60, ms % 1000)
+}
+
+fn parse_srt_time(s: &str) -> Option<f64> {
+    let s = s.trim().replace('.', ",");
+    let (hms, ms) = s.split_once(',').unwrap_or((&s, "0"));
+    let p: Vec<f64> = hms.split(':').map(|x| x.trim().parse::<f64>()).collect::<Result<_, _>>().ok()?;
+    let secs = match p.as_slice() {
+        [h, m, s] => h * 3600.0 + m * 60.0 + s,
+        [m, s] => m * 60.0 + s,
+        _ => return None,
+    };
+    Some(secs + ms.trim().parse::<f64>().ok()? / 1000.0)
+}
+
+/// Captions as SubRip text.
+pub fn to_srt(caps: &[Caption]) -> String {
+    let mut out = String::new();
+    for (i, c) in caps.iter().enumerate() {
+        out.push_str(&format!("{}\r\n{} --> {}\r\n{}\r\n\r\n", i + 1, srt_time(c.start), srt_time(c.end), c.text.trim().replace('\n', "\r\n")));
+    }
+    out
+}
+
+/// Captions from SubRip text (numbers, times, text; blank line between).
+pub fn from_srt(text: &str) -> Vec<Caption> {
+    let mut out = Vec::new();
+    let text = text.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    for block in text.split("\n\n") {
+        let lines: Vec<&str> = block.lines().filter(|l| !l.trim().is_empty()).collect();
+        let Some(ti) = lines.iter().position(|l| l.contains("-->")) else { continue };
+        let Some((a, b)) = lines[ti].split_once("-->") else { continue };
+        let (Some(a), Some(b)) = (parse_srt_time(a), parse_srt_time(b.split_whitespace().next().unwrap_or(""))) else { continue };
+        let body = lines[ti + 1..].join("\n");
+        if b > a && !body.trim().is_empty() {
+            out.push(Caption { start: a, end: b, text: body.trim().to_string(), top: false, color: 0, check: false });
+        }
+    }
+    out.sort_by(|x, y| x.start.total_cmp(&y.start));
+    out
+}
+
+/// Captions from WebVTT text: as SubRip (the WEBVTT header, NOTE / STYLE
+/// blocks and cue settings are skipped), with inline tags (<v Name>, <b>,
+/// <00:01.000>, ...) removed and &amp; &lt; &gt; &nbsp; decoded.
+pub fn from_vtt(text: &str) -> Vec<Caption> {
+    let mut out = from_srt(text);
+    for c in &mut out {
+        let mut plain = String::with_capacity(c.text.len());
+        let mut in_tag = false;
+        for ch in c.text.chars() {
+            match ch {
+                '<' => in_tag = true,
+                '>' if in_tag => in_tag = false,
+                _ if !in_tag => plain.push(ch),
+                _ => {}
+            }
+        }
+        c.text = plain.replace("&lt;", "<").replace("&gt;", ">").replace("&nbsp;", " ").replace("&amp;", "&").trim().to_string();
+    }
+    out.retain(|c| !c.text.is_empty());
+    out
+}
+
+impl Editor {
+    /// Flags retakes (the earlier take, as a suggested cut to look at) and
+    /// lines with foul words (to look at) from the captions, as open areas.
+    /// Lines already flagged the same way are skipped. One undo step;
+    /// returns (retakes, foul lines) flagged.
+    pub fn flag_retakes_and_foul(&mut self) -> (usize, usize) {
+        use super::editor::areas::{Area, MarkKind};
+        let retakes = find_retakes(&self.captions);
+        let phrase_lines = retake_phrase_lines(&self.captions, &word_lists().retake);
+        let foul: Vec<usize> = (0..self.captions.len()).filter(|&i| self.captions[i].text.split_whitespace().any(is_foul)).collect();
+        let mut add: Vec<Area> = Vec::new();
+        let fps = self.fps;
+        for (i, j) in &retakes {
+            let c = &self.captions[*i];
+            add.push(Area { start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: format!("Retake (said again at {})", super::editor::timecode(self.captions[*j].start, fps)), edited: true, tr: None });
+        }
+        // The "let me try that again" line itself goes too.
+        for i in &phrase_lines {
+            let c = &self.captions[*i];
+            add.push(Area { start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: "Retake (asked for again)".into(), edited: true, tr: None });
+        }
+        for i in &foul {
+            let c = &self.captions[*i];
+            add.push(Area { start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: "Foul word".into(), edited: true, tr: None });
+        }
+        // Not twice.
+        add.retain(|q| !self.areas.iter().any(|o| (o.start - q.start).abs() < 1e-3 && (o.end - q.end).abs() < 1e-3 && o.label == q.label));
+        let (n_retake, n_foul) = (add.iter().filter(|q| q.label.starts_with("Retake")).count(), add.iter().filter(|q| q.label == "Foul word").count());
+        if !add.is_empty() {
+            self.areas_edit("Flag retakes and foul words");
+            self.areas.extend(add);
+            self.areas.sort_by(|a, b| a.start.total_cmp(&b.start));
+        }
+        (n_retake, n_foul)
+    }
+
+    /// A new caption at `t` (2.5 s, shorter if the next one starts sooner).
+    /// Returns its index.
+    pub fn add_caption(&mut self, t: f64, text: &str) -> usize {
+        let t = self.snap_frame(t.max(0.0));
+        let next = self.captions.iter().map(|c| c.start).filter(|s| *s > t + MIN_LEN).fold(f64::MAX, f64::min);
+        let end = (t + 2.5).min(next);
+        self.record_edit("Add caption");
+        self.captions.push(Caption { start: t, end: end.max(t + MIN_LEN), text: text.to_string(), top: false, color: 0, check: false });
+        self.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
+        self.captions.iter().position(|c| c.start == t).unwrap_or(0)
+    }
+
+    /// Captions in played time (closed flags left out; ones inside them dropped).
+    pub fn played_captions(&self) -> Vec<Caption> {
+        let cuts = self.cut_ranges();
+        self.captions
+            .iter()
+            .filter_map(|c| {
+                let (a, b) = (super::editor::areas::map_to_play(&cuts, c.start), super::editor::areas::map_to_play(&cuts, c.end));
+                (b - a >= MIN_LEN * 0.5).then(|| Caption { start: a, end: b, text: c.text.clone(), top: false, color: 0, check: false })
+            })
+            .collect()
+    }
+}
+
+/// The speech model: a speech.tiem in the settings folder or beside
+/// tiephoid.exe. None is built in (it would be most of the download).
+pub fn load_model() -> Result<crate::media::speech::Model, String> {
+    match model_path() {
+        Some(p) => crate::media::speech::Model::load(&p),
+        None => {
+            let dir = super::prefs::config_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the settings folder".into());
+            Err(format!("No speech model yet: put a speech.tiem in {dir} (or beside tiephoid.exe), then Transcribe again"))
+        }
+    }
+}
+
+/// A speech.tiem placed by the user (settings folder, then beside tiephoid.exe).
+pub fn model_path() -> Option<std::path::PathBuf> {
+    let mut c = Vec::new();
+    if let Some(d) = super::prefs::config_dir() {
+        c.push(d.join("speech.tiem"));
+    }
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+        c.push(d.join("speech.tiem"));
+    }
+    c.into_iter().find(|p| p.exists())
+}
+
+/// Words into caption lines: a new line after a pause (0.7 s), at about 42
+/// characters, or after 5 s.
+pub fn lines_from_words(words: &[crate::media::speech::Word]) -> Vec<Caption> {
+    let mut out: Vec<Caption> = Vec::new();
+    for w in words {
+        match out.last_mut() {
+            Some(c) if w.start - c.end < 0.7 && c.text.len() + w.text.len() < 42 && w.end - c.start < 5.0 => {
+                c.text.push(' ');
+                c.text.push_str(&w.text);
+                c.end = w.end;
+                c.check |= w.doubt;
+            }
+            _ => out.push(Caption { start: w.start, end: w.end.max(w.start + MIN_LEN), text: w.text.clone(), top: false, color: 0, check: w.doubt }),
+        }
+    }
+    for c in &mut out {
+        // A capital first letter reads better.
+        let mut ch = c.text.chars();
+        if let Some(f) = ch.next() {
+            c.text = f.to_uppercase().collect::<String>() + ch.as_str();
+        }
+        c.end = c.end.max(c.start + 1.0);
+    }
+    out
+}
+
+/// Lines of several speakers (track, line) into one list by time; when more
+/// than one speaker talks, a line starts with "Name: " whenever the speaker
+/// changes from the line before.
+pub fn label_speakers(mut lines: Vec<(usize, Caption)>, names: &[(usize, String)]) -> Vec<Caption> {
+    lines.sort_by(|a, b| a.1.start.total_cmp(&b.1.start));
+    let mut speakers: Vec<usize> = lines.iter().map(|l| l.0).collect();
+    speakers.sort_unstable();
+    speakers.dedup();
+    let many = speakers.len() > 1;
+    let mut prev = None;
+    lines
+        .into_iter()
+        .map(|(t, mut c)| {
+            if many && prev != Some(t) {
+                if let Some((_, n)) = names.iter().find(|(i, _)| *i == t) {
+                    c.text = format!("{n}: {}", c.text);
+                }
+            }
+            prev = Some(t);
+            c
+        })
+        .collect()
+}
+
+/// A running "captions from speech".
+pub struct SpeechJob {
+    rx: std::sync::mpsc::Receiver<Result<Vec<Caption>, String>>,
+    /// Share done, in thousandths.
+    pub progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Editor {
+    /// Starts recognising the CC tracks (all audio tracks when none is marked CC).
+    pub fn start_speech(&mut self) -> Result<String, String> {
+        let model = load_model()?;
+        let cc = self.speech_tracks();
+        let tracks: Vec<usize> = if cc.is_empty() { self.tracks.iter().enumerate().filter(|(_, t)| t.kind == super::editor::TrackKind::Audio).map(|(i, _)| i).collect() } else { cc };
+        let mut clips = Vec::new();
+        // Freeze frames are silent; sped-up clips are heard at their natural pace;
+        // backwards speech can't be understood.
+        for c in self.clips.iter().filter(|c| tracks.contains(&c.track) && c.speed > 0.0 && !c.reverse) {
+            let pcm = self.audio.pcm(c.media, c.stream).ok_or("The audio is still being read - try again in a moment.")?;
+            clips.push((c.track, pcm, c.start, c.in_point, c.dur, c.speed));
+        }
+        // Who's talking: the track's label ("Microphone", or a name given to it), else "A2".
+        let names: Vec<(usize, String)> = tracks
+            .iter()
+            .map(|&t| {
+                let tr = &self.tracks[t];
+                let l = tr.label.trim();
+                // Imported stream names look like "1-0 Microphone": keep the words.
+                let l = l.split_once(' ').filter(|(a, _)| a.chars().all(|c| c.is_ascii_digit() || c == '-')).map(|(_, b)| b).unwrap_or(l);
+                (t, if l.is_empty() { tr.name.clone() } else { l.to_string() })
+            })
+            .collect();
+        if clips.is_empty() {
+            return Err("No audio to listen to on the CC tracks".into());
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let c2 = cancel.clone();
+        let progress = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let p2 = progress.clone();
+        let total: f64 = clips.iter().map(|c| c.4).sum::<f64>().max(1e-6);
+        std::thread::spawn(move || {
+            let mut done = 0.0;
+            let mut words: Vec<(usize, crate::media::speech::Word)> = Vec::new();
+            for (track, pcm, start, inp, dur, speed) in clips {
+                // The footage the clip shows, at its own pace; times back at the clip's speed.
+                let n = (dur * speed * 48_000.0) as usize;
+                let mut buf = vec![0i16; n * 2];
+                pcm.read((inp * 48_000.0) as i64, &mut buf);
+                let mono = crate::media::speech::from_48k_stereo(&buf);
+                let report = |f: f64| p2.store((((done + f * dur) / total) * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
+                let got = crate::media::speech::transcribe_with(&model, &mono, &c2, &report);
+                done += dur;
+                for w in got {
+                    words.push((track, crate::media::speech::Word { start: w.start / speed + start, end: w.end / speed + start, text: w.text, doubt: w.doubt }));
+                }
+            }
+            // Lines per speaker, then together by time.
+            let mut lines = Vec::new();
+            for &(t, _) in &names {
+                let mut mine: Vec<crate::media::speech::Word> = words.iter().filter(|w| w.0 == t).map(|w| w.1.clone()).collect();
+                mine.sort_by(|a, b| a.start.total_cmp(&b.start));
+                lines.extend(lines_from_words(&mine).into_iter().map(|c| (t, c)));
+            }
+            let _ = tx.send(Ok(label_speakers(lines, &names)));
+        });
+        self.speech = Some(SpeechJob { rx, progress, cancel });
+        Ok("Listening for speech (Tiephoid's own recogniser)...".into())
+    }
+
+    /// A finished recognition: its lines are added where there are no captions yet.
+    pub fn poll_speech(&mut self) -> Option<String> {
+        let r = self.speech.as_ref()?.rx.try_recv().ok()?;
+        self.speech = None;
+        Some(match r {
+            Ok(lines) => {
+                let new: Vec<Caption> = lines.into_iter().filter(|l| !self.captions.iter().any(|c| c.start < l.end && l.start < c.end)).collect();
+                let n = new.len();
+                if n > 0 {
+                    self.record_edit("Captions from speech");
+                    self.captions.extend(new);
+                    self.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
+                }
+                format!("{n} caption line(s) from speech; check them in Captions")
+            }
+            Err(e) => e,
+        })
+    }
+}
+
+/// How burned-in captions look (the preview shows them as text under the picture).
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaptionStyle {
+    /// A .ttf file; empty = the interface font.
+    pub font: String,
+    /// Letter size as a share of the frame height.
+    pub size: f32,
+    pub color: u32,
+    /// Background box (the top byte is its opacity; 0 = none).
+    pub bg: u32,
+    /// Outline colour (0 = none).
+    pub outline: u32,
+    pub bold: bool,
+    /// At the top of the frame instead of the bottom.
+    pub top: bool,
+    /// Drop shadow behind the letters, and an inner shadow in them.
+    pub shadow: super::design::Shadow,
+    pub inner: super::design::Shadow,
+    /// Box padding around the text (1 = normal, 0..3).
+    pub pad: f32,
+    /// Distance from the frame's edge (share of its height, 0..0.4).
+    pub margin: f32,
+    /// Longest line in characters (0 = as wide as fits).
+    pub max_chars: u32,
+    /// Karaoke: words light up in this colour as they are spoken (0 = off).
+    pub karaoke: u32,
+}
+
+impl Default for CaptionStyle {
+    fn default() -> Self {
+        CaptionStyle { font: String::new(), size: 0.04, color: 0xFFFF_FFFF, bg: 0xA000_0000, outline: 0, bold: false, top: false, shadow: super::design::Shadow::DROP, inner: super::design::Shadow::INNER, pad: 1.0, margin: 0.05, max_chars: 0, karaoke: 0 }
+    }
+}
+
+/// Ready-made caption styles: (name, style).
+pub fn style_presets() -> Vec<(&'static str, CaptionStyle)> {
+    let d = CaptionStyle::default();
+    vec![
+        ("Classic", d.clone()),
+        ("Bold yellow", CaptionStyle { color: 0xFFFF_DD33, bg: 0, outline: 0xFF00_0000, bold: true, shadow: super::design::Shadow { on: true, ..d.shadow }, size: 0.05, ..d.clone() }),
+        ("Clean shadow", CaptionStyle { bg: 0, shadow: super::design::Shadow { on: true, fade: 0.06, ..d.shadow }, ..d.clone() }),
+        ("Big box", CaptionStyle { bg: 0xD000_0000, pad: 2.0, size: 0.05, ..d.clone() }),
+        ("Short lines", CaptionStyle { max_chars: 24, size: 0.055, bold: true, bg: 0, outline: 0xFF00_0000, ..d.clone() }),
+        ("Karaoke", CaptionStyle { karaoke: 0xFF33_CCFF, bg: 0, outline: 0xFF00_0000, bold: true, size: 0.05, ..d }),
+    ]
+}
+
+impl CaptionStyle {
+    pub fn to_text(&self) -> String {
+        format!(
+            "{}|{}|{:08X}|{:08X}|{:08X}|{}|{}|{}|{}|{}|{}|{:08X}|{}",
+            self.font.replace('|', "/"),
+            self.size,
+            self.color,
+            self.bg,
+            self.outline,
+            self.bold as u8,
+            self.top as u8,
+            self.shadow.to_text(),
+            self.pad,
+            self.margin,
+            self.max_chars,
+            self.karaoke,
+            self.inner.to_text()
+        )
+    }
+    pub fn from_text(s: &str) -> CaptionStyle {
+        let v: Vec<&str> = s.split('|').collect();
+        let d = CaptionStyle::default();
+        let hex = |i: usize, def: u32| v.get(i).and_then(|x| u32::from_str_radix(x, 16).ok()).unwrap_or(def);
+        CaptionStyle {
+            font: v.first().map(|x| x.to_string()).unwrap_or_default(),
+            size: v.get(1).and_then(|x| x.parse().ok()).unwrap_or(d.size).clamp(0.01, 0.2),
+            color: hex(2, d.color),
+            bg: hex(3, d.bg),
+            outline: hex(4, 0),
+            bold: v.get(5) == Some(&"1"),
+            top: v.get(6) == Some(&"1"),
+            shadow: super::design::Shadow::from_text(v.get(7).unwrap_or(&"0"), super::design::Shadow::DROP),
+            inner: super::design::Shadow::from_text(v.get(12).unwrap_or(&"0"), super::design::Shadow::INNER),
+            pad: v.get(8).and_then(|x| x.parse().ok()).unwrap_or(1.0f32).clamp(0.0, 3.0),
+            margin: v.get(9).and_then(|x| x.parse().ok()).unwrap_or(0.05f32).clamp(0.0, 0.4),
+            max_chars: v.get(10).and_then(|x| x.parse().ok()).unwrap_or(0u32).min(200),
+            karaoke: hex(11, 0),
+        }
+    }
+    /// The caption as a title layer (our own font rendering, outline and box).
+    fn layer(&self, text: &str, color: u32) -> super::design::Layer {
+        let mut l = super::design::Layer::text("Caption", text, self.size, color);
+        if let super::design::Content::Text { font, outline, outline_w, boxed, bold, shadow, inner, .. } = &mut l.content {
+            *font = self.font.clone();
+            *outline = self.outline;
+            *outline_w = 0.08;
+            // The box is drawn by the caller (with its own padding).
+            *boxed = 0;
+            *bold = self.bold;
+            *shadow = self.shadow;
+            *inner = self.inner;
+        }
+        l
+    }
+}
+
+/// Wraps caption text to lines that fit 86% of the width at this style (by
+/// character count estimate), and no longer than the style's maximum.
+fn wrap_for(text: &str, w: usize, h: usize, st: &CaptionStyle) -> String {
+    let fits = ((w as f32 * 0.86) / (st.size * h as f32 * 0.55)).max(8.0) as usize;
+    let per_line = if st.max_chars > 0 { fits.min(st.max_chars as usize + 1) } else { fits };
+    let mut lines: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        match lines.last_mut() {
+            Some(l) if l.len() + word.len() < per_line => {
+                l.push(' ');
+                l.push_str(word);
+            }
+            _ => lines.push(word.to_string()),
+        }
+    }
+    lines.join("\n")
+}
+
+/// Burns caption `c` into a planar 4:2:0 frame at time `t` with `st` (at the
+/// top when `top`, the line or the style says so).
+pub fn burn_styled(buf: &mut [u8], w: usize, h: usize, c: &Caption, t: f64, st: &CaptionStyle, top: bool) {
+    for p in caption_patches(w, h, c, t, st, top) {
+        super::design::blend_patch_i420(buf, w, h, &p);
+    }
+}
+
+/// A caption drawn for a w x h frame at time `t`: its box, its letters and
+/// (karaoke) the part already spoken in the karaoke colour, as patches in drawing order.
+pub fn caption_patches(w: usize, h: usize, c: &Caption, t: f64, st: &CaptionStyle, top: bool) -> Vec<super::design::Patch> {
+    let text = c.text.trim();
+    if text.is_empty() || w < 32 || h < 32 {
+        return Vec::new();
+    }
+    let wrapped = wrap_for(text, w, h, st);
+    let color = if c.color != 0 { c.color } else { st.color };
+    let Some(mut p) = super::design::render_layer(&st.layer(&wrapped, color), 0.0, w as i32, h as i32) else { return Vec::new() };
+    let margin = (h as f32 * st.margin) as i32;
+    let y = if top || st.top || c.top { margin } else { h as i32 - margin - p.h };
+    let dy = y - p.y;
+    p.y = y;
+    let mut out = Vec::new();
+    // The box behind, padded.
+    if st.bg != 0 {
+        let em = st.size * h as f32;
+        let pad = (em * 0.15 * st.pad) as i32;
+        let (bx, by, bw, bh) = (p.x - pad, p.y - pad / 2, p.w + 2 * pad, p.h + pad);
+        let a = st.bg >> 24;
+        if bw > 0 && bh > 0 {
+            out.push(super::design::Patch { x: bx, y: by, w: bw, h: bh, px: vec![(st.bg & 0xFF_FFFF) | (a << 24); (bw * bh) as usize] });
+        }
+    }
+    // Karaoke: the spoken share of the words (by letters) drawn again in its colour, line by line.
+    if st.karaoke != 0 && c.end > c.start {
+        let f = ((t - c.start) / (c.end - c.start)).clamp(0.0, 1.0);
+        let total: usize = wrapped.chars().filter(|ch| *ch != '\n').count().max(1);
+        let mut spoken = (total as f64 * f).round() as usize;
+        if let Some(mut hp) = super::design::render_layer(&st.layer(&wrapped, st.karaoke), 0.0, w as i32, h as i32) {
+            hp.y += dy;
+            let lines: Vec<&str> = wrapped.split('\n').collect();
+            let lh = hp.h as f32 / lines.len().max(1) as f32;
+            let longest = lines.iter().map(|l| l.chars().count()).max().unwrap_or(1).max(1);
+            // Keep, per line, the spoken letters' share of that (centred) line.
+            for (li, l) in lines.iter().enumerate() {
+                let n = l.chars().count();
+                let said = spoken.min(n);
+                spoken -= said;
+                let (y0, y1) = ((li as f32 * lh) as i32, (((li + 1) as f32) * lh) as i32);
+                let line_w = hp.w as f32 * n as f32 / longest as f32;
+                let x0 = (hp.w as f32 - line_w) / 2.0;
+                let cut = (x0 + line_w * said as f32 / n.max(1) as f32) as i32;
+                for yy in y0.max(0)..y1.min(hp.h) {
+                    for xx in cut.max(0)..hp.w {
+                        hp.px[(yy * hp.w + xx) as usize] = 0;
+                    }
+                }
+            }
+            out.push(p);
+            out.push(hp);
+            return out;
+        }
+    }
+    out.push(p);
+    out
+}
+
+/// Word stems Censor looks for (English and Afrikaans); a caption word that
+/// starts with one of these (after lower-casing) is foul. Exact-only words are
+/// in `FOUL_EXACT` (they're the start of ordinary words too).
+pub const FOUL_STEMS: &[&str] = &[
+    "fuck", "motherfuck", "shit", "bullshit", "bitch", "cunt", "asshole", "arsehole", "bastard", "dickhead", "wank", "twat", "prick", "pussy", "cock", "slut", "whore", "nigg", "fag",
+    "fok", "kak", "poes", "doos", "moer", "bliksem",
+];
+pub const FOUL_EXACT: &[&str] = &["dick", "dicks", "ass", "arse", "piss", "pissed", "damn", "goddamn", "crap", "tit", "tits", "fokol"];
+
+/// True for a foul word (any case, punctuation around it ignored).
+/// Words of a caption, lower case, letters and digits only.
+fn plain_words(text: &str) -> Vec<String> {
+    text.split_whitespace().map(|w| w.chars().filter(|c| c.is_alphanumeric() || *c == '\'').collect::<String>().to_lowercase()).filter(|w| !w.is_empty()).collect()
+}
+
+/// Retakes: lines said again soon after (the next line or the one after,
+/// within 8 s) - the same first three words, or most of the words. Returns
+/// (index of the earlier take, index of the line that says it again).
+pub fn find_retakes(caps: &[Caption]) -> Vec<(usize, usize)> {
+    find_retakes_with(caps, &word_lists().retake)
+}
+
+/// Lines with a retake phrase ("let me try that again") in them.
+pub fn retake_phrase_lines(caps: &[Caption], phrases: &[String]) -> Vec<usize> {
+    let ph: Vec<String> = phrases.iter().map(|p| plain_words(p).join(" ")).filter(|p| !p.is_empty()).collect();
+    (0..caps.len())
+        .filter(|&i| {
+            let line = format!(" {} ", plain_words(&caps[i].text).join(" "));
+            ph.iter().any(|p| line.contains(&format!(" {p} ")))
+        })
+        .collect()
+}
+
+/// `find_retakes` with these retake phrases: a line with one counts as a
+/// retake of the line before it.
+pub fn find_retakes_with(caps: &[Caption], phrases: &[String]) -> Vec<(usize, usize)> {
+    let mut out = similar_retakes(caps);
+    for i in retake_phrase_lines(caps, phrases) {
+        if i > 0 && !out.iter().any(|(a, _)| *a == i - 1) {
+            out.push((i - 1, i));
+        }
+    }
+    out.sort();
+    out
+}
+
+fn similar_retakes(caps: &[Caption]) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    for i in 0..caps.len() {
+        let a = plain_words(&caps[i].text);
+        if a.len() < 3 {
+            continue;
+        }
+        for j in i + 1..(i + 3).min(caps.len()) {
+            if caps[j].start - caps[i].end > 8.0 {
+                break;
+            }
+            let b = plain_words(&caps[j].text);
+            if b.len() < 3 {
+                continue;
+            }
+            let same_start = a[..3] == b[..3];
+            let common = a.iter().filter(|w| b.contains(w)).count();
+            let mostly = a.len() >= 4 && common * 10 >= a.len() * 7;
+            if same_start || mostly {
+                out.push((i, j));
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Ordinary words that start like a foul one.
+pub const FINE_STEMS: &[&str] = &["cocktail", "cockpit", "peacock", "shitake", "dokter", "kakao", "moerkoffie", "titan", "title", "assess", "asset", "assist", "assum", "assign", "assoc", "assur", "assembl", "fokus"];
+
+/// Phrases that mean "that take was wrong, again": the line with one and the
+/// line before it are flagged as a retake.
+pub const RETAKE_PHRASES: &[&str] = &["let me try that again", "let me redo that", "let me do that again", "let me start over", "let me say that again", "take two", "one more time", "scratch that", "start again", "from the top"];
+
+/// The word lists in use (Preferences > Captions & Words). Entries are lower
+/// case; one ending in `*` matches every word starting with the rest.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WordLists {
+    pub foul: Vec<String>,
+    /// Never foul, even when a foul entry matches.
+    pub fine: Vec<String>,
+    pub retake: Vec<String>,
+}
+
+impl Default for WordLists {
+    fn default() -> Self {
+        WordLists {
+            foul: FOUL_STEMS.iter().map(|s| format!("{s}*")).chain(FOUL_EXACT.iter().map(|s| s.to_string())).collect(),
+            fine: FINE_STEMS.iter().map(|s| format!("{s}*")).collect(),
+            retake: RETAKE_PHRASES.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+}
+
+static WORDS: std::sync::RwLock<Option<WordLists>> = std::sync::RwLock::new(None);
+
+/// Use these lists from now on (the preferences changed).
+pub fn set_word_lists(w: WordLists) {
+    if let Ok(mut g) = WORDS.write() {
+        *g = Some(w);
+    }
+}
+
+fn word_lists() -> WordLists {
+    WORDS.read().ok().and_then(|g| g.clone()).unwrap_or_default()
+}
+
+/// A list entry (or the text typed for one) as kept: lower case, single
+/// spaces, no commas.
+pub fn word_entry(text: &str) -> String {
+    text.replace(',', " ").split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn matches_entry(list: &[String], w: &str) -> bool {
+    list.iter().any(|e| match e.strip_suffix('*') {
+        Some(stem) => !stem.is_empty() && w.starts_with(stem),
+        None => e == w,
+    })
+}
+
+/// `word` is foul by `lists`.
+pub fn is_foul_in(lists: &WordLists, word: &str) -> bool {
+    let w: String = word.chars().filter(|c| c.is_alphabetic() || *c == '\'').collect::<String>().to_lowercase();
+    !w.is_empty() && !matches_entry(&lists.fine, &w) && matches_entry(&lists.foul, &w)
+}
+
+pub fn is_foul(word: &str) -> bool {
+    match WORDS.read() {
+        Ok(g) => match &*g {
+            Some(l) => is_foul_in(l, word),
+            None => is_foul_in(&WordLists::default(), word),
+        },
+        Err(_) => false,
+    }
+}
+
+/// "f***": the first letter kept, the rest starred (punctuation kept).
+pub fn mask_word(word: &str) -> String {
+    let mut seen = false;
+    word.chars()
+        .map(|c| {
+            if c.is_alphabetic() {
+                if seen {
+                    return '*';
+                }
+                seen = true;
+            }
+            c
+        })
+        .collect()
+}
+
+impl Editor {
+    /// Censor: every foul word in the captions is masked ("f***") and muted
+    /// on the CC tracks (all audio tracks when none is marked CC) by a short
+    /// duck at -60 dB, placed by the word's share of its line. One undo step.
+    pub fn censor(&mut self) -> String {
+        let cc = self.speech_tracks();
+        let tracks: Vec<usize> = if cc.is_empty() { self.tracks.iter().enumerate().filter(|(_, t)| t.kind == super::editor::TrackKind::Audio).map(|(i, _)| i).collect() } else { cc };
+        let mut spans = Vec::new();
+        let mut caps = self.captions.clone();
+        for c in &mut caps {
+            let total = c.text.chars().count().max(1) as f64;
+            let len = c.end - c.start;
+            let mut out = String::new();
+            let mut pos = 0usize;
+            for (i, part) in c.text.split(' ').enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                let n = part.chars().count();
+                if is_foul(part) {
+                    out.push_str(&mask_word(part));
+                    let a = c.start + len * pos as f64 / total;
+                    let b = c.start + len * (pos + n) as f64 / total;
+                    spans.push(((a - 0.08).max(c.start - 0.05).max(0.0), b + 0.08));
+                } else {
+                    out.push_str(part);
+                }
+                pos += n + 1;
+            }
+            c.text = out;
+        }
+        if spans.is_empty() {
+            return if self.captions.is_empty() { "Censor works on captions: make them first (Transcribe speech in the Transcript panel)".into() } else { "Censor: no foul words in the captions".into() };
+        }
+        self.record_edit("Censor");
+        self.captions = caps;
+        for &t in &tracks {
+            for &(a, b) in &spans {
+                // Not twice over the same word.
+                if self.tracks[t].ducks.iter().any(|d| d.start < b && a < d.end && d.db <= -59.0) {
+                    continue;
+                }
+                let d = super::audio::Duck { start: a, end: b, db: -60.0, fade_in: 0.02, fade_out: 0.02 };
+                self.tracks[t].ducks.push(d);
+            }
+            self.tracks[t].ducks.sort_by(|x, y| x.start.total_cmp(&y.start));
+        }
+        format!("Censored {} word(s): masked in the captions and muted (adjust the mutes like any volume zone; undo to take it back)", spans.len())
+    }
+}
+
+impl Editor {
+    /// Tracks with speech for captions / Censor: marked CC, else marked Voice
+    /// (either flag is enough), else none (the callers then use every audio track).
+    pub fn speech_tracks(&self) -> Vec<usize> {
+        let audio = |t: &super::editor::Track| t.kind == super::editor::TrackKind::Audio;
+        let cc: Vec<usize> = self.tracks.iter().enumerate().filter(|(_, t)| audio(t) && t.cc).map(|(i, _)| i).collect();
+        if !cc.is_empty() {
+            return cc;
+        }
+        let voice: Vec<usize> = self.tracks.iter().enumerate().filter(|(_, t)| audio(t) && t.voice).map(|(i, _)| i).collect();
+        if !voice.is_empty() {
+            return voice;
+        }
+        // Neither flag: tracks named like a microphone / voice (OBS labels its mic
+        // "1-0 Microphone"), so game audio and music aren't transcribed into the captions.
+        let named = |t: &super::editor::Track| {
+            let n = format!("{} {}", t.name, t.label).to_lowercase();
+            ["mic", "voice", "vocal", "narration", "commentary"].iter().any(|w| n.contains(w))
+        };
+        self.tracks.iter().enumerate().filter(|(_, t)| audio(t) && named(t)).map(|(i, _)| i).collect()
+    }
+}
+
+/// Burns `text` into a planar 4:2:0 frame: white letters on a dark box,
+/// centred near the bottom (wrapped to 80% of the width).
+#[cfg(test)]
+pub fn burn_i420(buf: &mut [u8], w: usize, h: usize, text: &str) {
+    burn_i420_at(buf, w, h, text, false);
+}
+
+/// As `burn_i420`, at the top of the frame when `top` (a title is at the bottom).
+#[cfg(test)]
+pub fn burn_i420_at(buf: &mut [u8], w: usize, h: usize, text: &str, top: bool) {
+    if text.trim().is_empty() || w < 64 || h < 64 {
+        return;
+    }
+    // Letter size from the frame height (about 1/24 of it for capitals).
+    let scale = ((h as f32 / 24.0) / 8.0).round().max(1.0) as i32;
+    let lines = font::wrap(text.trim(), (w as f32 * 0.8) as i32, scale);
+    let lh = font::line_height(scale) + 2 * scale;
+    let pad = 3 * scale;
+    let box_w = lines.iter().map(|l| font::measure(l, scale)).max().unwrap_or(0) + 4 * pad;
+    let box_h = lines.len() as i32 * lh + 2 * pad;
+    let (bx, by) = ((w as i32 - box_w) / 2, if top { h as i32 / 14 } else { h as i32 - box_h - (h as i32 / 14) });
+    // The letters, white on black, in a canvas of the box's size.
+    let mut c = crate::gfx::Canvas::new(box_w.max(1), box_h.max(1));
+    for (i, l) in lines.iter().enumerate() {
+        let lw = font::measure(l, scale);
+        c.text((box_w - lw) / 2, pad + i as i32 * lh + scale, l, scale, 0xFFFF_FFFF);
+    }
+    let px = c.pixels();
+    let ysz = w * h;
+    let csz = (w / 2) * (h / 2);
+    for y in 0..box_h {
+        let fy = by + y;
+        if fy < 0 || fy >= h as i32 {
+            continue;
+        }
+        for x in 0..box_w {
+            let fx = bx + x;
+            if fx < 0 || fx >= w as i32 {
+                continue;
+            }
+            let cov = ((px[(y * box_w + x) as usize] >> 8) & 255) as f32 / 255.0;
+            let i = fy as usize * w + fx as usize;
+            // The box darkens what's behind (to 35%), the letters go white.
+            let dark = 16.0 + (buf[i] as f32 - 16.0) * 0.35;
+            buf[i] = (dark + (235.0 - dark) * cov).round() as u8;
+            if fx % 2 == 0 && fy % 2 == 0 {
+                let ci = (fy as usize / 2) * (w / 2) + fx as usize / 2;
+                for base in [ysz, ysz + csz] {
+                    let v = buf[base + ci] as f32;
+                    let d = 128.0 + (v - 128.0) * 0.35;
+                    buf[base + ci] = (d + (128.0 - d) * cov).round() as u8;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The Captions window (beside the timeline; it doesn't block it)
+
+pub struct CaptionsWindow {
+    pub rect: Rect,
+    content_h: i32,
+    scroll: i32,
+    grab: Option<(i32, i32)>,
+    offset: (i32, i32),
+    /// The line being typed into.
+    editing: Option<usize>,
+    field: TextField,
+    /// Last click on a line (line, when): a second click soon after retypes it.
+    last_click: Option<(usize, std::time::Instant)>,
+    /// Stays open when clicked off.
+    /// 0 closes when you click elsewhere, 1 stays open, 2 stays in front of every window.
+    pub pin: u8,
+    /// Drawn in its own popup window (filling it) instead of over the panels.
+    pub detached: bool,
+}
+
+pub enum CaptionsUi {
+    None,
+    Close,
+    Notify(String),
+}
+
+impl Editor {
+    /// Removes every caption (one undo step); returns how many there were.
+    pub fn clear_captions(&mut self) -> usize {
+        let n = self.captions.len();
+        if n > 0 {
+            self.record_edit("Clear all captions");
+            self.captions.clear();
+        }
+        n
+    }
+}
+
+impl CaptionsWindow {
+    pub fn new() -> Self {
+        CaptionsWindow { rect: Rect::default(), content_h: 0, scroll: 0, grab: None, offset: (0, 0), editing: None, field: TextField::default(), last_click: None, pin: 0, detached: false }
+    }
+
+    /// Starts typing into line `i` (e.g. one just added).
+    pub fn edit(&mut self, ed: &Editor, i: usize) {
+        if let Some(c) = ed.captions.get(i) {
+            self.editing = Some(i);
+            self.field.set(&c.text);
+            self.field.select_all();
+            self.field.focused = true;
+        }
+    }
+
+    /// Its size as a popup window (width, height) at UI scale `s`, and the
+    /// strip that drags it (the title bar left of Pin and x).
+    pub fn popup_size(&self, s: i32) -> (i32, i32, (i32, i32, i32, i32)) {
+        let w = 520 * s;
+        let h = if self.content_h > 0 { self.content_h } else { 420 * s };
+        (w, h, (0, 0, w - 170 * s, 30 * s))
+    }
+
+    /// The window is typing (keys belong to it).
+    pub fn typing(&self) -> bool {
+        self.editing.is_some()
+    }
+
+    pub fn draw(&mut self, ui: &mut Ui, ed: &mut Editor) -> CaptionsUi {
+        let th = ui.th;
+        let s = ui.s();
+        let rh = ui.m.row_h;
+        let full = ui.c.bounds();
+        let mut res = CaptionsUi::None;
+        let w = (520 * s).min(full.w - 20 * s);
+        let h = if self.content_h > 0 { self.content_h } else { 420 * s }.min(full.h - ui.m.menu_h - ui.m.status_h - 20 * s);
+        let x = (full.right() - w - 30 * s + self.offset.0).clamp(full.x, full.right() - w);
+        let y = (full.y + ui.m.menu_h + 50 * s + self.offset.1).clamp(full.y + ui.m.menu_h, (full.bottom() - ui.m.status_h - h).max(full.y));
+        let b = if self.detached { full } else { Rect::new(x, y, w, h) };
+        self.rect = if self.detached { Rect::default() } else { b };
+        ui.popup_box_r(b, if self.detached { 0 } else { 8 * s }, !self.detached);
+        ui.c.push_clip(b);
+        let title = Rect::new(b.x, b.y, b.w, 30 * s);
+        let pin_x = super::timeline_popups::pin_chip3(ui, id("cc-pin"), title, title.right() - 28 * s, &mut self.pin);
+        let tb = ui.behave(id("cc-title"), Rect::new(title.x, title.y, pin_x - title.x - 4 * s, title.h));
+        if tb.held && !self.detached {
+            let g = *self.grab.get_or_insert((ui.inp.mx - self.offset.0, ui.inp.my - self.offset.1));
+            self.offset = (ui.inp.mx - g.0, ui.inp.my - g.1);
+        } else {
+            self.grab = None;
+        }
+        ui.c.text(b.x + 14 * s, b.y + 9 * s, &format!("Captions ({})", ed.captions.len()), s, th.text);
+        if ui.button(id("cc-x"), Rect::new(title.right() - 28 * s, title.y + 4 * s, 22 * s, 22 * s), "x") {
+            res = CaptionsUi::Close;
+        }
+        let pad = 14 * s;
+        let inner = Rect::new(b.x + pad, title.bottom(), b.w - 2 * pad, b.h - title.h - pad);
+        let mut yy = inner.y;
+        yy += ui.text_wrap(
+            Rect::new(inner.x, yy, inner.w, 0),
+            "Click a line to go there, double-click to retype it. Captions move with Finish cuts. Add lines with right click on the timeline or in the Transcript panel (which also imports and exports .srt files).",
+            th.text_dim,
+        );
+        yy += 6 * s;
+        // Switch.
+        let label = "Show on the preview";
+        let cw = chip_w(ui, label);
+        if chip(ui, id_n("cc-sw", 0), Rect::new(inner.x, yy, cw, rh), label, ed.cap_show) {
+            ed.cap_show = !ed.cap_show;
+        }
+        ui.tip(Rect::new(inner.x, yy, cw, rh), "The line under the playhead over the picture. Burning captions into the video is chosen when exporting.");
+        yy += rh + 8 * s;
+
+        // The lines.
+        let n = ed.captions.len();
+        let row_h = rh + 4 * s;
+        let list = Rect::new(inner.x, yy, inner.w, (n.clamp(3, 9) as i32) * row_h);
+        ui.c.fill_rect(list, th.panel_alt);
+        let list_full = list;
+        let list = ui.vscroll(id("cc-bar"), list, &mut self.scroll, n as i32 * row_h, row_h * 2);
+        if n == 0 {
+            ui.text_center(list, "No captions yet: Captions from speech (below), or add lines in the Transcript panel", th.text_faint);
+        }
+        ui.c.push_clip(list);
+        let fps = ed.fps;
+        let now = ed.program.position;
+        let mut action: Option<(usize, u8)> = None;
+        let mut commit: Option<(usize, String)> = None;
+        for i in 0..n {
+            let ry = list.y + i as i32 * row_h - self.scroll;
+            if ry + row_h < list.y || ry > list.bottom() {
+                continue;
+            }
+            let c = ed.captions[i].clone();
+            let rr = Rect::new(list.x, ry, list.w, row_h);
+            let on_now = now >= c.start && now < c.end;
+            if on_now {
+                ui.c.fill_rect(rr, with_alpha(th.accent, 40));
+            }
+            let tc = super::editor::timecode(c.start, fps).to_string();
+            let tw = ui.measure("00:00:00:00") + 10 * s;
+            let tr = Rect::new(rr.x + 6 * s, ry, tw, row_h);
+            let tbh = ui.behave(id_n("cc-time", i), tr);
+            ui.text_left(tr, &tc, if tbh.hovered { th.accent_hover } else { th.text_dim });
+            ui.tip(tr, &format!("Go there ({:.1} s long); double-click to retype", c.end - c.start));
+            if tbh.clicked {
+                action = Some((i, 0));
+            }
+            let bw = 22 * s;
+            let xr = Rect::new(rr.right() - bw - 4 * s, ry + 2 * s, bw, row_h - 4 * s);
+            ui.tip(xr, "Delete this line");
+            if ui.button(id_n("cc-b3", i), xr, "x") {
+                action = Some((i, 3));
+            }
+            let text_r = Rect::new(tr.right() + 4 * s, ry + 2 * s, xr.x - tr.right() - 10 * s, row_h - 4 * s);
+            if self.editing == Some(i) {
+                self.field.focused = true;
+                let ev = self.field.ui(ui, text_r, "Type the caption...");
+                if ev.enter || ev.tab.is_some() || !self.field.focused {
+                    commit = Some((i, self.field.text.clone()));
+                }
+            } else {
+                let b2 = ui.behave(id_n("cc-text", i), text_r);
+                if b2.hovered {
+                    ui.c.fill_round_rect(text_r, 3 * s, th.button_hover);
+                }
+                let shown = if c.text.is_empty() { "(empty - double-click to type)".to_string() } else { c.text.replace('\n', " / ") };
+                ui.text_left(text_r.shrink_xy(6 * s, 0), &shown, if c.text.is_empty() { th.text_faint } else { th.text });
+                if b2.clicked {
+                    action = Some((i, 0));
+                }
+            }
+        }
+        ui.c.pop_clip();
+        if let Some((i, text)) = commit {
+            commit_line(ed, i, text);
+            self.editing = None;
+        }
+        if let Some((i, k)) = action {
+            match k {
+                0 => {
+                    // One click: go there (playhead and timeline); a second soon after: retype it.
+                    let at = std::time::Instant::now();
+                    let again = self.last_click.is_some_and(|(j, t)| j == i && at.duration_since(t).as_millis() < 450);
+                    ed.go_to_caption(i);
+                    if again {
+                        self.last_click = None;
+                        self.edit(ed, i);
+                    } else {
+                        self.last_click = Some((i, at));
+                    }
+                }
+                3 => {
+                    ed.record_edit("Delete caption");
+                    ed.captions.remove(i);
+                    self.editing = None;
+                }
+                _ => {}
+            }
+        }
+        yy = list_full.bottom() + 8 * s;
+        ui.c.hline(inner.x, inner.right(), yy, 1, th.border);
+        yy += 6 * s;
+        // Tiephoid's own recogniser (needs its trained model, speech.tiem).
+        let auto = Rect::new(inner.x, yy, 200 * s, rh);
+        let have = model_path().is_some();
+        let clear = "Clear all";
+        let cbw = ui.measure(clear) + 20 * s;
+        let cr = Rect::new(inner.right() - cbw, yy, cbw, rh);
+        if let Some(j) = &ed.speech {
+            // Progress, as in the Transcript panel.
+            let pct = (j.progress.load(std::sync::atomic::Ordering::Relaxed) / 10).min(100) as i32;
+            ui.c.fill_round_rect(auto, 3 * s, th.panel_alt);
+            ui.c.fill_round_rect(Rect::new(auto.x, auto.y, auto.w * pct / 100, auto.h), 3 * s, with_alpha(th.accent, 150));
+            ui.text_center(auto, &format!("Listening... {pct}%"), th.text);
+            if ui.button(id("cc-speech-stop"), Rect::new(auto.right() + 6 * s, yy, 80 * s, rh), "Cancel") {
+                j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else if ui.button(id("cc-speech"), auto, "Captions from speech") {
+            res = CaptionsUi::Notify(match ed.start_speech() {
+                Ok(m) | Err(m) => m,
+            });
+        }
+        ui.tip(auto, if have { "Listens to the tracks marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet." } else { "Needs Tiephoid's speech model: put a speech.tiem in the settings folder (%APPDATA%\\Tiephoid on Windows) or beside tiephoid.exe. None is installed yet." });
+        if ed.captions.is_empty() {
+            ui.c.fill_round_rect(cr, 4 * s, with_alpha(th.button, 110));
+            ui.text_center(cr, clear, th.text_faint);
+        } else {
+            if ui.button(id("cc-clear"), cr, clear) {
+                let n = ed.clear_captions();
+                self.editing = None;
+                res = CaptionsUi::Notify(format!("Cleared {n} caption line(s); Ctrl+Z brings them back"));
+            }
+            ui.tip(cr, "Remove every caption line (one undo step: Ctrl+Z brings them back)");
+        }
+        yy += rh;
+        self.content_h = yy - b.y + pad;
+        ui.c.pop_clip();
+        for (k, _) in &ui.inp.keys {
+            if *k == crate::platform::Key::Escape && self.editing.is_none() && ui.hover(b) {
+                res = CaptionsUi::Close;
+            }
+        }
+        res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn speech_tracks_prefer_flags_then_mic_names() {
+        use crate::app::editor::{Editor, TrackKind};
+        let mut ed = Editor::default();
+        let a: Vec<usize> = (0..ed.tracks.len()).filter(|&i| ed.tracks[i].kind == TrackKind::Audio).collect();
+        ed.tracks[a[0]].label = "2-0 Game".into();
+        ed.tracks[a[1]].label = "1-0 Microphone".into();
+        assert_eq!(ed.speech_tracks(), vec![a[1]], "the mic by its name");
+        ed.tracks[a[0]].voice = true;
+        assert_eq!(ed.speech_tracks(), vec![a[0]], "a Voice flag wins over names");
+        ed.tracks[a[1]].cc = true;
+        assert_eq!(ed.speech_tracks(), vec![a[1]], "CC wins over Voice");
+    }
+
+    /// Captions stay with their speech: a move takes them along, a left trim
+    /// leaves them where they were, a delete removes them, undo brings them back.
+    /// Deleting the track the words were spoken on takes its captions too.
+    /// The word lists from the preferences: added, removed and "never foul"
+    /// words, and retake phrases.
+    #[test]
+    fn word_lists_decide_foul_words_and_retakes() {
+        let d = WordLists::default();
+        assert!(is_foul_in(&d, "Shit!") && !is_foul_in(&d, "cocktail") && !is_foul_in(&d, "hello"));
+        let mut l = d.clone();
+        l.foul.push(word_entry("Heck"));
+        l.foul.push("frick*".into());
+        l.foul.retain(|w| w != "damn");
+        l.fine.push("shitty".into());
+        assert!(is_foul_in(&l, "heck") && !is_foul_in(&l, "hecka"), "an exact entry");
+        assert!(is_foul_in(&l, "fricking"), "a * entry matches word starts");
+        assert!(!is_foul_in(&l, "damn"), "removed");
+        assert!(!is_foul_in(&l, "shitty") && is_foul_in(&l, "shit"), "never foul wins");
+        let cap = |t: f64, s: &str| Caption { start: t, end: t + 1.5, text: s.into(), top: false, color: 0, check: false };
+        let caps = vec![cap(0.0, "So the plan for today is"), cap(2.0, "Sorry, let me try that again."), cap(4.0, "Today we build a house")];
+        assert_eq!(find_retakes_with(&caps, &d.retake), vec![(0, 1)], "the line before the phrase is the retake");
+        assert_eq!(retake_phrase_lines(&caps, &d.retake), vec![1]);
+        assert!(find_retakes_with(&caps, &[]).is_empty(), "no phrases, no retake here");
+        assert_eq!(word_entry("  Let me,  REDO "), "let me redo");
+    }
+
+    /// Caption styling: the box padding, the line length, a line at the top,
+    /// and karaoke colouring only the spoken part.
+    #[test]
+    fn caption_styles_shape_the_burned_caption() {
+        let cap = Caption { start: 0.0, end: 2.0, text: "one two three four five six seven eight nine ten".into(), top: false, color: 0, check: false };
+        let st = CaptionStyle::default();
+        let (w, h) = (640usize, 360usize);
+        let base = caption_patches(w, h, &cap, 1.0, &st, false);
+        assert_eq!(base.len(), 2, "box and letters");
+        let big = caption_patches(w, h, &cap, 1.0, &CaptionStyle { pad: 3.0, ..st.clone() }, false);
+        assert!(big[0].w > base[0].w && big[0].h > base[0].h, "more padding, bigger box");
+        let short = caption_patches(w, h, &cap, 1.0, &CaptionStyle { max_chars: 12, ..st.clone() }, false);
+        assert!(short[1].h > base[1].h * 2, "short lines: more of them");
+        let up = caption_patches(w, h, &Caption { top: true, ..cap.clone() }, 1.0, &st, false);
+        assert!(up[1].y < (h / 2) as i32 && base[1].y > (h / 2) as i32, "this line at the top");
+        let k = caption_patches(w, h, &cap, 0.5, &CaptionStyle { karaoke: 0xFF00_FFFF, bg: 0, ..st.clone() }, false);
+        assert_eq!(k.len(), 2, "letters and the spoken part");
+        let lit = |p: &crate::app::design::Patch| p.px.iter().filter(|v| **v >> 24 != 0).count();
+        assert!(lit(&k[1]) > 0 && lit(&k[1]) < lit(&k[0]), "only part of it lit");
+        // Saved and read back.
+        let s2 = CaptionStyle { shadow: crate::app::design::Shadow { on: true, angle: 120.0, fade: 0.05, ..crate::app::design::Shadow::DROP }, inner: crate::app::design::Shadow { on: true, ..crate::app::design::Shadow::INNER }, pad: 2.0, margin: 0.1, max_chars: 20, karaoke: 0xFF11_2233, ..st };
+        assert_eq!(CaptionStyle::from_text(&s2.to_text()), s2);
+    }
+
+    #[test]
+    fn captions_go_with_their_deleted_track() {
+        use crate::app::editor::{tests_support::add, TrackKind};
+        let mut e = Editor::default();
+        let a = add(&mut e, 1, 10.0);
+        e.insert_media(a, 0.0, None);
+        let mic = e.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().track;
+        e.tracks[mic].cc = true;
+        e.captions = vec![Caption { start: 2.0, end: 3.0, text: "spoken".into(), top: false, color: 0, check: false }, Caption { start: 30.0, end: 31.0, text: "typed after the clips".into(), top: false, color: 0, check: false }];
+        // A second audio track, so the mic track can be deleted.
+        e.add_track(TrackKind::Audio, "");
+        assert!(e.delete_track(mic));
+        assert_eq!(e.captions.len(), 1, "the spoken line went with its track: {:?}", e.captions);
+        assert_eq!(e.captions[0].text, "typed after the clips");
+        e.undo();
+        assert_eq!(e.captions.len(), 2, "undo brings it back");
+    }
+
+    #[test]
+    fn captions_follow_their_clips() {
+        use crate::app::editor::{tests_support::add, DragKind, TrackKind};
+        let mut e = Editor::default();
+        let a = add(&mut e, 1, 10.0);
+        let b = add(&mut e, 1, 10.0);
+        e.insert_media(a, 0.0, None);
+        e.insert_media(b, 10.0, None);
+        e.captions = vec![
+            Caption { start: 2.0, end: 3.0, text: "first clip".into(), top: false, color: 0, check: false },
+            Caption { start: 12.0, end: 13.0, text: "second clip".into(), top: false, color: 0, check: false },
+        ];
+        let group_b: Vec<_> = e.clips.iter().filter(|c| c.media == b).cloned().collect();
+        // Move the second clip 5 s later: its caption goes along.
+        e.begin_drag(DragKind::Move { kind: TrackKind::Video }, group_b.clone(), (0, 0), None, 0);
+        e.update_drag(5.0, 0, 0.0);
+        e.end_drag();
+        assert!((e.captions[1].start - 17.0).abs() < 0.02, "{:?}", e.captions);
+        assert!((e.captions[0].start - 2.0).abs() < 1e-9, "the other one stays");
+        // Trim the first clip's start to 1 s: the words stay where they are.
+        let group_a: Vec<_> = e.clips.iter().filter(|c| c.media == a).cloned().collect();
+        e.begin_drag(DragKind::Trim(crate::app::editor::Edge::Left), group_a.clone(), (0, 0), None, 0);
+        e.update_drag(1.0, 0, 0.0);
+        e.end_drag();
+        assert!((e.captions[0].start - 2.0).abs() < 0.02, "{:?}", e.captions);
+        // Trim it past its words: the caption goes.
+        let group_a: Vec<_> = e.clips.iter().filter(|c| c.media == a).cloned().collect();
+        e.begin_drag(DragKind::Trim(crate::app::editor::Edge::Left), group_a, (0, 0), None, 0);
+        e.update_drag(3.0, 0, 0.0);
+        e.end_drag();
+        assert_eq!(e.captions.len(), 1, "trimmed off with its speech: {:?}", e.captions);
+        e.undo();
+        assert_eq!(e.captions.len(), 2);
+        // Delete the second clip: its caption goes, undo brings both back.
+        let ids: Vec<u64> = e.clips.iter().filter(|c| c.media == b).map(|c| c.id).collect();
+        e.delete_clips(&ids);
+        assert_eq!(e.captions.len(), 1);
+        assert_eq!(e.captions[0].text, "first clip");
+        e.undo();
+        assert_eq!(e.captions.len(), 2);
+    }
+
+    #[test]
+    fn clear_all_captions_is_one_undo_step() {
+        let mut ed = crate::app::editor::Editor::default();
+        ed.add_caption(1.0, "one");
+        ed.add_caption(4.0, "two");
+        assert_eq!(ed.clear_captions(), 2);
+        assert!(ed.captions.is_empty());
+        ed.undo();
+        assert_eq!(ed.captions.len(), 2, "undo brings them back");
+        assert_eq!(crate::app::editor::Editor::default().clear_captions(), 0);
+    }
+
+    use super::*;
+
+    #[test]
+    fn censor_masks_and_mutes_foul_words() {
+        assert!(is_foul("Fucking") && is_foul("shit,") && is_foul("fok") && is_foul("Kak!") && is_foul("damn"));
+        assert!(!is_foul("cocktail") && !is_foul("assess") && !is_foul("class") && !is_foul("hello") && !is_foul("fokus"));
+        assert_eq!(mask_word("shit,"), "s***,");
+        let mut e = Editor::default();
+        if !e.tracks.iter().any(|t| t.kind == super::super::editor::TrackKind::Audio) {
+            e.add_track(super::super::editor::TrackKind::Audio, "A");
+        }
+        e.captions = vec![Caption { start: 1.0, end: 3.0, text: "oh shit that hurt".into(), top: false, color: 0, check: false }, Caption { start: 4.0, end: 5.0, text: "all fine".into(), top: false, color: 0, check: false }];
+        let msg = e.censor();
+        assert!(msg.starts_with("Censored 1"), "{msg}");
+        assert_eq!(e.captions[0].text, "oh s*** that hurt");
+        let a = e.tracks.iter().position(|t| t.kind == super::super::editor::TrackKind::Audio).unwrap();
+        let d = e.tracks[a].ducks[0];
+        // "shit" is characters 3..7 of 17 in a 2 s line: about 1.35 to 1.82 s.
+        assert!(d.start < 1.35 && d.end > 1.82 && d.end < 2.0, "{d:?}");
+        assert!(e.track_mixes(false)[a].level(1.6) < 0.01);
+        // Again: nothing new to censor.
+        assert_eq!(e.censor(), "Censor: no foul words in the captions");
+        e.undo();
+        assert_eq!(e.captions[0].text, "oh shit that hurt");
+        assert!(e.tracks[a].ducks.is_empty());
+    }
+
+    #[test]
+    fn speakers_are_named_when_they_change() {
+        let c = |a: f64, t: &str| Caption { start: a, end: a + 1.0, text: t.into(), top: false, color: 0, check: false };
+        let names = vec![(2, "Microphone".to_string()), (3, "Brother".to_string())];
+        let out = label_speakers(vec![(2, c(0.0, "Hi")), (3, c(1.5, "Hey")), (3, c(3.0, "how are you")), (2, c(5.0, "Good"))], &names);
+        let t: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(t, ["Microphone: Hi", "Brother: Hey", "how are you", "Microphone: Good"]);
+        // One speaker: no names.
+        let out = label_speakers(vec![(2, c(0.0, "Hi")), (2, c(2.0, "again"))], &names);
+        assert_eq!(out[0].text, "Hi");
+    }
+
+    #[test]
+    fn retakes_and_foul_words_become_flags_once() {
+        use super::Caption;
+        let cap = |a: f64, b: f64, t: &str| Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false };
+        let mut ed = super::Editor::default();
+        ed.captions = vec![
+            cap(0.0, 2.0, "So today we are going"),
+            cap(2.5, 4.5, "So today we are going to build a shed"),
+            cap(6.0, 8.0, "That went really well"),
+            cap(9.0, 11.0, "what the fuck was that"),
+            cap(30.0, 32.0, "So today we are going outside"),
+        ];
+        assert_eq!(super::find_retakes(&ed.captions), vec![(0, 1)], "far-off lines don't count");
+        assert_eq!(ed.flag_retakes_and_foul(), (1, 1));
+        assert_eq!(ed.areas.len(), 2);
+        assert!(ed.areas.iter().all(|q| !q.remove), "only suggestions: nothing is cut by itself");
+        assert_eq!(ed.flag_retakes_and_foul(), (0, 0), "not flagged twice");
+        ed.undo();
+        assert!(ed.areas.is_empty(), "one undo step");
+    }
+
+    #[test]
+    fn webvtt_imports_without_tags() {
+        let vtt = "WEBVTT
+
+NOTE made by hand
+
+1
+00:01.000 --> 00:03.500 align:start
+<v Sam>Hello &amp; <b>welcome</b>
+
+00:00:04.000 --> 00:00:06.000
+Second <00:05.000>line
+";
+        let caps = super::from_vtt(vtt);
+        assert_eq!(caps.len(), 2);
+        assert_eq!(caps[0].text, "Hello & welcome");
+        assert!((caps[0].start - 1.0).abs() < 1e-9 && (caps[0].end - 3.5).abs() < 1e-9);
+        assert_eq!(caps[1].text, "Second line");
+    }
+
+    #[test]
+    fn srt_round_trips() {
+        let caps = vec![
+            Caption { start: 1.5, end: 3.25, text: "Hello and welcome".into(), top: false, color: 0, check: false },
+            Caption { start: 3661.001, end: 3662.5, text: "Two\nlines".into(), top: false, color: 0, check: false },
+        ];
+        let s = to_srt(&caps);
+        assert!(s.starts_with("1\r\n00:00:01,500 --> 00:00:03,250\r\nHello and welcome"), "{s}");
+        assert!(s.contains("01:01:01,001 --> 01:01:02,500"));
+        let back = from_srt(&s);
+        assert_eq!(back.len(), 2);
+        assert_eq!(back[1].text, "Two\nlines");
+        assert!((back[1].start - 3661.001).abs() < 1e-6);
+    }
+
+    #[test]
+    fn captions_follow_closed_flags() {
+        let mut e = Editor::default();
+        e.captions = vec![
+            Caption { start: 1.0, end: 2.0, text: "a".into(), top: false, color: 0, check: false },
+            Caption { start: 3.0, end: 3.5, text: "inside the cut".into(), top: false, color: 0, check: false },
+            Caption { start: 6.0, end: 7.0, text: "b".into(), top: false, color: 0, check: false },
+        ];
+        e.areas.push(super::super::editor::areas::Area { start: 2.5, end: 4.5, remove: true, kind: super::super::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        let p = e.played_captions();
+        assert_eq!(p.len(), 2);
+        assert_eq!((p[1].start, p[1].end), (4.0, 5.0));
+    }
+
+    #[test]
+    fn burning_brightens_the_letters_and_darkens_the_box() {
+        let (w, h) = (640, 360);
+        let mut f = vec![128u8; w * h * 3 / 2];
+        burn_i420(&mut f, w, h, "Hello");
+        let rows = &f[(h - 60) * w..(h - 20) * w];
+        assert!(rows.iter().any(|v| *v > 200), "white letters");
+        assert!(rows.iter().any(|v| *v < 70), "dark box");
+        assert!(f[10 * w + 10] == 128, "the top is untouched");
+    }
+}
+
+impl Editor {
+    /// Everything marked stays with the media it marks after an edit of the
+    /// clips (`before`: the clips as they were): captions, areas, markers,
+    /// highlights, and on each track placed effects, volume zones and level
+    /// points. Each is pinned to its place in the source of the clip under it;
+    /// it goes where that place now is (a move, ripple, slip, trim or split),
+    /// and it goes away when that was deleted or trimmed off. Marks over no
+    /// clip are left as they are. (The caller records the undo step.)
+    pub fn follow_clips(&mut self, before: &[super::editor::Clip]) {
+        use super::editor::TrackKind;
+        let speech = self.speech_tracks();
+        let is_speech = |c: &super::editor::Clip| c.kind == TrackKind::Audio && (speech.is_empty() || speech.contains(&c.track));
+        let src_of = |c: &super::editor::Clip, t: f64| c.src_at(t);
+        let t_of = |c: &super::editor::Clip, src: f64| c.t_at(src);
+        let covers = |c: &super::editor::Clip, src: f64| c.speed > 0.0 && src >= c.in_point - 1e-6 && src <= c.in_point + c.dur * c.speed + 1e-6;
+        let mut out = Vec::with_capacity(self.captions.len());
+        let mut changed = false;
+        for cap in &self.captions {
+            let mid = (cap.start + cap.end) / 2.0;
+            let Some(old) = before.iter().find(|c| is_speech(c) && mid >= c.start && mid < c.end()) else {
+                out.push(cap.clone());
+                continue;
+            };
+            let src = src_of(old, mid);
+            // The same clip if it still holds that moment, else another piece of
+            // the same recording on the same track (a split's other half).
+            let now = self.clips.iter().find(|c| c.id == old.id && covers(c, src)).or_else(|| self.clips.iter().find(|c| c.media == old.media && c.stream == old.stream && c.track == old.track && covers(c, src)));
+            match now {
+                Some(c) => {
+                    let d = t_of(c, src) - mid;
+                    if d.abs() > 1e-9 {
+                        changed = true;
+                    }
+                    let mut n = cap.clone();
+                    n.start = (n.start + d).max(0.0);
+                    n.end = (n.end + d).max(n.start + 0.05);
+                    out.push(n);
+                }
+                None => changed = true, // its speech is gone
+            }
+        }
+        if changed {
+            out.sort_by(|a, b| a.start.total_cmp(&b.start));
+            self.captions = out;
+        }
+        // Things on a track (placed effects and colour floaters, volume zones,
+        // level points) belong to the clip under their middle on that track:
+        // they move with it (to its new track too). Effects and volume zones go
+        // when it goes; level points then stay where they are.
+        let on_track = |ti: usize, mid: f64| before.iter().find(|c| c.track == ti && mid >= c.start && mid < c.end());
+        let n_tracks = self.tracks.len();
+        let mut fx_moves: Vec<(usize, super::fxregion::FxRegion)> = Vec::new();
+        let mut duck_moves: Vec<(usize, super::audio::Duck)> = Vec::new();
+        let mut level_moves: Vec<(usize, (f64, f32))> = Vec::new();
+        for ti in 0..n_tracks {
+            for g in std::mem::take(&mut self.tracks[ti].fx) {
+                let mid = (g.start + g.end) / 2.0;
+                match on_track(ti, mid).map(|old| follow_shift(old, &self.clips, mid)) {
+                    None => fx_moves.push((ti, g)),
+                    Some(Some((d, to))) => {
+                        let mut n = g;
+                        n.start = (n.start + d).max(0.0);
+                        n.end = (n.end + d).max(n.start + 0.05);
+                        fx_moves.push((to, n));
+                    }
+                    Some(None) => {} // its clip is gone
+                }
+            }
+            for du in std::mem::take(&mut self.tracks[ti].ducks) {
+                let mid = (du.start + du.end) / 2.0;
+                match on_track(ti, mid).map(|old| follow_shift(old, &self.clips, mid)) {
+                    None => duck_moves.push((ti, du)),
+                    Some(Some((d, to))) => {
+                        let mut n = du;
+                        n.start = (n.start + d).max(0.0);
+                        n.end = (n.end + d).max(n.start + 0.05);
+                        duck_moves.push((to, n));
+                    }
+                    Some(None) => {}
+                }
+            }
+            for p in std::mem::take(&mut self.tracks[ti].levels) {
+                match on_track(ti, p.0).and_then(|old| follow_shift(old, &self.clips, p.0)) {
+                    Some((d, to)) => level_moves.push((to, ((p.0 + d).max(0.0), p.1))),
+                    None => level_moves.push((ti, p)),
+                }
+            }
+        }
+        // A move onto a track of the other kind can't happen; keep them where
+        // they were if the track is gone.
+        for (to, g) in fx_moves {
+            if let Some(t) = self.tracks.get_mut(to.min(n_tracks.saturating_sub(1))) {
+                t.fx.push(g);
+            }
+        }
+        for (to, du) in duck_moves {
+            if let Some(t) = self.tracks.get_mut(to.min(n_tracks.saturating_sub(1))) {
+                t.ducks.push(du);
+            }
+        }
+        for (to, p) in level_moves {
+            if let Some(t) = self.tracks.get_mut(to.min(n_tracks.saturating_sub(1))) {
+                t.levels.push(p);
+            }
+        }
+        for t in &mut self.tracks {
+            t.fx.sort_by(|a, b| a.start.total_cmp(&b.start));
+            t.ducks.sort_by(|a, b| a.start.total_cmp(&b.start));
+            t.levels.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
+
+        // Things on the whole timeline follow the clip they are about: quiet
+        // areas the voice under them, foul markers the speech, the rest
+        // (cut / review areas, markers, chapters, highlights) the main
+        // picture (the lowest video track), else any clip there.
+        let (voice, _) = self.voice_tracks();
+        let titles: Vec<usize> = self.tracks.iter().enumerate().filter(|(_, t)| t.titles).map(|(i, _)| i).collect();
+        let pick = |t: f64, prefer: &[usize]| follow_anchor(before, &titles, t, prefer);
+        let mut areas_changed = false;
+        let mut areas = Vec::with_capacity(self.areas.len());
+        for q in std::mem::take(&mut self.areas) {
+            let mid = (q.start + q.end) / 2.0;
+            let prefer: &[usize] = if q.kind == super::editor::areas::MarkKind::Quiet { &voice } else { &[] };
+            match pick(mid, prefer).map(|old| follow_shift(old, &self.clips, mid)) {
+                None => areas.push(q),
+                Some(Some((d, _))) => {
+                    areas_changed |= d.abs() > 1e-9;
+                    let mut n = q;
+                    n.start = (n.start + d).max(0.0);
+                    n.end = (n.end + d).max(n.start + 0.05);
+                    areas.push(n);
+                }
+                Some(None) => areas_changed = true, // what it marked is gone
+            }
+        }
+        if areas_changed {
+            areas.sort_by(|a, b| a.start.total_cmp(&b.start));
+        }
+        self.areas = areas;
+        let mut markers = Vec::with_capacity(self.markers.len());
+        for m in std::mem::take(&mut self.markers) {
+            use super::editor::MarkerKind;
+            // The first chapter stays at the very start (it must, for chapters to work).
+            if m.kind == MarkerKind::Chapter && m.t < 1e-6 {
+                markers.push(m);
+                continue;
+            }
+            let prefer: &[usize] = if m.kind == MarkerKind::Foul { &speech } else { &[] };
+            match pick(m.t, prefer).map(|old| follow_shift(old, &self.clips, m.t)) {
+                Some(Some((d, _))) => markers.push(super::editor::Marker { t: (m.t + d).max(0.0), ..m }),
+                // A place marked on what was deleted goes; chapters stay.
+                Some(None) if m.kind != MarkerKind::Chapter => {}
+                _ => markers.push(m),
+            }
+        }
+        markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+        self.markers = markers;
+        for h in &mut self.highlights {
+            // A highlight keeps its own copy; only where it's marked moves.
+            let mid = (h.start + h.end) / 2.0;
+            if let Some((d, _)) = pick(mid, &[]).and_then(|old| follow_shift(old, &self.clips, mid)) {
+                h.start = (h.start + d).max(0.0);
+                h.end = (h.end + d).max(h.start + 0.05);
+            }
+        }
+
+        // The measured quiet levels move with their voice clips too, so a
+        // settings change re-marks the areas where the voice now is. If a voice
+        // clip was trimmed or changed, they are out of date ("clips changed").
+        let was_current = self.quiet.levels.as_ref().is_some_and(|(sig, _)| *sig == self.voice_sig_of(before));
+        if was_current {
+            let old_voice: Vec<&super::editor::Clip> = before.iter().filter(|c| c.kind == TrackKind::Audio && voice.contains(&c.track)).collect();
+            let (_, levels) = self.quiet.levels.take().unwrap_or_default();
+            let mut ok = levels.len() == old_voice.len();
+            let mut moved = Vec::with_capacity(levels.len());
+            for (lv, old) in levels.iter().zip(&old_voice) {
+                match self.clips.iter().find(|c| c.id == old.id) {
+                    Some(c) if c.in_point == old.in_point && c.dur == old.dur && c.speed == old.speed && c.reverse == old.reverse && c.media == old.media && c.stream == old.stream && voice.contains(&c.track) => {
+                        moved.push(super::quiet::ClipLevels { start: c.start, levels: lv.levels.clone() });
+                    }
+                    Some(_) => ok = false,
+                    None => {} // deleted: its voice is gone from the measure too
+                }
+            }
+            self.quiet.levels = Some(if ok { (self.voice_sig(), moved) } else { (0, levels) });
+        }
+    }
+}
+
+/// The clip a timeline-wide mark at `t` belongs to (clips as they were): an
+/// audio clip on one of the `prefer` tracks, else the main picture (the
+/// lowest video track there), else any clip there; never a titles track.
+fn follow_anchor<'a>(before: &'a [super::editor::Clip], titles: &[usize], t: f64, prefer: &[usize]) -> Option<&'a super::editor::Clip> {
+    use super::editor::TrackKind;
+    let here = || before.iter().filter(|c| !titles.contains(&c.track) && t >= c.start && t < c.end());
+    here()
+        .find(|c| c.kind == TrackKind::Audio && prefer.contains(&c.track))
+        .or_else(|| here().filter(|c| c.kind == TrackKind::Video).max_by_key(|c| c.track))
+        .or_else(|| here().next())
+}
+
+/// Where the moment `t` on clip `old` (as it was) is now: the time it moved by
+/// and the track it is on, or None when that moment was deleted or trimmed
+/// off. The same clip if it still holds that moment, else another piece of the
+/// same recording on the same track (a split's other half).
+fn follow_shift(old: &super::editor::Clip, clips: &[super::editor::Clip], t: f64) -> Option<(f64, usize)> {
+    let covers = |c: &super::editor::Clip, src: f64| c.speed > 0.0 && src >= c.in_point - 1e-6 && src <= c.in_point + c.dur * c.speed + 1e-6;
+    let src = old.src_at(t);
+    let now = clips.iter().find(|c| c.id == old.id && covers(c, src)).or_else(|| clips.iter().find(|c| c.media == old.media && c.stream == old.stream && c.track == old.track && covers(c, src)))?;
+    Some((now.t_at(src) - t, now.track))
+}
+
+#[cfg(test)]
+mod check_words_tests {
+    use super::*;
+    use crate::media::speech::Word;
+
+    /// Lines with a doubtful word or "(inaudible)" are to check; typing into
+    /// them or confirming them as they are clears it ("(inaudible)" stays
+    /// until it's replaced); the flag is saved with the project.
+    #[test]
+    fn unsure_lines_are_found_and_cleared() {
+        let w = |a: f64, t: &str, doubt: bool| Word { start: a, end: a + 0.3, text: t.into(), doubt };
+        let lines = lines_from_words(&[w(0.0, "hello", false), w(0.4, "world", false), w(3.0, "this", false), w(3.4, "wird", true), w(8.0, "(inaudible)", true), w(8.4, "here", false)]);
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.iter().map(needs_check).collect::<Vec<_>>(), vec![false, true, true]);
+        let mut ed = crate::app::editor::Editor::default();
+        ed.captions = lines;
+        commit_line(&mut ed, 1, "This word".into());
+        assert!(!needs_check(&ed.captions[1]), "retyped");
+        let same = ed.captions[2].text.clone();
+        commit_line(&mut ed, 2, same);
+        assert!(needs_check(&ed.captions[2]), "\"(inaudible)\" stays until replaced");
+        commit_line(&mut ed, 2, "Over here".into());
+        assert!(!needs_check(&ed.captions[2]));
+        // Three steps: the retype, the confirm, the second retype.
+        ed.undo();
+        ed.undo();
+        ed.undo();
+        assert!(ed.captions[1].check, "undo brings the flag back");
+        // Saved and read back.
+        let text = ed.project_text(None, false);
+        let mut back = crate::app::editor::Editor::default();
+        back.load_project_text(&text, None).unwrap();
+        assert!(back.captions[1].check && !back.captions[0].check);
+    }
+}

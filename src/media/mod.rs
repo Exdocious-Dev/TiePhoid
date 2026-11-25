@@ -1,0 +1,463 @@
+//! Tiephoid media engine: containers (demuxers) and codec bitstream parsers,
+//! all written in-house. Pipeline:
+//!
+//!   file -> Demuxer (mkv / mp4) -> Packet -> Decoder (av1 / aac / ...) -> frames
+//!
+//! Every stream inside a file is exposed separately, so a recording with
+//! five audio tracks yields five independent audio streams.
+
+
+pub mod aac;
+pub mod aac_tables;
+pub mod aac_enc;
+pub mod audio;
+pub mod audiofile;
+pub mod av1;
+pub mod av1_decode;
+pub mod av1_source;
+pub mod av1_frame;
+pub mod bits;
+pub mod flac;
+pub mod h264;
+pub mod hevc;
+pub mod hevc_intra;
+pub mod hevc_residual;
+pub mod hevc_ctu;
+pub mod hevc_filter;
+pub mod hevc_inter;
+pub mod hevc_dec;
+pub mod hevc_source;
+pub mod h264_spec;
+pub mod inflate;
+pub mod mdct;
+pub mod mkv;
+pub mod fuzz;
+pub mod mp3;
+pub mod png;
+pub mod pool;
+pub mod jpeg;
+pub mod jpeg_enc;
+pub mod tiepx;
+pub mod ts;
+pub mod loudness;
+pub mod mp3_tables;
+pub mod mp4;
+pub mod mp4_write;
+pub mod speech;
+pub mod speech_gpu;
+pub mod video;
+
+/// Light preview (Preferences > Performance, for older PCs): preview decoders
+/// skip the in-loop smoothing filters (H.264 deblocking, AV1 loop filter and
+/// CDEF): measured 6-10% less time per H.264 frame, about 17% per AV1 frame. Pictures get slightly blocky and
+/// small errors can build up until the next key frame, so it only ever applies
+/// on threads marked as preview threads - exports always decode in full.
+pub static LIGHT_PREVIEW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+thread_local! {
+    static PREVIEW_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Marks the current thread as a preview decoder (light preview may apply).
+pub fn mark_preview_thread() {
+    PREVIEW_THREAD.with(|c| c.set(true));
+}
+
+/// Whether decoding on this thread may skip the in-loop filters now.
+pub fn light_decode() -> bool {
+    PREVIEW_THREAD.with(|c| c.get()) && LIGHT_PREVIEW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug)]
+pub struct MediaError(pub String);
+
+impl fmt::Display for MediaError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl From<std::io::Error> for MediaError {
+    fn from(e: std::io::Error) -> Self {
+        MediaError(e.to_string())
+    }
+}
+pub type Result<T> = std::result::Result<T, MediaError>;
+
+pub fn err<T>(msg: impl Into<String>) -> Result<T> {
+    Err(MediaError(msg.into()))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Container {
+    Matroska,
+    Mp4,
+    /// MPEG transport stream (.ts / .m2ts).
+    Ts,
+    /// RIFF WAVE (read by Tiephoid).
+    Wav,
+    /// Any other audio file (decoded by the operating system).
+    AudioFile,
+}
+
+impl Container {
+    pub fn name(self) -> &'static str {
+        match self {
+            Container::Matroska => "Matroska",
+            Container::Ts => "MPEG-TS",
+            Container::Mp4 => "MP4",
+            Container::Wav => "Uncompressed audio",
+            Container::AudioFile => "Audio file",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamKind {
+    Video,
+    Audio,
+    Subtitle,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Codec {
+    Av1,
+    H264,
+    Hevc,
+    Vp9,
+    Vp8,
+    /// One JPEG per frame (Tiephoid's proxy files).
+    Mjpeg,
+    Aac,
+    Opus,
+    Vorbis,
+    Flac,
+    Mp3,
+    Ac3,
+    Eac3,
+    Pcm,
+    Text,
+    Unknown,
+}
+
+impl Codec {
+    pub fn name(self) -> &'static str {
+        match self {
+            Codec::Av1 => "AV1",
+            Codec::H264 => "H.264",
+            Codec::Hevc => "HEVC",
+            Codec::Vp9 => "VP9",
+            Codec::Vp8 => "VP8",
+            Codec::Mjpeg => "Motion JPEG",
+            Codec::Aac => "AAC",
+            Codec::Opus => "Opus",
+            Codec::Vorbis => "Vorbis",
+            Codec::Flac => "FLAC",
+            Codec::Mp3 => "MP3",
+            Codec::Ac3 => "AC-3",
+            Codec::Eac3 => "E-AC-3",
+            Codec::Pcm => "PCM",
+            Codec::Text => "Text",
+            Codec::Unknown => "Unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct StreamInfo {
+    /// Index within this file's stream list.
+    pub index: usize,
+    /// Container-level track id/number.
+    pub track_id: u64,
+    pub kind: StreamKind,
+    pub codec: Codec,
+    /// Raw codec identifier from the container (e.g. "V_AV1", "mp4a").
+    pub codec_tag: String,
+    /// Track title, e.g. "Microphone". May be empty.
+    pub name: String,
+    pub language: String,
+    pub default: bool,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub extradata: Vec<u8>,
+    /// Human readable codec detail ("AV1 Main 8-bit 4:2:0 L4.0").
+    pub detail: String,
+    pub av1: Option<av1::SequenceHeader>,
+    pub aac: Option<AudioSpecificConfig>,
+}
+
+impl StreamInfo {
+    pub fn new(index: usize, track_id: u64, kind: StreamKind) -> Self {
+        StreamInfo {
+            index,
+            track_id,
+            kind,
+            codec: Codec::Unknown,
+            codec_tag: String::new(),
+            name: String::new(),
+            language: String::new(),
+            default: false,
+            width: 0,
+            height: 0,
+            fps: 0.0,
+            sample_rate: 0,
+            channels: 0,
+            extradata: Vec::new(),
+            detail: String::new(),
+            av1: None,
+            aac: None,
+        }
+    }
+
+    /// Display label for an audio/video stream, e.g. "Microphone" or "Audio 2".
+    pub fn label(&self, nth_of_kind: usize) -> String {
+        if !self.name.trim().is_empty() {
+            return self.name.trim().to_string();
+        }
+        match self.kind {
+            StreamKind::Video => format!("Video {}", nth_of_kind + 1),
+            StreamKind::Audio => format!("Audio {}", nth_of_kind + 1),
+            _ => format!("Stream {}", self.index),
+        }
+    }
+
+    /// Fill `detail` (and codec specific info) from codec / extradata.
+    pub fn finalize(&mut self) {
+        match self.codec {
+            Codec::Av1 => {
+                self.av1 = av1::parse_av1c(&self.extradata);
+                self.detail = match &self.av1 {
+                    Some(sh) => sh.describe(),
+                    None => "AV1".into(),
+                };
+            }
+            Codec::H264 => {
+                self.detail = describe_avcc(&self.extradata);
+            }
+            Codec::Aac => {
+                self.aac = AudioSpecificConfig::parse(&self.extradata);
+                if let Some(a) = &self.aac {
+                    if self.sample_rate == 0 {
+                        self.sample_rate = a.sample_rate;
+                    }
+                    if self.channels == 0 {
+                        self.channels = a.channels as u16;
+                    }
+                }
+                let prof = self.aac.as_ref().map(|a| a.profile_name()).unwrap_or("AAC");
+                self.detail = format!("{prof} {} kHz {}", self.sample_rate as f64 / 1000.0, channel_name(self.channels));
+            }
+            _ => {
+                self.detail = match self.kind {
+                    StreamKind::Audio => {
+                        format!("{} {} kHz {}", self.codec.name(), self.sample_rate as f64 / 1000.0, channel_name(self.channels))
+                    }
+                    _ => self.codec.name().to_string(),
+                }
+            }
+        }
+    }
+}
+
+pub fn channel_name(ch: u16) -> String {
+    match ch {
+        1 => "mono".into(),
+        2 => "stereo".into(),
+        6 => "5.1".into(),
+        8 => "7.1".into(),
+        n => format!("{n} ch"),
+    }
+}
+
+/// MPEG-4 AudioSpecificConfig (ISO 14496-3 1.6.2.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioSpecificConfig {
+    pub object_type: u8,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub frame_length: u16,
+}
+
+pub const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
+
+impl AudioSpecificConfig {
+    pub fn parse(d: &[u8]) -> Option<Self> {
+        let mut r = bits::BitReader::new(d);
+        if d.len() < 2 {
+            return None;
+        }
+        let mut aot = r.f(5) as u8;
+        if aot == 31 {
+            aot = 32 + r.f(6) as u8;
+        }
+        let idx = r.f(4) as usize;
+        let sample_rate = if idx == 15 { r.f(24) } else { *AAC_RATES.get(idx)? };
+        let channels = r.f(4) as u8;
+        // GASpecificConfig: frameLengthFlag
+        let frame_length = if matches!(aot, 1..=4 | 6 | 7 | 17 | 19..=23) && r.flag() { 960 } else { 1024 };
+        Some(AudioSpecificConfig { object_type: aot, sample_rate, channels, frame_length })
+    }
+
+    pub fn profile_name(&self) -> &'static str {
+        match self.object_type {
+            1 => "AAC Main",
+            2 => "AAC-LC",
+            3 => "AAC SSR",
+            4 => "AAC LTP",
+            5 => "HE-AAC",
+            29 => "HE-AACv2",
+            23 => "AAC-LD",
+            39 => "AAC-ELD",
+            _ => "AAC",
+        }
+    }
+}
+
+fn describe_avcc(d: &[u8]) -> String {
+    if d.len() < 4 || d[0] != 1 {
+        return "H.264".into();
+    }
+    let prof = match d[1] {
+        66 => "Baseline",
+        77 => "Main",
+        88 => "Extended",
+        100 => "High",
+        110 => "High 10",
+        122 => "High 4:2:2",
+        244 => "High 4:4:4",
+        _ => "",
+    };
+    format!("H.264 {} L{}.{}", prof, d[3] / 10, d[3] % 10)
+}
+
+#[derive(Clone, Debug)]
+pub struct MediaInfo {
+    pub path: PathBuf,
+    pub container: Container,
+    pub file_size: u64,
+    /// Seconds.
+    pub duration: f64,
+    pub title: String,
+    pub streams: Vec<StreamInfo>,
+}
+
+impl MediaInfo {
+    pub fn file_name(&self) -> String {
+        self.path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+    pub fn video(&self) -> Option<&StreamInfo> {
+        self.streams.iter().find(|s| s.kind == StreamKind::Video)
+    }
+    pub fn audio(&self) -> impl Iterator<Item = &StreamInfo> {
+        self.streams.iter().filter(|s| s.kind == StreamKind::Audio)
+    }
+    /// Short one-line summary for lists.
+    pub fn summary(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(v) = self.video() {
+            parts.push(format!("{} {}x{} {}fps", v.codec.name(), v.width, v.height, fmt_fps(v.fps)));
+        }
+        let na = self.audio().count();
+        if na > 0 {
+            parts.push(format!("{na} audio"));
+        }
+        parts.join("  ")
+    }
+}
+
+pub fn fmt_fps(f: f64) -> String {
+    if (f - f.round()).abs() < 0.005 {
+        format!("{}", f.round() as i64)
+    } else {
+        format!("{:.3}", f)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Packet {
+    pub stream: usize,
+    /// Presentation time in seconds.
+    pub pts: f64,
+    /// Duration in seconds (0 if unknown).
+    pub dur: f64,
+    pub key: bool,
+    pub data: Vec<u8>,
+}
+
+/// Something a demuxer can read: a file, or bytes in memory.
+pub trait ReadSeek: std::io::Read + std::io::Seek + Send {}
+impl<T: std::io::Read + std::io::Seek + Send> ReadSeek for T {}
+pub type Input = Box<dyn ReadSeek>;
+
+pub trait Demuxer {
+    fn info(&self) -> &MediaInfo;
+    /// Next packet in file order, `None` at end of stream.
+    fn next_packet(&mut self) -> Result<Option<Packet>>;
+    /// Position so that the next packets start at (or just before) `t` seconds,
+    /// at a video keyframe where possible.
+    fn seek(&mut self, t: f64) -> Result<()>;
+}
+
+/// Open a media file with the matching demuxer (detected by content).
+pub fn open(path: &Path) -> Result<Box<dyn Demuxer>> {
+    let mut head = [0u8; 12];
+    {
+        use std::io::Read;
+        let mut f = std::fs::File::open(path)?;
+        let n = f.read(&mut head)?;
+        if n < 8 {
+            return err("file too small");
+        }
+    }
+    if head[0..4] == [0x1A, 0x45, 0xDF, 0xA3] {
+        return Ok(Box::new(mkv::MkvDemuxer::open(path)?));
+    }
+    if &head[4..8] == b"ftyp" || &head[4..8] == b"moov" || &head[4..8] == b"mdat" || &head[4..8] == b"wide" || &head[4..8] == b"free" {
+        return Ok(Box::new(mp4::Mp4Demuxer::open(path)?));
+    }
+    // Transport stream: a sync byte every 188 bytes (or 192 in .m2ts).
+    if head[0] == 0x47 || head[4] == 0x47 {
+        return Ok(Box::new(ts::TsDemuxer::open(path)?));
+    }
+    err("unsupported file format (supported: MKV/WebM, MP4/MOV, MPEG-TS)")
+}
+
+/// Read only the headers of a file (video containers, then audio files).
+pub fn probe(path: &Path) -> Result<MediaInfo> {
+    match open(path) {
+        Ok(d) => Ok(d.info().clone()),
+        Err(e) => audiofile::probe(path).map_err(|ae| {
+            if is_audio_file(path) {
+                ae
+            } else {
+                e
+            }
+        }),
+    }
+}
+
+/// True for audio-only file extensions (MP3, WAV, FLAC, ...).
+pub fn is_audio_file(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| audiofile::AUDIO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+pub const MEDIA_EXTENSIONS: [&str; 9] = ["mkv", "webm", "mp4", "mov", "m4v", "m4a", "ts", "m2ts", "mts"];
+
+pub fn is_media_file(p: &Path) -> bool {
+    p.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| MEDIA_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+        || is_audio_file(p)
+}
+
+pub mod av1_tables;

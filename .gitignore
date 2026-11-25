@@ -1,0 +1,8 @@
+/target
+
+# Internal: kept on this PC only, never on GitHub
+/CLAUDE.md
+/RULES.md
+/docs/internal/
+# Speech model trained partly on private recordings (users add their own speech.tiem)
+/assets/speech.tiem

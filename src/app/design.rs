@@ -1,0 +1,1300 @@
+//! Title designs: layers of text and pictures moved by keyframes. Each
+//! keyframe holds a layer's place (its centre, as a share of the frame - it
+//! can sit outside the frame and fly in), scale and opacity, and how it moves
+//! on to the next keyframe. Text uses any TrueType font (our own reader);
+//! pictures are PNG files (our own decoder). A design renders the same way
+//! into the preview and into exports, and saves as a small text file
+//! (presets in the settings folder: titles\*.tietitle).
+
+use crate::gfx::ttf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// How a keyframe moves on to the next one.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub enum Ease {
+    #[default]
+    Linear,
+    /// Starts slowly.
+    In,
+    /// Settles gently (the usual one for flying in).
+    Out,
+    InOut,
+    /// Overshoots a little, then settles (a pop).
+    Back,
+    /// Stays put, then jumps at the next keyframe.
+    Hold,
+}
+
+pub const EASES: [(Ease, &str); 6] = [(Ease::Linear, "Linear"), (Ease::In, "Ease in"), (Ease::Out, "Ease out"), (Ease::InOut, "In and out"), (Ease::Back, "Pop"), (Ease::Hold, "Hold")];
+
+impl Ease {
+    pub fn apply(self, k: f32) -> f32 {
+        let k = k.clamp(0.0, 1.0);
+        match self {
+            Ease::Linear => k,
+            Ease::In => k * k * k,
+            Ease::Out => 1.0 - (1.0 - k).powi(3),
+            Ease::InOut => k * k * (3.0 - 2.0 * k),
+            Ease::Back => {
+                let c = 1.70158;
+                let x = k - 1.0;
+                1.0 + (c + 1.0) * x * x * x + c * x * x
+            }
+            Ease::Hold => 0.0,
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            Ease::Linear => "linear",
+            Ease::In => "in",
+            Ease::Out => "out",
+            Ease::InOut => "inout",
+            Ease::Back => "back",
+            Ease::Hold => "hold",
+        }
+    }
+    fn from_id(s: &str) -> Ease {
+        EASES.iter().map(|e| e.0).find(|e| e.id() == s).unwrap_or_default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Key {
+    /// Seconds from the title's start.
+    pub t: f64,
+    /// Centre, as a share of the frame (0..1 is inside; outside is off-screen).
+    pub x: f32,
+    pub y: f32,
+    pub scale: f32,
+    pub opacity: f32,
+    /// Turn in degrees, clockwise.
+    pub rot: f32,
+    pub ease: Ease,
+    /// Letter colour at this keyframe (0xAARRGGBB; 0 = the layer's own),
+    /// blended between keyframes.
+    pub color: u32,
+}
+
+impl Default for Key {
+    fn default() -> Self {
+        Key { t: 0.0, x: 0.5, y: 0.5, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Out, color: 0 }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Content {
+    Text {
+        text: String,
+        /// A .ttf file; empty = the interface font.
+        font: String,
+        /// Letter size (em) as a share of the frame height, at scale 1.
+        size: f32,
+        color: u32,
+        /// Outline colour (0 = none) and width as a share of the letter size.
+        outline: u32,
+        outline_w: f32,
+        /// Drop shadow: behind the letters, as if cast on a wall.
+        shadow: Shadow,
+        /// Inner shadow: inside the letters, cast from their edges.
+        inner: Shadow,
+        /// Box behind the text (0 = none; the top byte is its opacity).
+        boxed: u32,
+        bold: bool,
+        /// 0 left, 1 centre, 2 right.
+        align: u8,
+        /// Per line: its own alignment (0 left, 1 centre, 2 right, 3 = the
+        /// layer's) and a shift sideways in letter sizes (- left, + right).
+        lines: Vec<(u8, f32)>,
+        /// Selected words with their own placing (see `Span`).
+        spans: Vec<Span>,
+    },
+    Picture {
+        path: String,
+        /// Height as a share of the frame height, at scale 1.
+        size: f32,
+    },
+}
+
+/// A shadow on text (a drop shadow or an inner shadow). Lengths are in
+/// letter sizes, so it scales with the text (preview and export match).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadow {
+    pub on: bool,
+    /// Its colour; the top byte is how strong it is.
+    pub color: u32,
+    /// Which way it falls, in degrees (0 = right, 90 = down).
+    pub angle: f32,
+    /// How far it falls.
+    pub distance: f32,
+    /// How much bigger than the letters the shape it is cast from is.
+    pub size: f32,
+    /// Softness: how far its edge fades out.
+    pub fade: f32,
+    /// A further nudge across (+ right) and down (+ down).
+    pub dx: f32,
+    pub dy: f32,
+}
+
+impl Shadow {
+    /// The drop shadow as it always was (down-right, 60%, a hard edge).
+    pub const DROP: Shadow = Shadow { on: false, color: 0x9900_0000, angle: 45.0, distance: 0.085, size: 0.0, fade: 0.0, dx: 0.0, dy: 0.0 };
+    pub const INNER: Shadow = Shadow { on: false, color: 0xA000_0000, angle: 45.0, distance: 0.04, size: 0.0, fade: 0.04, dx: 0.0, dy: 0.0 };
+
+    /// Where it falls, in pixels for letters `em` pixels big.
+    pub fn offset(&self, em: f32) -> (f32, f32) {
+        let a = self.angle.to_radians();
+        ((a.cos() * self.distance + self.dx) * em, (a.sin() * self.distance + self.dy) * em)
+    }
+
+    /// How far it can reach past the letters, in pixels.
+    pub fn reach(&self, em: f32) -> f32 {
+        if !self.on {
+            return 0.0;
+        }
+        let (x, y) = self.offset(em);
+        x.abs().max(y.abs()) + (self.size + self.fade * 3.0) * em + 2.0
+    }
+
+    /// "on color angle distance size fade dx dy".
+    pub fn to_text(&self) -> String {
+        format!("{} {:08X} {} {} {} {} {} {}", self.on as u8, self.color, self.angle, self.distance, self.size, self.fade, self.dx, self.dy)
+    }
+
+    /// Reads `to_text`; a plain "1" / "0" (older files) is `base` on or off.
+    pub fn from_text(v: &str, base: Shadow) -> Shadow {
+        let p: Vec<&str> = v.split_whitespace().collect();
+        if p.len() < 8 {
+            return Shadow { on: v.trim() == "1", ..base };
+        }
+        let f = |i: usize, def: f32, lo: f32, hi: f32| p[i].parse::<f32>().unwrap_or(def).clamp(lo, hi);
+        Shadow {
+            on: p[0] == "1",
+            color: u32::from_str_radix(p[1], 16).unwrap_or(base.color),
+            angle: f(2, base.angle, -360.0, 720.0).rem_euclid(360.0),
+            distance: f(3, base.distance, 0.0, 2.0),
+            size: f(4, base.size, 0.0, 1.0),
+            fade: f(5, base.fade, 0.0, 2.0),
+            dx: f(6, 0.0, -2.0, 2.0),
+            dy: f(7, 0.0, -2.0, 2.0),
+        }
+    }
+}
+
+/// `src` grown by `r` pixels (a square brush).
+fn grow(src: &[u8], bw: i32, bh: i32, r: i32) -> Vec<u8> {
+    if r <= 0 {
+        return src.to_vec();
+    }
+    let mut tmp = vec![0u8; src.len()];
+    for y in 0..bh {
+        for x in 0..bw {
+            let mut v = 0u8;
+            for d in -r..=r {
+                let xx = x + d;
+                if xx >= 0 && xx < bw {
+                    v = v.max(src[(y * bw + xx) as usize]);
+                }
+            }
+            tmp[(y * bw + x) as usize] = v;
+        }
+    }
+    let mut out = vec![0u8; src.len()];
+    for y in 0..bh {
+        for x in 0..bw {
+            let mut v = 0u8;
+            for d in -r..=r {
+                let yy = y + d;
+                if yy >= 0 && yy < bh {
+                    v = v.max(tmp[(yy * bw + x) as usize]);
+                }
+            }
+            out[(y * bw + x) as usize] = v;
+        }
+    }
+    out
+}
+
+/// A shadow's shape: `src` grown by its size and softened by its fade.
+fn shadow_shape(src: &[u8], bw: i32, bh: i32, sh: &Shadow, em: f32) -> Vec<u8> {
+    let mut g = grow(src, bw, bh, (sh.size * em).round() as i32);
+    let r = sh.fade * em / 2.0;
+    if r > 0.0 {
+        crate::app::videofx::blur_plane(&mut g, bw as usize, bh as usize, 1, 0, 0, r);
+    }
+    g
+}
+
+/// `v` (bw x bh) at a point between pixels (bilinear); `outside` past the edges.
+fn sample(v: &[u8], bw: i32, bh: i32, x: f32, y: f32, outside: f32) -> f32 {
+    let (x0, y0) = (x.floor() as i32, y.floor() as i32);
+    let (fx, fy) = (x - x0 as f32, y - y0 as f32);
+    let at = |xx: i32, yy: i32| if xx < 0 || yy < 0 || xx >= bw || yy >= bh { outside } else { v[(yy * bw + xx) as usize] as f32 };
+    let top = at(x0, y0) * (1.0 - fx) + at(x0 + 1, y0) * fx;
+    let bot = at(x0, y0 + 1) * (1.0 - fx) + at(x0 + 1, y0 + 1) * fx;
+    top * (1.0 - fy) + bot * fy
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Layer {
+    pub name: String,
+    pub content: Content,
+    /// By time; never empty.
+    pub keys: Vec<Key>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Design {
+    pub name: String,
+    pub layers: Vec<Layer>,
+    /// Length when placed (seconds).
+    pub len: f64,
+    /// Credits roll: the first text layer scrolls up through the frame at this
+    /// many frame heights a second, and the length follows its line count
+    /// (0 = off).
+    pub roll: f32,
+    /// Sounds at chosen moments (seconds from the title's start).
+    pub sounds: Vec<TitleSound>,
+}
+
+/// A sound in a title: a file in the sounds folder, at `t` seconds, at `db`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TitleSound {
+    pub t: f64,
+    pub name: String,
+    pub db: f32,
+}
+
+impl Layer {
+    pub fn text(name: &str, text: &str, size: f32, color: u32) -> Layer {
+        Layer {
+            name: name.to_string(),
+            content: Content::Text { text: text.to_string(), font: String::new(), size, color, outline: 0, outline_w: 0.08, shadow: Shadow::DROP, inner: Shadow::INNER, boxed: 0, bold: false, align: 1, lines: Vec::new(), spans: Vec::new() },
+            keys: vec![Key::default()],
+        }
+    }
+
+    /// The layer's place, scale and opacity at `t` (keyframes eased in between).
+    pub fn state(&self, t: f64) -> Key {
+        let k = &self.keys;
+        if k.is_empty() {
+            return Key::default();
+        }
+        let i = k.partition_point(|x| x.t <= t);
+        if i == 0 {
+            return Key { t, ..k[0] };
+        }
+        if i >= k.len() {
+            return Key { t, ..k[k.len() - 1] };
+        }
+        let (a, b) = (k[i - 1], k[i]);
+        let f = a.ease.apply(((t - a.t) / (b.t - a.t).max(1e-6)) as f32);
+        let l = |p: f32, q: f32| p + (q - p) * f;
+        Key { t, x: l(a.x, b.x), y: l(a.y, b.y), scale: l(a.scale, b.scale), opacity: l(a.opacity, b.opacity).clamp(0.0, 1.0), rot: l(a.rot, b.rot), ease: a.ease, color: mix_color(a.color, b.color, self.base_color(), f) }
+    }
+
+    /// The layer's own letter colour (text), else white.
+    pub fn base_color(&self) -> u32 {
+        match &self.content {
+            Content::Text { color, .. } => *color,
+            _ => 0xFFFF_FFFF,
+        }
+    }
+
+    /// Index of a keyframe within half a frame (1/120 s) of `t`.
+    pub fn key_at(&self, t: f64) -> Option<usize> {
+        self.keys.iter().position(|k| (k.t - t).abs() < 1.0 / 120.0)
+    }
+
+    /// Puts `k` in at its time (replacing one there).
+    pub fn set_key(&mut self, k: Key) {
+        match self.key_at(k.t) {
+            Some(i) => self.keys[i] = k,
+            None => {
+                self.keys.push(k);
+                self.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rendering
+
+thread_local! {
+    static FONTS: std::cell::RefCell<HashMap<String, Option<Arc<ttf::Font>>>> = Default::default();
+    static GLYPHS: std::cell::RefCell<HashMap<(String, char, u32, bool), Arc<ttf::Bitmap>>> = Default::default();
+    static PICTURES: std::cell::RefCell<HashMap<String, Option<Arc<crate::media::png::Png>>>> = Default::default();
+}
+
+fn font(path: &str) -> Option<Arc<ttf::Font>> {
+    FONTS.with(|m| {
+        m.borrow_mut()
+            .entry(path.to_string())
+            .or_insert_with(|| if path.is_empty() { ttf::system_font() } else { std::fs::read(path).ok().and_then(ttf::Font::parse) }.or_else(ttf::system_font).map(Arc::new))
+            .clone()
+    })
+}
+
+fn glyph(path: &str, f: &ttf::Font, c: char, px: f32, bold: bool) -> Arc<ttf::Bitmap> {
+    let q = (px * 4.0).round() as u32;
+    GLYPHS.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() > 4000 {
+            m.clear();
+        }
+        m.entry((path.to_string(), c, q, bold)).or_insert_with(|| Arc::new(f.render(c, q as f32 / 4.0, if bold { 0.04 } else { 0.0 }))).clone()
+    })
+}
+
+pub fn picture(path: &str) -> Option<Arc<crate::media::png::Png>> {
+    PICTURES.with(|m| {
+        m.borrow_mut()
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                let d = std::fs::read(path).ok()?;
+                // PNG (with transparency) or JPEG.
+                crate::media::png::decode(&d).ok().or_else(|| crate::media::jpeg::decode(&d).ok().map(|j| crate::media::png::Png { w: j.w, h: j.h, px: j.px })).map(Arc::new)
+            })
+            .clone()
+    })
+}
+
+/// A rendered layer: straight-alpha 0xAARRGGBB pixels in a box at (x, y) of the frame.
+pub struct Patch {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub px: Vec<u32>,
+}
+
+/// Every layer of `d` at time `t` drawn for a w x h frame, bottom first.
+pub fn render(d: &Design, t: f64, w: i32, h: i32) -> Vec<Patch> {
+    d.layers.iter().filter_map(|l| render_layer(l, t, w, h)).collect()
+}
+
+fn over(dst: &mut u32, col: u32, a: f32) {
+    if a <= 0.0 {
+        return;
+    }
+    let da = (*dst >> 24) as f32 / 255.0;
+    let oa = a + da * (1.0 - a);
+    if oa <= 0.0 {
+        return;
+    }
+    let ch = |sh: u32| -> u32 {
+        let s = ((col >> sh) & 255) as f32;
+        let d = ((*dst >> sh) & 255) as f32;
+        ((s * a + d * da * (1.0 - a)) / oa).round().clamp(0.0, 255.0) as u32
+    };
+    *dst = ((oa * 255.0).round() as u32) << 24 | ch(16) << 16 | ch(8) << 8 | ch(0);
+}
+
+pub fn render_layer(l: &Layer, t: f64, w: i32, h: i32) -> Option<Patch> {
+    let st = l.state(t);
+    let p = render_upright(l, st, w, h)?;
+    let r = st.rot.rem_euclid(360.0);
+    if r.min(360.0 - r) < 0.05 {
+        return Some(p);
+    }
+    Some(rotate_patch(&p, st.rot))
+}
+
+/// A keyframe colour between `a` and `b` (0 = the layer's `base`) at `f` (0..1).
+fn mix_color(a: u32, b: u32, base: u32, f: f32) -> u32 {
+    if a == 0 && b == 0 {
+        return 0;
+    }
+    let (a, b) = (if a == 0 { base } else { a }, if b == 0 { base } else { b });
+    let ch = |sh: u32| {
+        let (x, y) = (((a >> sh) & 255) as f32, ((b >> sh) & 255) as f32);
+        ((x + (y - x) * f.clamp(0.0, 1.0)).round() as u32) << sh
+    };
+    ch(24) | ch(16) | ch(8) | ch(0)
+}
+
+/// `p` turned `deg` degrees clockwise about its centre (smooth edges).
+pub fn rotate_patch(p: &Patch, deg: f32) -> Patch {
+    let (sn, cs) = deg.to_radians().sin_cos();
+    let (hw, hh) = (p.w as f32 / 2.0, p.h as f32 / 2.0);
+    // The box that holds every turned corner.
+    let ext_w = hw * cs.abs() + hh * sn.abs();
+    let ext_h = hw * sn.abs() + hh * cs.abs();
+    let (nw, nh) = ((ext_w * 2.0).ceil() as i32 + 2, (ext_h * 2.0).ceil() as i32 + 2);
+    let (ncx, ncy) = (nw as f32 / 2.0, nh as f32 / 2.0);
+    // Premultiplied samples, so transparent pixels don't darken the edges.
+    let get = |x: i32, y: i32| -> [f32; 4] {
+        if x < 0 || y < 0 || x >= p.w || y >= p.h {
+            return [0.0; 4];
+        }
+        let c = p.px[(y * p.w + x) as usize];
+        let a = (c >> 24) as f32 / 255.0;
+        [a, ((c >> 16) & 255) as f32 * a, ((c >> 8) & 255) as f32 * a, (c & 255) as f32 * a]
+    };
+    let mut px = vec![0u32; (nw * nh).max(0) as usize];
+    for y in 0..nh {
+        for x in 0..nw {
+            // Back into the upright patch (inverse turn).
+            let (dx, dy) = (x as f32 + 0.5 - ncx, y as f32 + 0.5 - ncy);
+            let sx = dx * cs + dy * sn + hw - 0.5;
+            let sy = -dx * sn + dy * cs + hh - 0.5;
+            if sx < -1.0 || sy < -1.0 || sx > p.w as f32 || sy > p.h as f32 {
+                continue;
+            }
+            let (x0, y0) = (sx.floor() as i32, sy.floor() as i32);
+            let (fx, fy) = (sx - x0 as f32, sy - y0 as f32);
+            let (a, b, c, d) = (get(x0, y0), get(x0 + 1, y0), get(x0, y0 + 1), get(x0 + 1, y0 + 1));
+            let mut o = [0f32; 4];
+            for i in 0..4 {
+                o[i] = (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy;
+            }
+            if o[0] <= 0.002 {
+                continue;
+            }
+            let ch = |v: f32| (v / o[0]).round().clamp(0.0, 255.0) as u32;
+            px[(y * nw + x) as usize] = ((o[0] * 255.0).round() as u32) << 24 | ch(o[1]) << 16 | ch(o[2]) << 8 | ch(o[3]);
+        }
+    }
+    let (cx, cy) = (p.x as f32 + hw, p.y as f32 + hh);
+    Patch { x: (cx - ncx).round() as i32, y: (cy - ncy).round() as i32, w: nw, h: nh, px }
+}
+
+fn render_upright(l: &Layer, st: Key, w: i32, h: i32) -> Option<Patch> {
+    if st.opacity <= 0.003 || st.scale <= 0.001 {
+        return None;
+    }
+    let (cx, cy) = (st.x * w as f32, st.y * h as f32);
+    match &l.content {
+        Content::Picture { path, size } => {
+            let img = picture(path)?;
+            let ph = (size * h as f32 * st.scale).max(1.0);
+            let pw = ph * img.w as f32 / img.h.max(1) as f32;
+            let (x0, y0) = ((cx - pw / 2.0) as i32, (cy - ph / 2.0) as i32);
+            let (bw, bh) = (pw.ceil() as i32 + 1, ph.ceil() as i32 + 1);
+            if bw * bh > 40_000_000 {
+                return None;
+            }
+            let mut px = vec![0u32; (bw * bh) as usize];
+            for y in 0..bh {
+                let sy = ((y as f32 / ph) * img.h as f32) as usize;
+                if sy >= img.h {
+                    continue;
+                }
+                for x in 0..bw {
+                    let sx = ((x as f32 / pw) * img.w as f32) as usize;
+                    if sx >= img.w {
+                        continue;
+                    }
+                    let p = img.px[sy * img.w + sx];
+                    let a = ((p >> 24) as f32 / 255.0) * st.opacity;
+                    over(&mut px[(y * bw + x) as usize], p | 0xFF00_0000, a);
+                }
+            }
+            Some(Patch { x: x0, y: y0, w: bw, h: bh, px })
+        }
+        Content::Text { text, font: fp, size, color, outline, outline_w, shadow, inner, boxed, bold, align, lines: line_fmt, spans } => {
+            if text.trim().is_empty() {
+                return None;
+            }
+            // A keyframed colour, when the keyframes have one.
+            let keyed = st.color;
+            let color = if keyed != 0 { &keyed } else { color };
+            let f = font(fp)?;
+            let em = (size * h as f32 * st.scale).max(1.0);
+            let sc = em / f.em().max(1.0);
+            let asc = f.ascender * sc;
+            let line_h = (f.ascender - f.descender) * sc * 1.1;
+            let lines: Vec<&str> = text.split('\n').collect();
+            // Each line's letters: (char, advance, its span), and where the line starts in the text.
+            let mut at = 0usize;
+            let rows: Vec<Vec<(char, f32, Option<Span>)>> = lines
+                .iter()
+                .map(|ln| {
+                    let row = ln
+                        .chars()
+                        .enumerate()
+                        .map(|(k, c)| (c, glyph(fp, &f, c, em, *bold).adv, spans.iter().find(|sp| at + k >= sp.a && at + k < sp.b).copied()))
+                        .collect();
+                    at += ln.chars().count() + 1;
+                    row
+                })
+                .collect();
+            let lifted = |sp: &Option<Span>| sp.is_some_and(|sp| sp.align < 3);
+            // Line widths without the words placed on their own; those words' runs.
+            let widths: Vec<f32> = rows.iter().map(|r| r.iter().filter(|g| !lifted(&g.2)).map(|g| g.1).sum()).collect();
+            let runs: Vec<Vec<(Span, f32, Vec<char>)>> = rows
+                .iter()
+                .map(|r| {
+                    let mut out: Vec<(Span, f32, Vec<char>)> = Vec::new();
+                    for g in r.iter().filter(|g| lifted(&g.2)) {
+                        let sp = g.2.unwrap_or(Span { a: 0, b: 0, align: 3, shift: 0.0 });
+                        match out.last_mut() {
+                            Some(l) if l.0 == sp => {
+                                l.1 += g.1;
+                                l.2.push(g.0);
+                            }
+                            _ => out.push((sp, g.1, vec![g.0])),
+                        }
+                    }
+                    out
+                })
+                .collect();
+            // Shifted lines and words make the block wider on that side.
+            let shift_of = |li: usize| line_fmt.get(li).map_or(0.0, |l| l.1) * em;
+            let shifts: Vec<f32> = (0..lines.len()).flat_map(|li| std::iter::once(shift_of(li)).chain(spans.iter().map(move |sp| shift_of(li) + sp.shift * em))).collect();
+            let left_room = shifts.iter().map(|v| (-v).max(0.0)).fold(0.0, f32::max);
+            let right_room = shifts.iter().map(|v| v.max(0.0)).fold(0.0, f32::max);
+            let tw0 = widths.iter().cloned().chain(runs.iter().flatten().map(|r| r.1)).fold(0.0, f32::max);
+            let tw = tw0 + left_room + right_room;
+            let th = line_h * lines.len() as f32;
+            let ow = if *outline != 0 { (outline_w * em).max(1.0) } else { 0.0 };
+            let pad = if *boxed != 0 { em * 0.3 } else { 0.0 };
+            // Room around the letters for the outline, the box and the drop shadow.
+            let margin = (ow + pad + em * 0.12).max(shadow.reach(em)).ceil() as i32 + 2;
+            let (bw, bh) = (tw.ceil() as i32 + 2 * margin, th.ceil() as i32 + 2 * margin);
+            if bw * bh > 40_000_000 {
+                return None;
+            }
+            // Letters as coverage.
+            let mut mask = vec![0u8; (bw * bh) as usize];
+            let mut put = |c: char, pen: f32, base: f32| {
+                let g = glyph(fp, &f, c, em, *bold);
+                {
+                    let (gx, gy) = (pen.round() as i32 + g.ox, base.round() as i32 + g.oy);
+                    for yy in 0..g.h {
+                        let y = gy + yy;
+                        if y < 0 || y >= bh {
+                            continue;
+                        }
+                        for xx in 0..g.w {
+                            let x = gx + xx;
+                            if x < 0 || x >= bw {
+                                continue;
+                            }
+                            let v = g.a[(yy * g.w + xx) as usize];
+                            let m = &mut mask[(y * bw + x) as usize];
+                            *m = (*m).max(v);
+                        }
+                    }
+                }
+            };
+            for (li, row) in rows.iter().enumerate() {
+                let a = line_fmt.get(li).map_or(3, |l| l.0);
+                let a = if a > 2 { *align } else { a };
+                let place = |a: u8, w: f32| match a {
+                    0 => 0.0,
+                    2 => tw0 - w,
+                    _ => (tw0 - w) / 2.0,
+                };
+                let x0 = margin as f32 + left_room + shift_of(li);
+                let base = margin as f32 + li as f32 * line_h + asc;
+                let mut pen = x0 + place(a, widths[li]);
+                for (c, adv, sp) in row {
+                    if lifted(sp) {
+                        continue;
+                    }
+                    put(*c, pen + sp.map_or(0.0, |sp| sp.shift * em), base);
+                    pen += adv;
+                }
+                // Words placed on their own: at the block's edge or centre on this line.
+                for (sp, w, chars) in &runs[li] {
+                    let mut pen = x0 + place(sp.align, *w) + sp.shift * em;
+                    for c in chars {
+                        put(*c, pen, base);
+                        pen += glyph(fp, &f, *c, em, *bold).adv;
+                    }
+                }
+            }
+            let mut px = vec![0u32; (bw * bh) as usize];
+            let op = st.opacity;
+            if *boxed != 0 {
+                let ba = (*boxed >> 24) as f32 / 255.0 * op;
+                let (x0, y0) = ((margin as f32 - pad) as i32, (margin as f32 - pad * 0.6) as i32);
+                let (x1, y1) = ((margin as f32 + tw + pad) as i32, (margin as f32 + th + pad * 0.6) as i32);
+                for y in y0.max(0)..y1.min(bh) {
+                    for x in x0.max(0)..x1.min(bw) {
+                        over(&mut px[(y * bw + x) as usize], *boxed | 0xFF00_0000, ba);
+                    }
+                }
+            }
+            // Outline: the letters grown by the outline width.
+            let thick = if ow > 0.0 { Some(grow(&mask, bw, bh, ow.ceil() as i32)) } else { None };
+            // Drop shadow: the letters (with their outline) grown by its size,
+            // softened by its fade, cast to one side.
+            if shadow.on {
+                let shape = shadow_shape(thick.as_ref().unwrap_or(&mask), bw, bh, shadow, em);
+                let (ox, oy) = shadow.offset(em);
+                let sa = (shadow.color >> 24) as f32 / 255.0 * op;
+                for y in 0..bh {
+                    for x in 0..bw {
+                        let v = sample(&shape, bw, bh, x as f32 - ox, y as f32 - oy, 0.0);
+                        if v > 0.0 {
+                            over(&mut px[(y * bw + x) as usize], shadow.color | 0xFF00_0000, v / 255.0 * sa);
+                        }
+                    }
+                }
+            }
+            if let Some(g) = &thick {
+                for (i, v) in g.iter().enumerate() {
+                    over(&mut px[i], *outline | 0xFF00_0000, *v as f32 / 255.0 * op);
+                }
+            }
+            let ca = (*color >> 24) as f32 / 255.0;
+            for (i, v) in mask.iter().enumerate() {
+                over(&mut px[i], *color | 0xFF00_0000, *v as f32 / 255.0 * op * ca);
+            }
+            // Inner shadow: what is outside the letters, grown and softened,
+            // cast inwards; drawn only on the letters.
+            if inner.on {
+                let outside: Vec<u8> = mask.iter().map(|v| 255 - v).collect();
+                let shape = shadow_shape(&outside, bw, bh, inner, em);
+                let (ox, oy) = inner.offset(em);
+                let ia = (inner.color >> 24) as f32 / 255.0 * op * ca;
+                for y in 0..bh {
+                    for x in 0..bw {
+                        let i = (y * bw + x) as usize;
+                        if mask[i] == 0 {
+                            continue;
+                        }
+                        let v = sample(&shape, bw, bh, x as f32 - ox, y as f32 - oy, 255.0);
+                        if v > 0.0 {
+                            over(&mut px[i], inner.color | 0xFF00_0000, v / 255.0 * mask[i] as f32 / 255.0 * ia);
+                        }
+                    }
+                }
+            }
+            Some(Patch { x: (cx - bw as f32 / 2.0) as i32, y: (cy - bh as f32 / 2.0) as i32, w: bw, h: bh, px })
+        }
+    }
+}
+
+/// Draws a design over a planar 4:2:0 frame (exports).
+pub fn burn_i420(buf: &mut [u8], w: usize, h: usize, d: &Design, t: f64) {
+    for p in render(d, t, w as i32, h as i32) {
+        blend_patch_i420(buf, w, h, &p);
+    }
+}
+
+/// Blends a rendered patch into a planar 4:2:0 frame.
+pub fn blend_patch_i420(buf: &mut [u8], w: usize, h: usize, p: &Patch) {
+    let ysz = w * h;
+    let csz = (w / 2) * (h / 2);
+    {
+        for yy in 0..p.h {
+            let fy = p.y + yy;
+            if fy < 0 || fy >= h as i32 {
+                continue;
+            }
+            for xx in 0..p.w {
+                let fx = p.x + xx;
+                if fx < 0 || fx >= w as i32 {
+                    continue;
+                }
+                let c = p.px[(yy * p.w + xx) as usize];
+                let a = (c >> 24) as f32 / 255.0;
+                if a <= 0.0 {
+                    continue;
+                }
+                let (r, g, b) = (((c >> 16) & 255) as f32, ((c >> 8) & 255) as f32, (c & 255) as f32);
+                let (y, u, v) = (16.0 + 0.1826 * r + 0.6142 * g + 0.0620 * b, 128.0 - 0.1006 * r - 0.3386 * g + 0.4392 * b, 128.0 + 0.4392 * r - 0.3989 * g - 0.0403 * b);
+                let i = fy as usize * w + fx as usize;
+                buf[i] = (buf[i] as f32 + (y - buf[i] as f32) * a).round() as u8;
+                if fx % 2 == 0 && fy % 2 == 0 {
+                    let ci = (fy as usize / 2) * (w / 2) + fx as usize / 2;
+                    for (base, val) in [(ysz, u), (ysz + csz, v)] {
+                        let o = buf[base + ci] as f32;
+                        buf[base + ci] = (o + (val - o) * a).round() as u8;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Draws a design over the picture in `frame` on the interface canvas (the preview).
+pub fn draw_canvas(c: &mut crate::gfx::Canvas, frame: crate::gfx::Rect, d: &Design, t: f64) {
+    c.push_clip(frame);
+    for p in render(d, t, frame.w, frame.h) {
+        c.blit_argb_rect(frame.x + p.x, frame.y + p.y, p.w, p.h, &p.px);
+    }
+    c.pop_clip();
+}
+
+// ---------------------------------------------------------------------------
+// Saving: a small text file, one setting per line.
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\n', "\\n")
+}
+
+fn unesc(s: &str) -> String {
+    let mut o = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('n') => o.push('\n'),
+                Some(x) => o.push(x),
+                None => {}
+            }
+        } else {
+            o.push(c);
+        }
+    }
+    o
+}
+
+impl Design {
+    /// A credits roll fitted to its words: the first text layer starts just
+    /// below the frame and leaves over the top at `roll` frame heights a
+    /// second; the length is however long that takes. Nothing changes when
+    /// `roll` is 0.
+    pub fn fit_roll(&mut self) {
+        if self.roll <= 0.0 {
+            return;
+        }
+        let speed = self.roll.max(0.01);
+        let Some(l) = self.layers.iter_mut().find(|l| matches!(l.content, Content::Text { .. })) else { return };
+        let Content::Text { text, size, .. } = &l.content else { return };
+        let lines = text.lines().count().max(1) as f32;
+        // Line height as a share of the frame height (as the renderer spaces lines).
+        let h = lines * size * 1.35;
+        let (y0, y1) = (1.0 + h / 2.0 + 0.02, -h / 2.0 - 0.02);
+        let len = ((y0 - y1) / speed) as f64;
+        let x = l.keys.first().map_or(0.5, |k| k.x);
+        l.keys = vec![
+            Key { t: 0.0, x, y: y0, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Linear, color: 0 },
+            Key { t: len, x, y: y1, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Linear, color: 0 },
+        ];
+        self.len = len.clamp(0.5, 600.0);
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut o = format!("TIETITLE 1\nname={}\nlen={}\n", esc(&self.name), self.len);
+        if self.roll > 0.0 {
+            o += &format!("roll={}\n", self.roll);
+        }
+        for snd in &self.sounds {
+            o += &format!("sound={} {} {}\n", snd.t, snd.db, esc(&snd.name));
+        }
+        for l in &self.layers {
+            match &l.content {
+                Content::Text { text, font, size, color, outline, outline_w, shadow, inner, boxed, bold, align, lines, spans } => {
+                    o += &format!("text={}\n", esc(&l.name));
+                    if lines.iter().any(|l| l.0 < 3 || l.1 != 0.0) {
+                        o += &format!("lines={}\n", lines.iter().map(|(a, sft)| format!("{a}:{sft}")).collect::<Vec<_>>().join(","));
+                    }
+                    if !spans.is_empty() {
+                        o += &format!("spans={}\n", spans.iter().map(|sp| format!("{}-{}:{}:{}", sp.a, sp.b, sp.align, sp.shift)).collect::<Vec<_>>().join(","));
+                    }
+                    o += &format!("words={}\nfont={}\nsize={size}\ncolor={color:08X}\noutline={outline:08X} {outline_w}\nshadow={}\ninner={}\nbox={boxed:08X}\nbold={}\nalign={align}\n", esc(text), esc(font), shadow.to_text(), inner.to_text(), *bold as u8);
+                }
+                Content::Picture { path, size } => {
+                    o += &format!("picture={}\npath={}\nsize={size}\n", esc(&l.name), esc(path));
+                }
+            }
+            for k in &l.keys {
+                o += &format!("key={} {} {} {} {} {} {} {:08X}\n", k.t, k.x, k.y, k.scale, k.opacity, k.ease.id(), k.rot, k.color);
+            }
+        }
+        o
+    }
+
+    pub fn from_text(s: &str) -> Option<Design> {
+        let mut lines = s.lines();
+        if !lines.next()?.starts_with("TIETITLE") {
+            return None;
+        }
+        let mut d = Design { name: String::new(), layers: Vec::new(), len: 4.0, roll: 0.0, sounds: Vec::new() };
+        for line in lines {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let last = d.layers.last_mut();
+            match (k, last) {
+                ("name", _) => d.name = unesc(v),
+                ("len", _) => d.len = v.parse().unwrap_or(4.0f64).clamp(0.2, 600.0),
+                ("roll", _) => d.roll = v.parse().unwrap_or(0.0f32).clamp(0.0, 2.0),
+                ("sound", _) => {
+                    let mut it = v.splitn(3, ' ');
+                    let t = it.next().and_then(|x| x.parse::<f64>().ok());
+                    let db = it.next().and_then(|x| x.parse::<f32>().ok());
+                    if let (Some(t), Some(db), Some(n)) = (t, db, it.next()) {
+                        d.sounds.push(TitleSound { t: t.max(0.0), name: unesc(n), db: db.clamp(-40.0, 12.0) });
+                    }
+                }
+                ("text", _) => {
+                    let mut l = Layer::text(&unesc(v), "", 0.08, 0xFFFF_FFFF);
+                    l.keys.clear();
+                    d.layers.push(l);
+                }
+                ("picture", _) => d.layers.push(Layer { name: unesc(v), content: Content::Picture { path: String::new(), size: 0.3 }, keys: Vec::new() }),
+                ("key", Some(l)) => {
+                    let p: Vec<&str> = v.split(' ').collect();
+                    let f = |i: usize, def: f32| p.get(i).and_then(|x| x.parse().ok()).unwrap_or(def);
+                    l.keys.push(Key { t: p.first().and_then(|x| x.parse().ok()).unwrap_or(0.0), x: f(1, 0.5), y: f(2, 0.5), scale: f(3, 1.0).max(0.0), opacity: f(4, 1.0).clamp(0.0, 1.0), rot: f(6, 0.0).clamp(-36000.0, 36000.0), ease: Ease::from_id(p.get(5).unwrap_or(&"")), color: p.get(7).and_then(|x| u32::from_str_radix(x, 16).ok()).unwrap_or(0) });
+                }
+                (k, Some(l)) => match &mut l.content {
+                    Content::Text { text, font, size, color, outline, outline_w, shadow, inner, boxed, bold, align, lines, spans } => match k {
+                        "spans" => {
+                            *spans = v
+                                .split(',')
+                                .filter_map(|p| {
+                                    let mut it = p.split(':');
+                                    let (a, b) = it.next()?.split_once('-')?;
+                                    let (a, b) = (a.parse::<usize>().ok()?, b.parse::<usize>().ok()?);
+                                    let align = it.next()?.parse::<u8>().ok()?.min(3);
+                                    let shift = it.next()?.parse::<f32>().ok()?.clamp(-10.0, 10.0);
+                                    (b > a).then_some(Span { a, b, align, shift })
+                                })
+                                .collect()
+                        }
+                        "lines" => *lines = v.split(',').filter_map(|p| p.split_once(':').and_then(|(a, sft)| Some((a.parse::<u8>().ok()?.min(3), sft.parse::<f32>().ok()?.clamp(-10.0, 10.0))))).collect(),
+                        "words" => *text = unesc(v),
+                        "font" => *font = unesc(v),
+                        "size" => *size = v.parse().unwrap_or(0.08f32).clamp(0.005, 2.0),
+                        "color" => *color = u32::from_str_radix(v, 16).unwrap_or(0xFFFF_FFFF),
+                        "outline" => {
+                            let (c, wd) = v.split_once(' ').unwrap_or((v, "0.08"));
+                            *outline = u32::from_str_radix(c, 16).unwrap_or(0);
+                            *outline_w = wd.parse().unwrap_or(0.08f32).clamp(0.0, 0.5);
+                        }
+                        "shadow" => *shadow = Shadow::from_text(v, Shadow::DROP),
+                        "inner" => *inner = Shadow::from_text(v, Shadow::INNER),
+                        "box" => *boxed = u32::from_str_radix(v, 16).unwrap_or(0),
+                        "bold" => *bold = v == "1",
+                        "align" => *align = v.parse().unwrap_or(1u8).min(2),
+                        _ => {}
+                    },
+                    Content::Picture { path, size } => match k {
+                        "path" => *path = unesc(v),
+                        "size" => *size = v.parse().unwrap_or(0.3f32).clamp(0.005, 3.0),
+                        _ => {}
+                    },
+                },
+                _ => {}
+            }
+        }
+        for l in &mut d.layers {
+            if l.keys.is_empty() {
+                l.keys.push(Key::default());
+            }
+            l.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+        Some(d)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Presets: built in, and saved by the user.
+
+/// Where saved presets live (settings folder\titles).
+pub fn presets_dir() -> Option<PathBuf> {
+    super::prefs::config_dir().map(|d| d.join("titles"))
+}
+
+/// Saved presets: (file, design), by name.
+pub fn saved_presets() -> Vec<(PathBuf, Design)> {
+    let Some(dir) = presets_dir() else { return Vec::new() };
+    let mut v: Vec<(PathBuf, Design)> = std::fs::read_dir(&dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "tietitle"))
+        .filter_map(|p| std::fs::read_to_string(&p).ok().and_then(|s| Design::from_text(&s)).map(|d| (p, d)))
+        .collect();
+    v.sort_by_key(|a| a.1.name.to_lowercase());
+    v
+}
+
+/// Saves `d` as a preset named `name` (replacing one of that name); returns its file.
+pub fn save_preset(d: &Design, name: &str) -> std::io::Result<PathBuf> {
+    let dir = presets_dir().ok_or_else(|| std::io::Error::other("no settings folder"))?;
+    std::fs::create_dir_all(&dir)?;
+    let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect();
+    let path = dir.join(format!("{}.tietitle", safe.trim()));
+    let mut d = d.clone();
+    d.name = name.to_string();
+    std::fs::write(&path, d.to_text())?;
+    Ok(path)
+}
+
+/// The built-in presets.
+pub fn builtin_presets() -> Vec<Design> {
+    let key = |t: f64, x: f32, y: f32, scale: f32, opacity: f32, ease: Ease| Key { t, x, y, scale, opacity, rot: 0.0, ease, color: 0 };
+    let text = |words: &str, size: f32, color: u32, outline: u32, boxed: u32, keys: Vec<Key>| -> Layer {
+        let mut l = Layer::text("Text", words, size, color);
+        if let Content::Text { outline: o, boxed: b, shadow, .. } = &mut l.content {
+            *o = outline;
+            *b = boxed;
+            shadow.on = outline == 0 && boxed == 0;
+        }
+        l.keys = keys;
+        l
+    };
+    vec![
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Fly in".into(),
+            len: 4.0,
+            layers: vec![text("Your title", 0.12, 0xFFFF_FFFF, 0xFF10_1014, 0, vec![key(0.0, -0.4, 0.5, 1.0, 1.0, Ease::Out), key(0.7, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.4, 0.5, 0.5, 1.0, 1.0, Ease::In), key(4.0, 1.4, 0.5, 1.0, 1.0, Ease::Linear)])],
+        },
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Lower third".into(),
+            len: 5.0,
+            layers: vec![
+                text("Name", 0.06, 0xFFFF_FFFF, 0, 0xD010_1014, vec![key(0.0, -0.2, 0.8, 1.0, 1.0, Ease::Out), key(0.5, 0.22, 0.8, 1.0, 1.0, Ease::Linear), key(4.5, 0.22, 0.8, 1.0, 1.0, Ease::Linear), key(5.0, 0.22, 0.8, 1.0, 0.0, Ease::Linear)]),
+                text("What they do", 0.035, 0xFFFF_D23C, 0, 0xD010_1014, vec![key(0.15, -0.2, 0.88, 1.0, 1.0, Ease::Out), key(0.65, 0.2, 0.88, 1.0, 1.0, Ease::Linear), key(4.5, 0.2, 0.88, 1.0, 1.0, Ease::Linear), key(5.0, 0.2, 0.88, 1.0, 0.0, Ease::Linear)]),
+            ],
+        },
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Pop".into(),
+            len: 3.0,
+            layers: vec![text("WOW!", 0.18, 0xFFFF_D23C, 0xFF10_1014, 0, vec![key(0.0, 0.5, 0.5, 0.2, 0.0, Ease::Back), key(0.35, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(2.6, 0.5, 0.5, 1.0, 1.0, Ease::In), key(3.0, 0.5, 0.5, 0.3, 0.0, Ease::Linear)])],
+        },
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Fade".into(),
+            len: 4.0,
+            layers: vec![text("Chapter one", 0.09, 0xFFFF_FFFF, 0, 0, vec![key(0.0, 0.5, 0.5, 1.0, 0.0, Ease::InOut), key(0.8, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.2, 0.5, 0.5, 1.0, 1.0, Ease::InOut), key(4.0, 0.5, 0.5, 1.0, 0.0, Ease::Linear)])],
+        },
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Rise".into(),
+            len: 4.0,
+            layers: vec![text("Rising up", 0.09, 0xFFFF_FFFF, 0xFF10_1014, 0, vec![key(0.0, 0.5, 0.65, 1.0, 0.0, Ease::Out), key(0.6, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.4, 0.5, 0.5, 1.0, 1.0, Ease::In), key(4.0, 0.5, 0.35, 1.0, 0.0, Ease::Linear)])],
+        },
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Neon".into(),
+            len: 4.0,
+            layers: vec![text("NEON", 0.14, 0xFF3C_C8FF, 0xFFFF_64DC, 0, vec![key(0.0, 0.5, 0.5, 0.9, 0.0, Ease::Out), key(0.5, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.5, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(4.0, 0.5, 0.5, 1.1, 0.0, Ease::Linear)])],
+        },
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Top banner".into(),
+            len: 4.0,
+            layers: vec![text("Breaking news", 0.05, 0xFF10_1014, 0, 0xF0FF_D23C, vec![key(0.0, 0.5, -0.1, 1.0, 1.0, Ease::Out), key(0.5, 0.5, 0.1, 1.0, 1.0, Ease::Linear), key(3.5, 0.5, 0.1, 1.0, 1.0, Ease::In), key(4.0, 0.5, -0.1, 1.0, 1.0, Ease::Linear)])],
+        },
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Corner tag".into(),
+            len: 4.0,
+            layers: vec![text("@yourname", 0.04, 0xFFFF_FFFF, 0, 0x9000_0000, vec![key(0.0, 0.88, 0.08, 1.0, 0.0, Ease::Linear), key(0.4, 0.88, 0.08, 1.0, 1.0, Ease::Linear), key(3.6, 0.88, 0.08, 1.0, 1.0, Ease::Linear), key(4.0, 0.88, 0.08, 1.0, 0.0, Ease::Linear)])],
+        },
+    ]
+}
+
+/// Ready-made titles for videos (subscribe, newsletter, credits, like and
+/// comment): starting points to change and save as your own.
+pub fn template_presets() -> Vec<Design> {
+    let key = |t: f64, x: f32, y: f32, scale: f32, opacity: f32, ease: Ease| Key { t, x, y, scale, opacity, rot: 0.0, ease, color: 0 };
+    let text = |name: &str, words: &str, size: f32, color: u32, boxed: u32, bold: bool, keys: Vec<Key>| -> Layer {
+        let mut l = Layer::text(name, words, size, color);
+        if let Content::Text { boxed: b, bold: bd, shadow, .. } = &mut l.content {
+            *b = boxed;
+            *bd = bold;
+            shadow.on = boxed == 0;
+        }
+        l.keys = keys;
+        l
+    };
+    let mut credits = Design {
+        roll: 0.12,
+        sounds: Vec::new(),
+        name: "Credits roll".into(),
+        len: 10.0,
+        layers: vec![text(
+            "Credits",
+            "Thanks for watching\n\nEdited by\nYour name\n\nCamera\nYour friend\n\nMusic\nThe artist\n\nSee you next time!",
+            0.055,
+            0xFFFF_FFFF,
+            0,
+            false,
+            vec![key(0.0, 0.5, 1.3, 1.0, 1.0, Ease::Linear)],
+        )],
+    };
+    credits.fit_roll();
+    vec![
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Subscribe".into(),
+            len: 5.0,
+            layers: vec![
+                text("Button", " SUBSCRIBE ", 0.06, 0xFFFF_FFFF, 0xF0E0_2828, true, vec![key(0.0, 0.78, 0.8, 0.2, 0.0, Ease::Back), key(0.4, 0.78, 0.8, 1.0, 1.0, Ease::Linear), key(1.6, 0.78, 0.8, 1.0, 1.0, Ease::Back), key(1.8, 0.78, 0.8, 0.9, 1.0, Ease::Back), key(2.1, 0.78, 0.8, 1.0, 1.0, Ease::Linear), key(4.5, 0.78, 0.8, 1.0, 1.0, Ease::In), key(5.0, 0.78, 0.8, 0.6, 0.0, Ease::Linear)]),
+                text("Line", "New videos every week", 0.032, 0xFFFF_FFFF, 0, false, vec![key(0.3, 0.78, 0.9, 1.0, 0.0, Ease::Out), key(0.8, 0.78, 0.885, 1.0, 1.0, Ease::Linear), key(4.5, 0.78, 0.885, 1.0, 1.0, Ease::Linear), key(5.0, 0.78, 0.885, 1.0, 0.0, Ease::Linear)]),
+            ],
+        },
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Newsletter".into(),
+            len: 6.0,
+            layers: vec![
+                text("Title", "Join the newsletter", 0.055, 0xFFFF_FFFF, 0xD01C_2A48, true, vec![key(0.0, -0.3, 0.78, 1.0, 1.0, Ease::Out), key(0.6, 0.26, 0.78, 1.0, 1.0, Ease::Linear), key(5.4, 0.26, 0.78, 1.0, 1.0, Ease::In), key(6.0, -0.3, 0.78, 1.0, 1.0, Ease::Linear)]),
+                text("Link", "Link in the description", 0.034, 0xFF3C_C8FF, 0xD01C_2A48, false, vec![key(0.15, -0.3, 0.87, 1.0, 1.0, Ease::Out), key(0.75, 0.22, 0.87, 1.0, 1.0, Ease::Linear), key(5.4, 0.22, 0.87, 1.0, 1.0, Ease::In), key(6.0, -0.3, 0.87, 1.0, 1.0, Ease::Linear)]),
+            ],
+        },
+        credits,
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Like and comment".into(),
+            len: 4.0,
+            layers: vec![text("Text", "Like  -  Comment  -  Share", 0.06, 0xFFFF_D23C, 0, true, vec![key(0.0, 0.5, 0.92, 1.0, 0.0, Ease::Out), key(0.5, 0.5, 0.85, 1.0, 1.0, Ease::Linear), key(3.5, 0.5, 0.85, 1.0, 1.0, Ease::In), key(4.0, 0.5, 0.92, 1.0, 0.0, Ease::Linear)])],
+        },
+    ]
+}
+
+/// TrueType fonts of the system: (name, file).
+pub fn system_fonts() -> Vec<(String, String)> {
+    let dir: PathBuf = if cfg!(windows) {
+        std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into()).join("Fonts")
+    } else {
+        PathBuf::from("/usr/share/fonts")
+    };
+    let mut out = Vec::new();
+    let mut stack = vec![dir];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("ttf")) {
+                let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                out.push((name, p.to_string_lossy().to_string()));
+            }
+        }
+    }
+    out.sort_by_key(|a| a.0.to_lowercase());
+    out
+}
+
+pub fn file_name(p: &str) -> String {
+    Path::new(p).file_name().map_or(p.to_string(), |n| n.to_string_lossy().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Drop and inner shadows: each lands where its direction and distance put
+    /// it, in its colour; both are saved; older files ("shadow=1") open with
+    /// the drop shadow as it always was.
+    #[test]
+    fn drop_and_inner_shadows_render_and_save() {
+        use super::{render_layer, Content, Design, Layer, Shadow};
+        let make = |drop: Shadow, inner: Shadow| {
+            let mut l = Layer::text("a", "I", 0.5, 0xFFFF_FFFF);
+            if let Content::Text { shadow, inner: i, .. } = &mut l.content {
+                *shadow = drop;
+                *i = inner;
+            }
+            l
+        };
+        let (w, h) = (400, 400);
+        let plain = render_layer(&make(Shadow::DROP, Shadow::INNER), 0.0, w, h).unwrap();
+        // A red drop shadow straight down (90 deg), half a letter away: red pixels below the letter.
+        let red = Shadow { on: true, color: 0xFFFF_0000, angle: 90.0, distance: 0.5, ..Shadow::DROP };
+        let p = render_layer(&make(red, Shadow::INNER), 0.0, w, h).unwrap();
+        assert!(p.h > plain.h, "room made for the shadow: {} > {}", p.h, plain.h);
+        let reds = |p: &super::Patch, top: bool| {
+            p.px.iter().enumerate().filter(|(i, c)| {
+                let y = *i as i32 / p.w;
+                (if top { y < p.h / 3 } else { y > p.h * 2 / 3 }) && (**c >> 24) > 200 && (**c >> 16 & 255) > 200 && (**c >> 8 & 255) < 60
+            }).count()
+        };
+        assert!(reds(&p, false) > 50, "the shadow is below");
+        assert_eq!(reds(&p, true), 0, "and not above");
+        // A soft one (fade) has in-between strengths at its edge.
+        let soft = Shadow { fade: 0.2, ..red };
+        let q = render_layer(&make(soft, Shadow::INNER), 0.0, w, h).unwrap();
+        let partial = q.px.iter().filter(|c| { let a = **c >> 24; a > 20 && a < 200 && (**c >> 16 & 255) > 200 }).count();
+        assert!(partial > 50, "a soft edge: {partial}");
+        // Inner shadow: dark inside the white letter on the side it falls from.
+        let dark = Shadow { on: true, color: 0xFF00_0000, angle: 0.0, distance: 0.06, ..Shadow::INNER };
+        let r = render_layer(&make(Shadow::DROP, dark), 0.0, w, h).unwrap();
+        let darkened = r.px.iter().zip(&plain.px).filter(|(a, b)| (**b >> 24) > 250 && (**b & 0xFF) > 240 && (**a & 0xFF) < 150).count();
+        assert!(darkened > 20, "inner shadow inside the letter: {darkened}");
+        // Saved and read back; an old file's "shadow=1" is the classic drop shadow.
+        let mut d = Design { name: "t".into(), layers: vec![make(soft, dark)], len: 2.0, roll: 0.0, sounds: Vec::new() };
+        let back = Design::from_text(&d.to_text()).unwrap();
+        assert_eq!(back.layers[0].content, d.layers[0].content);
+        let old = d.to_text().lines().map(|l| if l.starts_with("shadow=") { "shadow=1".to_string() } else if l.starts_with("inner=") { String::new() } else { l.to_string() }).collect::<Vec<_>>().join("
+");
+        d = Design::from_text(&old).unwrap();
+        if let Content::Text { shadow, inner, .. } = &d.layers[0].content {
+            assert_eq!(*shadow, Shadow { on: true, ..Shadow::DROP });
+            assert!(!inner.on);
+        }
+    }
+
+    /// A selected word placed on its own: shifted, or at the block's edge;
+    /// it follows typing and is saved.
+    #[test]
+    fn selected_words_shift_align_follow_and_save() {
+        use super::{follow_spans, render_layer, Content, Design, Layer, Span};
+        let with = |spans: Vec<Span>| {
+            let mut l = Layer::text("a", "aaa bbb ccc", 0.1, 0xFFFF_FFFF);
+            if let Content::Text { spans: sp, .. } = &mut l.content {
+                *sp = spans;
+            }
+            l
+        };
+        let plain = render_layer(&with(vec![]), 0.0, 640, 360).expect("text draws");
+        // "ccc" two letter sizes to the right: the block grows on the right by about that.
+        let shifted = render_layer(&with(vec![Span { a: 8, b: 11, align: 3, shift: 2.0 }]), 0.0, 640, 360).unwrap();
+        let em = 0.1 * 360.0;
+        assert!((shifted.w - plain.w) as f32 > 1.5 * em, "{} vs {}", shifted.w, plain.w);
+        // "aaa" lifted out to the right edge: the line closes up (narrower), and it draws differently.
+        let lifted = render_layer(&with(vec![Span { a: 0, b: 3, align: 2, shift: 0.0 }]), 0.0, 640, 360).unwrap();
+        assert!(lifted.w < plain.w && lifted.px != plain.px);
+        // Typing before a word moves its span; deleting into it shrinks it; deleting it all removes it.
+        let mut sp = vec![Span { a: 4, b: 7, align: 1, shift: 0.0 }];
+        follow_spans(&mut sp, "aaa bbb ccc", "xx aaa bbb ccc");
+        assert_eq!((sp[0].a, sp[0].b), (7, 10));
+        follow_spans(&mut sp, "xx aaa bbb ccc", "xx aaa bb ccc");
+        assert_eq!((sp[0].a, sp[0].b), (7, 9));
+        follow_spans(&mut sp, "xx aaa bb ccc", "xx aaa  ccc");
+        assert!(sp.is_empty());
+        // Saved and read back.
+        let d = Design { name: "t".into(), layers: vec![with(vec![Span { a: 8, b: 11, align: 0, shift: -0.5 }])], len: 3.0, roll: 0.0, sounds: Vec::new() };
+        let back = Design::from_text(&d.to_text()).unwrap();
+        let Content::Text { spans, .. } = &back.layers[0].content else { panic!("text") };
+        assert_eq!(spans, &vec![Span { a: 8, b: 11, align: 0, shift: -0.5 }]);
+    }
+
+    #[test]
+    fn line_formatting_saves() {
+        let mut l = super::Layer::text("a", "Left
+Right", 0.1, 0xFFFF_FFFF);
+        if let super::Content::Text { lines, .. } = &mut l.content {
+            *lines = vec![(0, -0.5), (2, 0.25)];
+        }
+        let d = super::Design { name: "t".into(), layers: vec![l], len: 3.0, roll: 0.0, sounds: Vec::new() };
+        let back = super::Design::from_text(&d.to_text()).unwrap();
+        let super::Content::Text { lines, .. } = &back.layers[0].content else { panic!("text") };
+        assert_eq!(lines, &vec![(0u8, -0.5f32), (2, 0.25)]);
+    }
+
+    #[test]
+        fn keyframed_colour_blends_and_title_sounds_save() {
+        let mut l = super::Layer::text("a", "Hi", 0.1, 0xFFFF_FFFF);
+        l.keys = vec![super::Key { t: 0.0, color: 0xFFFF_0000, ease: super::Ease::Linear, ..Default::default() }, super::Key { t: 2.0, color: 0xFF00_00FF, ..Default::default() }];
+        let mid = l.state(1.0).color;
+        assert!((mid >> 16) & 255 > 60 && mid & 255 > 60, "between red and blue: {mid:08X}");
+        // No keyframe colour: the layer's own.
+        let plain = super::Layer::text("a", "Hi", 0.1, 0xFFFF_FFFF);
+        assert_eq!(plain.state(0.5).color, 0);
+        let mut d = super::Design { name: "t".into(), layers: vec![l], len: 3.0, roll: 0.0, sounds: Vec::new() };
+        d.sounds.push(super::TitleSound { t: 0.5, name: "Whoosh up.wav".into(), db: -6.0 });
+        let back = super::Design::from_text(&d.to_text()).unwrap();
+        assert_eq!(back.sounds, d.sounds);
+        assert_eq!(back.layers[0].keys[1].color, 0xFF00_00FF);
+    }
+
+    #[test]
+    fn a_credits_roll_is_as_long_as_its_lines() {
+        let mut d = super::template_presets().into_iter().find(|d| d.roll > 0.0).expect("credits");
+        let short = d.len;
+        if let super::Content::Text { text, .. } = &mut d.layers[0].content {
+            *text = format!("{text}\nOne more\nAnd another\nAnd a third");
+        }
+        d.fit_roll();
+        assert!(d.len > short + 1.0, "{} vs {short}", d.len);
+        let k = &d.layers[0].keys;
+        assert!(k[0].y > 1.0 && k[1].y < 0.0, "starts below the frame, ends above it");
+        assert!((k[1].t - d.len).abs() < 1e-6);
+        // Saved and read back, it is still a roll.
+        let back = super::Design::from_text(&d.to_text()).unwrap();
+        assert_eq!(back.roll, d.roll);
+    }
+
+    #[test]
+    fn rotation_turns_and_keeps_centre() {
+        // A wide bar turned 90 degrees becomes a tall bar about the same centre.
+        let p = super::Patch { x: 100, y: 50, w: 40, h: 10, px: vec![0xFFFF_0000; 400] };
+        let r = super::rotate_patch(&p, 90.0);
+        assert!(r.h > r.w, "{}x{}", r.w, r.h);
+        let (cx, cy) = (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0);
+        assert!((cx - 120.0).abs() <= 1.0 && (cy - 55.0).abs() <= 1.0);
+        let solid = r.px.iter().filter(|&&c| c >> 24 > 250).count();
+        assert!((solid as i32 - 400).abs() < 60, "{solid}");
+        assert!(r.px.iter().all(|&c| c >> 24 == 0 || c & 0xFFFFFF == 0xFF0000));
+        // Saved and read back.
+        let mut d = super::Design { name: "t".into(), layers: vec![super::Layer::text("a", "Hi", 0.1, 0xFFFF_FFFF)], len: 2.0, roll: 0.0, sounds: Vec::new() };
+        d.layers[0].keys[0].rot = 33.0;
+        let back = super::Design::from_text(&d.to_text()).unwrap();
+        assert_eq!(back.layers[0].keys[0].rot, 33.0);
+    }
+
+    use super::*;
+
+    #[test]
+    fn keyframes_ease_between_and_designs_save_and_load() {
+        let d = &builtin_presets()[0];
+        let l = &d.layers[0];
+        assert!(l.state(0.0).x < 0.0, "starts off the left edge");
+        assert!((l.state(0.7).x - 0.5).abs() < 1e-6, "in place at 0.7 s");
+        assert!(l.state(0.35).x > 0.05, "ease-out moves fast first: {}", l.state(0.35).x);
+        let back = Design::from_text(&d.to_text()).unwrap();
+        assert_eq!(&back, d);
+        // Renders into a frame: something over the middle at 1 s, nothing at the very start corner.
+        let (w, h) = (320usize, 180usize);
+        let mut f = vec![60u8; w * h * 3 / 2];
+        burn_i420(&mut f, w, h, d, 1.0);
+        let mid = &f[(h / 2 - 8) * w..(h / 2 + 8) * w];
+        assert!(mid.iter().any(|v| *v > 180), "white letters drawn");
+        assert_eq!(f[0], 60);
+    }
+}
+
+/// Characters a..b of a text layer (counted in the whole text, b not
+/// included, within one line) placed on their own: `align` 0 / 1 / 2 puts
+/// them at the left edge, centre or right edge of the text block on their
+/// line (the rest of the line closes up), 3 leaves them in the line;
+/// `shift` moves them sideways in letter sizes (- left, + right).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Span {
+    pub a: usize,
+    pub b: usize,
+    pub align: u8,
+    pub shift: f32,
+}
+
+/// Spans after the text changed from `old` to `new` (one edit): those after
+/// the edit move with it, those it touches grow or shrink, emptied ones go.
+pub fn follow_spans(spans: &mut Vec<Span>, old: &str, new: &str) {
+    let (o, n): (Vec<char>, Vec<char>) = (old.chars().collect(), new.chars().collect());
+    let pre = o.iter().zip(&n).take_while(|(x, y)| x == y).count();
+    let max_suf = o.len().min(n.len()) - pre;
+    let suf = o.iter().rev().zip(n.iter().rev()).take(max_suf).take_while(|(x, y)| x == y).count();
+    let (old_end, new_end) = (o.len() - suf, n.len() - suf);
+    let map = |p: usize, is_end: bool| -> usize {
+        if p < pre || (p == pre && !is_end) {
+            p
+        } else if p >= old_end {
+            p - old_end + new_end
+        } else if is_end {
+            new_end
+        } else {
+            pre
+        }
+    };
+    for sp in spans.iter_mut() {
+        sp.a = map(sp.a, false);
+        sp.b = map(sp.b, true);
+    }
+    // Emptied, or now across a line break: gone.
+    spans.retain(|sp| sp.b > sp.a && sp.b <= n.len() && !n[sp.a..sp.b].contains(&'\n'));
+}

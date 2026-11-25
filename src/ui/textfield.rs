@@ -1,0 +1,607 @@
+//! Single-line text box with selection: typing replaces the selection;
+//! Ctrl+A selects all; arrows / Home / End move (Shift extends the
+//! selection, Ctrl moves by word); Backspace / Delete (Ctrl: a word).
+//! Mouse: click puts the caret there, drag selects, Shift+click extends,
+//! double-click selects a word.
+//! Focus is the caller's (click inside to focus, click outside or Escape to leave).
+
+use super::{Input, Ui};
+use crate::gfx::{font, with_alpha, Rect};
+use crate::platform::Key;
+
+#[derive(Clone, Debug, Default)]
+pub struct TextField {
+    pub text: String,
+    /// Caret position in characters.
+    pub caret: usize,
+    /// Other end of the selection (None or == caret: nothing selected).
+    pub anchor: Option<usize>,
+    pub focused: bool,
+    /// Selecting with the mouse (button held since a press in the box).
+    pub dragging: bool,
+    /// The last press (for double-click: select a word).
+    pub last_press: Option<(std::time::Instant, usize)>,
+    /// Several lines (`area`): Enter starts a new line, Up / Down move between
+    /// lines, Home / End go to the line's ends (Ctrl: the text's).
+    pub multiline: bool,
+    /// The first line shown in an `area` (it scrolls to keep the caret in view).
+    pub top: usize,
+    /// Hidden typing (a pass phrase): every character shows as a star.
+    pub masked: bool,
+}
+
+impl TextField {
+    /// The text as drawn: stars for a hidden field (one per character, so the
+    /// caret and selection line up with the real text).
+    pub fn shown(&self) -> String {
+        if self.masked {
+            "*".repeat(self.text.chars().count())
+        } else {
+            self.text.clone()
+        }
+    }
+}
+
+/// (start, end) in chars of the line holding char position `pos`.
+fn line_of(chars: &[char], pos: usize) -> (usize, usize) {
+    let pos = pos.min(chars.len());
+    let start = chars[..pos].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
+    let end = chars[pos..].iter().position(|c| *c == '\n').map_or(chars.len(), |i| pos + i);
+    (start, end)
+}
+
+/// Whether a focused caret shows now: solid while typing, then blinking
+/// (530 ms on / off) once typing has stopped for half a second.
+pub fn caret_on(ui: &mut Ui) -> bool {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    if !ui.inp.keys.is_empty() || !ui.inp.text.is_empty() || ui.inp.pressed[0] {
+        ui.st.typed_at = Some(now);
+    }
+    ui.st.caret_shown = true;
+    let idle = ui.st.typed_at.map_or(Duration::from_secs(9), |t| now - t);
+    if idle < Duration::from_millis(500) {
+        return true;
+    }
+    ((idle.as_millis() - 500) / 530).is_multiple_of(2)
+}
+
+/// Milliseconds until a shown caret next turns on / off (None: no caret drawn).
+pub fn caret_wake(st: &super::UiState) -> Option<u32> {
+    if !st.caret_shown {
+        return None;
+    }
+    let idle = st.typed_at.map_or(9000, |t| t.elapsed().as_millis() as u64);
+    Some(if idle < 500 { 500 - idle } else { 530 - (idle - 500) % 530 } as u32 + 5)
+}
+
+/// What happened to a field this frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FieldEvent {
+    pub changed: bool,
+    pub enter: bool,
+    /// Tab pressed (Shift: backwards): move to the next field.
+    pub tab: Option<bool>,
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Start of the word before `i` (skipping spaces / punctuation first).
+fn word_left(chars: &[char], mut i: usize) -> usize {
+    while i > 0 && !is_word(chars[i - 1]) {
+        i -= 1;
+    }
+    while i > 0 && is_word(chars[i - 1]) {
+        i -= 1;
+    }
+    i
+}
+
+/// End of the word after `i`.
+fn word_right(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && !is_word(chars[i]) {
+        i += 1;
+    }
+    while i < chars.len() && is_word(chars[i]) {
+        i += 1;
+    }
+    i
+}
+
+impl TextField {
+    pub fn set(&mut self, s: &str) {
+        self.text = s.to_string();
+        self.caret = self.text.chars().count();
+        self.anchor = None;
+    }
+
+    /// Everything selected (e.g. a field just focused for renaming).
+    pub fn select_all(&mut self) {
+        self.caret = self.text.chars().count();
+        self.anchor = Some(0);
+    }
+
+    /// The selected range (start, end) in chars, if any.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        if a == self.caret {
+            None
+        } else {
+            Some((a.min(self.caret), a.max(self.caret)))
+        }
+    }
+
+    /// Apply this frame's typing (only call while focused).
+    pub fn edit(&mut self, inp: &Input, max_chars: usize) -> FieldEvent {
+        let mut ev = FieldEvent::default();
+        let mut chars: Vec<char> = self.text.chars().collect();
+        self.caret = self.caret.min(chars.len());
+        if let Some(a) = self.anchor {
+            self.anchor = Some(a.min(chars.len()));
+        }
+        // Remove the selection (returns true if there was one).
+        let cut = |chars: &mut Vec<char>, caret: &mut usize, anchor: &mut Option<usize>| -> bool {
+            let sel = anchor.filter(|a| *a != *caret).map(|a| (a.min(*caret), a.max(*caret)));
+            *anchor = None;
+            match sel {
+                Some((s, e)) => {
+                    chars.drain(s..e);
+                    *caret = s;
+                    true
+                }
+                None => false,
+            }
+        };
+        for (k, m) in &inp.keys {
+            let n = chars.len();
+            // Moving: Shift keeps / starts a selection, otherwise it ends.
+            let move_to = |to: usize, caret: &mut usize, anchor: &mut Option<usize>| {
+                if m.shift {
+                    if anchor.is_none() {
+                        *anchor = Some(*caret);
+                    }
+                } else {
+                    *anchor = None;
+                }
+                *caret = to;
+            };
+            match k {
+                Key::Char('a') if m.ctrl => {
+                    self.anchor = Some(0);
+                    self.caret = n;
+                }
+                Key::Left => {
+                    let to = if m.ctrl {
+                        word_left(&chars, self.caret)
+                    } else if !m.shift && self.selection().is_some() {
+                        self.selection().map_or(self.caret, |(s, _)| s)
+                    } else {
+                        self.caret.saturating_sub(1)
+                    };
+                    move_to(to, &mut self.caret, &mut self.anchor);
+                }
+                Key::Right => {
+                    let to = if m.ctrl {
+                        word_right(&chars, self.caret)
+                    } else if !m.shift && self.selection().is_some() {
+                        self.selection().map_or(self.caret, |(_, e)| e)
+                    } else {
+                        (self.caret + 1).min(n)
+                    };
+                    move_to(to, &mut self.caret, &mut self.anchor);
+                }
+                Key::Home if self.multiline && !m.ctrl => {
+                    let (ls, _) = line_of(&chars, self.caret);
+                    move_to(ls, &mut self.caret, &mut self.anchor);
+                }
+                Key::End if self.multiline && !m.ctrl => {
+                    let (_, le) = line_of(&chars, self.caret);
+                    move_to(le, &mut self.caret, &mut self.anchor);
+                }
+                Key::Home => move_to(0, &mut self.caret, &mut self.anchor),
+                Key::End => move_to(n, &mut self.caret, &mut self.anchor),
+                Key::Up | Key::Down if self.multiline => {
+                    let (ls, le) = line_of(&chars, self.caret);
+                    let col = self.caret - ls;
+                    let to = if *k == Key::Up {
+                        if ls == 0 {
+                            0
+                        } else {
+                            let (ps, pe) = line_of(&chars, ls - 1);
+                            ps + col.min(pe - ps)
+                        }
+                    } else if le >= n {
+                        n
+                    } else {
+                        let (ns, ne) = line_of(&chars, le + 1);
+                        ns + col.min(ne - ns)
+                    };
+                    move_to(to, &mut self.caret, &mut self.anchor);
+                }
+                Key::Enter if self.multiline => {
+                    cut(&mut chars, &mut self.caret, &mut self.anchor);
+                    if chars.len() < max_chars {
+                        chars.insert(self.caret, '\n');
+                        self.caret += 1;
+                    }
+                    ev.changed = true;
+                }
+                Key::Backspace => {
+                    if !cut(&mut chars, &mut self.caret, &mut self.anchor) && self.caret > 0 {
+                        let from = if m.ctrl { word_left(&chars, self.caret) } else { self.caret - 1 };
+                        chars.drain(from..self.caret);
+                        self.caret = from;
+                    }
+                    ev.changed = true;
+                }
+                Key::Delete => {
+                    if !cut(&mut chars, &mut self.caret, &mut self.anchor) && self.caret < n {
+                        let to = if m.ctrl { word_right(&chars, self.caret) } else { self.caret + 1 };
+                        chars.drain(self.caret..to);
+                    }
+                    ev.changed = true;
+                }
+                Key::Enter => ev.enter = true,
+                Key::Tab => ev.tab = Some(m.shift),
+                Key::Escape => self.focused = false,
+                _ => {}
+            }
+        }
+        // Typed characters after the keys; they replace a selection.
+        let typed: Vec<char> = inp.text.chars().filter(|c| !c.is_control()).collect();
+        let ctrl_held = inp.keys.iter().any(|(_, m)| m.ctrl);
+        if !typed.is_empty() && !ctrl_held {
+            cut(&mut chars, &mut self.caret, &mut self.anchor);
+            for c in typed {
+                if chars.len() < max_chars {
+                    chars.insert(self.caret, c);
+                    self.caret += 1;
+                }
+            }
+            ev.changed = true;
+        }
+        if ev.changed {
+            self.text = chars.into_iter().collect();
+        }
+        ev
+    }
+
+    /// Draw `text` (scrolled so the caret shows) with the selection and caret
+    /// into `tr`; `suffix` is drawn faint after the text (e.g. ".tieproj").
+    pub fn draw_text(&self, ui: &mut Ui, tr: Rect, hint: &str, suffix: &str) {
+        let th = ui.th;
+        let s = ui.s();
+        let ty = ui.m.text_y(tr);
+        ui.c.push_clip(tr);
+        let text = self.shown();
+        let upto = |n: usize| -> i32 {
+            let t: String = text.chars().take(n).collect();
+            ui.measure(&t)
+        };
+        let cx = upto(self.caret);
+        let shift = (cx - (tr.w - 4 * s)).max(0);
+        if text.is_empty() && !self.focused {
+            ui.text(tr.x, ty, hint, th.text_faint);
+        } else {
+            if let (true, Some((a, b))) = (self.focused, self.selection()) {
+                let (xa, xb) = (upto(a), upto(b));
+                ui.c.fill_rect(Rect::new(tr.x - shift + xa, ty - 2 * s, xb - xa, font::line_height(s)), with_alpha(th.accent, 140));
+            }
+            ui.text(tr.x - shift, ty, &text, th.text);
+            if !suffix.is_empty() && !text.is_empty() {
+                let nw = ui.measure(&text);
+                ui.text(tr.x - shift + nw, ty, suffix, th.text_faint);
+            }
+        }
+        if self.focused && caret_on(ui) {
+            ui.c.fill_rect(Rect::new(tr.x - shift + cx, ty - 2 * s, s + s / 2, font::line_height(s)), th.text);
+        }
+        ui.c.pop_clip();
+    }
+
+    /// Mouse selection in the text drawn in `tr` (as `draw_text` lays it out).
+    pub fn mouse(&mut self, ui: &mut Ui, tr: Rect) {
+        if !self.focused {
+            self.dragging = false;
+            return;
+        }
+        let s = ui.s();
+        let chars: Vec<char> = self.shown().chars().collect();
+        // x of each caret position, as drawn.
+        let mut xs = Vec::with_capacity(chars.len() + 1);
+        let mut buf = String::new();
+        xs.push(0);
+        for ch in &chars {
+            buf.push(*ch);
+            xs.push(ui.measure(&buf));
+        }
+        let shift = (xs[self.caret.min(chars.len())] - (tr.w - 4 * s)).max(0);
+        let at = |x: i32| -> usize {
+            let rel = x - tr.x + shift;
+            (0..xs.len()).min_by_key(|i| (xs[*i] - rel).abs()).unwrap_or(0)
+        };
+        let (mx, my) = (ui.inp.mx, ui.inp.my);
+        if ui.inp.pressed[0] && tr.contains(mx, my.clamp(tr.y, tr.bottom() - 1)) && ui.hover(Rect::new(tr.x - 6 * s, tr.y, tr.w + 12 * s, tr.h)) {
+            let i = at(mx);
+            let now = std::time::Instant::now();
+            let double = self.last_press.is_some_and(|(t, j)| j == i && now.duration_since(t).as_millis() < 450);
+            self.last_press = Some((now, i));
+            if double {
+                // The word around i.
+                let word = |c: char| c.is_alphanumeric() || c == '\'' || c == '_';
+                let mut a = i.min(chars.len());
+                while a > 0 && word(chars[a - 1]) {
+                    a -= 1;
+                }
+                let mut b = i.min(chars.len());
+                while b < chars.len() && word(chars[b]) {
+                    b += 1;
+                }
+                self.anchor = Some(a);
+                self.caret = b;
+                self.dragging = false;
+            } else if ui.inp.mods.shift {
+                if self.anchor.is_none() {
+                    self.anchor = Some(self.caret);
+                }
+                self.caret = i;
+                self.dragging = true;
+            } else {
+                self.anchor = Some(i);
+                self.caret = i;
+                self.dragging = true;
+            }
+        } else if self.dragging {
+            if ui.inp.down[0] {
+                self.caret = at(mx);
+            } else {
+                self.dragging = false;
+            }
+        }
+    }
+
+    /// A box of several lines in `r` (Enter: a new line). Focus, typing and
+    /// mouse selection as `ui`.
+    pub fn area(&mut self, ui: &mut Ui, r: Rect, hint: &str) -> FieldEvent {
+        self.multiline = true;
+        let th = ui.th;
+        let s = ui.s();
+        let hovered = ui.hover(r);
+        if ui.inp.pressed[0] {
+            let was = self.focused;
+            self.focused = hovered;
+            if self.focused && !was {
+                self.caret = self.text.chars().count();
+                self.anchor = None;
+            }
+        }
+        let inner = r.shrink_xy(6 * s, 4 * s);
+        let lh = font::line_height(s) + 2 * s;
+        let rows = (inner.h / lh).max(1) as usize;
+        let chars: Vec<char> = self.text.chars().collect();
+        // Line starts.
+        let mut starts = vec![0usize];
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '\n' {
+                starts.push(i + 1);
+            }
+        }
+        let width = |a: usize, b: usize, ui: &Ui| -> i32 { ui.measure(&chars[a..b].iter().collect::<String>()) };
+        // Mouse: the line under the pointer, then the nearest caret place on it.
+        if self.focused {
+            let (mx, my) = (ui.inp.mx, ui.inp.my);
+            let pos_at = |ui: &Ui, top: usize| -> usize {
+                let li = (top + ((my - inner.y).max(0) / lh) as usize).min(starts.len() - 1);
+                let ls = starts[li];
+                let le = starts.get(li + 1).map_or(chars.len(), |n| n - 1);
+                (ls..=le).min_by_key(|p| (width(ls, *p, ui) - (mx - inner.x)).abs()).unwrap_or(ls)
+            };
+            if ui.inp.pressed[0] && hovered {
+                let i = pos_at(ui, self.top);
+                let now = std::time::Instant::now();
+                let double = self.last_press.is_some_and(|(t, j)| j == i && now.duration_since(t).as_millis() < 450);
+                self.last_press = Some((now, i));
+                if double {
+                    let word = |c: char| c.is_alphanumeric() || c == '\'' || c == '_';
+                    let (mut a, mut b) = (i, i);
+                    while a > 0 && word(chars[a - 1]) {
+                        a -= 1;
+                    }
+                    while b < chars.len() && word(chars[b]) {
+                        b += 1;
+                    }
+                    (self.anchor, self.caret, self.dragging) = (Some(a), b, false);
+                } else {
+                    if !ui.inp.mods.shift || self.anchor.is_none() {
+                        self.anchor = Some(if ui.inp.mods.shift { self.caret } else { i });
+                    }
+                    self.caret = i;
+                    self.dragging = true;
+                }
+            } else if self.dragging {
+                if ui.inp.down[0] {
+                    self.caret = pos_at(ui, self.top);
+                } else {
+                    self.dragging = false;
+                }
+            }
+        } else {
+            self.dragging = false;
+        }
+        let ev = if self.focused { self.edit(ui.inp, 2000) } else { FieldEvent::default() };
+        // (Typing may have changed the text: lay it out again.)
+        let chars: Vec<char> = self.text.chars().collect();
+        let mut starts = vec![0usize];
+        for (i, c) in chars.iter().enumerate() {
+            if *c == '\n' {
+                starts.push(i + 1);
+            }
+        }
+        let line_at = |pos: usize| starts.iter().rposition(|st| *st <= pos).unwrap_or(0);
+        let cl = line_at(self.caret.min(chars.len()));
+        if cl < self.top {
+            self.top = cl;
+        } else if cl >= self.top + rows {
+            self.top = cl + 1 - rows;
+        }
+        self.top = self.top.min(starts.len().saturating_sub(1));
+        // A well with the border fade; turned round while typing or hovered.
+        ui.c.fill_round_rect(r, 4 * s, th.panel_alt);
+        ui.outline(r, 4 * s, self.focused || hovered);
+        ui.c.push_clip(inner);
+        if chars.is_empty() && !self.focused {
+            ui.text(inner.x, inner.y + s, hint, th.text_faint);
+        }
+        let sel = self.selection();
+        for li in self.top..(self.top + rows).min(starts.len()) {
+            let ls = starts[li];
+            let le = starts.get(li + 1).map_or(chars.len(), |n| n - 1);
+            let y = inner.y + (li - self.top) as i32 * lh;
+            let wd = |a: usize, b: usize| font::measure(&chars[a..b].iter().collect::<String>(), s);
+            if let (true, Some((a, b))) = (self.focused, sel) {
+                let (sa, sb) = (a.max(ls), b.min(le));
+                if sa < sb || (a <= le && b > le) {
+                    let xa = wd(ls, sa.min(le));
+                    let xb = if b > le { wd(ls, le) + 4 * s } else { wd(ls, sb) };
+                    ui.c.fill_rect(Rect::new(inner.x + xa, y, (xb - xa).max(0), lh), with_alpha(th.accent, 140));
+                }
+            }
+            let line: String = chars[ls..le].iter().collect();
+            ui.text(inner.x, y + s, &line, th.text);
+            if self.focused && self.caret >= ls && self.caret <= le && caret_on(ui) {
+                let cx = wd(ls, self.caret);
+                ui.c.fill_rect(Rect::new(inner.x + cx, y, s + s / 2, lh), th.text);
+            }
+        }
+        ui.c.pop_clip();
+        ev
+    }
+
+    /// Draw (and handle focus clicks / typing). `hint` shows while empty.
+    pub fn ui(&mut self, ui: &mut Ui, r: Rect, hint: &str) -> FieldEvent {
+        let th = ui.th;
+        let s = ui.s();
+        let hovered = ui.hover(r);
+        ui.st.hot |= hovered;
+        if ui.inp.pressed[0] {
+            let was = self.focused;
+            self.focused = hovered;
+            if self.focused && !was {
+                self.caret = self.text.chars().count();
+                self.anchor = None;
+            }
+        }
+        self.mouse(ui, r.shrink_xy(6 * s, 0));
+        let ev = if self.focused { self.edit(ui.inp, 200) } else { FieldEvent::default() };
+        // A well with the border fade; turned round while typing or hovered.
+        ui.c.fill_round_rect(r, 4 * s, th.panel_alt);
+        ui.outline(r, 4 * s, self.focused || hovered);
+        self.draw_text(ui, r.shrink_xy(6 * s, 0), hint, "");
+        ev
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::Mods;
+
+    fn keys(f: &mut TextField, k: &[(Key, Mods)], text: &str) {
+        let inp = Input { keys: k.to_vec(), text: text.into(), ..Default::default() };
+        f.edit(&inp, 100);
+    }
+    const N: Mods = Mods { ctrl: false, shift: false, alt: false };
+    const C: Mods = Mods { ctrl: true, shift: false, alt: false };
+    const S: Mods = Mods { ctrl: false, shift: true, alt: false };
+    const CS: Mods = Mods { ctrl: true, shift: true, alt: false };
+
+    #[test]
+    fn typing_and_editing() {
+        let mut f = TextField { focused: true, ..Default::default() };
+        keys(&mut f, &[], "hello world");
+        assert_eq!(f.text, "hello world");
+        keys(&mut f, &[(Key::Backspace, C)], "");
+        assert_eq!(f.text, "hello ");
+        keys(&mut f, &[(Key::Home, N), (Key::Delete, N)], "");
+        assert_eq!(f.text, "ello ");
+        keys(&mut f, &[(Key::End, N)], "!");
+        assert_eq!(f.text, "ello !");
+    }
+
+    /// Click places the caret, drag selects, double-click selects a word.
+    #[test]
+    fn mouse_selects() {
+        use crate::gfx::Canvas;
+        use crate::ui::{theme::DARK, Metrics, UiState};
+        let mut f = TextField { focused: true, ..Default::default() };
+        f.set("one two three");
+        let mut c = Canvas::new(400, 40);
+        let mut st = UiState::default();
+        let r = Rect::new(10, 5, 380, 24);
+        let tr = r.shrink_xy(6, 0);
+        let x_of = |n: usize| tr.x + crate::gfx::font::measure(&"one two three"[..n], 1);
+        let mut step = |f: &mut TextField, st: &mut UiState, x: i32, pressed: bool, down: bool| {
+            let mut inp = Input { mx: x, my: 15, inside: true, ..Default::default() };
+            inp.pressed[0] = pressed;
+            inp.down[0] = down;
+            let mut ui = Ui { c: &mut c, inp: &inp, st, th: &DARK, m: Metrics::new(1), blocked: false };
+            f.ui(&mut ui, r, "");
+        };
+        // Press after "one", drag to after "two".
+        step(&mut f, &mut st, x_of(3), true, true);
+        assert_eq!(f.caret, 3);
+        step(&mut f, &mut st, x_of(7), false, true);
+        assert_eq!(f.selection(), Some((3, 7)));
+        step(&mut f, &mut st, x_of(7), false, false);
+        // Double-click inside "three" selects it.
+        step(&mut f, &mut st, x_of(10), true, true);
+        step(&mut f, &mut st, x_of(10), false, false);
+        step(&mut f, &mut st, x_of(10), true, true);
+        assert_eq!(f.selection(), Some((8, 13)));
+    }
+
+    #[test]
+    fn several_lines() {
+        let mut f = TextField { focused: true, multiline: true, ..Default::default() };
+        keys(&mut f, &[], "ab");
+        keys(&mut f, &[(Key::Enter, N)], "");
+        keys(&mut f, &[], "cdef");
+        assert_eq!(f.text, "ab\ncdef");
+        // Up keeps the column (clamped to the shorter line), Down goes back.
+        keys(&mut f, &[(Key::Up, N)], "");
+        assert_eq!(f.caret, 2);
+        keys(&mut f, &[(Key::Down, N)], "");
+        assert_eq!(f.caret, 5);
+        keys(&mut f, &[(Key::Home, N)], "");
+        assert_eq!(f.caret, 3, "the line's start");
+        keys(&mut f, &[(Key::Home, C)], "");
+        assert_eq!(f.caret, 0, "Ctrl: the text's start");
+    }
+
+    #[test]
+    fn selection() {
+        let mut f = TextField { focused: true, ..Default::default() };
+        f.set("one two three");
+        // Ctrl+A then typing replaces everything.
+        keys(&mut f, &[(Key::Char('a'), C)], "");
+        assert_eq!(f.selection(), Some((0, 13)));
+        keys(&mut f, &[], "x");
+        assert_eq!(f.text, "x");
+        // Ctrl+Shift+Left selects the last word.
+        f.set("one two three");
+        keys(&mut f, &[(Key::Left, CS)], "");
+        assert_eq!(f.selection(), Some((8, 13)));
+        keys(&mut f, &[(Key::Backspace, N)], "");
+        assert_eq!(f.text, "one two ");
+        // Ctrl+Left jumps words; Shift+Right extends one char.
+        f.set("one two");
+        keys(&mut f, &[(Key::Left, C)], "");
+        assert_eq!(f.caret, 4);
+        keys(&mut f, &[(Key::Right, S), (Key::Right, S)], "");
+        assert_eq!(f.selection(), Some((4, 6)));
+        keys(&mut f, &[], "TW");
+        assert_eq!(f.text, "one TWo");
+    }
+}

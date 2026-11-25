@@ -1,0 +1,888 @@
+//! User preferences and the key map, saved as a plain text file in the
+//! user's settings folder (%APPDATA%\Tiephoid\preferences.cfg on Windows,
+//! $XDG_CONFIG_HOME/tiephoid or ~/.config/tiephoid on Linux):
+//!
+//! ```text
+//! # Tiephoid preferences
+//! timeline.invert_scroll_h = false
+//! keys.split = S
+//! keys.redo = Ctrl+Y, Ctrl+Shift+Z
+//! ```
+//!
+//! Unknown or broken lines are ignored; anything missing takes its default.
+
+use crate::platform::{Key, Mods};
+use std::path::PathBuf;
+
+// ---------------------------------------------------------------------------
+// Commands and key combos
+
+/// Everything a shortcut can do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Cmd {
+    PlayPause,
+    ShuttleBack,
+    ShuttleForward,
+    StepBack,
+    StepForward,
+    Back10,
+    Forward10,
+    Back30,
+    Forward30,
+    GoStart,
+    GoEnd,
+    PrevEdge,
+    NextEdge,
+    PrevMarker,
+    NextMarker,
+    MarkIn,
+    MarkOut,
+    ClearInOut,
+    Loop,
+    Mute,
+    Split,
+    Delete,
+    RippleDelete,
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    Duplicate,
+    SelectAll,
+    Link,
+    Unlink,
+    AddMarker,
+    ToolSelect,
+    ToolRazor,
+    ToolRipple,
+    ToolSlip,
+    ToolDuck,
+    ToolHighlight,
+    Fullscreen,
+    Highlight,
+    ToolArea,
+    ToolSuggest,
+    QuietTimes,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ToggleSnapping,
+    ToggleFollow,
+    NewProject,
+    OpenProject,
+    Save,
+    SaveAs,
+    Import,
+    Export,
+    Preferences,
+    Quit,
+    ScaleUp,
+    ScaleDown,
+    About,
+    Shortcuts,
+    GoIn,
+    GoOut,
+    Back10Frames,
+    Forward10Frames,
+}
+
+pub struct CmdInfo {
+    pub cmd: Cmd,
+    /// Name in the preferences file.
+    pub id: &'static str,
+    pub label: &'static str,
+    pub group: &'static str,
+    pub defaults: &'static [&'static str],
+}
+
+const fn c(cmd: Cmd, id: &'static str, label: &'static str, group: &'static str, defaults: &'static [&'static str]) -> CmdInfo {
+    CmdInfo { cmd, id, label, group, defaults }
+}
+
+/// Every command, grouped as the Keyboard page shows them.
+pub const CMDS: &[CmdInfo] = &[
+    c(Cmd::PlayPause, "play_pause", "Play / pause", "Playback", &["Space", "K"]),
+    c(Cmd::ShuttleBack, "shuttle_back", "Play backwards (again: faster)", "Playback", &["J"]),
+    c(Cmd::ShuttleForward, "shuttle_forward", "Play forwards (again: faster)", "Playback", &["L"]),
+    c(Cmd::StepBack, "frame_back", "Previous frame", "Playback", &["Left"]),
+    c(Cmd::StepForward, "frame_forward", "Next frame", "Playback", &["Right"]),
+    c(Cmd::Back10, "back_10", "Back 10 seconds", "Playback", &["Shift+Left"]),
+    c(Cmd::Forward10, "forward_10", "Forward 10 seconds", "Playback", &["Shift+Right"]),
+    c(Cmd::Back30, "back_30", "Back 30 seconds", "Playback", &["Ctrl+Left"]),
+    c(Cmd::Forward30, "forward_30", "Forward 30 seconds", "Playback", &["Ctrl+Right"]),
+    c(Cmd::GoStart, "go_start", "Go to the start", "Playback", &["Home"]),
+    c(Cmd::GoEnd, "go_end", "Go to the end", "Playback", &["End"]),
+    c(Cmd::PrevEdge, "prev_edge", "Previous clip edge", "Playback", &["Down"]),
+    c(Cmd::NextEdge, "next_edge", "Next clip edge", "Playback", &["Up"]),
+    c(Cmd::PrevMarker, "prev_marker", "Previous marker", "Playback", &["Ctrl+Down"]),
+    c(Cmd::NextMarker, "next_marker", "Next marker", "Playback", &["Ctrl+Up"]),
+    c(Cmd::MarkIn, "mark_in", "Set In at the playhead", "Playback", &["I"]),
+    c(Cmd::MarkOut, "mark_out", "Set Out at the playhead", "Playback", &["O"]),
+    c(Cmd::ClearInOut, "clear_in_out", "Clear In / Out", "Playback", &["Alt+X"]),
+    c(Cmd::Loop, "loop", "Loop playback on / off", "Playback", &["Alt+L"]),
+    c(Cmd::Mute, "mute", "Mute / unmute", "Playback", &["M"]),
+    c(Cmd::Split, "split", "Split at the playhead", "Editing", &["S"]),
+    c(Cmd::Delete, "delete", "Delete", "Editing", &["Delete", "Backspace"]),
+    c(Cmd::RippleDelete, "ripple_delete", "Ripple delete", "Editing", &["Shift+Delete", "Shift+Backspace"]),
+    c(Cmd::Undo, "undo", "Undo", "Editing", &["Ctrl+Z"]),
+    c(Cmd::Redo, "redo", "Redo", "Editing", &["Ctrl+Y", "Ctrl+Shift+Z"]),
+    c(Cmd::Cut, "cut", "Cut", "Editing", &["Ctrl+X"]),
+    c(Cmd::Copy, "copy", "Copy", "Editing", &["Ctrl+C"]),
+    c(Cmd::Paste, "paste", "Paste at the playhead", "Editing", &["Ctrl+V"]),
+    c(Cmd::Duplicate, "duplicate", "Duplicate", "Editing", &["Ctrl+D"]),
+    c(Cmd::SelectAll, "select_all", "Select all", "Editing", &["Ctrl+A"]),
+    c(Cmd::Link, "link", "Link clips", "Editing", &["Ctrl+L"]),
+    c(Cmd::Unlink, "unlink", "Unlink clips", "Editing", &["Ctrl+Shift+L"]),
+    c(Cmd::AddMarker, "add_marker", "Add / remove a marker", "Editing", &["Shift+M"]),
+    c(Cmd::ToolSelect, "tool_select", "Select tool", "Tools", &["V"]),
+    c(Cmd::ToolRazor, "tool_razor", "Razor tool", "Tools", &["C"]),
+    c(Cmd::ToolRipple, "tool_ripple", "Ripple edit tool", "Tools", &["B"]),
+    c(Cmd::ToolSlip, "tool_slip", "Slip tool", "Tools", &["Y"]),
+    c(Cmd::ToolDuck, "tool_duck", "Volume zone tool", "Tools", &["U"]),
+    c(Cmd::ToolHighlight, "tool_highlight", "Highlight tool", "Tools", &["D"]),
+    c(Cmd::Highlight, "highlight", "Highlight 1 s each side of the playhead", "Editing", &["Shift+H"]),
+    c(Cmd::Fullscreen, "fullscreen", "Full screen preview", "Playback", &["F11"]),
+    c(Cmd::ToolArea, "tool_area", "Cut area tool", "Tools", &["A"]),
+    c(Cmd::ToolSuggest, "tool_suggest", "Suggest cut tool", "Tools", &["R"]),
+    c(Cmd::QuietTimes, "quiet_times", "Quiet times window", "Editing", &["Q"]),
+    c(Cmd::ZoomIn, "zoom_in", "Zoom the timeline in", "Timeline", &["Plus"]),
+    c(Cmd::ZoomOut, "zoom_out", "Zoom the timeline out", "Timeline", &["Minus"]),
+    c(Cmd::ZoomFit, "zoom_fit", "Fit the whole edit", "Timeline", &["Shift+Z"]),
+    c(Cmd::ToggleSnapping, "snapping", "Snapping on / off", "Timeline", &["N"]),
+    c(Cmd::ToggleFollow, "follow", "Follow playhead on / off", "Timeline", &["Shift+F"]),
+    c(Cmd::NewProject, "new_project", "New project", "File", &["Ctrl+N"]),
+    c(Cmd::OpenProject, "open_project", "Open project", "File", &["Ctrl+O"]),
+    c(Cmd::Save, "save", "Save project", "File", &["Ctrl+S"]),
+    c(Cmd::SaveAs, "save_as", "Save project as", "File", &["Ctrl+Shift+S"]),
+    c(Cmd::Import, "import", "Import media", "File", &["Ctrl+I"]),
+    c(Cmd::Export, "export", "Export", "File", &["Ctrl+E"]),
+    c(Cmd::Preferences, "preferences", "Preferences", "File", &["Ctrl+,"]),
+    c(Cmd::Quit, "quit", "Quit", "File", &["Ctrl+Q"]),
+    c(Cmd::ScaleUp, "scale_up", "Bigger interface", "View", &["Ctrl+Plus"]),
+    c(Cmd::ScaleDown, "scale_down", "Smaller interface", "View", &["Ctrl+Minus"]),
+    c(Cmd::About, "about", "About Tiephoid", "View", &["F1"]),
+    c(Cmd::Shortcuts, "shortcuts", "Keyboard shortcuts list", "View", &[]),
+    c(Cmd::GoIn, "go_in", "Go to In", "Playback", &["Shift+I"]),
+    c(Cmd::GoOut, "go_out", "Go to Out", "Playback", &["Shift+O"]),
+    c(Cmd::Back10Frames, "back_10_frames", "Back 10 frames", "Playback", &["Alt+Left"]),
+    c(Cmd::Forward10Frames, "forward_10_frames", "Forward 10 frames", "Playback", &["Alt+Right"]),
+];
+
+pub fn info(cmd: Cmd) -> &'static CmdInfo {
+    CMDS.iter().find(|i| i.cmd == cmd).expect("every command is listed")
+}
+
+/// Modifiers + one key, e.g. "Ctrl+Shift+Z".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Combo {
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub key: Key,
+}
+
+/// What people call a key, lower case: its name and other names ("down
+/// arrow", "page down", "esc"), for searching.
+pub fn key_phrases(k: Key) -> Vec<String> {
+    let mut v = vec![key_name(k).to_ascii_lowercase()];
+    let more: &[&str] = match k {
+        Key::Left => &["left arrow", "arrow left"],
+        Key::Right => &["right arrow", "arrow right"],
+        Key::Up => &["up arrow", "arrow up"],
+        Key::Down => &["down arrow", "arrow down"],
+        Key::PageUp => &["page up", "pgup"],
+        Key::PageDown => &["page down", "pgdn"],
+        Key::Escape => &["esc"],
+        Key::Enter => &["return"],
+        Key::Delete => &["del"],
+        Key::Insert => &["ins"],
+        Key::Backspace => &["back space"],
+        Key::Plus => &["+", "="],
+        Key::Minus => &["-"],
+        Key::Space => &["space bar", "spacebar"],
+        _ => &[],
+    };
+    v.extend(more.iter().map(|s| s.to_string()));
+    v
+}
+
+/// Whether command `ci` (with `combos`) fits search `q`: ":d" finds the
+/// commands on the D key (":down", ":page down", ":ctrl+z" alike); other
+/// words must all be found in the command's name, group or keys.
+pub fn key_search(q: &str, ci: &CmdInfo, combos: &[Combo]) -> bool {
+    let q = q.trim().to_ascii_lowercase();
+    if q.is_empty() {
+        return true;
+    }
+    if let Some(kq) = q.strip_prefix(':') {
+        let kq = kq.trim();
+        return !kq.is_empty() && combos.iter().any(|c| c.label().to_ascii_lowercase() == kq || key_phrases(c.key).iter().any(|p| p == kq));
+    }
+    let mut hay = format!("{} {}", ci.label, ci.group).to_ascii_lowercase();
+    for c in combos {
+        hay.push(' ');
+        hay.push_str(&c.label().to_ascii_lowercase());
+        for p in key_phrases(c.key) {
+            hay.push(' ');
+            hay.push_str(&p);
+        }
+    }
+    q.split_whitespace().all(|w| hay.contains(w))
+}
+
+fn key_name(k: Key) -> String {
+    match k {
+        Key::Escape => "Escape".into(),
+        Key::Enter => "Enter".into(),
+        Key::Space => "Space".into(),
+        Key::Tab => "Tab".into(),
+        Key::Backspace => "Backspace".into(),
+        Key::Delete => "Delete".into(),
+        Key::Left => "Left".into(),
+        Key::Right => "Right".into(),
+        Key::Up => "Up".into(),
+        Key::Down => "Down".into(),
+        Key::Home => "Home".into(),
+        Key::End => "End".into(),
+        Key::PageUp => "PageUp".into(),
+        Key::PageDown => "PageDown".into(),
+        Key::Insert => "Insert".into(),
+        Key::Plus => "Plus".into(),
+        Key::Minus => "Minus".into(),
+        Key::F(n) => format!("F{n}"),
+        Key::Char(c) => c.to_ascii_uppercase().to_string(),
+    }
+}
+
+fn key_from(name: &str) -> Option<Key> {
+    let n = name.trim();
+    Some(match n.to_ascii_lowercase().as_str() {
+        "escape" | "esc" => Key::Escape,
+        "enter" | "return" => Key::Enter,
+        "space" => Key::Space,
+        "tab" => Key::Tab,
+        "backspace" => Key::Backspace,
+        "delete" | "del" => Key::Delete,
+        "left" => Key::Left,
+        "right" => Key::Right,
+        "up" => Key::Up,
+        "down" => Key::Down,
+        "home" => Key::Home,
+        "end" => Key::End,
+        "pageup" | "pgup" | "page up" => Key::PageUp,
+        "pagedown" | "pgdn" | "page down" => Key::PageDown,
+        "insert" | "ins" => Key::Insert,
+        "plus" | "=" => Key::Plus,
+        "minus" | "-" => Key::Minus,
+        "comma" => Key::Char(','),
+        f if f.len() >= 2 && f.starts_with('f') && f[1..].parse::<u8>().is_ok() => Key::F(f[1..].parse().ok()?),
+        s if s.chars().count() == 1 => Key::Char(s.chars().next()?.to_ascii_lowercase()),
+        _ => return None,
+    })
+}
+
+impl Combo {
+    pub fn new(key: Key, m: Mods) -> Combo {
+        Combo { ctrl: m.ctrl, shift: m.shift, alt: m.alt, key }
+    }
+
+    /// "Ctrl+Shift+Z" (case and spaces don't matter).
+    pub fn parse(s: &str) -> Option<Combo> {
+        let mut c = Combo { ctrl: false, shift: false, alt: false, key: Key::Escape };
+        let parts: Vec<&str> = s.split('+').collect();
+        // "Ctrl++" style is written as "Ctrl+Plus", so a trailing empty part is a '+'.
+        let (mods, key) = parts.split_at(parts.len().saturating_sub(1));
+        for m in mods {
+            match m.trim().to_ascii_lowercase().as_str() {
+                "ctrl" | "control" | "cmd" => c.ctrl = true,
+                "shift" => c.shift = true,
+                "alt" => c.alt = true,
+                _ => return None,
+            }
+        }
+        c.key = key_from(key.first()?)?;
+        Some(c)
+    }
+
+    pub fn label(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("Ctrl+");
+        }
+        if self.shift {
+            s.push_str("Shift+");
+        }
+        if self.alt {
+            s.push_str("Alt+");
+        }
+        s.push_str(&key_name(self.key));
+        s
+    }
+
+    /// As written in the preferences file, where ',' separates combos.
+    fn file_label(&self) -> String {
+        let l = self.label();
+        if self.key == Key::Char(',') {
+            format!("{}Comma", &l[..l.len() - 1])
+        } else {
+            l
+        }
+    }
+
+    fn matches(&self, k: Key, m: Mods) -> bool {
+        self.key == k && self.ctrl == m.ctrl && self.shift == m.shift && self.alt == m.alt
+    }
+}
+
+/// Command -> its key combos.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Keymap {
+    pub binds: Vec<(Cmd, Vec<Combo>)>,
+}
+
+impl Default for Keymap {
+    fn default() -> Self {
+        Keymap { binds: CMDS.iter().map(|i| (i.cmd, i.defaults.iter().filter_map(|d| Combo::parse(d)).collect())).collect() }
+    }
+}
+
+impl Keymap {
+    /// The command bound to this key press (exact modifiers).
+    pub fn lookup(&self, k: Key, m: Mods) -> Option<Cmd> {
+        self.binds.iter().find(|(_, cs)| cs.iter().any(|c| c.matches(k, m))).map(|(cmd, _)| *cmd)
+    }
+
+    pub fn combos(&self, cmd: Cmd) -> &[Combo] {
+        self.binds.iter().find(|(c, _)| *c == cmd).map(|(_, v)| v.as_slice()).unwrap_or(&[])
+    }
+
+    /// First combo of a command, for menu hints ("" if none).
+    pub fn hint(&self, cmd: Cmd) -> String {
+        self.combos(cmd).first().map(|c| c.label()).unwrap_or_default()
+    }
+
+    /// Commands (other than `except`) already using `combo`.
+    pub fn users(&self, combo: &Combo, except: Option<Cmd>) -> Vec<Cmd> {
+        self.binds.iter().filter(|(c, cs)| Some(*c) != except && cs.contains(combo)).map(|(c, _)| *c).collect()
+    }
+
+    pub fn add(&mut self, cmd: Cmd, combo: Combo) {
+        if let Some((_, v)) = self.binds.iter_mut().find(|(c, _)| *c == cmd) {
+            if !v.contains(&combo) {
+                v.push(combo);
+            }
+        }
+    }
+
+    pub fn remove(&mut self, cmd: Cmd, combo: &Combo) {
+        if let Some((_, v)) = self.binds.iter_mut().find(|(c, _)| *c == cmd) {
+            v.retain(|c| c != combo);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preferences
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prefs {
+    // General
+    /// Colour theme id ("neon_dark" or "neon_light").
+    pub theme: String,
+    /// Where offices live (empty: Documents\Tiephoid\Offices); a shared drive
+    /// lets a team work in the same offices.
+    pub offices_dir: String,
+    /// Interface scale: 0 = automatic (DPI), else 1..=4.
+    pub ui_scale: u8,
+    /// Smooth interface text (the system font, anti-aliased) or the pixel font.
+    pub smooth_text: bool,
+    pub status_bar: bool,
+    pub undo_steps: usize,
+    /// Autosave interval in minutes (0 = off).
+    pub autosave_min: u8,
+    /// Recently opened / saved projects, newest first.
+    pub recent: Vec<PathBuf>,
+    /// Folders recently used in the file browser, newest first.
+    pub recent_folders: Vec<PathBuf>,
+    /// Projects opened / started / closed so far (autosave clean-up counts these).
+    pub project_activity: u64,
+    // Timeline
+    pub invert_scroll_h: bool,
+    pub invert_scroll_v: bool,
+    /// 0 slow, 1 normal, 2 fast.
+    pub scroll_speed: u8,
+    pub snap_default: bool,
+    /// Snap distance in pixels.
+    pub snap_px: u8,
+    pub follow_default: bool,
+    pub filmstrips: bool,
+    /// Tools panel layout: flow and wrap (true) or a row per group.
+    pub tools_flow: bool,
+    /// Default fades (the Fades box remembers them): in, out, curve.
+    pub fade_in: f64,
+    pub fade_out: f64,
+    pub fade_curve: u8,
+    pub waveforms: bool,
+    /// Track rows: 0 compact, 1 normal, 2 large.
+    pub row_size: u8,
+    /// Show "A1" / "V1" beside named tracks.
+    pub track_ids: bool,
+    // Playback
+    /// 0..=100
+    pub volume: u8,
+    /// Audio output device by name ("" = the system default).
+    pub audio_device: String,
+    pub loop_default: bool,
+    // Import
+    /// Files with several audio streams: false = the listed ones (`import_tracks`), true = all.
+    pub import_all_audio: bool,
+    /// The audio tracks ticked at first: numbers (1 = the first audio track)
+    /// and / or names ("Microphone"), separated by commas.
+    pub import_tracks: String,
+    /// Ask with the stream picker for files with several audio streams.
+    pub import_ask: bool,
+    // Export
+    /// 0 High, 1 Medium, 2 Small.
+    pub export_quality: u8,
+    /// 0 sequence size, 1 1080p, 2 720p, 3 480p.
+    pub export_size: u8,
+    /// false = next to the first clip's file, true = the Videos folder.
+    /// Export folder: 0 next to the first clip, 1 Videos, 2 the last one used.
+    pub export_folder: u8,
+    /// The folder the last export went to.
+    pub export_dir: PathBuf,
+    // Performance
+    pub hw_decode: bool,
+    /// Exports through the graphics card's encoder (else Windows' software encoder).
+    pub hw_encode: bool,
+    /// Older PCs: previews skip the decoders' smoothing filters (exports never do).
+    pub light_preview: bool,
+    /// Draw the interface with the graphics card (OpenGL 2.1); off = on the CPU (next start).
+    pub gpu_draw: bool,
+    /// Preview from proxies when a video has one.
+    pub use_proxies: bool,
+    // Quiet times (the active settings) and smooth cuts
+    pub quiet_threshold: f32,
+    pub quiet_keep: f64,
+    pub quiet_min_speech: f64,
+    pub quiet_min_quiet: f64,
+    pub smooth_cuts: bool,
+    /// Transition id, or "*" = a random favourite.
+    pub smooth_kind: String,
+    pub smooth_dur: f64,
+    /// Sound on the cuts: "" none, "*" random favourite, or a file name.
+    pub smooth_sound: String,
+    /// Level new transition sounds start at (dB).
+    pub tr_sound_db: f32,
+    // Effects
+    /// Starred effects / transitions (ids).
+    pub fav_fx: Vec<String>,
+    /// New transitions last this long (seconds).
+    pub tr_dur: f64,
+    // Defaults for new things
+    /// New volume zones (menus, the Volume zone tool) start at this level (dB).
+    pub zone_db: f32,
+    /// Media Library tile size steps (Ctrl+wheel in the library changes it too).
+    pub lib_zoom: i32,
+    /// Captions over the preview / their lane on the timeline when Tiephoid starts.
+    pub cap_show: bool,
+    pub cap_timeline: bool,
+    // Captions & Words (see captions::WordLists)
+    pub foul_words: Vec<String>,
+    pub fine_words: Vec<String>,
+    pub retake_phrases: Vec<String>,
+    // Keyboard
+    pub keys: Keymap,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            theme: "neon_dark".into(),
+            offices_dir: String::new(),
+            ui_scale: 0,
+            smooth_text: true,
+            status_bar: true,
+            undo_steps: 200,
+            autosave_min: 2,
+            recent: Vec::new(),
+            recent_folders: Vec::new(),
+            project_activity: 0,
+            invert_scroll_h: false,
+            invert_scroll_v: false,
+            scroll_speed: 1,
+            snap_default: true,
+            snap_px: 8,
+            follow_default: true,
+            filmstrips: true,
+            tools_flow: true,
+            fade_in: 0.5,
+            fade_out: 0.5,
+            fade_curve: 0,
+            waveforms: true,
+            row_size: 1,
+            track_ids: false,
+            volume: 80,
+            audio_device: String::new(),
+            loop_default: false,
+            import_all_audio: false,
+            import_tracks: "1".into(),
+            import_ask: true,
+            export_quality: 0,
+            export_size: 0,
+            export_folder: 2,
+            export_dir: PathBuf::new(),
+            hw_decode: true,
+            hw_encode: true,
+            light_preview: false,
+            gpu_draw: true,
+            use_proxies: true,
+            quiet_threshold: -42.0,
+            quiet_keep: 0.6,
+            quiet_min_speech: 0.25,
+            quiet_min_quiet: 1.0,
+            smooth_cuts: false,
+            smooth_kind: "*".into(),
+            smooth_dur: 0.5,
+            smooth_sound: String::new(),
+            tr_sound_db: -6.0,
+            fav_fx: vec!["dissolve".into(), "dip_black".into(), "a_fade_both".into()],
+            tr_dur: 1.0,
+            zone_db: -12.0,
+            lib_zoom: 0,
+            cap_show: true,
+            cap_timeline: true,
+            foul_words: super::captions::WordLists::default().foul,
+            fine_words: super::captions::WordLists::default().fine,
+            retake_phrases: super::captions::WordLists::default().retake,
+            keys: Keymap::default(),
+        }
+    }
+}
+
+/// A comma list from the settings file ("a, b*, let me redo that").
+fn word_list(v: &str) -> Vec<String> {
+    v.split(',').map(super::captions::word_entry).filter(|w| !w.is_empty()).collect()
+}
+
+/// The user's Tiephoid settings folder.
+/// A test run's own folder (`kind`: config, offices) in the temp folder. The
+/// first call of a run removes the folders earlier runs left behind (over
+/// ten minutes old, so a run going on beside this one keeps its own).
+#[cfg(test)]
+pub fn test_dir(kind: &str) -> PathBuf {
+    static SWEPT: std::sync::Once = std::sync::Once::new();
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id().to_string();
+    SWEPT.call_once(|| {
+        let Ok(rd) = std::fs::read_dir(&tmp) else { return };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours = ["tiephoid-test-config-", "tiephoid-test-offices-"].iter().any(|p| name.starts_with(p));
+            let old = e.metadata().ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 600);
+            if ours && !name.ends_with(&format!("-{pid}")) && old {
+                let _ = std::fs::remove_dir_all(e.path()); // another run's leftovers: best effort
+            }
+        }
+    });
+    tmp.join(format!("tiephoid-test-{kind}-{pid}"))
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    // Tests never read or write the user's real settings or autosave.
+    #[cfg(test)]
+    {
+        return Some(test_dir("config"));
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Tiephoid"))
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|d| d.join("tiephoid"))
+    }
+}
+
+pub fn prefs_path() -> Option<PathBuf> {
+    config_dir().map(|d| d.join("preferences.cfg"))
+}
+
+/// Recent folders kept for the file browser.
+pub const RECENT_FOLDERS: usize = 8;
+
+impl Prefs {
+    /// A folder was used (opened from / saved to): first in the recent list.
+    pub fn remember_folder(&mut self, dir: &std::path::Path) {
+        let d = dir.to_path_buf();
+        self.recent_folders.retain(|r| *r != d);
+        self.recent_folders.insert(0, d);
+        self.recent_folders.truncate(RECENT_FOLDERS);
+    }
+
+    /// Load from the settings file (defaults for anything missing).
+    pub fn load() -> Prefs {
+        match prefs_path().and_then(|p| std::fs::read_to_string(p).ok()) {
+            Some(text) => Prefs::from_text(&text),
+            None => Prefs::default(),
+        }
+    }
+
+    pub fn save(&self) -> Result<PathBuf, String> {
+        let p = prefs_path().ok_or("no settings folder")?;
+        if let Some(d) = p.parent() {
+            std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(&p, self.to_text()).map_err(|e| e.to_string())?;
+        Ok(p)
+    }
+
+    pub fn from_text(text: &str) -> Prefs {
+        let mut p = Prefs::default();
+        let b = |v: &str| matches!(v, "true" | "on" | "yes" | "1");
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (k, v) = (k.trim(), v.trim());
+            let num = |max: u64| v.parse::<u64>().ok().filter(|n| *n <= max);
+            match k {
+                "general.theme" => p.theme = v.to_string(),
+                "general.offices_dir" => p.offices_dir = v.to_string(),
+                "general.ui_scale" => p.ui_scale = num(4).map(|n| n as u8).unwrap_or(p.ui_scale),
+                "general.status_bar" => p.status_bar = b(v),
+                "general.smooth_text" => p.smooth_text = b(v),
+                "general.undo_steps" => p.undo_steps = num(10_000).map(|n| (n as usize).max(10)).unwrap_or(p.undo_steps),
+                "general.autosave_min" => p.autosave_min = num(60).map(|n| n as u8).unwrap_or(p.autosave_min),
+                "recent" => {
+                    if p.recent.len() < super::project_ops::RECENT_KEEP && !v.is_empty() {
+                        p.recent.push(PathBuf::from(v));
+                    }
+                }
+                "recent_folder" => {
+                    if p.recent_folders.len() < RECENT_FOLDERS && !v.is_empty() {
+                        p.recent_folders.push(PathBuf::from(v));
+                    }
+                }
+                "project_activity" => p.project_activity = v.parse().unwrap_or(0),
+                "timeline.invert_scroll_h" => p.invert_scroll_h = b(v),
+                "timeline.invert_scroll_v" => p.invert_scroll_v = b(v),
+                "timeline.scroll_speed" => p.scroll_speed = num(2).map(|n| n as u8).unwrap_or(p.scroll_speed),
+                "timeline.snap_default" => p.snap_default = b(v),
+                "timeline.snap_px" => p.snap_px = num(64).map(|n| n as u8).unwrap_or(p.snap_px),
+                "timeline.follow_default" => p.follow_default = b(v),
+                "timeline.filmstrips" => p.filmstrips = b(v),
+                "timeline.tools_flow" => p.tools_flow = b(v),
+                "audio.fade_in" => p.fade_in = v.parse::<f64>().map(|x| x.clamp(0.0, 30.0)).unwrap_or(p.fade_in),
+                "audio.fade_out" => p.fade_out = v.parse::<f64>().map(|x| x.clamp(0.0, 30.0)).unwrap_or(p.fade_out),
+                "audio.fade_curve" => p.fade_curve = v.parse::<u8>().map(|x| x.min(3)).unwrap_or(p.fade_curve),
+                "timeline.waveforms" => p.waveforms = b(v),
+                "timeline.row_size" => p.row_size = num(2).map(|n| n as u8).unwrap_or(p.row_size),
+                "timeline.track_ids" => p.track_ids = b(v),
+                "playback.volume" => p.volume = num(100).map(|n| n as u8).unwrap_or(p.volume),
+                "playback.device" => p.audio_device = v.to_string(),
+                "playback.loop_default" => p.loop_default = b(v),
+                "import.all_audio" => p.import_all_audio = b(v),
+                "import.tracks" => p.import_tracks = v.to_string(),
+                "import.ask" => p.import_ask = b(v),
+                "export.quality" => p.export_quality = num(2).map(|n| n as u8).unwrap_or(p.export_quality),
+                "export.size" => p.export_size = num(5).map(|n| n as u8).unwrap_or(p.export_size),
+                // (older settings files)
+                "export.to_videos" => p.export_folder = if b(v) { 1 } else { 0 },
+                "export.folder" => p.export_folder = num(2).map(|n| n as u8).unwrap_or(p.export_folder),
+                "export.dir" => p.export_dir = PathBuf::from(v),
+                "performance.hw_decode" => p.hw_decode = b(v),
+                "performance.hw_encode" => p.hw_encode = b(v),
+                "performance.light_preview" => p.light_preview = b(v),
+                "performance.gpu_draw" => p.gpu_draw = b(v),
+                "performance.use_proxies" => p.use_proxies = b(v),
+                "quiet.threshold_db" => p.quiet_threshold = v.parse::<f32>().ok().filter(|x| (-90.0..=0.0).contains(x)).unwrap_or(p.quiet_threshold),
+                "quiet.keep_around" => p.quiet_keep = v.parse::<f64>().ok().filter(|x| (0.0..=5.0).contains(x)).unwrap_or(p.quiet_keep),
+                "quiet.min_speech" => p.quiet_min_speech = v.parse::<f64>().ok().filter(|x| (0.0..=5.0).contains(x)).unwrap_or(p.quiet_min_speech),
+                "quiet.min_quiet" => p.quiet_min_quiet = v.parse::<f64>().ok().filter(|x| (0.1..=30.0).contains(x)).unwrap_or(p.quiet_min_quiet),
+                "quiet.smooth_cuts" => p.smooth_cuts = b(v),
+                "quiet.smooth_kind" => p.smooth_kind = if v.is_empty() { "*".into() } else { v.to_string() },
+                "quiet.smooth_sound" => p.smooth_sound = v.to_string(),
+                "quiet.sound_db" => p.tr_sound_db = v.parse::<f32>().map(|x| x.clamp(-30.0, 6.0)).unwrap_or(p.tr_sound_db),
+                "quiet.smooth_dur" => p.smooth_dur = v.parse::<f64>().ok().filter(|x| (0.1..=4.0).contains(x)).unwrap_or(p.smooth_dur),
+                "effects.favourites" => p.fav_fx = v.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect(),
+                "effects.transition_length" => p.tr_dur = v.parse::<f64>().ok().filter(|x| (0.1..=10.0).contains(x)).unwrap_or(p.tr_dur),
+                "timeline.zone_db" => p.zone_db = v.parse::<f32>().ok().filter(|x| (-48.0..=12.0).contains(x)).unwrap_or(p.zone_db),
+                "library.zoom" => p.lib_zoom = v.parse::<i32>().map(|x| x.clamp(-2, 6)).unwrap_or(p.lib_zoom),
+                "captions.show_preview" => p.cap_show = b(v),
+                "captions.show_timeline" => p.cap_timeline = b(v),
+                "words.foul" => p.foul_words = word_list(v),
+                "words.fine" => p.fine_words = word_list(v),
+                "words.retake" => p.retake_phrases = word_list(v),
+                _ => {
+                    if let Some(id) = k.strip_prefix("keys.") {
+                        if let Some(ci) = CMDS.iter().find(|i| i.id == id) {
+                            let combos: Vec<Combo> = v.split(',').filter(|s| !s.trim().is_empty()).filter_map(Combo::parse).collect();
+                            if let Some((_, cs)) = p.keys.binds.iter_mut().find(|(c, _)| *c == ci.cmd) {
+                                *cs = combos;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut s = String::from("# Tiephoid preferences (edit in Tiephoid: Options > Preferences)\n");
+        let mut kv = |k: &str, v: String| {
+            s.push_str(k);
+            s.push_str(" = ");
+            s.push_str(&v);
+            s.push('\n');
+        };
+        kv("general.theme", self.theme.clone());
+        kv("general.offices_dir", self.offices_dir.clone());
+        kv("general.ui_scale", self.ui_scale.to_string());
+        kv("general.status_bar", self.status_bar.to_string());
+        kv("general.smooth_text", self.smooth_text.to_string());
+        kv("general.undo_steps", self.undo_steps.to_string());
+        kv("general.autosave_min", self.autosave_min.to_string());
+        for r in &self.recent {
+            kv("recent", r.to_string_lossy().into_owned());
+        }
+        for r in &self.recent_folders {
+            kv("recent_folder", r.to_string_lossy().into_owned());
+        }
+        kv("project_activity", self.project_activity.to_string());
+        kv("timeline.invert_scroll_h", self.invert_scroll_h.to_string());
+        kv("timeline.invert_scroll_v", self.invert_scroll_v.to_string());
+        kv("timeline.scroll_speed", self.scroll_speed.to_string());
+        kv("timeline.snap_default", self.snap_default.to_string());
+        kv("timeline.snap_px", self.snap_px.to_string());
+        kv("timeline.follow_default", self.follow_default.to_string());
+        kv("timeline.filmstrips", self.filmstrips.to_string());
+        kv("timeline.tools_flow", self.tools_flow.to_string());
+        kv("audio.fade_in", self.fade_in.to_string());
+        kv("audio.fade_out", self.fade_out.to_string());
+        kv("audio.fade_curve", self.fade_curve.to_string());
+        kv("timeline.waveforms", self.waveforms.to_string());
+        kv("timeline.row_size", self.row_size.to_string());
+        kv("timeline.track_ids", self.track_ids.to_string());
+        kv("playback.volume", self.volume.to_string());
+        kv("playback.device", self.audio_device.clone());
+        kv("playback.loop_default", self.loop_default.to_string());
+        kv("import.all_audio", self.import_all_audio.to_string());
+        kv("import.tracks", self.import_tracks.clone());
+        kv("import.ask", self.import_ask.to_string());
+        kv("export.quality", self.export_quality.to_string());
+        kv("export.size", self.export_size.to_string());
+        kv("export.folder", self.export_folder.to_string());
+        kv("export.dir", self.export_dir.to_string_lossy().into_owned());
+        kv("performance.hw_decode", self.hw_decode.to_string());
+        kv("performance.hw_encode", self.hw_encode.to_string());
+        kv("performance.light_preview", self.light_preview.to_string());
+        kv("performance.gpu_draw", self.gpu_draw.to_string());
+        kv("performance.use_proxies", self.use_proxies.to_string());
+        kv("quiet.threshold_db", self.quiet_threshold.to_string());
+        kv("quiet.keep_around", self.quiet_keep.to_string());
+        kv("quiet.min_speech", self.quiet_min_speech.to_string());
+        kv("quiet.min_quiet", self.quiet_min_quiet.to_string());
+        kv("quiet.smooth_cuts", self.smooth_cuts.to_string());
+        kv("quiet.smooth_kind", self.smooth_kind.clone());
+        kv("quiet.smooth_dur", self.smooth_dur.to_string());
+        kv("quiet.smooth_sound", self.smooth_sound.clone());
+        kv("quiet.sound_db", self.tr_sound_db.to_string());
+        kv("effects.favourites", self.fav_fx.join(","));
+        kv("effects.transition_length", self.tr_dur.to_string());
+        kv("timeline.zone_db", self.zone_db.to_string());
+        kv("library.zoom", self.lib_zoom.to_string());
+        kv("captions.show_preview", self.cap_show.to_string());
+        kv("captions.show_timeline", self.cap_timeline.to_string());
+        kv("words.foul", self.foul_words.join(", "));
+        kv("words.fine", self.fine_words.join(", "));
+        kv("words.retake", self.retake_phrases.join(", "));
+        for (cmd, combos) in &self.keys.binds {
+            let list: Vec<String> = combos.iter().map(|c| c.file_label()).collect();
+            kv(&format!("keys.{}", info(*cmd).id), list.join(", "));
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn combos_parse_and_print() {
+        for s in ["Ctrl+Shift+Z", "Space", "Alt+X", "F1", "Ctrl+,", "Shift+Delete", "Ctrl+Plus"] {
+            let c = Combo::parse(s).unwrap_or_else(|| panic!("{s}"));
+            assert_eq!(c.label(), s);
+        }
+        assert!(Combo::parse("Hyper+Q").is_none());
+    }
+
+    #[test]
+    fn every_default_parses_and_nothing_clashes() {
+        let k = Keymap::default();
+        for i in CMDS {
+            assert_eq!(k.combos(i.cmd).len(), i.defaults.len(), "{}", i.id);
+            for c in k.combos(i.cmd) {
+                assert_eq!(k.users(c, Some(i.cmd)), Vec::<Cmd>::new(), "{} clashes on {}", i.id, c.label());
+            }
+        }
+    }
+
+    #[test]
+    fn shortcuts_are_found_by_action_or_key() {
+        let km = Keymap::default();
+        let found = |q: &str| -> Vec<&str> { CMDS.iter().filter(|ci| key_search(q, ci, km.combos(ci.cmd))).map(|ci| ci.id).collect() };
+        // The D key with any modifier (Ctrl+D duplicates), not Delete or Down.
+        assert_eq!(found(":d"), vec!["duplicate", "tool_highlight"]);
+        assert!(found(":down").contains(&"prev_edge") && found(":down").contains(&"prev_marker"));
+        assert_eq!(found(":ctrl+down"), vec!["prev_marker"], "one exact combo");
+        assert!(found("down arrow").contains(&"prev_edge"), "what people call it");
+        assert!(found("arrow").contains(&"frame_back"));
+        assert!(found("split").contains(&"split"));
+        assert!(found("marker ctrl").contains(&"next_marker"), "every word must fit");
+        assert_eq!(found(""), CMDS.iter().map(|c| c.id).collect::<Vec<_>>());
+        assert_eq!(Combo::parse("Shift+PageDown").map(|c| c.label()), Some("Shift+PageDown".into()));
+    }
+
+    #[test]
+    fn word_lists_and_new_defaults_round_trip() {
+        let mut p = Prefs::default();
+        p.foul_words = vec!["heck".into(), "frick*".into()];
+        p.fine_words.clear();
+        p.retake_phrases.push("let me redo".into());
+        p.zone_db = -6.0;
+        p.lib_zoom = 3;
+        p.cap_timeline = false;
+        let back = Prefs::from_text(&p.to_text());
+        assert_eq!(back, p);
+        assert!(back.fine_words.is_empty(), "an emptied list stays empty");
+        // An older settings file (no lists): the built-in ones.
+        assert_eq!(Prefs::from_text("general.status_bar = true").foul_words, Prefs::default().foul_words);
+    }
+
+    #[test]
+    fn prefs_round_trip_through_text() {
+        let mut p = Prefs::default();
+        p.invert_scroll_h = true;
+        p.snap_px = 12;
+        p.audio_device = "Headphones (Arctis 7 Game)".into();
+        p.theme = "neon_light".into();
+        p.keys.add(Cmd::Split, Combo::parse("Ctrl+K").unwrap());
+        p.keys.remove(Cmd::PlayPause, &Combo::parse("K").unwrap());
+        let q = Prefs::from_text(&p.to_text());
+        assert_eq!(p, q);
+        assert_eq!(q.keys.lookup(Key::Char('k'), Mods { ctrl: true, ..Default::default() }), Some(Cmd::Split));
+        assert_eq!(q.keys.lookup(Key::Char('k'), Mods::default()), None);
+        // broken lines and unknown keys are ignored
+        let r = Prefs::from_text("timeline.snap_px = lots\nnonsense\nkeys.nothing = Q\n");
+        assert_eq!(r, Prefs::default());
+    }
+}
