@@ -38,46 +38,200 @@ fn prof_add(counter: &std::sync::atomic::AtomicU64, t: Option<std::time::Instant
 // ---------------------------------------------------------------------------
 // Symbol decoder (8.2)
 
+/// The symbol decoder (8.2), kept as a 64-bit window: `dif` holds the spec's
+/// SymbolValue in its bits from `cnt` up and the next stream bits, inverted,
+/// below them (the spec shifts SymbolValue left and appends the new bits
+/// inverted; bits past the end of the data read as zero). Bytes are added only
+/// when the window runs low, instead of reading bits for every symbol.
 pub struct SymbolDecoder<'a> {
     data: &'a [u8],
-    bitpos: usize,
-    value: u32,
+    pos: usize,
+    dif: u64,
+    cnt: u32,
     range: u32,
-    max_bits: i32,
     no_update: bool,
+    /// Recording what is read, or playing it back instead of decoding (see Tape).
+    tape: Option<Box<Tape>>,
+}
+
+/// A frame's decoding split in two (decode_frame): the parsing side reads
+/// the symbols and records, per block, its mode state and its transform
+/// blocks' coefficients, doing no pixel work; the rebuilding side runs the
+/// block code at the same time from the record (partition and loop
+/// restoration symbols played back, mode state and coefficients taken as
+/// they are) and makes the pixels.
+pub struct Tape {
+    play: bool,
+    buf: Vec<u32>,
+    pos: usize,
+    blocks: Vec<BlockState>,
+    /// Playing: the chunk being read, and chunks / block states received but
+    /// not reached yet.
+    cur: Option<Arc<Chunk>>,
+    later: std::collections::VecDeque<Arc<Chunk>>,
+    states: std::collections::VecDeque<(Arc<Chunk>, usize)>,
+    /// Recording: one channel per player.
+    tx: Vec<std::sync::mpsc::Sender<Arc<Chunk>>>,
+    /// (In a Mutex only so the decoder can be shared with the filter workers.)
+    rx: Option<std::sync::Mutex<std::sync::mpsc::Receiver<Arc<Chunk>>>>,
+}
+
+/// A piece of the record: values and block states, in order.
+struct Chunk {
+    vals: Vec<u32>,
+    blocks: Vec<BlockState>,
+}
+
+impl Tape {
+    fn recorder(tx: Vec<std::sync::mpsc::Sender<Arc<Chunk>>>) -> Tape {
+        Tape { play: false, buf: Vec::with_capacity(1 << 14), pos: 0, blocks: Vec::with_capacity(256), cur: None, later: Default::default(), states: Default::default(), tx, rx: None }
+    }
+    fn player(rx: std::sync::mpsc::Receiver<Arc<Chunk>>) -> Tape {
+        Tape { play: true, buf: Vec::new(), pos: 0, blocks: Vec::new(), cur: None, later: Default::default(), states: Default::default(), tx: Vec::new(), rx: Some(std::sync::Mutex::new(rx)) }
+    }
+    #[inline(always)]
+    fn push(&mut self, v: u32) {
+        self.buf.push(v);
+        if self.buf.len() >= 1 << 14 {
+            self.flush();
+        }
+    }
+    fn push_block(&mut self, b: BlockState) {
+        self.blocks.push(b);
+        if self.blocks.len() >= 256 {
+            self.flush();
+        }
+    }
+    fn flush(&mut self) {
+        if self.play || (self.buf.is_empty() && self.blocks.is_empty()) {
+            return;
+        }
+        let vals = std::mem::replace(&mut self.buf, Vec::with_capacity(1 << 14));
+        let blocks = std::mem::replace(&mut self.blocks, Vec::with_capacity(256));
+        let c = Arc::new(Chunk { vals, blocks });
+        for tx in &self.tx {
+            let _ = tx.send(c.clone());
+        }
+    }
+    /// Playing: the next chunk from the recording side (false: there is none).
+    fn receive(&mut self) -> bool {
+        match self.rx.as_ref().and_then(|r| r.lock().ok()?.recv().ok()) {
+            Some(c) => {
+                for i in 0..c.blocks.len() {
+                    self.states.push_back((c.clone(), i));
+                }
+                self.later.push_back(c);
+                true
+            }
+            None => false,
+        }
+    }
+    /// The next recorded value (0 once the recording side has stopped).
+    #[inline(always)]
+    fn next(&mut self) -> u32 {
+        loop {
+            if let Some(c) = &self.cur {
+                if self.pos < c.vals.len() {
+                    self.pos += 1;
+                    return c.vals[self.pos - 1];
+                }
+            }
+            if let Some(c) = self.later.pop_front() {
+                self.cur = Some(c);
+                self.pos = 0;
+            } else if !self.receive() {
+                return 0;
+            }
+        }
+    }
+    /// The next block's mode state.
+    fn next_block(&mut self) -> Option<BlockState> {
+        loop {
+            if let Some((c, i)) = self.states.pop_front() {
+                return Some(c.blocks[i].clone());
+            }
+            if !self.receive() {
+                return None;
+            }
+        }
+    }
+}
+
+/// A block's mode state after its mode info, palette and transform size are
+/// read (the rebuilding side of a split frame takes it as it is).
+#[derive(Clone)]
+struct BlockState {
+    is_inter: bool,
+    ib: InterBlock,
+    y_mode: usize,
+    uv_mode: usize,
+    angle_delta_y: i32,
+    angle_delta_uv: i32,
+    cfl_alpha_u: i32,
+    cfl_alpha_v: i32,
+    use_filter_intra: bool,
+    filter_intra_mode: usize,
+    palette_size_y: usize,
+    palette_size_uv: usize,
+    palette_colors_y: [u16; 8],
+    palette_colors_u: [u16; 8],
+    palette_colors_v: [u16; 8],
+    color_map_y_stride: usize,
+    color_map_uv_stride: usize,
+    segment_id: usize,
+    skip: bool,
+    skip_mode: bool,
+    lossless: bool,
+    tx_size: usize,
+    current_q_index: i32,
+    delta_lf: [i32; 4],
+    use_intrabc: bool,
+    read_deltas: bool,
+}
+
+impl Drop for Tape {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 impl<'a> SymbolDecoder<'a> {
     pub fn new(data: &'a [u8], disable_cdf_update: bool) -> Self {
-        let mut s = SymbolDecoder { data, bitpos: 0, value: 0, range: 0, max_bits: 0, no_update: disable_cdf_update };
-        let num_bits = (data.len() * 8).min(15) as u32;
-        let buf = s.f(num_bits);
-        let padded = buf << (15 - num_bits);
-        s.value = ((1 << 15) - 1) ^ padded;
-        s.range = 1 << 15;
-        s.max_bits = 8 * data.len() as i32 - 15;
+        // SymbolValue starts as the first 15 bits, inverted.
+        let mut s = SymbolDecoder { data, pos: 0, dif: 0, cnt: 0, range: 1 << 15, no_update: disable_cdf_update, tape: None };
+        for _ in 0..6 {
+            s.push_byte();
+        }
+        // 48 bits in: SymbolValue is the top 15 of them.
+        s.cnt = 48 - 15;
         s
     }
 
-    /// Read n (<= 24) bits MSB-first; bits past the end read as zero.
-    #[inline]
-    fn f(&mut self, n: u32) -> u32 {
-        if n == 0 {
-            return 0;
+    /// The next byte of the stream, inverted, into the bottom of the window.
+    #[inline(always)]
+    fn push_byte(&mut self) {
+        let b = self.data.get(self.pos).copied().unwrap_or(0);
+        self.pos += 1;
+        self.dif = (self.dif << 8) | (!b) as u64;
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        // Keep at least 16 bits below SymbolValue (a renormalisation takes at most 15).
+        while self.cnt <= 40 {
+            self.push_byte();
+            self.cnt += 8;
         }
-        let byte = self.bitpos >> 3;
-        let d = self.data;
-        let mut w = 0u32;
-        for k in 0..4 {
-            w = (w << 8) | d.get(byte + k).copied().unwrap_or(0) as u32;
-        }
-        let v = (w << (self.bitpos & 7)) >> (32 - n);
-        self.bitpos += n as usize;
-        v
     }
 
     pub fn read_symbol(&mut self, cdf: &mut [u16]) -> usize {
+        if let Some(t) = self.tape.as_deref_mut() {
+            if t.play {
+                return t.next() as usize;
+            }
+        }
         let n = cdf.len() - 1;
+        let value = (self.dif >> self.cnt) as u32;
         let mut cur = self.range;
         let mut symbol = 0usize;
         let mut prev;
@@ -85,20 +239,19 @@ impl<'a> SymbolDecoder<'a> {
             prev = cur;
             let f = (1u32 << 15) - cdf[symbol] as u32;
             cur = (((self.range >> 8) * (f >> 6)) >> 1) + 4 * (n - symbol - 1) as u32;
-            if self.value >= cur {
+            if value >= cur {
                 break;
             }
             symbol += 1;
         }
         self.range = prev - cur;
-        self.value -= cur;
+        self.dif -= (cur as u64) << self.cnt;
         let bits = 15 - (31 - self.range.leading_zeros());
         self.range <<= bits;
-        let num_bits = (bits as i32).min(self.max_bits.max(0)) as u32;
-        let new_data = self.f(num_bits);
-        let padded = new_data << (bits - num_bits);
-        self.value = padded ^ (((self.value + 1) << bits) - 1);
-        self.max_bits -= bits as i32;
+        self.cnt -= bits;
+        if self.cnt < 16 {
+            self.refill();
+        }
         if !self.no_update {
             let cnt = cdf[n];
             let rate = 3 + (cnt > 15) as u32 + (cnt > 31) as u32 + (31 - (n as u32).leading_zeros()).min(2);
@@ -112,7 +265,15 @@ impl<'a> SymbolDecoder<'a> {
             }
             cdf[n] += (cnt < 32) as u16;
         }
+        if let Some(t) = self.tape.as_deref_mut() {
+            t.push(symbol as u32);
+        }
         symbol
+    }
+
+    /// Playing a recording back (the rebuilding side of a split frame).
+    fn playing(&self) -> bool {
+        self.tape.as_ref().is_some_and(|t| t.play)
     }
 
     pub fn read_bool(&mut self) -> u32 {
@@ -1715,6 +1876,55 @@ pub struct FrameDecoder<'a> {
     dequant: Vec<i32>,
     residual: Vec<i32>,
     pred_buf: Vec<i32>,
+    /// The coefficient level map of the transform block being read (read_coeffs).
+    levels: Vec<u8>,
+    /// Whether this decoder makes the pixels (false: the parsing side of a split frame).
+    pixels: bool,
+    /// The record between the two sides of a split frame (see Tape).
+    tape: Option<Box<Tape>>,
+    /// Split frames: this rebuilding side makes the pixels of superblock rows
+    /// k, k + n, k + 2n, ... (n = 0: all), as (n, k), in step with the others
+    /// through `wave`.
+    rows: (usize, usize),
+    wave: Option<Arc<Wave>>,
+}
+
+/// The superblock rows of a split frame's rebuilding sides: how many
+/// superblocks of each row are done. A row starts a superblock once the row
+/// above is two ahead (intra prediction reads up to the above-right one).
+struct Wave {
+    done: Vec<std::sync::atomic::AtomicUsize>,
+    cols: usize,
+}
+
+impl Wave {
+    fn wait(&self, row: usize, n: usize) {
+        use std::sync::atomic::Ordering;
+        let n = n.min(self.cols);
+        let Some(d) = self.done.get(row) else { return };
+        let mut spins = 0u32;
+        while d.load(Ordering::Acquire) < n {
+            spins += 1;
+            if spins < 128 {
+                std::hint::spin_loop();
+            } else if spins < 2048 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+        }
+    }
+    fn set(&self, row: usize, n: usize) {
+        if let Some(d) = self.done.get(row) {
+            d.store(n, std::sync::atomic::Ordering::Release);
+        }
+    }
+    /// A side stopped: nobody waits for it any more.
+    fn abort(&self) {
+        for d in &self.done {
+            d.store(usize::MAX, std::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl<'a> FrameDecoder<'a> {
@@ -1852,6 +2062,11 @@ impl<'a> FrameDecoder<'a> {
             dequant: vec![0; 64 * 64],
             residual: vec![0; 64 * 64],
             pred_buf: Vec::with_capacity(64 * 64),
+            levels: Vec::with_capacity(36 * 36),
+            pixels: true,
+            tape: None,
+            rows: (0, 0),
+            wave: None,
         }
     }
 
@@ -1876,6 +2091,23 @@ impl<'a> FrameDecoder<'a> {
         self.cdf = self.frame_cdf.clone();
         self.cdf.intra_frame_y_mode = Default_Intra_Frame_Y_Mode_Cdf;
         let mut sd = SymbolDecoder::new(data, self.fh.disable_cdf_update);
+        sd.tape = self.tape.take();
+        let res = self.decode_tile_symbols(&mut sd, tile_row, tile_col);
+        self.tape = sd.tape.take();
+        res
+    }
+
+    /// Whether this decoder makes the current block's pixels.
+    fn rebuilds(&self) -> bool {
+        let sb4 = if self.seq.use_128x128_superblock { 32 } else { 16 };
+        self.pixels && self.owns_sb_row((self.mi_row - self.mi_row_start) / sb4)
+    }
+
+    fn owns_sb_row(&self, sb_row: usize) -> bool {
+        self.rows.0 <= 1 || sb_row % self.rows.0 == self.rows.1
+    }
+
+    fn decode_tile_symbols(&mut self, sd: &mut SymbolDecoder, tile_row: usize, tile_col: usize) -> DResult<()> {
         // clear_above_context
         for p in 0..3 {
             self.above_level[p].iter_mut().for_each(|v| *v = 0);
@@ -1913,9 +2145,22 @@ impl<'a> FrameDecoder<'a> {
                         }
                     }
                 }
+                // Split frames: a superblock of this side's rows waits for the row above.
+                let (sbr, sbc) = ((r - self.mi_row_start) / sb4, (c - self.mi_col_start) / sb4);
+                let mine = self.pixels && self.owns_sb_row(sbr);
+                if mine && sbr > 0 {
+                    if let Some(w) = &self.wave {
+                        w.wait(sbr - 1, sbc + 2);
+                    }
+                }
                 self.clear_block_decoded_flags(r, c, sb4);
-                self.read_lr(&mut sd, r, c, sb_size);
-                self.decode_partition(&mut sd, r, c, sb_size)?;
+                self.read_lr(sd, r, c, sb_size);
+                self.decode_partition(sd, r, c, sb_size)?;
+                if mine {
+                    if let Some(w) = &self.wave {
+                        w.set(sbr, sbc + 1);
+                    }
+                }
                 c += sb4;
             }
             r += sb4;
@@ -2177,6 +2422,16 @@ impl<'a> FrameDecoder<'a> {
     }
 
     fn decode_block(&mut self, sd: &mut SymbolDecoder, r: usize, c: usize, sub_size: usize) -> DResult<()> {
+        // Split frames: each block's position is on the record, so the two
+        // sides can't drift apart unnoticed.
+        if let Some(t) = sd.tape.as_deref_mut() {
+            let tag = 0x4000_0000 | ((r as u32) << 14) | c as u32;
+            if !t.play {
+                t.push(tag);
+            } else if t.next() != tag {
+                return Err(format!("the rebuilding side lost its place at block ({r}, {c})").into());
+            }
+        }
         self.mi_row = r;
         self.mi_col = c;
         self.mi_size = sub_size;
@@ -2198,17 +2453,27 @@ impl<'a> FrameDecoder<'a> {
             self.avail_u_chroma = false;
             self.avail_l_chroma = false;
         }
-        if self.frame_is_intra {
-            self.is_inter = false;
-            self.ib.ref_frame = [0, NONE];
-            self.intra_frame_mode_info(sd)?;
+        if sd.playing() {
+            self.take_block_state(sd, bw4, bh4)?;
         } else {
-            self.inter_frame_mode_info(sd)?;
-        }
-        self.palette_tokens(sd);
-        self.read_block_tx_size(sd);
-        if self.skip {
-            self.reset_block_context(bw4, bh4);
+            // (Its symbols stay off a split frame's record: the state goes on it.)
+            let tape = sd.tape.take();
+            if self.frame_is_intra {
+                self.is_inter = false;
+                self.ib.ref_frame = [0, NONE];
+                self.intra_frame_mode_info(sd)?;
+            } else {
+                self.inter_frame_mode_info(sd)?;
+            }
+            self.palette_tokens(sd);
+            self.read_block_tx_size(sd);
+            if self.skip {
+                self.reset_block_context(bw4, bh4);
+            }
+            sd.tape = tape;
+            if sd.tape.is_some() {
+                self.record_block_state(sd, bw4, bh4);
+            }
         }
         let is_compound = self.ib.ref_frame[1] > 0;
         for y in 0..bh4 {
@@ -2232,9 +2497,11 @@ impl<'a> FrameDecoder<'a> {
                 }
             }
         }
-        let tp = prof_on().then(std::time::Instant::now);
-        self.compute_prediction()?;
-        prof_add(&PROF_MC, tp);
+        if self.rebuilds() {
+            let tp = prof_on().then(std::time::Instant::now);
+            self.compute_prediction()?;
+            prof_add(&PROF_MC, tp);
+        }
         self.residual(sd)?;
         for y in 0..bh4 {
             for x in 0..bw4 {
@@ -2256,6 +2523,107 @@ impl<'a> FrameDecoder<'a> {
                     if self.palette_size_uv > 0 {
                         self.palette_colors_mi[1][i] = self.palette_colors_u;
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Split frames, parsing side: this block's mode state (and its colour
+    /// maps and transform sizes) onto the record.
+    fn record_block_state(&self, sd: &mut SymbolDecoder, bw4: usize, bh4: usize) {
+        let Some(t) = sd.tape.as_deref_mut() else { return };
+        t.push_block(BlockState {
+            is_inter: self.is_inter,
+            ib: self.ib.clone(),
+            y_mode: self.y_mode,
+            uv_mode: self.uv_mode,
+            angle_delta_y: self.angle_delta_y,
+            angle_delta_uv: self.angle_delta_uv,
+            cfl_alpha_u: self.cfl_alpha_u,
+            cfl_alpha_v: self.cfl_alpha_v,
+            use_filter_intra: self.use_filter_intra,
+            filter_intra_mode: self.filter_intra_mode,
+            palette_size_y: self.palette_size_y,
+            palette_size_uv: self.palette_size_uv,
+            palette_colors_y: self.palette_colors_y,
+            palette_colors_u: self.palette_colors_u,
+            palette_colors_v: self.palette_colors_v,
+            color_map_y_stride: self.color_map_y_stride,
+            color_map_uv_stride: self.color_map_uv_stride,
+            segment_id: self.segment_id,
+            skip: self.skip,
+            skip_mode: self.skip_mode,
+            lossless: self.lossless,
+            tx_size: self.tx_size,
+            current_q_index: self.current_q_index,
+            delta_lf: self.delta_lf,
+            use_intrabc: self.use_intrabc,
+            read_deltas: self.read_deltas,
+        });
+        for (size, map) in [(self.palette_size_y, &self.color_map_y), (self.palette_size_uv, &self.color_map_uv)] {
+            if size > 0 {
+                t.push(map.len() as u32);
+                for &v in map {
+                    t.push(v as u32);
+                }
+            }
+        }
+        for y in 0..bh4 {
+            for x in 0..bw4 {
+                if self.mi_row + y < self.mi_rows && self.mi_col + x < self.mi_cols {
+                    t.push(self.inter_tx_sizes[self.mi(self.mi_row + y, self.mi_col + x)] as u32);
+                }
+            }
+        }
+    }
+
+    /// Split frames, rebuilding side: the block's mode state from the record.
+    fn take_block_state(&mut self, sd: &mut SymbolDecoder, bw4: usize, bh4: usize) -> DResult<()> {
+        let t = sd.tape.as_deref_mut().ok_or("no record")?;
+        let b = t.next_block().ok_or("the record ended early")?;
+        self.is_inter = b.is_inter;
+        self.ib = b.ib;
+        self.y_mode = b.y_mode;
+        self.uv_mode = b.uv_mode;
+        self.angle_delta_y = b.angle_delta_y;
+        self.angle_delta_uv = b.angle_delta_uv;
+        self.cfl_alpha_u = b.cfl_alpha_u;
+        self.cfl_alpha_v = b.cfl_alpha_v;
+        self.use_filter_intra = b.use_filter_intra;
+        self.filter_intra_mode = b.filter_intra_mode;
+        self.palette_size_y = b.palette_size_y;
+        self.palette_size_uv = b.palette_size_uv;
+        self.palette_colors_y = b.palette_colors_y;
+        self.palette_colors_u = b.palette_colors_u;
+        self.palette_colors_v = b.palette_colors_v;
+        self.color_map_y_stride = b.color_map_y_stride;
+        self.color_map_uv_stride = b.color_map_uv_stride;
+        self.segment_id = b.segment_id;
+        self.skip = b.skip;
+        self.skip_mode = b.skip_mode;
+        self.lossless = b.lossless;
+        self.tx_size = b.tx_size;
+        self.current_q_index = b.current_q_index;
+        self.delta_lf = b.delta_lf;
+        self.use_intrabc = b.use_intrabc;
+        self.read_deltas = b.read_deltas;
+        for (k, size) in [b.palette_size_y, b.palette_size_uv].into_iter().enumerate() {
+            if size > 0 {
+                let n = t.next() as usize;
+                let map: Vec<u8> = (0..n).map(|_| t.next() as u8).collect();
+                if k == 0 {
+                    self.color_map_y = map;
+                } else {
+                    self.color_map_uv = map;
+                }
+            }
+        }
+        for y in 0..bh4 {
+            for x in 0..bw4 {
+                if self.mi_row + y < self.mi_rows && self.mi_col + x < self.mi_cols {
+                    let i = self.mi(self.mi_row + y, self.mi_col + x);
+                    self.inter_tx_sizes[i] = t.next() as u8;
                 }
             }
         }
@@ -3094,7 +3462,8 @@ impl<'a> FrameDecoder<'a> {
         if start_x >= max_x || start_y >= max_y {
             return Ok(());
         }
-        if !self.is_inter {
+        let mine = self.rebuilds();
+        if !self.is_inter && mine {
         if (plane == 0 && self.palette_size_y > 0) || (plane != 0 && self.palette_size_uv > 0) {
             self.predict_palette(plane, start_x, start_y, x, y, tx_sz);
         } else {
@@ -3119,14 +3488,14 @@ impl<'a> FrameDecoder<'a> {
             self.predict_chroma_from_luma(plane, start_x, start_y, tx_sz);
         }
         }
-        if plane == 0 {
+        }
+        if !self.is_inter && plane == 0 {
             self.max_luma_w = start_x + step_x as usize * 4;
             self.max_luma_h = start_y + step_y as usize * 4;
         }
-        }
         if !self.skip {
             let eob = self.coeffs(sd, plane, start_x, start_y, tx_sz);
-            if eob > 0 {
+            if eob > 0 && mine {
                 let t = prof_on().then(std::time::Instant::now);
                 self.reconstruct(plane, start_x, start_y, tx_sz);
                 prof_add(&PROF_RECON, t);
@@ -3275,7 +3644,51 @@ impl<'a> FrameDecoder<'a> {
         ctx + Coeff_Base_Pos_Ctx_Offset[idx.min(2)] as usize
     }
 
+    /// A transform block's coefficients (into `quant`) and type; returns the
+    /// end of block. A split frame's rebuilding side gets them from the record.
     fn coeffs(&mut self, sd: &mut SymbolDecoder, plane: usize, start_x: usize, start_y: usize, tx_sz: usize) -> usize {
+        let seg_eob = if tx_sz == TX_16X64 || tx_sz == TX_64X16 { 512 } else { (Tx_Width[tx_sz] as usize * Tx_Height[tx_sz] as usize).min(1024) };
+        if sd.playing() {
+            let t = sd.tape.as_deref_mut().expect("playing");
+            let eob = t.next() as usize;
+            self.plane_tx_type = t.next() as u8;
+            let n = t.next();
+            if !(self.pixels && self.owns_sb_row((self.mi_row - self.mi_row_start) / if self.seq.use_128x128_superblock { 32 } else { 16 })) {
+                for _ in 0..2 * n {
+                    t.next();
+                }
+                return eob;
+            }
+            self.quant[..seg_eob].iter_mut().for_each(|v| *v = 0);
+            for _ in 0..n {
+                let i = t.next() as usize;
+                let v = t.next() as i32;
+                if let Some(q) = self.quant.get_mut(i) {
+                    *q = v;
+                }
+            }
+            return eob;
+        }
+        // (Its symbols stay off the record: the results go on it instead.)
+        let tape = sd.tape.take();
+        let eob = self.read_coeffs(sd, plane, start_x, start_y, tx_sz);
+        sd.tape = tape;
+        if let Some(t) = sd.tape.as_deref_mut() {
+            t.push(eob as u32);
+            t.push(self.plane_tx_type as u32);
+            let nz = self.quant[..seg_eob].iter().filter(|&&v| v != 0).count();
+            t.push(nz as u32);
+            for (i, &v) in self.quant[..seg_eob].iter().enumerate() {
+                if v != 0 {
+                    t.push(i as u32);
+                    t.push(v as u32);
+                }
+            }
+        }
+        eob
+    }
+
+    fn read_coeffs(&mut self, sd: &mut SymbolDecoder, plane: usize, start_x: usize, start_y: usize, tx_sz: usize) -> usize {
         let x4 = start_x >> 2;
         let y4 = start_y >> 2;
         let w4 = (Tx_Width[tx_sz] >> 2) as usize;
@@ -3397,33 +3810,44 @@ impl<'a> FrameDecoder<'a> {
                     }
                 }
             }
+            // The levels so far (at most 15), in a map with 4 zero rows and
+            // columns past the block: the context neighbours need no checks.
+            let adj = Adjusted_Tx_Size[tx_sz] as usize;
+            let bwl = Tx_Width_Log2[adj] as usize;
+            let (width, height) = (1usize << bwl, Tx_Height[adj] as usize);
+            let stride = width + 4;
+            let tx_class = get_tx_class(self.plane_tx_type);
+            let sig: [usize; 5] = std::array::from_fn(|k| Sig_Ref_Diff_Offset[tx_class][k][0] as usize * stride + Sig_Ref_Diff_Offset[tx_class][k][1] as usize);
+            let magr: [usize; 3] = std::array::from_fn(|k| Mag_Ref_Offset_With_Tx_Class[tx_class][k][0] as usize * stride + Mag_Ref_Offset_With_Tx_Class[tx_class][k][1] as usize);
+            let mut lv = std::mem::take(&mut self.levels);
+            lv.clear();
+            lv.resize((height + 4) * stride, 0);
             for c in (0..eob).rev() {
                 let pos = scan[c] as usize;
+                let (row, col) = (pos >> bwl, pos & (width - 1));
+                let at = row * stride + col;
                 let mut level = if c == eob - 1 {
                     // SIG_COEF_CONTEXTS - 4 .. SIG_COEF_CONTEXTS - 1  ->  0..3
                     let ctx = self.get_coeff_base_ctx(tx_sz, pos, c, true) + 4 - 42;
                     sd.read_symbol(&mut self.cdf.coeff_base_eob[tx_sz_ctx][ptype][ctx]) as i32 + 1
                 } else {
-                    let ctx = self.get_coeff_base_ctx(tx_sz, pos, c, false);
+                    // get_coeff_base_ctx, from the level map.
+                    let mag: u32 = sig.iter().map(|&o| lv[at + o].min(3) as u32).sum();
+                    let m = ((mag + 1) >> 1).min(4) as usize;
+                    let ctx = if tx_class == 0 {
+                        if pos == 0 {
+                            0
+                        } else {
+                            m + Coeff_Base_Ctx_Offset[tx_sz][row.min(4)][col.min(4)] as usize
+                        }
+                    } else {
+                        m + Coeff_Base_Pos_Ctx_Offset[if tx_class == 2 { row } else { col }.min(2)] as usize
+                    };
                     sd.read_symbol(&mut self.cdf.coeff_base[tx_sz_ctx][ptype][ctx]) as i32
                 };
                 if level > 2 {
                     // coeff_br context
-                    let adj = Adjusted_Tx_Size[tx_sz] as usize;
-                    let bwl = Tx_Width_Log2[adj] as usize;
-                    let txw = Tx_Width[adj] as usize;
-                    let txh = Tx_Height[adj] as usize;
-                    let row = pos >> bwl;
-                    let col = pos - (row << bwl);
-                    let tx_class = get_tx_class(self.plane_tx_type);
-                    let mut mag = 0i32;
-                    for idx in 0..3 {
-                        let rr = row + Mag_Ref_Offset_With_Tx_Class[tx_class][idx][0] as usize;
-                        let cc = col + Mag_Ref_Offset_With_Tx_Class[tx_class][idx][1] as usize;
-                        if rr < txh && cc < (1 << bwl) {
-                            mag += self.quant[rr * txw + cc].min(12 + 2 + 1);
-                        }
-                    }
+                    let mag: i32 = magr.iter().map(|&o| lv[at + o] as i32).sum();
                     let mag = ((mag + 1) >> 1).min(6) as usize;
                     let ctx = if pos == 0 {
                         mag
@@ -3454,7 +3878,9 @@ impl<'a> FrameDecoder<'a> {
                     }
                 }
                 self.quant[pos] = level;
+                lv[at] = level.min(15) as u8;
             }
+            self.levels = lv;
             for c in 0..eob {
                 let pos = scan[c] as usize;
                 let sign = if self.quant[pos] != 0 {
@@ -3967,7 +4393,7 @@ impl<'a> FrameDecoder<'a> {
         let h = Tx_Height[tx_sz] as usize;
         let (sx, sy) = (self.sub_x, self.sub_y);
         let alpha = if plane == 1 { self.cfl_alpha_u } else { self.cfl_alpha_v } as i64;
-        let luma = &self.frame.planes[0];
+        let (ldata, lstride): (&[u16], usize) = (&self.frame.planes[0].data, self.frame.planes[0].stride);
         let mut lbuf = vec![0i64; w * h];
         let mut avg = 0i64;
         for i in 0..h {
@@ -3977,7 +4403,7 @@ impl<'a> FrameDecoder<'a> {
                 let mut t = 0i64;
                 for dy in 0..=sy {
                     for dx in 0..=sx {
-                        t += luma.at(lx + dx, ly + dy) as i64;
+                        t += ldata[(ly + dy) * lstride + lx + dx] as i64;
                     }
                 }
                 let v = t << (3 - sx - sy);
@@ -4883,24 +5309,64 @@ fn cdef_direction(buf: &[u16], stride: usize, pad: usize, r: usize, c: usize, bi
     (dir, var)
 }
 
+/// A frame on its way: filled once it is rebuilt and filtered (or with the
+/// reason it couldn't be).
+#[derive(Clone, Default)]
+pub struct FrameSlot(Arc<(std::sync::Mutex<Option<Result<Arc<Frame>, String>>>, std::sync::Condvar)>);
+
+impl FrameSlot {
+    fn set(&self, r: Result<Arc<Frame>, String>) {
+        let (m, cv) = &*self.0;
+        *m.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+        cv.notify_all();
+    }
+    pub fn is_ready(&self) -> bool {
+        self.0 .0.lock().map(|g| g.is_some()).unwrap_or(true)
+    }
+    /// The frame (waits for it).
+    pub fn wait(&self) -> DResult<Arc<Frame>> {
+        let (m, cv) = &*self.0;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(r) = g.as_ref() {
+                return r.clone();
+            }
+            g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
+
 /// Stream-level decoder: OBU handling, reference slots, show-existing frames.
+/// Each frame is decoded on its own thread; the next frame starts once this
+/// one is parsed (it needs only its CDFs and motion field), its rebuilding
+/// waits for the reference frames it predicts from.
 pub struct Av1Decoder {
     pub hp: super::av1_frame::HeaderParser,
-    refs: [Option<std::sync::Arc<Frame>>; 8],
+    refs: [Option<FrameSlot>; 8],
     /// Saved CDFs per reference slot (save_cdfs / load_cdfs).
     ref_cdfs: [Option<Box<Cdfs>>; 8],
     /// Saved motion fields per reference slot, for temporal MV projection (7.19 / 7.20).
     ref_mf: [Option<Arc<SavedMotionField>>; 8],
     pending: Option<(FrameHeader, Vec<Vec<u8>>)>,
+    /// Frames still being decoded (oldest first), to keep their number in bounds.
+    in_flight: std::collections::VecDeque<FrameSlot>,
 }
 
 impl Av1Decoder {
     pub fn new(seq: SequenceHeader) -> Self {
-        Av1Decoder { hp: super::av1_frame::HeaderParser::new(seq), refs: Default::default(), ref_cdfs: Default::default(), ref_mf: Default::default(), pending: None }
+        Av1Decoder { hp: super::av1_frame::HeaderParser::new(seq), refs: Default::default(), ref_cdfs: Default::default(), ref_mf: Default::default(), pending: None, in_flight: Default::default() }
     }
 
     /// Decode one temporal unit; returns the frames to display, in order.
     pub fn decode_tu(&mut self, data: &[u8]) -> DResult<Vec<std::sync::Arc<Frame>>> {
+        self.decode_tu_async(data)?.into_iter().map(Shown::wait).collect()
+    }
+
+    /// Like `decode_tu`, but a shown frame no other frame refers to (about half
+    /// of them in streams with hidden frames) is decoded on its own thread
+    /// while the caller goes on with the next temporal units: nothing after it
+    /// depends on it, so the result is the same, sooner.
+    pub fn decode_tu_async(&mut self, data: &[u8]) -> DResult<Vec<Shown>> {
         use super::av1::{obus, ObuType};
         let mut out = Vec::new();
         for o in obus(data) {
@@ -4925,7 +5391,7 @@ impl Av1Decoder {
                                 self.ref_mf[i] = m.clone();
                             }
                         }
-                        out.push(f);
+                        out.push(Shown::Pending(f));
                         continue;
                     }
                     if o.kind == ObuType::Frame {
@@ -4951,10 +5417,10 @@ impl Av1Decoder {
         Ok(out)
     }
 
-    fn finish(&mut self, h: FrameHeader, tgs: Vec<Vec<u8>>, out: &mut Vec<std::sync::Arc<Frame>>) -> DResult<()> {
+    fn finish(&mut self, h: FrameHeader, tgs: Vec<Vec<u8>>, out: &mut Vec<Shown>) -> DResult<()> {
         let seq = self.hp.seq.clone();
         // Reference frames by type, with their sizes (from the header parser's slots).
-        let mut refs: [Option<Arc<Frame>>; 8] = Default::default();
+        let mut refs: [Option<FrameSlot>; 8] = Default::default();
         let mut dims = [(0usize, 0usize); 8];
         let mut ref_mf: [Option<Arc<SavedMotionField>>; 8] = Default::default();
         if !h.frame_type.is_intra() {
@@ -4972,21 +5438,84 @@ impl Av1Decoder {
             let slot = h.ref_frame_idx[h.primary_ref_frame as usize];
             Some(Cdfs::loaded(self.ref_cdfs[slot].as_deref().ok_or("the primary reference frame has no saved CDFs")?))
         };
-        let (frame, cdfs, mf) = decode_frame(&seq, &h, &tgs, refs, dims, ref_mf, cdf)?;
-        let frame = std::sync::Arc::new(frame);
-        let mf = Arc::new(mf);
-        for i in 0..8 {
-            if h.refresh_frame_flags & (1 << i) != 0 {
-                self.refs[i] = Some(frame.clone());
-                self.ref_cdfs[i] = Some(cdfs.clone());
-                self.ref_mf[i] = Some(mf.clone());
+        // A few frames at a time: wait for the oldest beyond that.
+        self.in_flight.retain(|f| !f.is_ready());
+        while self.in_flight.len() >= 8 {
+            if let Some(f) = self.in_flight.pop_front() {
+                let _ = f.wait();
+            }
+        }
+        let slot = FrameSlot::default();
+        self.in_flight.push_back(slot.clone());
+        let light = super::light_decode();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let job = {
+            let slot = slot.clone();
+            let h = h.clone();
+            move || {
+                let r = decode_frame(&seq, &h, &tgs, refs, dims, ref_mf, cdf, light, &mut |c, m| {
+                    let _ = tx.send(Ok((c, m)));
+                });
+                match r {
+                    Ok(f) => slot.set(Ok(Arc::new(f))),
+                    Err(e) => {
+                        let _ = tx.send(Err(e.clone()));
+                        slot.set(Err(e));
+                    }
+                }
+            }
+        };
+        // Its own thread (or this one, if none can be started).
+        let job = std::sync::Mutex::new(Some(job));
+        let job = Arc::new(job);
+        let j2 = job.clone();
+        let started = std::thread::Builder::new().name("tiephoid-av1-frame".into()).spawn(move || {
+            if let Some(f) = j2.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                f();
+            }
+        });
+        if started.is_err() {
+            if let Some(f) = job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                f();
+            }
+        }
+        if h.refresh_frame_flags != 0 {
+            // Later frames read its CDFs and motion field: wait until it is parsed.
+            let (cdfs, mf) = rx.recv().map_err(|_| "an AV1 decoder thread failed".to_string())??;
+            let mf = Arc::new(mf);
+            for i in 0..8 {
+                if h.refresh_frame_flags & (1 << i) != 0 {
+                    self.refs[i] = Some(slot.clone());
+                    self.ref_cdfs[i] = Some(cdfs.clone());
+                    self.ref_mf[i] = Some(mf.clone());
+                }
             }
         }
         self.hp.finish_frame(&h);
         if h.show_frame {
-            out.push(frame);
+            out.push(Shown::Pending(slot));
         }
         Ok(())
+    }
+}
+
+/// A frame to show: decoded, or still being decoded on its own thread.
+pub enum Shown {
+    Pending(FrameSlot),
+}
+
+impl Shown {
+    pub fn is_ready(&self) -> bool {
+        match self {
+            Shown::Pending(s) => s.is_ready(),
+        }
+    }
+
+    /// The frame (waits for it if it's still being decoded).
+    pub fn wait(self) -> DResult<std::sync::Arc<Frame>> {
+        match self {
+            Shown::Pending(s) => s.wait(),
+        }
     }
 }
 
@@ -5031,14 +5560,17 @@ impl Frame {
 }
 
 /// Decode all tiles of a frame given its tile-group payload(s), its reference
-/// frames by type (inter frames), their saved motion fields (temporal MV
-/// projection, 7.9), and the CDFs loaded from the primary reference frame
-/// (None: defaults). Returns the frame, the CDFs to save with it in the
-/// reference slots it refreshes, and its own motion field to save alongside.
+/// frames by type (inter frames; slots, filled once those are done), their
+/// saved motion fields (temporal MV projection, 7.9), and the CDFs loaded from
+/// the primary reference frame (None: defaults). `parsed` gets the CDFs to
+/// save with it in the reference slots it refreshes and its own motion field
+/// as soon as the frame is parsed (the next frame's parsing needs only
+/// those); returns the frame. `light`: no in-loop filters (light preview).
+#[allow(clippy::too_many_arguments)]
 pub fn decode_frame(
-    seq: &SequenceHeader, fh: &FrameHeader, tile_groups: &[Vec<u8>], refs: [Option<Arc<Frame>>; 8], ref_dims: [(usize, usize); 8],
-    ref_mf: [Option<Arc<SavedMotionField>>; 8], cdf: Option<Box<Cdfs>>,
-) -> DResult<(Frame, Box<Cdfs>, SavedMotionField)> {
+    seq: &SequenceHeader, fh: &FrameHeader, tile_groups: &[Vec<u8>], refs: [Option<FrameSlot>; 8], ref_dims: [(usize, usize); 8],
+    ref_mf: [Option<Arc<SavedMotionField>>; 8], cdf: Option<Box<Cdfs>>, light: bool, parsed: &mut dyn FnMut(Box<Cdfs>, SavedMotionField),
+) -> DResult<Frame> {
     let prof = prof_on();
     let t0 = std::time::Instant::now();
     let mut d = FrameDecoder::new(seq, fh);
@@ -5053,15 +5585,124 @@ pub fn decode_frame(
             }
         }
     }
-    d.refs = refs;
     d.ref_dims = ref_dims;
     if !fh.frame_type.is_intra() {
-        d.check_inter_support()?;
+        if (LAST_FRAME as usize..=ALTREF_FRAME as usize).any(|r| refs[r].is_none()) {
+            return Err("an inter frame refers to a missing reference frame".into());
+        }
         if fh.use_ref_frame_mvs {
             d.motion_field_estimation(&ref_mf);
         }
     }
     let t_alloc = t0.elapsed();
+    // Parsing and rebuilding side by side (see Tape): this thread reads the
+    // symbols, a copy of the decoder makes the pixels from its record.
+    let split = !prof && super::pool::threads() > 1 && std::env::var_os("TIEPHOID_AV1_NOSPLIT").is_none();
+    let mut done = false;
+    if split {
+        // Several rebuilding sides, each making every n-th superblock row of
+        // one shared frame (one side for intra block copy or several tiles,
+        // whose reads reach further than the row above).
+        let sb4 = if seq.use_128x128_superblock { 32 } else { 16 };
+        let (sb_rows, sb_cols) = (d.mi_rows.div_ceil(sb4), d.mi_cols.div_ceil(sb4));
+        let one = fh.allow_intrabc || fh.tile.cols * fh.tile.rows > 1;
+        let n = if one { 1 } else { (super::pool::threads() / 3).clamp(1, 4).min(sb_rows) };
+        let wave = Arc::new(Wave { done: (0..sb_rows).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect(), cols: sb_cols });
+        // The frame the sides write (the parsing side never touches pixels).
+        let empty = Frame { planes: Vec::new(), width: d.frame.width, height: d.frame.height, bit_depth: d.frame.bit_depth, sub_x: d.frame.sub_x, sub_y: d.frame.sub_y };
+        let mut frame = std::mem::replace(&mut d.frame, empty);
+        let raw: Vec<(usize, usize, usize)> = frame.planes.iter_mut().map(|p| (p.data.as_mut_ptr() as usize, p.data.len(), p.data.capacity())).collect();
+        let dims = d.ref_dims;
+        let res = std::thread::scope(|s| -> Option<DResult<()>> {
+            let mut txs = Vec::new();
+            let mut sides = Vec::new();
+            for k in 0..n {
+                let (tx, rx) = std::sync::mpsc::channel();
+                let (refs, raw, wave) = (refs.clone(), raw.clone(), wave.clone());
+                let h = std::thread::Builder::new().name(format!("tiephoid-av1-rebuild-{k}")).spawn_scoped(s, move || rebuild_side(seq, fh, tile_groups, refs, dims, rx, (n, k), &raw, wave));
+                match h {
+                    Ok(h) => {
+                        txs.push(tx);
+                        sides.push(h);
+                    }
+                    // (Sides already started stop at the end of their empty record.)
+                    Err(_) => return None,
+                }
+            }
+            d.pixels = false;
+            d.tape = Some(Box::new(Tape::recorder(txs)));
+            let read = run_tiles(&mut d, fh, tile_groups);
+            d.tape = None; // (the rest of the record goes out; the rebuilding sides see the end)
+            d.pixels = true;
+            if read.is_ok() {
+                hand_out(&mut d, parsed);
+            }
+            let mut res = read;
+            for h in sides {
+                res = res.and(h.join().unwrap_or_else(|_| Err("an AV1 rebuilding thread failed".into())));
+            }
+            Some(res)
+        });
+        d.frame = frame;
+        if let Some(r) = res {
+            r?;
+            done = true;
+        }
+    }
+    if !done {
+        d.pixels = true;
+        d.refs = wait_refs(&refs)?;
+        d.check_inter_support_if(!fh.frame_type.is_intra())?;
+        run_tiles(&mut d, fh, tile_groups)?;
+        hand_out(&mut d, parsed);
+    }
+    // decode_frame_wrapup: loop filter, CDEF, loop restoration (superres unused here)
+    let t_tiles = t0.elapsed();
+    if !light {
+        d.loop_filter();
+    }
+    let t_lf = t0.elapsed();
+    let uses_lr = !light && fh.restoration_type.iter().any(|t| *t != super::av1_frame::RestorationType::None);
+    let pre_cdef = if uses_lr { Some(d.frame.planes.clone()) } else { None };
+    if !light {
+        d.cdef();
+    }
+    let t_cdef = t0.elapsed();
+    if let Some(pre_cdef) = pre_cdef {
+        let cdef_frame = d.frame.planes.clone();
+        d.loop_restoration(&pre_cdef, &cdef_frame);
+    }
+    // TIEPHOID_AV1_STAGES=1: the stage times alone (TIEPHOID_PROF also times
+    // every block, which slows decoding and turns the split off).
+    if prof || std::env::var_os("TIEPHOID_AV1_STAGES").is_some() {
+        let rec = PROF_RECON.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+        let pre = PROF_PRED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+        let mc = PROF_MC.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
+        eprintln!("[av1] (motion comp. {mc:.1} ms, pred {pre:.1} ms, recon {rec:.1} ms) alloc {:.1} ms, tiles {:.1} ms, loopfilter {:.1} ms, cdef {:.1} ms", t_alloc.as_secs_f64() * 1e3, (t_tiles - t_alloc).as_secs_f64() * 1e3, (t_lf - t_tiles).as_secs_f64() * 1e3, (t_cdef - t_lf).as_secs_f64() * 1e3);
+    }
+    Ok(d.frame)
+}
+
+/// The parse results the next frames need: frame_end_update_cdf (the saved
+/// tile CDFs, else the frame's starting CDFs) and the motion field.
+fn hand_out(d: &mut FrameDecoder, parsed: &mut dyn FnMut(Box<Cdfs>, SavedMotionField)) {
+    let cdfs = d.saved_cdf.take().unwrap_or_else(|| d.frame_cdf.clone());
+    parsed(cdfs, d.save_motion_field());
+}
+
+/// The reference frames, once they're done.
+fn wait_refs(refs: &[Option<FrameSlot>; 8]) -> DResult<[Option<Arc<Frame>>; 8]> {
+    let mut out: [Option<Arc<Frame>>; 8] = Default::default();
+    for (o, r) in out.iter_mut().zip(refs) {
+        if let Some(r) = r {
+            *o = Some(r.wait().map_err(|e| format!("a reference frame failed: {e}"))?);
+        }
+    }
+    Ok(out)
+}
+
+/// Every tile of the frame's tile groups through `d`.
+fn run_tiles(d: &mut FrameDecoder, fh: &FrameHeader, tile_groups: &[Vec<u8>]) -> DResult<()> {
     let num_tiles = fh.tile.cols * fh.tile.rows;
     for tg in tile_groups {
         let mut r = super::bits::BitReader::new(tg);
@@ -5090,31 +5731,47 @@ pub fn decode_frame(
             pos += size;
         }
     }
-    // decode_frame_wrapup: loop filter, CDEF, loop restoration (superres unused here)
-    let t_tiles = t0.elapsed();
-    let light = super::light_decode();
-    if !light {
-        d.loop_filter();
+    Ok(())
+}
+
+/// One rebuilding side of a split frame: superblock rows (n, k) (see
+/// FrameDecoder::rows) of the frame whose planes are `raw` (pointer, length,
+/// capacity), from the record coming in on `rx`.
+#[allow(clippy::too_many_arguments)]
+fn rebuild_side(
+    seq: &SequenceHeader, fh: &FrameHeader, tile_groups: &[Vec<u8>], refs: [Option<FrameSlot>; 8], dims: [(usize, usize); 8], rx: std::sync::mpsc::Receiver<Arc<Chunk>>, rows: (usize, usize), raw: &[(usize, usize, usize)], wave: Arc<Wave>,
+) -> DResult<()> {
+    /// However this side ends, the others don't wait for it.
+    struct Ends(Arc<Wave>, bool);
+    impl Drop for Ends {
+        fn drop(&mut self) {
+            if !self.1 {
+                self.0.abort();
+            }
+        }
     }
-    let t_lf = t0.elapsed();
-    let uses_lr = !light && fh.restoration_type.iter().any(|t| *t != super::av1_frame::RestorationType::None);
-    let pre_cdef = if uses_lr { Some(d.frame.planes.clone()) } else { None };
-    if !light {
-        d.cdef();
+    let mut ends = Ends(wave.clone(), false);
+    let refs = wait_refs(&refs)?;
+    // Never dropped as it is: its planes are the shared frame's (handed back
+    // below; if this side panics they leak rather than being freed twice).
+    let mut d = std::mem::ManuallyDrop::new(FrameDecoder::new(seq, fh));
+    d.refs = refs;
+    d.ref_dims = dims;
+    d.tape = Some(Box::new(Tape::player(rx)));
+    d.rows = rows;
+    d.wave = Some(wave);
+    for (p, &(ptr, len, cap)) in d.frame.planes.iter_mut().zip(raw) {
+        // SAFETY: the shared frame outlives every side (they're joined before
+        // it is used); the sides write only their own superblock rows.
+        let own = std::mem::replace(&mut p.data, unsafe { Vec::from_raw_parts(ptr as *mut u16, len, cap) });
+        drop(own);
     }
-    let t_cdef = t0.elapsed();
-    if let Some(pre_cdef) = pre_cdef {
-        let cdef_frame = d.frame.planes.clone();
-        d.loop_restoration(&pre_cdef, &cdef_frame);
+    let r = run_tiles(&mut d, fh, tile_groups);
+    ends.1 = r.is_ok();
+    drop(ends);
+    for p in d.frame.planes.iter_mut() {
+        std::mem::forget(std::mem::take(&mut p.data));
     }
-    if prof {
-        let rec = PROF_RECON.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
-        let pre = PROF_PRED.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
-        let mc = PROF_MC.swap(0, std::sync::atomic::Ordering::Relaxed) as f64 / 1e6;
-        eprintln!("[av1] (motion comp. {mc:.1} ms, pred {pre:.1} ms, recon {rec:.1} ms) alloc {:.1} ms, tiles {:.1} ms, loopfilter {:.1} ms, cdef {:.1} ms", t_alloc.as_secs_f64() * 1e3, (t_tiles - t_alloc).as_secs_f64() * 1e3, (t_lf - t_tiles).as_secs_f64() * 1e3, (t_cdef - t_lf).as_secs_f64() * 1e3);
-    }
-    // frame_end_update_cdf: the saved tile CDFs, else the frame's starting CDFs.
-    let cdfs = d.saved_cdf.take().unwrap_or_else(|| d.frame_cdf.clone());
-    let mf = d.save_motion_field();
-    Ok((d.frame, cdfs, mf))
+    drop(std::mem::ManuallyDrop::into_inner(d));
+    r
 }

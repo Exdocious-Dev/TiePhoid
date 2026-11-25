@@ -23,6 +23,8 @@ pub struct ExportDialog {
     size: usize,
     quality: Quality,
     codec: crate::platform::hwenc::VideoCodec,
+    /// H.264 by Tiephoid's own encoder (not the graphics card's / Windows').
+    own_encoder: bool,
     /// Sound only: a WAV file instead of a video.
     wav: bool,
     in_out: bool,
@@ -193,6 +195,7 @@ impl ExportDialog {
             size: (p.export_size as usize).min(SIZES.len() - 1),
             quality: Quality::ALL[(p.export_quality as usize).min(2)],
             codec: Default::default(),
+            own_encoder: false,
             wav: false,
             in_out: ed.mark_in.is_some() || ed.mark_out.is_some(),
             fill: false,
@@ -232,6 +235,7 @@ impl ExportDialog {
         let path = self.path.with_extension(if self.wav { "wav" } else { "mp4" });
         ExportJob::from_editor(ed, path, range, ow, oh, self.quality).map(|mut j| {
             j.settings.codec = self.codec;
+            j.settings.own_encoder |= self.own_encoder && self.codec == crate::platform::hwenc::VideoCodec::H264;
             j.settings.video_bitrate = self.codec.bitrate_for(j.settings.video_bitrate);
             j.burn = self.burn;
             j.fill = self.fill;
@@ -484,6 +488,17 @@ impl ExportDialog {
                 self.path.set_extension("wav");
             }
             ui.tip(wr, "Just the sound: the whole mix (levels, volume zones, fades, transition sounds) as an uncompressed 16-bit 48 kHz stereo WAV file, for podcasts or a sound editor");
+            // H.264 by Tiephoid's own encoder (beside the formats, where it fits).
+            if !self.wav && self.codec == crate::platform::hwenc::VideoCodec::H264 {
+                let ol = "Own encoder";
+                let orr = Rect::new(wr.right() + 12 * s, r.y, ui.measure(ol) + 16 * s, rh);
+                if orr.right() <= r.right() {
+                    if chip(ui, id("exp-own"), orr, ol, self.own_encoder) {
+                        self.own_encoder = !self.own_encoder;
+                    }
+                    ui.tip(orr, "Make the H.264 with Tiephoid's own encoder instead of the graphics card's or Windows' (it's used anyway where those aren't there). Slower than a graphics card, the same everywhere.");
+                }
+            }
             y += rh + 6 * s;
             let (l, r) = row(y);
             ui.text_left(l, "Range", th.text_dim);

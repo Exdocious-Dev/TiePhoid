@@ -139,7 +139,7 @@ impl ExportJob {
         };
         Ok(ExportJob {
             path,
-            settings: EncodeSettings { width: w, height: h, fps_num, fps_den, video_bitrate, audio_bitrate, audio: any_audio, codec: Default::default() },
+            settings: EncodeSettings { width: w, height: h, fps_num, fps_den, video_bitrate, audio_bitrate, audio: any_audio, codec: Default::default(), own_encoder: std::env::var_os("TIEPHOID_OWN_ENCODER").is_some() },
             range,
             lanes: lanes_of(&clips),
             mixes: ed.track_mixes(true),

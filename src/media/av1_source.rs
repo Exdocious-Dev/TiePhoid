@@ -4,7 +4,7 @@
 //! reader: seek, then next frame.
 
 use super::av1::SequenceHeader;
-use super::av1_decode::{Av1Decoder, Frame};
+use super::av1_decode::{Av1Decoder, Frame, Shown};
 use std::collections::VecDeque;
 use std::path::Path;
 
@@ -13,7 +13,8 @@ pub struct Av1Source {
     seq: SequenceHeader,
     dec: Av1Decoder,
     stream: usize,
-    ready: VecDeque<(f64, Frame)>,
+    /// Frames to show in order: decoded, or still decoding on their own thread.
+    ready: VecDeque<(f64, Shown)>,
     eof: bool,
 }
 
@@ -34,22 +35,28 @@ impl Av1Source {
         Ok(())
     }
 
-    /// The next shown frame and its time, None at the end.
+    /// The next shown frame and its time, None at the end. While the next one
+    /// is still decoding on its own thread, the following ones are decoded
+    /// meanwhile (up to a few ahead).
     pub fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+        const AHEAD: usize = 8;
         loop {
-            if let Some(f) = self.ready.pop_front() {
-                return Ok(Some(f));
+            let take = self.ready.front().is_some_and(|f| f.1.is_ready()) || self.ready.len() >= AHEAD || (self.eof && !self.ready.is_empty());
+            if take {
+                let (t, f) = self.ready.pop_front().expect("checked above");
+                let f = f.wait()?;
+                return Ok(Some((t, std::sync::Arc::try_unwrap(f).unwrap_or_else(|a| (*a).clone()))));
             }
             if self.eof {
                 return Ok(None);
             }
             match self.dmx.next_packet().map_err(|e| e.to_string())? {
                 Some(p) if p.stream == self.stream => {
-                    let frames = self.dec.decode_tu(&p.data)?;
+                    let frames = self.dec.decode_tu_async(&p.data)?;
                     let n = frames.len().max(1) as f64;
                     for (k, f) in frames.into_iter().enumerate() {
                         // A temporal unit normally shows one frame (at the packet's time).
-                        self.ready.push_back((p.pts + k as f64 * p.dur.max(0.0) / n, (*f).clone()));
+                        self.ready.push_back((p.pts + k as f64 * p.dur.max(0.0) / n, f));
                     }
                 }
                 Some(_) => {}

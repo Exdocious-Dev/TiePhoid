@@ -161,8 +161,9 @@ pub struct PicState {
 pub(crate) struct Deferred {
     /// Per CTB (raster order): its work in decoding order.
     ops: Vec<Vec<Op>>,
-    /// Residual samples of the transform blocks (`Op::Tu::res` indexes here).
-    res: Vec<i32>,
+    /// Residual samples: buffer 0 for slices read on one thread, 1 + row for
+    /// wavefront rows read in parallel (each row writes only its own).
+    res: Vec<Vec<i32>>,
     /// The reference lists of each slice segment (`Op::Inter::slice`).
     slices: Vec<std::sync::Arc<InterSlice>>,
 }
@@ -175,7 +176,7 @@ enum Op {
     /// the picture) plus its residual (`res` = offset, u32::MAX: none). With
     /// `xf`, `res` holds the coefficients and the scaling / inverse transform
     /// happen here (on the reconstruction threads) instead of while parsing.
-    Tu { c: u8, x: u32, y: u32, log2: u8, mode: u8, inter: bool, res: u32, xf: Option<Xform> },
+    Tu { c: u8, x: u32, y: u32, log2: u8, mode: u8, inter: bool, buf: u16, res: u32, xf: Option<Xform> },
 }
 
 /// How a transform block's coefficients become its residual (8.6.2 - 8.6.4).
@@ -383,6 +384,17 @@ impl PicState {
 
     /// After the last slice: the samples (recorded work, on several cores),
     /// then the in-loop filters (deblocking, then SAO).
+    /// Waits until every picture this one predicts from is finished. Called
+    /// before finishing hands work to the pool, so no worker ever waits on
+    /// another picture (pictures are finished several at a time).
+    pub(crate) fn wait_for_references(&self) {
+        for s in &self.defer.slices {
+            for r in s.lists.iter().flatten() {
+                let _ = r.pic.get();
+            }
+        }
+    }
+
     pub fn finish(&mut self, sps: &Sps, pps: &Pps) {
         let t0 = tick();
         reconstruct_picture(self, sps, pps);
@@ -414,6 +426,8 @@ struct Slice<'a, 'b> {
     inter: Option<&'a InterSlice>,
     /// The coding unit being decoded is inter.
     cu_inter: bool,
+    /// Which residual buffer this slice (or wavefront row) writes.
+    res_buf: usize,
 }
 
 /// What P / B slices need beyond the headers: the reference picture lists.
@@ -424,7 +438,7 @@ pub struct InterSlice {
 }
 
 /// Decodes one slice segment's data into `st` (I slices so far).
-pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], st: &mut PicState, inter: Option<&InterSlice>) -> HResult<()> {
+pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], ep: &[usize], st: &mut PicState, inter: Option<&InterSlice>) -> HResult<()> {
     if sh.slice_type != SliceType::I && inter.is_none() {
         return Err("P / B slice without reference pictures".into());
     }
@@ -455,7 +469,11 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
         coeffs: vec![0; 32 * 32],
         inter: if sh.slice_type == SliceType::I { None } else { inter },
         cu_inter: false,
+        res_buf: 0,
     };
+    if s.st.defer.res.is_empty() {
+        s.st.defer.res.push(Vec::new());
+    }
     if sh.dependent {
         if let Some(saved) = &s.st.ds_ctx {
             s.c.ctx.copy_from_slice(saved);
@@ -471,6 +489,19 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
     let lc = sps.log2_ctb;
     s.st.slices.push(SliceFilter { deblocking_disabled: sh.deblocking_disabled, beta_offset: sh.beta_offset, tc_offset: sh.tc_offset, across_slices: sh.loop_filter_across_slices });
     let sh_idx = (s.st.slices.len() - 1) as u16;
+    // Wavefront rows on the workers: each row from its own entry point, two
+    // CTBs behind the row above (whose contexts after its second CTB it starts from).
+    let rows_par = pps.entropy_coding_sync
+        && !pps.tiles
+        && !sh.dependent
+        && !pps.dependent_slice_segments
+        && (sh.address as usize).is_multiple_of(wc)
+        && !sh.entry_points.is_empty()
+        && super::pool::threads() > 1;
+    if rows_par {
+        let (sps, pps, inter, slice_addr) = (s.sps, s.pps, s.inter, s.slice_addr);
+        return decode_rows_parallel(sps, pps, sh, data, ep, s.st, inter, slice_addr, sh_idx);
+    }
     let mut ts = s.st.rs_to_ts[sh.address as usize] as usize;
     let mut first = true;
     loop {
@@ -530,6 +561,173 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
         }
     }
     Ok(())
+}
+
+/// The PicState shared by the wavefront row threads: each row writes only the
+/// parts of its own CTBs (and its own residual buffer), and reads the rows above
+/// only where they are already done.
+struct SharedState(*mut PicState);
+unsafe impl Send for SharedState {}
+unsafe impl Sync for SharedState {}
+
+impl SharedState {
+    fn get(&self) -> *mut PicState {
+        self.0
+    }
+}
+
+/// A slice of whole wavefront rows (9.3.1, 9.3.2.4), the rows read in parallel.
+#[allow(clippy::too_many_arguments)]
+fn decode_rows_parallel(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], ep: &[usize], st: &mut PicState, inter: Option<&InterSlice>, slice_addr: u32, sh_idx: u16) -> HResult<()> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let wc = sps.pic_w_ctb() as usize;
+    let hc = sps.pic_h_ctb() as usize;
+    let lc = sps.log2_ctb;
+    let row0 = sh.address as usize / wc;
+    let nrows = sh.entry_points.len() + 1;
+    if row0 + nrows > hc {
+        return Err("more wavefront rows than the picture has".into());
+    }
+    // Where each row's data starts in `data` (entry points count the removed
+    // emulation prevention bytes, at positions `ep` of the escaped payload).
+    let to_escaped = |i: usize| -> usize {
+        let mut q = i;
+        for &p in ep {
+            if p <= q {
+                q += 1;
+            } else {
+                break;
+            }
+        }
+        q
+    };
+    let to_rbsp = |q: usize| -> usize { q - ep.iter().take_while(|&&p| p < q).count() };
+    let mut starts = Vec::with_capacity(nrows + 1);
+    let mut q = to_escaped(sh.data_offset);
+    starts.push(sh.data_offset);
+    for &e in &sh.entry_points {
+        q += e as usize;
+        starts.push(to_rbsp(q).min(data.len()));
+    }
+    starts.push(data.len());
+    if starts.windows(2).any(|w| w[0] > w[1]) {
+        return Err("entry points out of order".into());
+    }
+    // A residual buffer per picture row (buffer 0 is the one-thread path's).
+    while st.defer.res.len() < 1 + hc {
+        st.defer.res.push(Vec::new());
+    }
+    let done: Vec<AtomicUsize> = (0..nrows).map(|_| AtomicUsize::new(0)).collect();
+    let saved: Vec<std::sync::Mutex<Option<Vec<(u8, u8)>>>> = (0..nrows).map(|_| std::sync::Mutex::new(None)).collect();
+    let failed = AtomicBool::new(false);
+    let error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let next = AtomicUsize::new(0);
+    let shared = SharedState(st as *mut PicState);
+    let row_job = |k: usize| -> HResult<()> {
+        // SAFETY: rows touch disjoint CTBs and buffers; reads of the row above
+        // wait for it below (Acquire / Release on `done`).
+        let st: &mut PicState = unsafe { &mut *shared.get() };
+        let cy = row0 + k;
+        let c = Cabac::new(&data[starts[k]..starts[k + 1]], sh.init_type(), sh.qp);
+        let mut s = Slice {
+            sps,
+            pps,
+            sh,
+            c,
+            st,
+            slice_addr,
+            qp_y: sh.qp,
+            qp_prev: sh.qp,
+            cu_qp_delta: 0,
+            is_cu_qp_delta_coded: false,
+            qg: (usize::MAX, usize::MAX),
+            cu_transquant_bypass: false,
+            coeffs: vec![0; 32 * 32],
+            inter: if sh.slice_type == SliceType::I { None } else { inter },
+            cu_inter: false,
+            res_buf: 1 + cy,
+        };
+        for cx in 0..wc {
+            if k > 0 {
+                let need = (cx + 2).min(wc);
+                let mut spins = 0u32;
+                while done[k - 1].load(Ordering::Acquire) < need {
+                    if failed.load(Ordering::Relaxed) {
+                        return Err("stopped".into());
+                    }
+                    spins += 1;
+                    if spins < 64 {
+                        std::hint::spin_loop();
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            }
+            let rs = cy * wc + cx;
+            let (x0, y0) = (cx << lc, cy << lc);
+            if cx == 0 {
+                // The row's contexts: the row above's after its second CTB, if that's available.
+                s.st.ctb_slice[rs] = slice_addr;
+                let tr = s.st.available(sps, x0, y0, (x0 + (1 << lc)) as isize, y0 as isize - 1);
+                let above = if k > 0 && tr { saved[k - 1].lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
+                match above {
+                    Some(ctx) => s.c.ctx.copy_from_slice(&ctx),
+                    None => s.c.init_contexts(sh.init_type(), sh.qp),
+                }
+                s.qp_prev = sh.qp;
+            }
+            s.st.ctb_slice[rs] = slice_addr;
+            s.st.ctb_sh[rs] = sh_idx;
+            if sh.sao_luma || sh.sao_chroma {
+                parse_sao(&mut s, rs, cx, cy)?;
+            }
+            coding_quadtree(&mut s, x0, y0, lc, 0)?;
+            let end = s.c.terminate() == 1;
+            if cx == 1 || (wc == 1 && cx == 0) {
+                *saved[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(s.c.ctx.to_vec());
+            }
+            done[k].store(cx + 1, Ordering::Release);
+            if end {
+                if k + 1 != nrows || cx + 1 != wc {
+                    return Err("slice ends inside a wavefront row".into());
+                }
+                return Ok(());
+            }
+            if cx + 1 == wc {
+                // end_of_subset_one_bit: the row's data ends here.
+                if k + 1 == nrows {
+                    return Err("slice runs past its last row".into());
+                }
+                if s.c.terminate() != 1 {
+                    return Err("missing end_of_subset_one_bit".into());
+                }
+            }
+            if s.c.r.overrun() {
+                return Err("slice data cut short".into());
+            }
+        }
+        Ok(())
+    };
+    let workers = super::pool::threads().min(nrows).max(1);
+    super::pool::run(workers, &|_| loop {
+        let k = next.fetch_add(1, Ordering::Relaxed);
+        if k >= nrows {
+            break;
+        }
+        if let Err(e) = row_job(k) {
+            failed.store(true, Ordering::Relaxed);
+            done[k].store(wc, Ordering::Release);
+            let mut g = error.lock().unwrap_or_else(|e| e.into_inner());
+            if g.is_none() && e != "stopped" {
+                *g = Some(e);
+            }
+        }
+    });
+    match error.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        Some(e) => Err(e),
+        None if failed.load(Ordering::Relaxed) => Err("a wavefront row failed".into()),
+        None => Ok(()),
+    }
 }
 
 fn parse_sao(s: &mut Slice, rs: usize, cx: usize, cy: usize) -> HResult<()> {
@@ -1064,7 +1262,7 @@ fn reconstruct_picture(st: &mut PicState, sps: &Sps, pps: &Pps) {
                     mc_block(&pl, &d.slices[slice as usize], sps, x as usize, y as usize, w as usize, h as usize, m, wts);
                     prof(0, t0);
                 }
-                Op::Tu { c, x, y, log2, mode, inter, res, xf } => {
+                Op::Tu { c, x, y, log2, mode, inter, buf: rbuf, res, xf } => {
                     let n2 = 1usize << (2 * log2);
                     let mut buf = [0i32; 32 * 32];
                     let r = if res == u32::MAX {
@@ -1072,12 +1270,12 @@ fn reconstruct_picture(st: &mut PicState, sps: &Sps, pps: &Pps) {
                     } else if let Some(xf) = xf {
                         let t0 = tick();
                         let coeffs = &mut buf[..n2];
-                        coeffs.copy_from_slice(&d.res[res as usize..res as usize + n2]);
+                        coeffs.copy_from_slice(&d.res[rbuf as usize][res as usize..res as usize + n2]);
                         to_residual(coeffs, sps, pps, c as usize, log2 as u32, xf);
                         prof(2, t0);
                         Some(&buf[..n2])
                     } else {
-                        Some(&d.res[res as usize..res as usize + n2])
+                        Some(&d.res[rbuf as usize][res as usize..res as usize + n2])
                     };
                     predict_and_add(&pl, st_ro, sps, pps, c as usize, x as usize, y as usize, log2 as u32, mode as u32, inter, r);
                 }
@@ -1123,7 +1321,9 @@ fn reconstruct_picture(st: &mut PicState, sps: &Sps, pps: &Pps) {
     for o in defer.ops.iter_mut() {
         o.clear();
     }
-    defer.res.clear();
+    for r in defer.res.iter_mut() {
+        r.clear();
+    }
     defer.slices.clear();
     st.defer = defer;
 }
@@ -1336,8 +1536,9 @@ fn reconstruct(s: &mut Slice, c: usize, x: usize, y: usize, log2: u32, mode: u32
             };
             xf = Some(Xform { qp: qp as i16, skip, dst: c == 0 && n == 4 && !s.cu_inter, matrix: (if s.cu_inter { 3 + c } else { c }) as u8 });
         }
-        res = s.st.defer.res.len() as u32;
-        s.st.defer.res.extend_from_slice(&coeffs[..n * n]);
+        let rb = &mut s.st.defer.res[s.res_buf];
+        res = rb.len() as u32;
+        rb.extend_from_slice(&coeffs[..n * n]);
         s.coeffs = coeffs;
     }
     prof(2, t_res);
@@ -1347,7 +1548,7 @@ fn reconstruct(s: &mut Slice, c: usize, x: usize, y: usize, log2: u32, mode: u32
     }
     let (xl, yl) = if c == 0 { (x, y) } else { (x << 1, y << 1) };
     let rs = ctb_of(s.sps, xl, yl);
-    s.st.defer.ops[rs].push(Op::Tu { c: c as u8, x: x as u32, y: y as u32, log2: log2 as u8, mode: mode as u8, inter: s.cu_inter, res, xf });
+    s.st.defer.ops[rs].push(Op::Tu { c: c as u8, x: x as u32, y: y as u32, log2: log2 as u8, mode: mode as u8, inter: s.cu_inter, buf: s.res_buf as u16, res, xf });
     Ok(())
 }
 
@@ -1468,7 +1669,7 @@ pub fn annexb_nals(d: &[u8]) -> Vec<&[u8]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::hevc::{nal_header, parse_slice_header, rbsp, ParamSets};
+    use crate::media::hevc::{nal_header, parse_slice_header, ParamSets};
 
     /// TIEPHOID_HEVC_ANNEXB=<file.hevc> TIEPHOID_HEVC_REF=<ffmpeg yuv420p>: every
     /// picture decodes to the reference exactly (I slices).
@@ -1488,7 +1689,7 @@ mod tests {
                 ps.add(nal).unwrap();
                 continue;
             }
-            let d = rbsp(&nal[2..]);
+            let (d, ep) = crate::media::hevc::rbsp_ep(&nal[2..]);
             let sh = parse_slice_header(&d, t, &ps.sps, &ps.pps, prev.as_ref()).unwrap();
             let pps = ps.pps[&sh.pps_id].clone();
             let sps = ps.sps[&pps.sps_id].clone();
@@ -1504,7 +1705,7 @@ mod tests {
                 eprintln!("deblocking disabled {} sao {} {} sps sao {} scaling {} pcm {} tskip {} sdh {}", sh.deblocking_disabled, sh.sao_luma, sh.sao_chroma, sps.sao, sps.scaling_list.is_some(), sps.pcm.is_some(), pps.transform_skip, pps.sign_data_hiding);
             }
             let t0 = std::time::Instant::now();
-            decode_slice_segment(&sps, &pps, &sh, &d, st.as_mut().unwrap(), None).unwrap();
+            decode_slice_segment(&sps, &pps, &sh, &d, &ep, st.as_mut().unwrap(), None).unwrap();
             eprintln!("slice {} decoded in {:?}", pics.len(), t0.elapsed());
             prev = Some(sh);
         }

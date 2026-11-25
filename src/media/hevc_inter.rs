@@ -51,11 +51,17 @@ impl PicSlot {
     /// The samples (waits if the picture is still being finished; pictures
     /// are finished in decoding order, so a reference is normally done).
     pub fn get(&self) -> &Picture {
+        let mut spins = 0u32;
         loop {
             if let Some(p) = self.0.get() {
                 return p;
             }
-            std::thread::yield_now();
+            spins += 1;
+            if spins < 64 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_micros(200));
+            }
         }
     }
     pub fn into_inner(self) -> Option<Arc<Picture>> {
@@ -319,6 +325,23 @@ const CHROMA_TAPS: [[i32; 4]; 8] = [[0, 64, 0, 0], [-2, 58, 10, -2], [-4, 54, 16
 /// at integer position (x, y) plus fractional mv (quarter samples for luma,
 /// eighths for 4:2:0 chroma), into `out` (w x h).
 pub fn interpolate(pic: &Picture, c: usize, x: i32, y: i32, mv: [i32; 2], w: usize, h: usize, out: &mut [i32]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present (checked above).
+        return unsafe { interpolate_avx2(pic, c, x, y, mv, w, h, out) };
+    }
+    interpolate_body(pic, c, x, y, mv, w, h, out)
+}
+
+/// The same, built for AVX2 (8 lanes of 32-bit multiplies).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn interpolate_avx2(pic: &Picture, c: usize, x: i32, y: i32, mv: [i32; 2], w: usize, h: usize, out: &mut [i32]) {
+    interpolate_body(pic, c, x, y, mv, w, h, out)
+}
+
+#[inline(always)]
+fn interpolate_body(pic: &Picture, c: usize, x: i32, y: i32, mv: [i32; 2], w: usize, h: usize, out: &mut [i32]) {
     thread_local! {
         static WIN: std::cell::RefCell<(Vec<i32>, Vec<i32>)> = const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
     }
@@ -443,6 +466,22 @@ pub struct Weights {
 
 /// Final samples from one or two interpolated predictions (8.5.3.3.4).
 pub fn weighted(p0: Option<&[i32]>, p1: Option<&[i32]>, wt: [Option<Weights>; 2], c: usize, bd: u32, out: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present (checked above).
+        return unsafe { weighted_avx2(p0, p1, wt, c, bd, out) };
+    }
+    weighted_body(p0, p1, wt, c, bd, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn weighted_avx2(p0: Option<&[i32]>, p1: Option<&[i32]>, wt: [Option<Weights>; 2], c: usize, bd: u32, out: &mut [u16]) {
+    weighted_body(p0, p1, wt, c, bd, out)
+}
+
+#[inline(always)]
+fn weighted_body(p0: Option<&[i32]>, p1: Option<&[i32]>, wt: [Option<Weights>; 2], c: usize, bd: u32, out: &mut [u16]) {
     let max = (1i32 << bd) - 1;
     let shift1 = 14 - bd as i32;
     match (p0, p1) {

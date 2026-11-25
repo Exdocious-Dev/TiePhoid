@@ -453,19 +453,109 @@ struct MbInfo {
 
 /// A decoded reference picture (after deblocking) with the motion data
 /// needed as a co-located picture for direct prediction.
+/// A decoded (or still decoding) picture as later pictures see it. Its own
+/// threads write the samples and motion while later pictures, decoding at the
+/// same time, read only the rows `ready` says are final (frame threading).
 pub struct RefPic {
     id: i32,
     poc: i32,
     frame_num: u32,
     w_mbs: usize,
     h_mbs: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
-    mv: Vec<[[i16; 2]; 2]>,
-    refi: Vec<[i8; 2]>,
+    planes: [Buf<u8>; 3],
+    mv: Buf<[[i16; 2]; 2]>,
+    refi: Buf<[i8; 2]>,
     /// Picture ids the blocks referenced (for temporal direct).
-    refid: Vec<[i32; 2]>,
+    refid: Buf<[i32; 2]>,
+    /// Macroblock rows parsed and rebuilt (usize::MAX: all, or given up).
+    decoded: Progress,
+    /// Luma rows that are final (deblocked; usize::MAX: the whole picture).
+    ready: Progress,
+}
+
+impl RefPic {
+    fn y(&self) -> &[u8] {
+        self.planes[0].get()
+    }
+    fn u(&self) -> &[u8] {
+        self.planes[1].get()
+    }
+    fn v(&self) -> &[u8] {
+        self.planes[2].get()
+    }
+    fn mv(&self) -> &[[[i16; 2]; 2]] {
+        self.mv.get()
+    }
+    fn refi(&self) -> &[[i8; 2]] {
+        self.refi.get()
+    }
+    fn refid(&self) -> &[[i32; 2]] {
+        self.refid.get()
+    }
+}
+
+/// A fixed-size buffer written by one picture's threads and read by others
+/// behind its progress (see RefPic).
+struct Buf<T> {
+    p: *mut T,
+    n: usize,
+}
+unsafe impl<T: Send> Send for Buf<T> {}
+unsafe impl<T: Send + Sync> Sync for Buf<T> {}
+
+impl<T> Buf<T> {
+    fn new(v: Vec<T>) -> Buf<T> {
+        let n = v.len();
+        Buf { p: Box::into_raw(v.into_boxed_slice()) as *mut T, n }
+    }
+    fn get(&self) -> &[T] {
+        // SAFETY: the buffer lives as long as self; readers only look at
+        // parts the writing picture has published as finished.
+        unsafe { std::slice::from_raw_parts(self.p, self.n) }
+    }
+    /// The writing side, for the picture's own `Pic` (which keeps the
+    /// RefPic, and so the buffer, alive as long as the slice is used).
+    unsafe fn slice_mut(&self) -> &'static mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.p, self.n) }
+    }
+}
+
+impl<T> Drop for Buf<T> {
+    fn drop(&mut self) {
+        // SAFETY: made by Box::into_raw in `new`, freed once here.
+        unsafe { drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(self.p, self.n))) }
+    }
+}
+
+/// A counter that only grows, with waiting for it to reach a value.
+struct Progress {
+    v: std::sync::atomic::AtomicUsize,
+    m: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl Progress {
+    fn new() -> Progress {
+        Progress { v: std::sync::atomic::AtomicUsize::new(0), m: std::sync::Mutex::new(()), cv: std::sync::Condvar::new() }
+    }
+    fn get(&self) -> usize {
+        self.v.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn set(&self, n: usize) {
+        self.v.fetch_max(n, std::sync::atomic::Ordering::AcqRel);
+        // Taken so a waiter between its check and its sleep can't miss this.
+        drop(self.m.lock().unwrap_or_else(|e| e.into_inner()));
+        self.cv.notify_all();
+    }
+    fn wait(&self, n: usize) {
+        if self.get() >= n {
+            return;
+        }
+        let mut g = self.m.lock().unwrap_or_else(|e| e.into_inner());
+        while self.get() < n {
+            g = self.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 const MAX_REFS: usize = 32;
@@ -495,34 +585,68 @@ struct Slice {
 struct Pic {
     w_mbs: usize,
     h_mbs: usize,
-    y: Vec<u8>,
-    u: Vec<u8>,
-    v: Vec<u8>,
+    // Samples and motion live in `shared` (later pictures read them while
+    // this one is still decoding); these are this picture's writing views.
+    y: &'static mut [u8],
+    u: &'static mut [u8],
+    v: &'static mut [u8],
     mbs: Vec<MbInfo>,
     // per 4x4 block (raster over the picture), index [list]
-    mv: Vec<[[i16; 2]; 2]>,
-    refi: Vec<[i8; 2]>,
-    refid: Vec<[i32; 2]>,
+    mv: &'static mut [[[i16; 2]; 2]],
+    refi: &'static mut [[i8; 2]],
+    refid: &'static mut [[i32; 2]],
     mvd: Vec<[[u8; 2]; 2]>,
     cqo: [i32; 2],
+    /// The picture as later pictures see it (owns the buffers above).
+    shared: Arc<RefPic>,
+    /// Macroblocks finished in order so far.
+    next_mb: usize,
 }
 
 impl Pic {
-    fn new(sps: &Sps, pps: &Pps) -> Pic {
+    fn new(sps: &Sps, pps: &Pps, id: i32) -> Pic {
         let (w, h) = (sps.width_mbs, sps.height_mbs);
         let n4 = w * h * 16;
+        let shared = Arc::new(RefPic {
+            id,
+            poc: 0,
+            frame_num: 0,
+            w_mbs: w,
+            h_mbs: h,
+            planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8]), Buf::new(vec![128; w * 8 * h * 8])],
+            mv: Buf::new(vec![[[0; 2]; 2]; n4]),
+            refi: Buf::new(vec![[-1; 2]; n4]),
+            refid: Buf::new(vec![[-1; 2]; n4]),
+            decoded: Progress::new(),
+            ready: Progress::new(),
+        });
+        // SAFETY: the buffers belong to `shared`, which the Pic keeps; only
+        // this picture's threads write them.
+        let (y, u, v, mv, refi, refid) = unsafe { (shared.planes[0].slice_mut(), shared.planes[1].slice_mut(), shared.planes[2].slice_mut(), shared.mv.slice_mut(), shared.refi.slice_mut(), shared.refid.slice_mut()) };
         Pic {
             w_mbs: w,
             h_mbs: h,
-            y: vec![0; w * 16 * h * 16],
-            u: vec![128; w * 8 * h * 8],
-            v: vec![128; w * 8 * h * 8],
+            y,
+            u,
+            v,
             mbs: vec![MbInfo::default(); w * h],
-            mv: vec![[[0; 2]; 2]; n4],
-            refi: vec![[-1; 2]; n4],
-            refid: vec![[-1; 2]; n4],
+            mv,
+            refi,
+            refid,
             mvd: vec![[[0; 2]; 2]; n4],
             cqo: pps.chroma_qp_offset,
+            shared,
+            next_mb: 0,
+        }
+    }
+
+    /// Macroblock `addr` is rebuilt: tells the deblocking thread about whole rows.
+    fn mb_done(&mut self, addr: usize) {
+        if addr == self.next_mb {
+            self.next_mb += 1;
+            if self.next_mb.is_multiple_of(self.w_mbs) {
+                self.shared.decoded.set(self.next_mb / self.w_mbs);
+            }
         }
     }
     fn ys(&self) -> usize {
@@ -594,7 +718,6 @@ struct CurPic {
     poc_lsb: i32,
     mmco: Vec<(u32, u32)>,
     sps: Sps,
-    id: i32,
 }
 
 pub struct H264Decoder {
@@ -611,6 +734,8 @@ pub struct H264Decoder {
     next_id: i32,
     /// Slices of the picture being decoded.
     jobs: Vec<SliceJob>,
+    /// Pictures still decoding on their own threads (oldest first).
+    active: std::collections::VecDeque<Arc<RefPic>>,
 }
 
 impl H264Decoder {
@@ -628,6 +753,7 @@ impl H264Decoder {
             prev_frame_num_offset: 0,
             next_id: 1,
             jobs: Vec::new(),
+            active: Default::default(),
         };
         for s in spss {
             d.handle_nal(&s, &mut None)?;
@@ -695,33 +821,38 @@ impl H264Decoder {
             return Ok(None);
         }
         let light = super::light_decode();
-        if cur.nal_ref_idc == 0 && !prof::on() {
-            self.prev_frame_num = cur.frame_num;
-            self.prev_frame_num_offset = cur.frame_num_offset;
-            let sps = cur.sps;
-            let h = std::thread::spawn(move || -> HResult<Frame> {
-                for j in &jobs {
-                    run_slice(&mut pic, j)?;
-                }
-                if !light {
-                    deblock(&mut pic);
-                }
-                Ok(output(&pic, &sps))
-            });
-            return Ok(Some((Decoded::Pending(h), poc)));
+        let sps = cur.sps.clone();
+        // The picture joins the references now; pictures after it decode
+        // alongside it, each waiting for the rows of it they need.
+        self.finish_picture(&mut pic, cur);
+        if prof::on() {
+            let frame = decode_picture(pic, jobs, &sps, light)?;
+            prof::frame(t0.elapsed(), std::time::Duration::ZERO, std::time::Duration::ZERO);
+            return Ok(Some((Decoded::Ready(frame), poc)));
         }
-        for j in &jobs {
-            run_slice(&mut pic, j)?;
+        // A few pictures at a time: wait for the oldest beyond that.
+        let most = super::pool::threads().clamp(2, 8);
+        self.active.retain(|p| p.ready.get() != usize::MAX);
+        while self.active.len() >= most {
+            if let Some(p) = self.active.pop_front() {
+                p.ready.wait(usize::MAX);
+            }
         }
-        let t1 = std::time::Instant::now();
-        if !light {
-            deblock(&mut pic);
+        self.active.push_back(pic.shared.clone());
+        let slot = Arc::new(std::sync::Mutex::new(Some((pic, jobs))));
+        let (job, sps2) = (slot.clone(), sps.clone());
+        let spawned = std::thread::Builder::new().name("tiephoid-h264".into()).spawn(move || -> HResult<Frame> {
+            let (pic, jobs) = job.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("picture already decoded")?;
+            decode_picture(pic, jobs, &sps2, light)
+        });
+        match spawned {
+            Ok(h) => Ok(Some((Decoded::Pending(h), poc))),
+            Err(_) => {
+                // No thread: decoded here.
+                let (pic, jobs) = slot.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("picture lost")?;
+                Ok(Some((Decoded::Ready(decode_picture(pic, jobs, &sps, light)?), poc)))
+            }
         }
-        let t2 = std::time::Instant::now();
-        let frame = output(&pic, &cur.sps);
-        self.finish_picture(pic, cur);
-        prof::frame(t1 - t0, t2 - t1, t2.elapsed());
-        Ok(Some((Decoded::Ready(frame), poc)))
     }
 
     /// Decode an access unit that starts a new random access point (preview of key frames).
@@ -750,7 +881,7 @@ impl H264Decoder {
     }
 
     /// Decoded reference picture marking (8.2.5) and POC state update.
-    fn finish_picture(&mut self, pic: Pic, cur: CurPic) {
+    fn finish_picture(&mut self, pic: &mut Pic, cur: CurPic) {
         self.prev_frame_num = cur.frame_num;
         self.prev_frame_num_offset = cur.frame_num_offset;
         if cur.nal_ref_idc == 0 {
@@ -792,19 +923,12 @@ impl H264Decoder {
             self.prev_ref_poc_msb = cur.poc_msb;
             self.prev_ref_poc_lsb = cur.poc_lsb;
         }
-        self.dpb.push(Arc::new(RefPic {
-            id: cur.id,
-            poc,
-            frame_num: if mmco5 { 0 } else { cur.frame_num },
-            w_mbs: pic.w_mbs,
-            h_mbs: pic.h_mbs,
-            y: pic.y,
-            u: pic.u,
-            v: pic.v,
-            mv: pic.mv,
-            refi: pic.refi,
-            refid: pic.refid,
-        }));
+        // Nothing else holds the picture yet: its order and number are set here.
+        if let Some(m) = Arc::get_mut(&mut pic.shared) {
+            m.poc = poc;
+            m.frame_num = if mmco5 { 0 } else { cur.frame_num };
+        }
+        self.dpb.push(pic.shared.clone());
     }
 
     /// Picture order count (8.2.1) for POC types 0 and 2.
@@ -1059,8 +1183,8 @@ impl H264Decoder {
             let (poc, poc_msb, poc_lsb, frame_num_offset) = self.picture_order(&sps, idr, nal_ref_idc, frame_num, poc_lsb, delta_bottom);
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
-            self.cur = Some(CurPic { nal_ref_idc, idr, frame_num, frame_num_offset, poc, poc_msb, poc_lsb, mmco, sps: sps.clone(), id });
-            *pic = Some(Pic::new(&sps, &pps));
+            self.cur = Some(CurPic { nal_ref_idc, idr, frame_num, frame_num_offset, poc, poc_msb, poc_lsb, mmco, sps: sps.clone() });
+            *pic = Some(Pic::new(&sps, &pps, id));
         }
         let cur = self.cur.as_ref().ok_or("slice without picture")?;
         let lists = if slice_type != 2 { self.build_lists(cur, slice_type, num_ref, &mods)? } else { [Vec::new(), Vec::new()] };
@@ -1103,6 +1227,74 @@ struct SliceJob {
     model: usize,
     slice: Slice,
     pps: Pps,
+}
+
+/// Decodes a picture: its slices on this thread, deblocking on another one
+/// macroblock row behind (row r once row r + 1 is rebuilt, since intra
+/// prediction reads the unfiltered samples above), which publishes the rows
+/// that are final for later pictures.
+fn decode_picture(mut pic: Pic, jobs: Vec<SliceJob>, sps: &Sps, light: bool) -> HResult<Frame> {
+    let shared = pic.shared.clone();
+    // However this ends (an error, a panic), pictures waiting on this one go on.
+    struct Done<'a>(&'a RefPic);
+    impl Drop for Done<'_> {
+        fn drop(&mut self) {
+            self.0.decoded.set(usize::MAX);
+            self.0.ready.set(usize::MAX);
+        }
+    }
+    let done = Done(&shared);
+    let ptr = PicPtr(&pic as *const Pic);
+    let res = std::thread::scope(|s| -> HResult<()> {
+        let ptr = &ptr;
+        let follower = std::thread::Builder::new().name("tiephoid-h264-deblock".into()).spawn_scoped(s, move || {
+            // SAFETY: the deblocking reads macroblock rows the slices have
+            // finished (r and r - 1 once r + 1 is done) and writes only their
+            // samples; the slices touch later rows only.
+            deblock_behind(unsafe { &*ptr.0 }, light)
+        });
+        let mut r = Ok(());
+        for j in &jobs {
+            if let Err(e) = run_slice(&mut pic, j) {
+                r = Err(e);
+                break;
+            }
+        }
+        shared.decoded.set(usize::MAX);
+        match follower {
+            Ok(h) => {
+                let _ = h.join();
+            }
+            Err(_) => deblock_behind(&pic, light),
+        }
+        r
+    });
+    drop(done);
+    res?;
+    Ok(output(&pic, sps))
+}
+
+/// The picture shared with its deblocking thread (see decode_picture).
+struct PicPtr(*const Pic);
+unsafe impl Send for PicPtr {}
+unsafe impl Sync for PicPtr {}
+
+/// Deblocks the picture row by row behind its decoding and publishes the
+/// final rows: after row r, luma rows up to 16 r + 13 (row r + 1's top edge
+/// still changes the 3 rows above it; chroma 1).
+fn deblock_behind(pic: &Pic, light: bool) {
+    let (w, h) = (pic.w_mbs, pic.h_mbs);
+    let sh = &pic.shared;
+    let planes = DeblockPlanes { p: [0, 1, 2].map(|i| (sh.planes[i].p, sh.planes[i].n)) };
+    for r in 0..h {
+        sh.decoded.wait((r + 2).min(h));
+        if !light {
+            for c in 0..w {
+                deblock_mb(pic, &planes, r * w + c);
+            }
+        }
+        sh.ready.set(if r + 1 == h { usize::MAX } else { 16 * r + 13 });
+    }
 }
 
 fn run_slice(pic: &mut Pic, job: &SliceJob) -> HResult<()> {
@@ -1614,6 +1806,7 @@ fn spatial_direct(pic: &Pic, addr: usize, slice: u32, sl: &Slice) -> HResult<[([
     if col.w_mbs != pic.w_mbs || col.h_mbs != pic.h_mbs {
         return Err("reference picture size mismatch".into());
     }
+    col.ready.wait((addr / pic.w_mbs + 1) * 16);
     let minpos = |a: i8, b: i8| if a >= 0 && b >= 0 { a.min(b) } else { a.max(b) };
     let mut refs = [-1i8; 2];
     let mut mvp = [[0i16; 2]; 2];
@@ -1643,7 +1836,7 @@ fn spatial_direct(pic: &Pic, addr: usize, slice: u32, sl: &Slice) -> HResult<[([
         if !zero {
             let (cx, cy) = if sl.direct_8x8_inference { ((bx / 2) * 3, (by / 2) * 3) } else { (bx, by) };
             let g = (mby * 4 + cy) * w4 + mbx * 4 + cx;
-            let (cr, cm) = if col.refi[g][0] >= 0 { (col.refi[g][0], col.mv[g][0]) } else { (col.refi[g][1], col.mv[g][1]) };
+            let (cr, cm) = if col.refi()[g][0] >= 0 { (col.refi()[g][0], col.mv()[g][0]) } else { (col.refi()[g][1], col.mv()[g][1]) };
             let col_zero = cr == 0 && cm[0].abs() <= 1 && cm[1].abs() <= 1;
             for list in 0..2 {
                 if refs[list] > 0 || (refs[list] == 0 && !col_zero) {
@@ -1663,6 +1856,7 @@ fn temporal_direct(pic: &Pic, addr: usize, sl: &Slice) -> HResult<[([i8; 2], [[i
     if col.w_mbs != pic.w_mbs || col.h_mbs != pic.h_mbs {
         return Err("reference picture size mismatch".into());
     }
+    col.ready.wait((addr / pic.w_mbs + 1) * 16);
     let (mbx, mby) = (addr % pic.w_mbs, addr / pic.w_mbs);
     let w4 = pic.w4();
     let mut out = [([0i8; 2], [[0i16; 2]; 2]); 16];
@@ -1670,8 +1864,8 @@ fn temporal_direct(pic: &Pic, addr: usize, sl: &Slice) -> HResult<[([i8; 2], [[i
         let (bx, by) = (blk % 4, blk / 4);
         let (cx, cy) = if sl.direct_8x8_inference { ((bx / 2) * 3, (by / 2) * 3) } else { (bx, by) };
         let g = (mby * 4 + cy) * w4 + mbx * 4 + cx;
-        let l = if col.refi[g][0] >= 0 { 0 } else { 1 };
-        let (mv_col, ref_pic) = if col.refi[g][l] >= 0 { (col.mv[g][l], col.refid[g][l]) } else { ([0i16; 2], -1) };
+        let l = if col.refi()[g][0] >= 0 { 0 } else { 1 };
+        let (mv_col, ref_pic) = if col.refi()[g][l] >= 0 { (col.mv()[g][l], col.refid()[g][l]) } else { ([0i16; 2], -1) };
         // refIdxL0: lowest index in the current list 0 referencing the co-located block's picture
         let r0 = if ref_pic < 0 { 0 } else { sl.lists[0].iter().position(|p| p.id == ref_pic).unwrap_or(0) };
         let pic0 = sl.lists[0].get(r0).ok_or("reference index out of range")?;
@@ -2384,6 +2578,7 @@ fn set_deblock_params(pic: &mut Pic, sl: &Slice, addr: usize) {
     info.disable_deblock = sl.disable_deblock as u8;
     info.alpha_off = sl.alpha_off;
     info.beta_off = sl.beta_off;
+    pic.mb_done(addr);
 }
 
 // ---------------------------------------------------------------------------
@@ -3094,10 +3289,15 @@ fn mc_block(pic: &mut Pic, sl: &Slice, px: usize, py: usize, n: usize, g: usize)
         if r.w_mbs != pic.w_mbs || r.h_mbs != pic.h_mbs {
             return Err("reference picture size mismatch".into());
         }
+        // The reference may still be decoding: wait for the rows read here
+        // (luma 6-tap: 3 below the block; chroma: 1 below, in luma rows).
+        let luma_rows = py as i32 + (mv[list][1] as i32 >> 2) + n as i32 + 3;
+        let chroma_rows = (py / 2) as i32 + (mv[list][1] as i32 >> 3) + cn as i32 + 1;
+        r.ready.wait(luma_rows.max(2 * chroma_rows).max(1) as usize);
         mc_luma(r, px as i32, py as i32, n, mv[list], &mut luma[list]);
         let (cw, ch) = (r.w_mbs * 8, r.h_mbs * 8);
-        mc_chroma(&r.u, cw, ch, px / 2, py / 2, cn, mv[list], &mut chroma[list][0]);
-        mc_chroma(&r.v, cw, ch, px / 2, py / 2, cn, mv[list], &mut chroma[list][1]);
+        mc_chroma(r.u(), cw, ch, px / 2, py / 2, cn, mv[list], &mut chroma[list][0]);
+        mc_chroma(r.v(), cw, ch, px / 2, py / 2, cn, mv[list], &mut chroma[list][1]);
         used[list] = true;
     }
     if !used[0] && !used[1] {
@@ -3158,13 +3358,13 @@ fn mc_luma(r: &RefPic, px: i32, py: i32, n: usize, mv: [i16; 2], out: &mut [u8])
     if x0 >= 0 && y0 >= 0 && x0 + ww as i32 <= pw && y0 + ww as i32 <= ph {
         for rr in 0..ww {
             let s = (y0 as usize + rr) * stride + x0 as usize;
-            win[rr * ww..rr * ww + ww].copy_from_slice(&r.y[s..s + ww]);
+            win[rr * ww..rr * ww + ww].copy_from_slice(&r.y()[s..s + ww]);
         }
     } else {
         for rr in 0..ww {
             let y = (y0 + rr as i32).clamp(0, ph - 1) as usize * stride;
             for cc in 0..ww {
-                win[rr * ww + cc] = r.y[y + (x0 + cc as i32).clamp(0, pw - 1) as usize];
+                win[rr * ww + cc] = r.y()[y + (x0 + cc as i32).clamp(0, pw - 1) as usize];
             }
         }
     }
@@ -3666,50 +3866,9 @@ impl DeblockPlanes {
     }
 }
 
-/// Deblocking (8.7). The result is the spec's raster order: macroblock (r, c)
-/// changes its own samples and the edges of (r, c - 1) and (r - 1, c), and
-/// reads no further, so rows run on the workers as a wavefront where (r, c)
-/// waits until row r - 1 has finished macroblock c + 1.
-fn deblock(pic: &mut Pic) {
-    let (w, h) = (pic.w_mbs, pic.h_mbs);
-    let mut y = std::mem::take(&mut pic.y);
-    let mut u = std::mem::take(&mut pic.u);
-    let mut v = std::mem::take(&mut pic.v);
-    {
-        let planes = DeblockPlanes { p: [(y.as_mut_ptr(), y.len()), (u.as_mut_ptr(), u.len()), (v.as_mut_ptr(), v.len())] };
-        let pic_ro: &Pic = pic;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        let done: Vec<AtomicUsize> = (0..h).map(|_| AtomicUsize::new(0)).collect();
-        let next = AtomicUsize::new(0);
-        let workers = super::pool::threads().min(h).max(1);
-        super::pool::run(workers, &|_| loop {
-            let r = next.fetch_add(1, Ordering::Relaxed);
-            if r >= h {
-                break;
-            }
-            for c in 0..w {
-                if r > 0 {
-                    let need = (c + 2).min(w);
-                    let mut spins = 0u32;
-                    while done[r - 1].load(Ordering::Acquire) < need {
-                        spins += 1;
-                        if spins < 64 {
-                            std::hint::spin_loop();
-                        } else {
-                            std::thread::yield_now();
-                        }
-                    }
-                }
-                deblock_mb(pic_ro, &planes, r * w + c);
-                done[r].store(c + 1, Ordering::Release);
-            }
-        });
-    }
-    pic.y = y;
-    pic.u = u;
-    pic.v = v;
-}
-
+/// Deblocking (8.7) in the spec's raster order: macroblock (r, c) changes
+/// its own samples and the edges of (r, c - 1) and (r - 1, c), and reads no
+/// further (run row by row behind the decoding: deblock_behind).
 /// One macroblock's deblocking (its left and top edges and inner edges).
 fn deblock_mb(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
     let w = pic.w_mbs;

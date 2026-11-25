@@ -88,6 +88,8 @@ pub struct Tiephoid {
     last_dock: String,
     /// Bumped when a popup that is already open is opened again (its window comes to the front).
     popup_raise: std::collections::HashMap<u64, u32>,
+    /// The support reminder was hidden for this session (its x).
+    support_hidden: bool,
     /// What the Title designer asked for this frame (handled after drawing).
     designer_res: Option<designer::DesignerUi>,
     popup_io: std::collections::HashMap<u64, (Input, UiState)>,
@@ -181,6 +183,7 @@ impl Tiephoid {
             ws_prompt: None,
             last_dock: String::new(),
             designer_res: None,
+            support_hidden: false,
             popup_raise: Default::default(),
             popup_io: Default::default(),
             designer: None,
@@ -1788,6 +1791,23 @@ impl Tiephoid {
             );
             // A background export's bar sits at the right: the text moves left of it.
             let inner = if self.export_bg.is_some() { Rect::new(inner.x, inner.y, (inner.w - 190 * s).max(0), inner.h) } else { inner };
+            // "Bring the joy home": the support reminder at the right, always shown
+            // (its x hides it for the rest of the session).
+            let inner = if !self.support_hidden && inner.w > 520 * s {
+                match support_pill(&mut ui, inner) {
+                    SupportPill::Open => {
+                        if !cfg!(test) {
+                            let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
+                            let _ = std::process::Command::new(prog).arg(SUPPORT_URL).spawn(); // a browser not opening leaves nothing to undo
+                        }
+                    }
+                    SupportPill::Hide => self.support_hidden = true,
+                    SupportPill::None => {}
+                }
+                Rect::new(inner.x, inner.y, (inner.w - support_pill_w(&ui) - 12 * s).max(0), inner.h)
+            } else {
+                inner
+            };
             let iw = ui.measure(&info);
             ui.text_right(inner, &info, th.text_faint);
             let left = Rect::new(inner.x, inner.y, (inner.w - iw - 20 * s).max(0), inner.h);
@@ -2131,7 +2151,14 @@ impl Tiephoid {
                 || self.ui.animating
                 || !self.editor.proxy_jobs.is_empty()
                 || self.editor.fx_drag.is_some(),
-            wake_ms: crate::ui::textfield::caret_wake(&self.ui),
+            // The caret's blink, and the support reminder's next glow.
+            wake_ms: {
+                let support = (self.status_bar && !self.support_hidden).then(|| support_wake_ms(crate::ui::anim_time()));
+                match (crate::ui::textfield::caret_wake(&self.ui), support) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
+            },
             popups: self.popup_specs(full, &m),
         }
     }
@@ -2562,6 +2589,82 @@ fn draw_color_picker(ui: &mut Ui, ed: &mut Editor) -> bool {
 /// Tiephoid. License condition: this button and link stay in every copy and
 /// changed version, reached the same way. (Placeholder until the page exists.)
 pub const SUPPORT_URL: &str = "https://example.com/support-tiephoid";
+
+/// What the support reminder was clicked for.
+enum SupportPill {
+    None,
+    Open,
+    Hide,
+}
+
+const SUPPORT_TEXT: &str = "Bring the joy home: support Tiephoid";
+
+fn support_pill_w(ui: &Ui) -> i32 {
+    let s = ui.s();
+    ui.measure(SUPPORT_TEXT) + 54 * s
+}
+
+/// Seconds since start when the reminder glows: 20 s in, then every 10 minutes, for 6 s.
+fn support_glow(t: f32) -> Option<f32> {
+    let k = (t - 20.0).rem_euclid(600.0);
+    (t >= 20.0 && k < 6.0).then_some(k)
+}
+
+/// Milliseconds until the support reminder next starts to glow.
+fn support_wake_ms(t: f32) -> u32 {
+    if t < 20.0 {
+        return ((20.0 - t) * 1000.0) as u32 + 5;
+    }
+    let k = (t - 20.0).rem_euclid(600.0);
+    ((600.0 - k) * 1000.0) as u32 + 5
+}
+
+/// The support reminder at the right of the status strip `inner`: a heart and
+/// "Bring the joy home: support Tiephoid" in a pill that glows softly green to
+/// orange for a few seconds now and then (otherwise still), with an x that
+/// hides it for this session.
+fn support_pill(ui: &mut Ui, inner: Rect) -> SupportPill {
+    let th = ui.th;
+    let s = ui.s();
+    let w = support_pill_w(ui);
+    let h = (inner.h - 6 * s).max(12 * s);
+    let r = Rect::new(inner.right() - w, inner.y + (inner.h - h) / 2, w, h);
+    let xr = Rect::new(r.right() - h, r.y, h, h);
+    let main = Rect::new(r.x, r.y, r.w - h, r.h);
+    let b = ui.behave(id("support-pill"), main);
+    let xb = ui.behave(id("support-hide"), xr);
+    // The glow: a soft swell of green-to-orange behind it, eased in and out.
+    // (Screenshots: TIEPHOID_SHOT_GLOW shows it at the height of a glow.)
+    let now = if cfg!(test) && std::env::var_os("TIEPHOID_SHOT_GLOW").is_some() { 23.0 } else { crate::ui::anim_time() };
+    let glow = support_glow(now).map(|k| {
+        ui.st.animating = true;
+        let e = (k / 6.0 * std::f32::consts::PI).sin();
+        (e * e * 255.0) as u32
+    });
+    ui.c.fill_round_rect(r, h / 2, th.panel_alt);
+    if let Some(a) = glow {
+        let wash = crate::gfx::mix(th.accent, th.orange, 110);
+        ui.c.fill_round_rect(r, h / 2, with_alpha(wash, (a * 170 / 255) as u8));
+    }
+    ui.outline(r, h / 2, b.hovered || glow.is_some_and(|a| a > 140));
+    // A small heart: two circles over a point.
+    let (hx, hy, k) = (r.x + h / 2 + 4 * s, r.cy(), (h / 5).max(3 * s));
+    let heart = if b.hovered || glow.is_some() { th.orange } else { th.accent };
+    ui.c.circle((hx - k / 2) as f32, (hy - k / 3) as f32, k as f32 * 0.62, 0.0, heart);
+    ui.c.circle((hx + k / 2) as f32, (hy - k / 3) as f32, k as f32 * 0.62, 0.0, heart);
+    ui.c.fill_triangle([(hx - k - k / 6, hy - k / 6), (hx + k + k / 6, hy - k / 6), (hx, hy + k)], heart);
+    ui.text_left(Rect::new(hx + k + 8 * s, r.y, main.right() - hx - k - 8 * s, r.h), SUPPORT_TEXT, if b.hovered || glow.is_some_and(|a| a > 60) { th.text } else { th.text_dim });
+    ui.text_center(xr, "x", if xb.hovered { th.text } else { th.text_faint });
+    ui.tip(main, &format!("Tiephoid is free for everyone. If it brings you joy, please consider supporting it: opens {SUPPORT_URL}"));
+    ui.tip(xr, "Hide until Tiephoid starts again");
+    if xb.clicked {
+        SupportPill::Hide
+    } else if b.clicked {
+        SupportPill::Open
+    } else {
+        SupportPill::None
+    }
+}
 
 fn draw_modal(ui: &mut Ui, md: Modal) -> bool {
     let th = ui.th;
@@ -3340,6 +3443,19 @@ mod tests {
         assert_eq!(app.editor.episode.as_ref().map(|e| e.title.as_str()), Some("Renamed"));
         assert_eq!(office::office_of(&np).as_deref(), Some("Flow Test"));
         let _ = std::fs::remove_dir_all(office::dir_of("Flow Test").unwrap());
+    }
+
+    /// The support reminder glows 20 s in and then every 10 minutes for 6 s,
+    /// and the app wakes itself for the next glow (it's still in between).
+    #[test]
+    fn support_reminder_glows_now_and_then() {
+        assert!(support_glow(5.0).is_none() && support_glow(19.9).is_none());
+        assert!(support_glow(20.0).is_some() && support_glow(25.9).is_some());
+        assert!(support_glow(26.1).is_none() && support_glow(300.0).is_none());
+        assert!(support_glow(621.0).is_some(), "again 10 minutes later");
+        assert_eq!(support_wake_ms(10.0), 10_005);
+        let w = support_wake_ms(30.0);
+        assert!((589_000..=590_010).contains(&w), "{w}");
     }
 
     /// Preferences opened from the home screen gets its own window (it was

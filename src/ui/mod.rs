@@ -39,7 +39,7 @@ impl Metrics {
             s,
             menu_h: 30 * s,
             tab_h: 24 * s,
-            status_h: 20 * s,
+            status_h: 26 * s,
             splitter: 4 * s,
             pad: 6 * s,
             edge_zone: 56 * s,

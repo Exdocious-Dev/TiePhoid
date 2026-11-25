@@ -19,6 +19,7 @@ pub mod av1_frame;
 pub mod bits;
 pub mod flac;
 pub mod h264;
+pub mod h264_enc;
 pub mod hevc;
 pub mod hevc_intra;
 pub mod hevc_residual;

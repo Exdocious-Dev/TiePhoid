@@ -3,7 +3,7 @@
 //! reference picture lists, RASL skipping, then each slice segment through
 //! hevc_ctu and the in-loop filters at the end of each picture.
 
-use super::hevc::{nal_header, nut, parse_slice_header, pic_order_cnt, rbsp, HResult, ParamSets, Pps, SliceHeader, SliceType, Sps};
+use super::hevc::{nal_header, nut, parse_slice_header, pic_order_cnt, HResult, ParamSets, Pps, SliceHeader, SliceType, Sps};
 use super::hevc_ctu::{decode_slice_segment, InterSlice, PicState, Picture};
 use super::hevc_inter::{PicSlot, RefPic, Stored};
 use std::sync::Arc;
@@ -65,34 +65,49 @@ struct Job {
     cvs: u32,
 }
 
-/// The thread that finishes pictures (samples, then the in-loop filters) in
-/// decoding order while the next picture is parsed.
+/// Pictures finished at once (each waits for its references first; one
+/// picture's rebuilding alone leaves most cores idle).
+const FINISHERS: usize = 3;
+
+/// The threads that finish pictures (samples, then the in-loop filters)
+/// while the next pictures are parsed; results come back in decoding order.
 struct Finisher {
-    tx: std::sync::mpsc::Sender<Job>,
-    rx: std::sync::mpsc::Receiver<(Decoded, PicState)>,
-    in_flight: usize,
+    tx: std::sync::mpsc::Sender<(u64, Job)>,
+    rx: std::sync::mpsc::Receiver<(u64, Decoded, PicState)>,
+    /// Pictures handed out / handed back so far (sequence numbers).
+    sent: u64,
+    given: u64,
+    /// Finished pictures waiting for an earlier one.
+    early: std::collections::BTreeMap<u64, Decoded>,
 }
 
 impl Finisher {
     fn new() -> Finisher {
-        let (tx, jobs) = std::sync::mpsc::channel::<Job>();
+        let (tx, jobs) = std::sync::mpsc::channel::<(u64, Job)>();
+        let jobs = Arc::new(std::sync::Mutex::new(jobs));
         let (done_tx, rx) = std::sync::mpsc::channel();
-        // Without this thread no picture would ever finish: not starting it is an error.
-        std::thread::Builder::new().name("tiephoid-hevc-finish".into()).spawn(move || {
-            for mut j in jobs {
+        let mut started = 0;
+        for i in 0..FINISHERS {
+            let (jobs, done_tx) = (jobs.clone(), done_tx.clone());
+            let ok = std::thread::Builder::new().name(format!("tiephoid-hevc-finish-{i}")).spawn(move || loop {
+                let next = jobs.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                let Ok((seq, mut j)) = next else { break };
+                j.st.wait_for_references();
                 let t0 = std::time::Instant::now();
                 j.st.finish(&j.sps, &j.pps);
                 prof_add(1, t0);
                 let pic = Arc::new(std::mem::replace(&mut j.st.pic, Picture { w: 0, h: 0, cw: 0, ch: 0, planes: [Vec::new(), Vec::new(), Vec::new()], bit_depth: 8, crop: [0; 4] }));
                 j.slot.set(pic.clone());
                 j.st.motion_shared = None;
-                if done_tx.send((Decoded { pic, poc: j.poc, cvs: j.cvs }, j.st)).is_err() {
+                if done_tx.send((seq, Decoded { pic, poc: j.poc, cvs: j.cvs }, j.st)).is_err() {
                     break;
                 }
-            }
-        })
-        .expect("could not start the HEVC finishing thread");
-        Finisher { tx, rx, in_flight: 0 }
+            });
+            started += usize::from(ok.is_ok());
+        }
+        // Without these threads no picture would ever finish: not starting any is an error.
+        assert!(started > 0, "could not start the HEVC finishing threads");
+        Finisher { tx, rx, sent: 0, given: 0, early: Default::default() }
     }
 }
 
@@ -136,7 +151,7 @@ impl HevcDecoder {
         if t > nut::RSV_IRAP_23 {
             return Ok(None); // reserved VCL types
         }
-        let d = rbsp(&nal[2..]);
+        let (d, ep) = super::hevc::rbsp_ep(&nal[2..]);
         let sh = parse_slice_header(&d, t, &self.ps.sps, &self.ps.pps, self.prev_sh.as_ref())?;
         let mut done = None;
         if sh.first_in_pic {
@@ -151,7 +166,7 @@ impl HevcDecoder {
             let sps = self.ps.sps.get(&pps.sps_id).ok_or("missing SPS")?.clone();
             let inter = if sh.slice_type != SliceType::I { Some(Self::lists(&self.dpb, cur, &sh)?) } else { None };
             let t0 = std::time::Instant::now();
-            decode_slice_segment(&sps, &pps, &sh, &d, &mut cur.st, inter.as_ref())?;
+            decode_slice_segment(&sps, &pps, &sh, &d, &ep, &mut cur.st, inter.as_ref())?;
             prof_add(0, t0);
         }
         self.prev_sh = Some(sh);
@@ -179,21 +194,28 @@ impl HevcDecoder {
             c.st.motion_shared = Some(motion.clone());
             let slot = Arc::new(PicSlot::default());
             self.dpb.push(DpbPic { pic: slot.clone(), motion, poc: c.poc, id: c.id, mark: Mark::Short, w4 });
-            if fin.tx.send(Job { st: c.st, sps: c.sps, pps: c.pps, slot, poc: c.poc, cvs: self.cvs }).is_ok() {
-                fin.in_flight += 1;
+            if fin.tx.send((fin.sent, Job { st: c.st, sps: c.sps, pps: c.pps, slot, poc: c.poc, cvs: self.cvs })).is_ok() {
+                fin.sent += 1;
             }
         }
         let mut out = Vec::new();
-        // One picture stays in flight (finishing while the next is parsed).
-        while fin.in_flight > usize::from(!all) {
+        // A few pictures stay in flight (finishing while the next is parsed).
+        let keep = if all { 0 } else { FINISHERS as u64 };
+        while fin.sent - fin.given > keep {
+            if let Some(d) = fin.early.remove(&fin.given) {
+                fin.given += 1;
+                out.push(d);
+                continue;
+            }
             match fin.rx.recv() {
-                Ok((d, st)) => {
-                    fin.in_flight -= 1;
+                Ok((seq, d, st)) => {
                     self.spare = Some(st);
-                    out.push(d);
+                    fin.early.insert(seq, d);
                 }
                 Err(_) => {
-                    fin.in_flight = 0;
+                    // (The threads are gone: nothing more will come.)
+                    fin.given = fin.sent;
+                    fin.early.clear();
                     break;
                 }
             }
@@ -366,7 +388,10 @@ mod tests {
     fn stream_matches_the_reference() {
         let (Ok(f), Ok(rf)) = (std::env::var("TIEPHOID_HEVC_ANNEXB"), std::env::var("TIEPHOID_HEVC_REF")) else { return };
         let data = std::fs::read(f).unwrap();
-        let reference = std::fs::read(rf).unwrap();
+        // TIEPHOID_HEVC_REF=crc: prints each picture's adler32 in display order
+        // instead (8-bit; compare with ffmpeg -f framecrc; no big reference file).
+        let crc = rf == "crc";
+        let reference = if crc { Vec::new() } else { std::fs::read(rf).unwrap() };
         let mut dec = HevcDecoder::default();
         let mut out = Vec::new();
         let t0 = std::time::Instant::now();
@@ -397,6 +422,19 @@ mod tests {
         let c = &crate::media::hevc_ctu::PROF;
         eprintln!("  reconstruction (in filters, on several cores) {:.1} ms; summed over threads: motion comp {:.1} ms, intra / refs {:.1} ms; residual + transform (parsing) {:.1} ms", c[3].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, c[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, c[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, c[2].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
         out.sort_by_key(|p| (p.cvs, p.poc));
+        if crc {
+            for p in &out {
+                let (mut a, mut b) = (0u32, 0u32); // (ffmpeg starts adler32 at 0)
+                for c in 0..3 {
+                    for v in p.pic.cropped(c).2 {
+                        a = (a + v as u32) % 65521;
+                        b = (b + a) % 65521;
+                    }
+                }
+                println!("crc 0x{:08x}", (b << 16) | a);
+            }
+            return;
+        }
         let mut off = 0;
         let mut bad_pics = 0;
         for (i, p) in out.iter().enumerate() {

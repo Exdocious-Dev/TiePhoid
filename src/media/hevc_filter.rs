@@ -351,6 +351,48 @@ thread_local! {
     static SAO_SRC: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Edge offsets along one row inside a CTB (both neighbours in it, no
+/// lossless samples): `out` is the row from sample `base` of `src` on;
+/// neighbours at `oa` / `ob` samples away. Branch-free, so it vectorises.
+fn eo_row(src: &[u16], base: usize, oa: isize, ob: isize, eo: [i32; 5], max: i32, out: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present (checked above).
+        return unsafe { eo_row_avx2(src, base, oa, ob, eo, max, out) };
+    }
+    eo_row_body(src, base, oa, ob, eo, max, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn eo_row_avx2(src: &[u16], base: usize, oa: isize, ob: isize, eo: [i32; 5], max: i32, out: &mut [u16]) {
+    eo_row_body(src, base, oa, ob, eo, max, out)
+}
+
+#[inline(always)]
+fn eo_row_body(src: &[u16], base: usize, oa: isize, ob: isize, eo: [i32; 5], max: i32, out: &mut [u16]) {
+    let n = out.len();
+    let (ia, ib) = ((base as isize + oa) as usize, (base as isize + ob) as usize);
+    let (s, a, b) = (&src[base..base + n], &src[ia..ia + n], &src[ib..ib + n]);
+    for i in 0..n {
+        let (v, x, y) = (s[i] as i32, a[i] as i32, b[i] as i32);
+        // edgeIdx - 2: -2 (a valley) .. 2 (a peak).
+        let e = (v > x) as i32 - (v < x) as i32 + (v > y) as i32 - (v < y) as i32;
+        let o = if e == -2 {
+            eo[0]
+        } else if e == -1 {
+            eo[1]
+        } else if e == 1 {
+            eo[3]
+        } else if e == 2 {
+            eo[4]
+        } else {
+            0
+        };
+        out[i] = (v + o).clamp(0, max) as u16;
+    }
+}
+
 /// Sample adaptive offset over the whole (deblocked) picture, CTB rows in parallel.
 pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
     let t_s = std::time::Instant::now();
@@ -422,6 +464,14 @@ pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
                     for y in y0..y1 {
                         let row = &src[y * pw..y * pw + pw];
                         let dst = &mut band[(y - r0) * pw..(y - r0) * pw + pw];
+                        if !lossless {
+                            // (An offset of 0 leaves the sample as it is.)
+                            for (d, &v) in dst[x0..x1].iter_mut().zip(&row[x0..x1]) {
+                                let v = v as i32;
+                                *d = (v + table[(v >> shift) as usize & 31]).clamp(0, max) as u16;
+                            }
+                            continue;
+                        }
                         for x in x0..x1 {
                             if skip(x, y) {
                                 continue;
@@ -463,9 +513,25 @@ pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
                     }
                     !(st.ctb_tile[nrs] != st.ctb_tile[rs] && !pps.loop_filter_across_tiles)
                 };
+                // Neighbour offsets (in samples) of the two compared ones.
+                let oa = dy[0] as isize * pw as isize + dx[0] as isize;
+                let ob = dy[1] as isize * pw as isize + dx[1] as isize;
                 for y in y0..y1 {
                     let border_row = y == y0 || y + 1 == y1;
+                    // Samples between the CTB's first and last columns, with no
+                    // lossless samples: a tight loop. Their neighbours are in this
+                    // CTB, or (top / bottom rows) all in the same one above or
+                    // below, so one check covers the row. The first and last
+                    // samples go the careful way below.
+                    let inner_done = !lossless && x1 > x0 + 2;
+                    if inner_done && (!border_row || (0..2).all(|k| usable(x0 + 1, y, (x0 + 1) as i32 + dx[k], y as i32 + dy[k]))) {
+                        let o0 = (y - r0) * pw;
+                        eo_row(&src, y * pw + x0 + 1, oa, ob, eo, max, &mut band[o0 + x0 + 1..o0 + x1 - 1]);
+                    }
                     for x in x0..x1 {
+                        if inner_done && x > x0 && x + 1 < x1 {
+                            continue;
+                        }
                         if skip(x, y) {
                             continue;
                         }

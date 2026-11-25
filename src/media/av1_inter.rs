@@ -171,6 +171,14 @@ impl<'a> FrameDecoder<'a> {
     // ----- frame level -------------------------------------------------------
 
     /// Inter tools these stages do not decode yet: refuse the frame up front.
+    pub(super) fn check_inter_support_if(&self, inter: bool) -> DResult<()> {
+        if inter {
+            self.check_inter_support()
+        } else {
+            Ok(())
+        }
+    }
+
     pub(super) fn check_inter_support(&self) -> DResult<()> {
         for r in LAST_FRAME as usize..=ALTREF_FRAME as usize {
             if self.refs[r].is_none() {

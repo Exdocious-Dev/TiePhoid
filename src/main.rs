@@ -162,6 +162,7 @@ fn av1_headers(args: &[String]) -> i32 {
     let mut types = [0usize; 4];
     let (mut existing, mut qmin, mut qmax) = (0, 255, 0);
     let (mut cdef, mut lr, mut sup, mut grain, mut seg, mut warped, mut refsel) = (0, 0, 0, 0, 0, 0, 0);
+    let mut unref = 0usize;
     let mut sizes = std::collections::BTreeSet::new();
     let mut shown_types = String::new();
     // Inter-frame tool census.
@@ -225,6 +226,7 @@ fn av1_headers(args: &[String]) -> i32 {
             seg += h.segmentation_enabled as usize;
             warped += h.allow_warped_motion as usize;
             refsel += h.reference_select as usize;
+            unref += (h.refresh_frame_flags == 0) as usize;
             if !h.frame_type.is_intra() {
                 switchable_motion += h.is_motion_mode_switchable as usize;
                 skip_mode += h.skip_mode_present as usize;
@@ -246,7 +248,7 @@ fn av1_headers(args: &[String]) -> i32 {
     println!("  temporal units {tus}, coded frames {frames}, shown frames {shown} (show-existing {existing})");
     println!("  frame types: key {} inter {} intra-only {} switch {}", types[0], types[1], types[2], types[3]);
     println!("  sizes/tiles: {sizes:?}, total tiles {tiles}");
-    println!("  base_q_idx {qmin}..{qmax}; frames using CDEF {cdef}, loop restoration {lr}, superres {sup}, film grain {grain}, segmentation {seg}, warped {warped}, compound refs {refsel}");
+    println!("  base_q_idx {qmin}..{qmax}; frames using CDEF {cdef}, loop restoration {lr}, superres {sup}, film grain {grain}, segmentation {seg}, warped {warped}, compound refs {refsel}, not referenced (refresh 0) {unref}");
     println!("  first shown: {shown_types}");
     let sq = &p.seq;
     println!(
@@ -300,6 +302,83 @@ fn attach_console() {
 }
 
 /// `--av1-decode <file> <out.yuv> [frames]`: decode AV1 frames to raw I420.
+/// `--h264-encode <in.yuv> <W>x<H> <fps> <out.mp4> [qp | <n>k for kbit/s] [rec.yuv]`:
+/// Tiephoid's own H.264 encoder on raw I420 frames; prints size, speed and PSNR,
+/// and optionally writes the encoder's rebuilt pictures (to compare decoders with).
+fn h264_encode(args: &[String]) -> i32 {
+    let (Some(input), Some(size), Some(fps), Some(out)) = (args.first(), args.get(1), args.get(2), args.get(3)) else {
+        eprintln!("usage: --h264-encode <in.yuv> <W>x<H> <fps> <out.mp4> [qp | 4000k] [rec.yuv]");
+        return 2;
+    };
+    let Some((w, h)) = size.split_once('x').and_then(|(a, b)| Some((a.parse::<usize>().ok()?, b.parse::<usize>().ok()?))) else {
+        eprintln!("bad size {size}");
+        return 2;
+    };
+    let fps: f64 = fps.parse().unwrap_or(30.0);
+    let (qp, bitrate) = match args.get(4) {
+        Some(q) if q.ends_with('k') => (26, q.trim_end_matches('k').parse::<u64>().unwrap_or(4000) * 1000),
+        Some(q) => (q.parse().unwrap_or(26), 0),
+        None => (26, 0),
+    };
+    let data = match std::fs::read(input) {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{input}: {e}");
+            return 1;
+        }
+    };
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let fsz = w * h + 2 * cw * ch;
+    let mut enc = media::h264_enc::Encoder::new(media::h264_enc::Settings { width: w, height: h, fps, bitrate, qp, gop: (fps * 2.0).round() as u32 });
+    let spec = media::mp4_write::TrackSpec::Video { kind: media::mp4_write::VideoKind::H264, width: w as u16, height: h as u16, config: enc.avcc(), timescale: 90_000 };
+    let mut mux = match media::mp4_write::Mp4Mux::create(std::path::Path::new(out), &[spec]) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{out}: {e}");
+            return 1;
+        }
+    };
+    let mut rec_out = args.get(5).map(|_| Vec::new());
+    let dur = (90_000.0 / fps).round() as u32;
+    let t0 = std::time::Instant::now();
+    let (mut bytes, mut n, mut se) = (0usize, 0usize, 0f64);
+    for f in data.chunks_exact(fsz) {
+        let (y, rest) = f.split_at(w * h);
+        let (u, v) = rest.split_at(cw * ch);
+        let (sample, key) = enc.encode(y, u, v);
+        bytes += sample.len();
+        if let Err(e) = mux.write(0, &sample, dur, 0, key) {
+            eprintln!("{out}: {e}");
+            return 1;
+        }
+        let rec = enc.rebuilt();
+        se += rec[0].iter().zip(y).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
+        if let Some(r) = rec_out.as_mut() {
+            for p in &rec {
+                r.extend_from_slice(p);
+            }
+        }
+        n += 1;
+    }
+    if let Err(e) = mux.finish() {
+        eprintln!("{out}: {e}");
+        return 1;
+    }
+    if let (Some(path), Some(r)) = (args.get(5), rec_out) {
+        let _ = std::fs::write(path, r); // a check file only
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    let mse = se / (n.max(1) * w * h) as f64;
+    println!(
+        "{n} pictures in {:.2} s ({:.1} fps), {:.0} kbit/s, luma PSNR {:.2} dB",
+        secs,
+        n as f64 / secs.max(1e-9),
+        bytes as f64 * 8.0 / (n.max(1) as f64 / fps) / 1000.0,
+        if mse > 0.0 { 10.0 * (255.0f64 * 255.0 / mse).log10() } else { 99.0 }
+    );
+    0
+}
+
 fn av1_decode(args: &[String]) -> i32 {
     let (Some(file), Some(out)) = (args.first(), args.get(1)) else {
         eprintln!("usage: --av1-decode <file> <out.yuv> [max frames]");
@@ -323,32 +402,52 @@ fn av1_decode(args: &[String]) -> i32 {
     let mut yuv = Vec::new();
     let mut n = 0;
     let t0 = std::time::Instant::now();
+    let mut inflight: std::collections::VecDeque<media::av1_decode::Shown> = std::collections::VecDeque::new();
+    // One shown frame: its crc line, or its samples kept for the output file.
+    let emit = |f: &media::av1_decode::Frame, n: usize, yuv: &mut Vec<u8>| {
+        // out = "crc": ffmpeg-style adler32 per frame (compare with `ffmpeg -i file
+        // -f framecrc -`) instead of writing frames; "crc16": over full-depth
+        // samples (ffmpeg -pix_fmt yuv420p10le).
+        if out == "crc" || out == "crc16" {
+            let d = if out == "crc16" { f.to_yuv16le() } else { f.to_yuv8() };
+            let (mut a, mut b) = (0u32, 0u32); // ffmpeg framecrc: adler32 seeded with 0
+            for chunk in d.chunks(5552) {
+                for &v in chunk {
+                    a += v as u32;
+                    b += a;
+                }
+                a %= 65521;
+                b %= 65521;
+            }
+            println!("{n} 0x{:08x}", (b << 16) | a);
+        } else {
+            yuv.extend_from_slice(&f.to_yuv8());
+        }
+    };
     while let Ok(Some(p)) = dmx.next_packet() {
         if p.stream != v.index || (keys_only && !p.key) {
             continue;
         }
-        match dec.decode_tu(&p.data) {
-            Ok(frames) => {
-                for f in frames {
-                    // out = "crc": print ffmpeg-style adler32 per frame (compare
-                    // with `ffmpeg -i file -f framecrc -`) instead of writing frames.
-                    // "crc16": the same over full-depth samples (ffmpeg -pix_fmt yuv420p10le).
-                    if out == "crc" || out == "crc16" {
-                        let d = if out == "crc16" { f.to_yuv16le() } else { f.to_yuv8() };
-                        let (mut a, mut b) = (0u32, 0u32); // ffmpeg framecrc: adler32 seeded with 0
-                        for chunk in d.chunks(5552) {
-                            for &v in chunk {
-                                a += v as u32;
-                                b += a;
-                            }
-                            a %= 65521;
-                            b %= 65521;
+        match dec.decode_tu_async(&p.data) {
+            Ok(shown) => {
+                // Up to eight frames decoding at once (as the player does).
+                inflight.extend(shown);
+                let mut frames = Vec::new();
+                while inflight.front().is_some_and(|f| f.is_ready()) || inflight.len() > 8 {
+                    match inflight.pop_front().map(|f| f.wait()) {
+                        Some(Ok(f)) => frames.push(f),
+                        Some(Err(e)) => {
+                            println!("stopped after {n} frame(s): {e}");
+                            return 1;
                         }
-                        println!("{n} 0x{:08x}", (b << 16) | a);
-                    } else {
-                        yuv.extend_from_slice(&f.to_yuv8());
+                        None => break,
                     }
-                    n += 1;
+                }
+                for f in frames {
+                    if n < max {
+                        emit(&f, n, &mut yuv);
+                        n += 1;
+                    }
                 }
             }
             Err(e) => {
@@ -356,8 +455,22 @@ fn av1_decode(args: &[String]) -> i32 {
                 break;
             }
         }
-        if n >= max {
+        if n + inflight.len() >= max {
             break;
+        }
+    }
+    // The frames still decoding, in order.
+    for f in inflight {
+        match f.wait() {
+            Ok(f) if n < max => {
+                emit(&f, n, &mut yuv);
+                n += 1;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                println!("stopped after {n} frame(s): {e}");
+                break;
+            }
         }
     }
     println!("decoded {n} frame(s) in {:.1} ms", t0.elapsed().as_secs_f64() * 1000.0);
@@ -998,6 +1111,9 @@ fn main() {
             }
         }
         std::process::exit(0);
+    }
+    if args.first().map(|a| a == "--h264-encode").unwrap_or(false) {
+        std::process::exit(h264_encode(&args[1..]));
     }
     if args.first().map(|a| a == "--remux").unwrap_or(false) {
         // --remux <in> <out.mp4>: H.264 / AAC rewritten by Tiephoid's own MP4 writer.

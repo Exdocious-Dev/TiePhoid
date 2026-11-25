@@ -26,6 +26,9 @@ pub struct EncodeSettings {
     pub audio: bool,
     /// Video format: H.264 (plays everywhere), HEVC or AV1 (smaller; need a hardware encoder).
     pub codec: VideoCodec,
+    /// H.264 by Tiephoid's own encoder instead of Windows' (also used where
+    /// Windows has none, and on other systems).
+    pub own_encoder: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -64,9 +67,18 @@ impl VideoCodec {
     }
 }
 
+/// The picture through Tiephoid's own H.264 encoder into Tiephoid's MP4 writer.
+struct OwnVideo {
+    enc: crate::media::h264_enc::Encoder,
+    mux: crate::media::mp4_write::Mp4Mux,
+    /// One frame's length in 90 kHz ticks.
+    dur: u32,
+}
+
 pub struct Mp4Writer {
     #[cfg(windows)]
-    inner: win::Writer,
+    inner: Option<win::Writer>,
+    own: Option<OwnVideo>,
     path: std::path::PathBuf,
     /// Tiephoid's AAC encoder and the frames it made so far (about 1 MB a minute).
     sound: Option<Box<(crate::media::aac_enc::AacEncoder, Vec<Vec<u8>>, u32)>>,
@@ -78,29 +90,62 @@ impl Mp4Writer {
     pub fn create(path: &Path, s: &EncodeSettings) -> Result<Mp4Writer, String> {
         let sound = if s.audio { Some(Box::new((crate::media::aac_enc::AacEncoder::new(48000, 2, s.audio_bitrate)?, Vec::<Vec<u8>>::new(), s.audio_bitrate))) } else { None };
         #[cfg(windows)]
-        {
-            // Windows writes the picture only.
+        if !s.own_encoder {
+            // Windows writes the picture only; with no H.264 encoder there, our own takes over.
             let video_only = EncodeSettings { audio: false, ..s.clone() };
-            Ok(Mp4Writer { inner: win::Writer::create(path, &video_only)?, path: path.to_path_buf(), sound, sound_len: 0 })
+            match win::Writer::create(path, &video_only) {
+                Ok(w) => return Ok(Mp4Writer { inner: Some(w), own: None, path: path.to_path_buf(), sound, sound_len: 0 }),
+                Err(e) if s.codec != VideoCodec::H264 => return Err(e),
+                Err(_) => {}
+            }
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (path, sound);
-            Err("export is not available on this platform yet".into())
+        if s.codec != VideoCodec::H264 {
+            return Err("Tiephoid's own encoder makes H.264 only (HEVC and AV1 need the graphics card)".into());
         }
+        let fps = s.fps_num as f64 / s.fps_den.max(1) as f64;
+        let enc = crate::media::h264_enc::Encoder::new(crate::media::h264_enc::Settings {
+            width: s.width,
+            height: s.height,
+            fps,
+            bitrate: s.video_bitrate as u64,
+            qp: 24,
+            gop: (fps * 2.0).round().max(1.0) as u32,
+        });
+        use crate::media::mp4_write::{Mp4Mux, TrackSpec, VideoKind};
+        let spec = TrackSpec::Video { kind: VideoKind::H264, width: s.width as u16, height: s.height as u16, config: enc.avcc(), timescale: 90_000 };
+        let mux = Mp4Mux::create(path, &[spec]).map_err(|e| format!("{}: {e}", path.display()))?;
+        let dur = (90_000.0 * s.fps_den as f64 / s.fps_num.max(1) as f64).round() as u32;
+        Ok(Mp4Writer {
+            #[cfg(windows)]
+            inner: None,
+            own: Some(OwnVideo { enc, mux, dur }),
+            path: path.to_path_buf(),
+            sound,
+            sound_len: 0,
+        })
     }
+
 
     /// One video frame: I420 (Y, then U, then V, tightly packed), frame number `n`.
     pub fn video(&mut self, i420: &[u8], n: u64) -> Result<(), String> {
+        if let Some(o) = self.own.as_mut() {
+            let _ = n; // frames come in order; their times follow from the frame rate
+            let (w, h) = (o.enc.width(), o.enc.height());
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            if i420.len() < w * h + 2 * cw * ch {
+                return Err("a picture of the wrong size".into());
+            }
+            let (y, rest) = i420.split_at(w * h);
+            let (u, v) = rest.split_at(cw * ch);
+            let (sample, key) = o.enc.encode(y, u, &v[..cw * ch]);
+            return o.mux.write(0, &sample, o.dur, 0, key).map_err(|e| format!("writing the picture: {e}"));
+        }
         #[cfg(windows)]
-        {
-            self.inner.video(i420, n)
+        if let Some(w) = self.inner.as_mut() {
+            return w.video(i420, n);
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (i420, n);
-            Err("unavailable".into())
-        }
+        let _ = (i420, n);
+        Err("unavailable".into())
     }
 
     /// Interleaved stereo 16-bit audio at 48 kHz, following on from the last
@@ -119,11 +164,13 @@ impl Mp4Writer {
     /// Flush the encoders and close the file: the picture as Windows wrote
     /// it, then the sound added with Tiephoid's MP4 writer.
     pub fn finish(self) -> Result<(), String> {
+        if let Some(o) = self.own {
+            o.mux.finish().map_err(|e| format!("finishing the file: {e}"))?;
+        }
         #[cfg(windows)]
-        self.inner.finish()?;
-        #[cfg(not(windows))]
-        return Err("unavailable".into());
-        #[allow(unreachable_code)]
+        if let Some(w) = self.inner {
+            w.finish()?;
+        }
         let Some((mut enc, mut frames, bitrate)) = self.sound.map(|b| *b) else { return Ok(()) };
         frames.extend(enc.finish());
         use crate::media::{aac_enc, mp4_write};

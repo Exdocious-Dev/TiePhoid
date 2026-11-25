@@ -30,6 +30,24 @@ fn se(r: &mut BitReader) -> i32 {
     }
 }
 
+/// NAL payload without emulation prevention bytes, and where each removed byte
+/// was (in `nal`): entry points (wavefront rows, tiles) count those bytes.
+pub fn rbsp_ep(nal: &[u8]) -> (Vec<u8>, Vec<usize>) {
+    let mut out = Vec::with_capacity(nal.len());
+    let mut ep = Vec::new();
+    let mut zeros = 0;
+    for (i, &b) in nal.iter().enumerate() {
+        if zeros >= 2 && b == 3 {
+            zeros = 0;
+            ep.push(i);
+            continue;
+        }
+        zeros = if b == 0 { zeros + 1 } else { 0 };
+        out.push(b);
+    }
+    (out, ep)
+}
+
 /// NAL payload without emulation prevention bytes (0x000003 -> 0x0000).
 pub fn rbsp(nal: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(nal.len());
@@ -1412,6 +1430,8 @@ pub fn dequant(levels: &mut [i32], log2n: u32, qp: i32, bit_depth: u32, m: &dyn 
     }
 }
 
+/// The plain matrix form of one inverse DCT column / row (checks idct_fast).
+#[cfg(test)]
 fn idct_1d(src: &[i32], stride: usize, n: usize, out: &mut [i32]) {
     let step = 32 / n;
     for (i, o) in out.iter_mut().enumerate().take(n) {
@@ -1432,12 +1452,26 @@ fn dct_table() -> &'static [[i32; 32]; 32] {
     T.get_or_init(|| std::array::from_fn(|k| std::array::from_fn(|n| dct_coef(k, n))))
 }
 
-/// Inverse DCT of an n x n block in place (same result as the plain form):
-/// only the rows / columns up to the last nonzero coefficient are used, and the
-/// inner loops run along contiguous rows.
+/// Inverse DCT of an n x n block in place (the same sums as the matrix form):
+/// only the rows / columns up to the last nonzero coefficient are used; each
+/// pass works on whole rows at once (even / odd split, AVX2 where there is).
 fn idct_fast(d: &mut [i32], n: usize, bd_shift: i32) {
-    let t = dct_table();
-    let step = 32 / n;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present (checked above).
+        return unsafe { idct_fast_avx2(d, n, bd_shift) };
+    }
+    idct_fast_body(d, n, bd_shift)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idct_fast_avx2(d: &mut [i32], n: usize, bd_shift: i32) {
+    idct_fast_body(d, n, bd_shift)
+}
+
+#[inline(always)]
+fn idct_fast_body(d: &mut [i32], n: usize, bd_shift: i32) {
     let (mut max_r, mut max_c) = (0usize, 0usize);
     let mut any = false;
     for r in 0..n {
@@ -1453,46 +1487,78 @@ fn idct_fast(d: &mut [i32], n: usize, bd_shift: i32) {
         d[..n * n].iter_mut().for_each(|v| *v = 0);
         return;
     }
-    // Stage 1 (columns): e[y][x] = sum_j d[j][x] * T[j][y], for the coded columns.
-    let mut acc = [0i32; 1024];
+    // Stage 1 (columns, all coded columns at once): e[y][x].
     let cols = max_c + 1;
-    for j in 0..=max_r {
-        let row = &d[j * n..j * n + cols];
-        if row.iter().all(|&v| v == 0) {
-            continue;
-        }
-        let tj = &t[j * step];
-        for y in 0..n {
-            let ty = tj[y];
-            let a = &mut acc[y * n..y * n + cols];
-            for (o, &c) in a.iter_mut().zip(row) {
-                *o += c * ty;
-            }
-        }
-    }
-    let mut mid = [0i32; 1024];
-    for y in 0..n {
+    let mut e = [[0i32; 32]; 32];
+    idct_pass(d, n, n, max_r + 1, cols, &mut e);
+    // Clipped to 16 bits and transposed for stage 2 (rows, all rows at once).
+    let mut mid = [[0i32; 32]; 32];
+    for (y, row) in e.iter().enumerate().take(n) {
         for x in 0..cols {
-            mid[y * n + x] = ((acc[y * n + x] + 64) >> 7).clamp(-32768, 32767);
+            mid[x][y] = ((row[x] + 64) >> 7).clamp(-32768, 32767);
         }
     }
-    // Stage 2 (rows): r[y][x] = sum_j g[y][j] * T[j][x].
-    let rnd = 1i32 << (bd_shift - 1);
-    let mut out = [0i32; 32];
+    let mut r = [[0i32; 32]; 32];
+    idct_pass(mid.as_flattened(), 32, n, cols, n, &mut r);
     for y in 0..n {
-        out[..n].iter_mut().for_each(|v| *v = 0);
-        for j in 0..cols {
-            let c = mid[y * n + j];
-            if c == 0 {
+        for x in 0..n {
+            d[y * n + x] = (r[x][y] + (1 << (bd_shift - 1))) >> bd_shift;
+        }
+    }
+}
+
+/// One n-point inverse DCT over `w` lanes: coefficient row j is
+/// inp[j * s..][..w] (rows from `used` on are zero), output row i is out[i].
+/// Built up from 1 point: E_m[k] = E_m/2[k] + O_m[k], E_m[m - 1 - k] =
+/// E_m/2[k] - O_m[k], O_m from the odd rows of the m-point sub-transform.
+#[inline(always)]
+fn idct_pass(inp: &[i32], s: usize, n: usize, used: usize, w: usize, out: &mut [[i32; 32]; 32]) {
+    let t = dct_table();
+    for x in 0..w {
+        out[0][x] = inp[x] * 64;
+    }
+    let mut o = [[0i32; 32]; 16];
+    let mut m = 2;
+    while m <= n {
+        let (h, stride) = (m / 2, n / m);
+        let mut odd = false;
+        for q in (1..m).step_by(2) {
+            let j = q * stride;
+            if j >= used {
+                break;
+            }
+            let row = &inp[j * s..j * s + w];
+            if row.iter().all(|&v| v == 0) {
                 continue;
             }
-            for (o, &tv) in out[..n].iter_mut().zip(&t[j * step][..n]) {
-                *o += c * tv;
+            if !odd {
+                for ok in o.iter_mut().take(h) {
+                    ok[..w].iter_mut().for_each(|v| *v = 0);
+                }
+                odd = true;
+            }
+            let tq = &t[q * 32 / m];
+            for (k, ok) in o.iter_mut().enumerate().take(h) {
+                let c = tq[k];
+                for (v, &a) in ok[..w].iter_mut().zip(row) {
+                    *v += a * c;
+                }
             }
         }
-        for x in 0..n {
-            d[y * n + x] = (out[x] + rnd) >> bd_shift;
+        for k in 0..h {
+            let (lo, hi) = out.split_at_mut(m - 1 - k);
+            let (ek, em) = (&mut lo[k], &mut hi[0]);
+            if odd {
+                for x in 0..w {
+                    let (a, b) = (ek[x], o[k][x]);
+                    ek[x] = a + b;
+                    em[x] = a - b;
+                }
+            } else {
+                em[..w].copy_from_slice(&ek[..w]);
+            }
         }
+        m *= 2;
     }
 }
 
@@ -1521,28 +1587,20 @@ pub fn inverse_transform(d: &mut [i32], log2n: u32, bit_depth: u32, dst: bool, s
     if !dst {
         return idct_fast(d, n, bd_shift);
     }
-    let mut tmp = vec![0i32; n * n];
-    let mut col = vec![0i32; n];
-    // Columns first (first stage), clipped to 16 bits after the shift by 7.
-    for x in 0..n {
-        if dst {
-            idst_1d(&d[x..], n, &mut col);
-        } else {
-            idct_1d(&d[x..], n, n, &mut col);
-        }
-        for y in 0..n {
-            tmp[y * n + x] = ((col[y] as i64 + 64) >> 7).clamp(-32768, 32767) as i32;
+    // The 4x4 DST: columns first, clipped to 16 bits after the shift by 7.
+    let mut tmp = [0i32; 16];
+    let mut col = [0i32; 4];
+    for x in 0..4 {
+        idst_1d(&d[x..], 4, &mut col);
+        for y in 0..4 {
+            tmp[y * 4 + x] = ((col[y] as i64 + 64) >> 7).clamp(-32768, 32767) as i32;
         }
     }
-    let mut row = vec![0i32; n];
-    for y in 0..n {
-        if dst {
-            idst_1d(&tmp[y * n..], 1, &mut row);
-        } else {
-            idct_1d(&tmp[y * n..], 1, n, &mut row);
-        }
-        for x in 0..n {
-            d[y * n + x] = ((row[x] as i64 + rnd) >> bd_shift) as i32;
+    let mut row = [0i32; 4];
+    for y in 0..4 {
+        idst_1d(&tmp[y * 4..], 1, &mut row);
+        for x in 0..4 {
+            d[y * 4 + x] = ((row[x] as i64 + rnd) >> bd_shift) as i32;
         }
     }
 }
@@ -1579,6 +1637,47 @@ impl ParamSets {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn butterfly_idct_matches_the_matrix_form() {
+        let mut seed = 12345u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as i32
+        };
+        for log2 in 2..=5u32 {
+            let n = 1usize << log2;
+            for case in 0..200 {
+                // Sparse and dense blocks, big and small values.
+                let mut d = vec![0i32; n * n];
+                let (rows, cols) = (1 + rnd() as usize % n, 1 + rnd() as usize % n);
+                for y in 0..rows {
+                    for x in 0..cols {
+                        if case % 3 == 0 || rnd() % 4 == 0 {
+                            d[y * n + x] = rnd() % if case % 2 == 0 { 65536 } else { 64 } - if case % 2 == 0 { 32768 } else { 32 };
+                        }
+                    }
+                }
+                let mut want = vec![0i32; n * n];
+                let mut col = vec![0i32; n];
+                for x in 0..n {
+                    super::idct_1d(&d[x..], n, n, &mut col);
+                    for y in 0..n {
+                        want[y * n + x] = ((col[y] as i64 + 64) >> 7).clamp(-32768, 32767) as i32;
+                    }
+                }
+                let tmp = want.clone();
+                for y in 0..n {
+                    super::idct_1d(&tmp[y * n..], 1, n, &mut col);
+                    for x in 0..n {
+                        want[y * n + x] = ((col[x] as i64 + (1 << 11)) >> 12) as i32;
+                    }
+                }
+                super::idct_fast(&mut d, n, 12);
+                assert_eq!(d, want, "{n}x{n} case {case}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
