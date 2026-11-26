@@ -1149,6 +1149,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             send(st, Event::CloseRequested);
             0
         }
+        // WM_ENDSESSION (logoff / shutdown going ahead): Windows ends the
+        // process after this returns, so the unsaved work is kept now.
+        0x0016 if wp != 0 => {
+            send(st, Event::SessionEnding);
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0

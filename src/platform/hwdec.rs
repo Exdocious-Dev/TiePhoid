@@ -20,10 +20,7 @@ pub fn set_enabled(on: bool) {
 
 pub struct HwReader {
     #[cfg(windows)]
-    inner: win::Reader,
-    /// Display size (cropped).
-    pub width: usize,
-    pub height: usize,
+    inner: Ahead,
     /// Windows' time minus Tiephoid's for the same picture: Media Foundation
     /// ignores MP4 edit lists (an H.264 file with B-frames came out one frame
     /// late), so its times are moved onto the demuxer's (= ffmpeg's).
@@ -50,6 +47,93 @@ fn first_video_time(path: &Path) -> Option<f64> {
     best.or(Some(0.0))
 }
 
+/// What a reader's decoding thread sends: a frame (or the end, or an error),
+/// or that a seek is done.
+#[cfg(windows)]
+enum Msg {
+    Frame(Result<Option<(f64, Frame)>, String>),
+    Seeked(Result<(), String>),
+}
+
+/// A Windows reader decoding ahead on its own thread (a few frames), so the
+/// graphics card works on the next frames while the caller uses this one.
+#[cfg(windows)]
+struct Ahead {
+    seek: std::sync::mpsc::Sender<f64>,
+    rx: std::sync::mpsc::Receiver<Msg>,
+}
+
+#[cfg(windows)]
+impl Ahead {
+    fn open(path: &Path, w: usize, h: usize) -> Result<Ahead, String> {
+        let (seek_tx, seek_rx) = std::sync::mpsc::channel::<f64>();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(3);
+        let (open_tx, open_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let path = path.to_path_buf();
+        std::thread::Builder::new()
+            .name("tiephoid-hwdec".into())
+            .spawn(move || {
+                // Opened here: the reader lives on this thread (its COM apartment).
+                let mut reader = match win::Reader::open(&path) {
+                    Ok(r) => {
+                        let _ = open_tx.send(Ok(()));
+                        r
+                    }
+                    Err(e) => {
+                        let _ = open_tx.send(Err(e));
+                        return;
+                    }
+                };
+                let mut idle = false;
+                loop {
+                    // A seek first (waiting for one at the end of the stream / after an error).
+                    let cmd = if idle { seek_rx.recv().ok() } else { seek_rx.try_recv().ok() };
+                    if idle && cmd.is_none() {
+                        return; // (the reader was dropped)
+                    }
+                    if let Some(t) = cmd {
+                        let r = reader.seek(t);
+                        idle = r.is_err();
+                        if tx.send(Msg::Seeked(r)).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                    let f = reader.next(w, h);
+                    idle = !matches!(f, Ok(Some(_)));
+                    if tx.send(Msg::Frame(f)).is_err() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| format!("couldn't start a decoding thread: {e}"))?;
+        open_rx.recv().map_err(|_| "the decoding thread stopped".to_string())??;
+        Ok(Ahead { seek: seek_tx, rx })
+    }
+
+    fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+        loop {
+            match self.rx.recv() {
+                Ok(Msg::Frame(f)) => return f,
+                Ok(Msg::Seeked(_)) => {} // (a seek nobody waits for any more)
+                Err(_) => return Err("the decoding thread stopped".into()),
+            }
+        }
+    }
+
+    fn seek(&mut self, t: f64) -> Result<(), String> {
+        self.seek.send(t).map_err(|_| "the decoding thread stopped".to_string())?;
+        // Frames decoded before the seek are dropped on the way.
+        loop {
+            match self.rx.recv() {
+                Ok(Msg::Seeked(r)) => return r,
+                Ok(Msg::Frame(_)) => {}
+                Err(_) => return Err("the decoding thread stopped".into()),
+            }
+        }
+    }
+}
+
 impl HwReader {
     /// Open the first video stream of `path` for hardware decoding.
     pub fn open(path: &Path, width: usize, height: usize) -> Result<HwReader, String> {
@@ -58,9 +142,9 @@ impl HwReader {
         }
         #[cfg(windows)]
         {
-            let inner = win::Reader::open(path)?;
-            let mut r = HwReader { inner, width, height, shift: 0.0, pending: None };
-            if let (Ok(Some((t, f))), Some(ours)) = (r.inner.next(width, height), first_video_time(path)) {
+            let inner = Ahead::open(path, width, height)?;
+            let mut r = HwReader { inner, shift: 0.0, pending: None };
+            if let (Ok(Some((t, f))), Some(ours)) = (r.inner.next(), first_video_time(path)) {
                 let d = t - ours;
                 if d.abs() > 1e-4 && d.abs() < 2.0 {
                     r.shift = d;
@@ -99,8 +183,7 @@ impl HwReader {
             if let Some(f) = self.pending.take() {
                 return Ok(Some(f));
             }
-            let (w, h) = (self.width, self.height);
-            Ok(self.inner.next(w, h)?.map(|(t, f)| (t - self.shift, f)))
+            Ok(self.inner.next()?.map(|(t, f)| (t - self.shift, f)))
         }
         #[cfg(not(windows))]
         {
@@ -113,21 +196,35 @@ impl HwReader {
 fn nv12_to_frame(src: &[u8], pitch: usize, rows: usize, w: usize, h: usize) -> Frame {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let mut y = vec![0u16; w * h];
-    for r in 0..h {
-        let s = &src[r * pitch..r * pitch + w];
-        for (d, v) in y[r * w..r * w + w].iter_mut().zip(s) {
-            *d = *v as u16;
-        }
-    }
     let uv0 = pitch * rows;
     let (mut u, mut v) = (vec![0u16; cw * ch], vec![0u16; cw * ch]);
-    for r in 0..ch {
-        let s = &src[uv0 + r * pitch..uv0 + r * pitch + 2 * cw];
-        for c in 0..cw {
-            u[r * cw + c] = s[2 * c] as u16;
-            v[r * cw + c] = s[2 * c + 1] as u16;
+    // In bands of chroma rows (two luma rows each) on the workers: a 4K
+    // frame is ~12 MB to widen.
+    let band = ch.div_ceil(crate::media::pool::threads().max(1) * 2).max(1);
+    let jobs: Vec<std::sync::Mutex<(usize, &mut [u16], &mut [u16], &mut [u16])>> = y
+        .chunks_mut(2 * band * w)
+        .zip(u.chunks_mut(band * cw).zip(v.chunks_mut(band * cw)))
+        .enumerate()
+        .map(|(k, (yy, (uu, vv)))| std::sync::Mutex::new((k * band, yy, uu, vv)))
+        .collect();
+    crate::media::pool::run(jobs.len(), &|k| {
+        let mut g = jobs[k].lock().unwrap_or_else(|e| e.into_inner());
+        let (r0, yy, uu, vv) = &mut *g;
+        for (i, d) in yy.chunks_mut(w).enumerate() {
+            let r = 2 * *r0 + i;
+            for (d, s) in d.iter_mut().zip(&src[r * pitch..r * pitch + w]) {
+                *d = *s as u16;
+            }
         }
-    }
+        for (i, (du, dv)) in uu.chunks_mut(cw).zip(vv.chunks_mut(cw)).enumerate() {
+            let s = &src[uv0 + (*r0 + i) * pitch..uv0 + (*r0 + i) * pitch + 2 * cw];
+            for (c, (a, b)) in du.iter_mut().zip(dv.iter_mut()).enumerate() {
+                *a = s[2 * c] as u16;
+                *b = s[2 * c + 1] as u16;
+            }
+        }
+    });
+    drop(jobs);
     Frame {
         planes: vec![
             Plane { data: y, stride: w, width: w, height: h },
@@ -152,6 +249,8 @@ mod win {
 
     const GUID_NULL: GUID = guid(0, 0, 0, [0; 8]);
     const MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING: GUID = guid(0xfb394f3d, 0xccf1, 0x42ee, [0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d]);
+    const MF_SOURCE_READER_D3D_MANAGER: GUID = guid(0xec822da2, 0xe1e9, 0x4b29, [0xa0, 0xd8, 0x56, 0x3c, 0x71, 0x9f, 0x52, 0x69]);
+    const MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING: GUID = guid(0x0f81da2c, 0xb537, 0x4672, [0xa8, 0xb2, 0xa6, 0x81, 0xb1, 0x73, 0x07, 0xa3]);
     const MF_MT_DEFAULT_STRIDE: GUID = guid(0x644b4e48, 0x1e02, 0x4516, [0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6]);
     const IID_IMF2DBUFFER: GUID = guid(0x7dc9d5f9, 0x9ed9, 0x44ec, [0x9b, 0xbf, 0x06, 0x00, 0xbb, 0x58, 0x9f, 0xbb]);
     const FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
@@ -223,17 +322,37 @@ mod win {
     }
 
     impl Reader {
+        /// Decoding on the graphics card (a Direct3D device for the decoder)
+        /// when there is one; otherwise, or if that fails, as Windows can.
         pub fn open(path: &Path) -> Result<Reader, String> {
+            if let Some(mgr) = dxgi_manager() {
+                if let Ok(r) = Self::open_with(path, Some(mgr)) {
+                    return Ok(r);
+                }
+            }
+            Self::open_with(path, None)
+        }
+
+        fn open_with(path: &Path, d3d: Option<P>) -> Result<Reader, String> {
             use std::os::windows::ffi::OsStrExt;
             unsafe {
                 // COM on this thread (S_FALSE / RPC_E_CHANGED_MODE are fine).
                 CoInitializeEx(null_mut(), 0);
                 check(MFStartup(0x0002_0070, 0), "MFStartup")?;
                 let mut attrs: P = null_mut();
-                check(MFCreateAttributes(&mut attrs, 2), "MFCreateAttributes")?;
+                check(MFCreateAttributes(&mut attrs, 3), "MFCreateAttributes")?;
                 set_u32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
-                // Lets the reader convert to NV12 when the decoder outputs something else.
-                set_u32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                match d3d {
+                    Some(mgr) => {
+                        set_unknown(attrs, &MF_SOURCE_READER_D3D_MANAGER, mgr);
+                        // (The plain video processing can't be used with a device.)
+                        set_u32(attrs, &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+                    }
+                    // Lets the reader convert to NV12 when the decoder outputs something else.
+                    None => {
+                        set_u32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+                    }
+                }
                 let url: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
                 let mut reader: P = null_mut();
                 let hr = MFCreateSourceReaderFromURL(url.as_ptr(), attrs, &mut reader);

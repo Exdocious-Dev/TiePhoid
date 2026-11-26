@@ -63,7 +63,7 @@ gl_fns! {
     glBindBufferBase: fn(GLenum, GLuint, GLuint);
     glDispatchCompute: fn(GLuint, GLuint, GLuint);
     glMemoryBarrier: fn(u32);
-    #[cfg(test)]
+    glDeleteShader: fn(GLuint);
     glFinish: fn();
 }
 
@@ -75,14 +75,96 @@ pub struct Buf {
 
 pub struct Prog {
     id: GLuint,
-    locs: std::collections::HashMap<&'static str, GLint>,
+    locs: std::collections::HashMap<String, GLint>,
+}
+
+/// GL 4.4 buffer storage (immutable buffers in the card's memory, mapped
+/// read-back buffers); missing on older drivers.
+pub struct Storage {
+    glBufferStorage: unsafe extern "system" fn(GLenum, GLsizeiptr, *const c_void, u32),
+    glMapBufferRange: unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, u32) -> *mut c_void,
+}
+
+const GL_DYNAMIC_STORAGE_BIT: u32 = 0x0100;
+const GL_MAP_READ_BIT: u32 = 0x0001;
+const GL_MAP_PERSISTENT_BIT: u32 = 0x0040;
+const GL_MAP_COHERENT_BIT: u32 = 0x0080;
+
+/// Copies from mapped GPU memory (write-combined, uncached: ordinary loads
+/// crawl through it) with streaming loads, 64 bytes at a time, on many cores.
+fn copy_from_mapped(src: *const u8, out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sse4.1") {
+            let n = out.len();
+            let threads = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(1, 8);
+            let chunk = (n.div_ceil(threads) + 63) & !63;
+            let base = src as usize;
+            std::thread::scope(|sc| {
+                for (k, part) in out.chunks_mut(chunk.max(64)).enumerate() {
+                    sc.spawn(move || unsafe { stream_copy((base + k * chunk) as *const u8, part) });
+                }
+            });
+            return;
+        }
+    }
+    unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse4.1")]
+unsafe fn stream_copy(src: *const u8, out: &mut [u8]) {
+    use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
+    let n = out.len();
+    let mut i = 0;
+    // (The mapping is page aligned and chunks start on 64 bytes.)
+    while i + 64 <= n {
+        let p = src.add(i) as *const __m128i;
+        let (a, b, c, d) = (_mm_stream_load_si128(p as *mut __m128i), _mm_stream_load_si128(p.add(1) as *mut __m128i), _mm_stream_load_si128(p.add(2) as *mut __m128i), _mm_stream_load_si128(p.add(3) as *mut __m128i));
+        let o = out.as_mut_ptr().add(i) as *mut __m128i;
+        _mm_storeu_si128(o, a);
+        _mm_storeu_si128(o.add(1), b);
+        _mm_storeu_si128(o.add(2), c);
+        _mm_storeu_si128(o.add(3), d);
+        i += 64;
+    }
+    std::ptr::copy_nonoverlapping(src.add(i), out.as_mut_ptr().add(i), n - i);
+}
+
+/// A buffer the CPU writes straight into (persistently mapped; shaders read it).
+pub struct WriteBuf {
+    pub buf: Buf,
+    pub ptr: *mut u8,
+}
+
+const GL_MAP_WRITE_BIT: u32 = 0x0002;
+
+/// A buffer the CPU reads straight from (persistently mapped).
+pub struct ReadBuf {
+    pub buf: Buf,
+    ptr: *const u8,
 }
 
 pub struct Gl {
     pub f: Fns,
+    st: Option<Storage>,
     pub renderer: String,
+    /// The hidden window, its device context and the GL context (freed on drop).
     #[cfg(windows)]
-    _ctx: (*mut c_void, *mut c_void),
+    ctx: (*mut c_void, *mut c_void, *mut c_void),
+}
+
+#[cfg(windows)]
+impl Drop for Gl {
+    fn drop(&mut self) {
+        unsafe {
+            let (hwnd, dc, ctx) = self.ctx;
+            win::wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
+            win::wglDeleteContext(ctx);
+            win::ReleaseDC(hwnd, dc);
+            win::DestroyWindow(hwnd);
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -92,6 +174,8 @@ mod win {
     extern "system" {
         pub fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: *mut c_void, menu: *mut c_void, inst: *mut c_void, param: *mut c_void) -> *mut c_void;
         pub fn GetDC(h: *mut c_void) -> *mut c_void;
+        pub fn ReleaseDC(h: *mut c_void, dc: *mut c_void) -> i32;
+        pub fn DestroyWindow(h: *mut c_void) -> i32;
     }
     // Same functions as win32.rs declares, with the descriptor passed as bytes.
     #[allow(clashing_extern_declarations)]
@@ -104,6 +188,7 @@ mod win {
     extern "system" {
         pub fn wglCreateContext(dc: *mut c_void) -> *mut c_void;
         pub fn wglMakeCurrent(dc: *mut c_void, ctx: *mut c_void) -> i32;
+        pub fn wglDeleteContext(ctx: *mut c_void) -> i32;
         pub fn wglGetProcAddress(name: *const u8) -> *const c_void;
     }
     #[link(name = "kernel32")]
@@ -151,6 +236,10 @@ impl Gl {
                 }
             };
             let f = Fns::load(&load)?;
+            let st = {
+                let (a, b) = (load("glBufferStorage"), load("glMapBufferRange"));
+                (!a.is_null() && !b.is_null()).then(|| Storage { glBufferStorage: std::mem::transmute::<*const c_void, unsafe extern "system" fn(GLenum, GLsizeiptr, *const c_void, u32)>(a), glMapBufferRange: std::mem::transmute::<*const c_void, unsafe extern "system" fn(GLenum, GLintptr, GLsizeiptr, u32) -> *mut c_void>(b) })
+            };
             let s = |e| {
                 let p = (f.glGetString)(e);
                 if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p as *const c_char).to_string_lossy().into_owned() }
@@ -159,16 +248,17 @@ impl Gl {
             let renderer = format!("{} (OpenGL {version})", s(GL_RENDERER));
             let major: u32 = version.split('.').next().and_then(|v| v.trim().parse().ok()).unwrap_or(0);
             let minor: u32 = version.split('.').nth(1).and_then(|v| v.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()).unwrap_or(0);
+            let gl = Gl { f, st, renderer, ctx: (hwnd, dc, ctx) };
             if (major, minor) < (4, 3) {
                 return Err(format!("OpenGL 4.3 compute shaders needed, the driver offers {version}"));
             }
-            Ok(Gl { f, renderer, _ctx: (dc, ctx) })
+            Ok(gl)
         }
         #[cfg(not(windows))]
         Err("GPU compute is only available on Windows for now".into())
     }
 
-    pub fn program(&self, src: &str, uniforms: &[&'static str]) -> Result<Prog, String> {
+    pub fn program(&self, src: &str, uniforms: &[&str]) -> Result<Prog, String> {
         unsafe {
             let f = &self.f;
             let sh = (f.glCreateShader)(GL_COMPUTE_SHADER);
@@ -194,10 +284,11 @@ impl Gl {
                 (f.glGetProgramInfoLog)(id, 4096, &mut n, log.as_mut_ptr() as *mut c_char);
                 return Err(format!("compute link: {}", String::from_utf8_lossy(&log[..n.max(0) as usize])));
             }
+            (f.glDeleteShader)(sh);
             let mut locs = std::collections::HashMap::new();
             for u in uniforms {
                 let cu = CString::new(*u).unwrap();
-                locs.insert(*u, (f.glGetUniformLocation)(id, cu.as_ptr()));
+                locs.insert(u.to_string(), (f.glGetUniformLocation)(id, cu.as_ptr()));
             }
             Ok(Prog { id, locs })
         }
@@ -218,6 +309,65 @@ impl Gl {
         if b.len < len {
             unsafe { (self.f.glDeleteBuffers)(1, &b.id) };
             *b = self.buffer(len + len / 4);
+        }
+    }
+
+    /// A buffer kept in the card's own memory (immutable storage where the
+    /// driver has it; plain buffers can end up in system memory).
+    pub fn buffer_local(&self, len: usize) -> Buf {
+        let Some(st) = &self.st else { return self.buffer(len) };
+        unsafe {
+            let mut id = 0;
+            (self.f.glGenBuffers)(1, &mut id);
+            (self.f.glBindBuffer)(GL_SHADER_STORAGE_BUFFER, id);
+            (st.glBufferStorage)(GL_SHADER_STORAGE_BUFFER, (len.max(1) * 4) as isize, std::ptr::null(), GL_DYNAMIC_STORAGE_BIT);
+            Buf { id, len }
+        }
+    }
+
+    /// A buffer the CPU writes directly (mapped once); None without GL 4.4.
+    pub fn write_buffer(&self, len: usize) -> Option<WriteBuf> {
+        let st = self.st.as_ref()?;
+        unsafe {
+            let mut id = 0;
+            (self.f.glGenBuffers)(1, &mut id);
+            (self.f.glBindBuffer)(GL_SHADER_STORAGE_BUFFER, id);
+            let flags = GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            (st.glBufferStorage)(GL_SHADER_STORAGE_BUFFER, (len.max(1) * 4) as isize, std::ptr::null(), flags);
+            let ptr = (st.glMapBufferRange)(GL_SHADER_STORAGE_BUFFER, 0, (len.max(1) * 4) as isize, flags) as *mut u8;
+            if ptr.is_null() {
+                (self.f.glDeleteBuffers)(1, &id);
+                return None;
+            }
+            Some(WriteBuf { buf: Buf { id, len }, ptr })
+        }
+    }
+
+    /// A buffer the CPU reads directly (mapped once); None without GL 4.4.
+    pub fn read_buffer(&self, len: usize) -> Option<ReadBuf> {
+        let st = self.st.as_ref()?;
+        unsafe {
+            let mut id = 0;
+            (self.f.glGenBuffers)(1, &mut id);
+            (self.f.glBindBuffer)(GL_SHADER_STORAGE_BUFFER, id);
+            let flags = GL_MAP_READ_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
+            (st.glBufferStorage)(GL_SHADER_STORAGE_BUFFER, (len.max(1) * 4) as isize, std::ptr::null(), flags);
+            let ptr = (st.glMapBufferRange)(GL_SHADER_STORAGE_BUFFER, 0, (len.max(1) * 4) as isize, flags) as *const u8;
+            if ptr.is_null() {
+                (self.f.glDeleteBuffers)(1, &id);
+                return None;
+            }
+            Some(ReadBuf { buf: Buf { id, len }, ptr })
+        }
+    }
+
+    /// Waits for the card and reads `out.len()` bytes that shaders wrote into `rb`.
+    pub fn read_mapped(&self, rb: &ReadBuf, out: &mut [u8]) {
+        let n = out.len().min(rb.buf.len * 4);
+        unsafe {
+            (self.f.glMemoryBarrier)(GL_ALL_BARRIER_BITS);
+            (self.f.glFinish)();
+            copy_from_mapped(rb.ptr, &mut out[..n]);
         }
     }
 
@@ -245,12 +395,12 @@ impl Gl {
                 (f.glBindBufferBase)(GL_SHADER_STORAGE_BUFFER, i as u32, b.id);
             }
             for (n, v) in ints {
-                if let Some(&l) = p.locs.get(n) {
+                if let Some(&l) = p.locs.get(*n) {
                     (f.glUniform1i)(l, *v);
                 }
             }
             for (n, v) in floats {
-                if let Some(&l) = p.locs.get(n) {
+                if let Some(&l) = p.locs.get(*n) {
                     (f.glUniform1f)(l, *v);
                 }
             }
@@ -259,8 +409,37 @@ impl Gl {
         }
     }
 
-    #[cfg(test)]
     pub fn finish(&self) {
         unsafe { (self.f.glFinish)() };
+    }
+
+    /// Frees a buffer.
+    pub fn free(&self, b: &mut Buf) {
+        if b.id != 0 {
+            unsafe { (self.f.glDeleteBuffers)(1, &b.id) };
+            b.id = 0;
+            b.len = 0;
+        }
+    }
+
+    /// Reads `out.len()` bytes from the start of `b`.
+    pub fn download_bytes(&self, b: &Buf, out: &mut [u8]) {
+        unsafe {
+            (self.f.glMemoryBarrier)(GL_ALL_BARRIER_BITS);
+            (self.f.glBindBuffer)(GL_SHADER_STORAGE_BUFFER, b.id);
+            (self.f.glGetBufferSubData)(GL_SHADER_STORAGE_BUFFER, 0, out.len() as isize, out.as_mut_ptr() as *mut c_void);
+        }
+    }
+
+    /// Work groups for `n` invocations of a 256-wide group, in two dimensions
+    /// when one would pass the 65535 limit (shaders take their index from
+    /// `gl_GlobalInvocationID.y * gl_NumWorkGroups.x * 256 + .x`).
+    pub fn groups(n: usize) -> (u32, u32, u32) {
+        let g = n.div_ceil(256).max(1);
+        if g <= 65535 {
+            (g as u32, 1, 1)
+        } else {
+            (65535, g.div_ceil(65535) as u32, 1)
+        }
     }
 }

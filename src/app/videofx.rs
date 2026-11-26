@@ -441,6 +441,80 @@ fn box_line(src: &[u32], dst: &mut [u8], r: usize, f: u32) {
     }
 }
 
+/// Whether `fx` changes the light levels (the tone table is used).
+pub(crate) fn tone_on(fx: &VideoFx) -> bool {
+    fx.brightness != 0.0 || fx.contrast != 1.0 || fx.shadows != 0.0 || fx.highlights != 0.0 || fx.blacks != 0.0 || fx.whites != 0.0 || fx.lift != 0.0 || fx.gamma != 1.0 || fx.gain != 1.0 || fx.curve != CURVE_STRAIGHT
+}
+
+/// The export's light level for each 8-bit luma value.
+pub(crate) fn tone_table(fx: &VideoFx) -> [u8; 256] {
+    let mut lut = [0u8; 256];
+    for (i, l) in lut.iter_mut().enumerate() {
+        let y = (i as f32 - 16.0) / 219.0;
+        let y = tone(fx, y);
+        *l = (16.0 + y * 219.0).round().clamp(0.0, 255.0) as u8;
+    }
+    lut
+}
+
+/// Whether saturation, vibrance or the qualifier change the colour samples.
+pub(crate) fn pair_on(fx: &VideoFx) -> bool {
+    fx.saturation != 1.0 || fx.vibrance != 0.0 || fx.qual[1] > 0.0
+}
+
+/// For every colour sample pair (Cb, Cr): what saturation, vibrance and the
+/// qualifier make of it, as `apply_i420` does them one after another, and the
+/// qualifier's light change. Two words per pair (index Cb * 256 + Cr):
+/// Cb' | Cr' << 8, and the light change's f32 bits.
+pub(crate) fn pair_table(fx: &VideoFx) -> Vec<u32> {
+    let mut t = vec![0u32; 65536 * 2];
+    let sat = |v: u8| -> u8 { if fx.saturation != 1.0 { (128.0 + (v as f32 - 128.0) * fx.saturation).round().clamp(0.0, 255.0) as u8 } else { v } };
+    for cb0 in 0..256usize {
+        for cr0 in 0..256usize {
+            let (mut cb, mut cr) = (sat(cb0 as u8), sat(cr0 as u8));
+            if fx.vibrance != 0.0 {
+                let (u, v) = ((cb as f32 - 128.0) / 224.0, (cr as f32 - 128.0) / 224.0);
+                let k = vibrance_gain(fx.vibrance, (u * u + v * v).sqrt() * 2.0);
+                cb = (128.0 + u * 224.0 * k).round().clamp(16.0, 240.0) as u8;
+                cr = (128.0 + v * 224.0 * k).round().clamp(16.0, 240.0) as u8;
+            }
+            let mut dl = 0f32;
+            if fx.qual[1] > 0.0 {
+                let (u, v) = ((cb as f32 - 128.0) / 224.0, (cr as f32 - 128.0) / 224.0);
+                let (nu, nv, d) = qual_apply(&fx.qual, u, v);
+                cb = (128.0 + nu * 224.0).round().clamp(16.0, 240.0) as u8;
+                cr = (128.0 + nv * 224.0).round().clamp(16.0, 240.0) as u8;
+                dl = d;
+            }
+            let i = cb0 * 256 + cr0;
+            t[2 * i] = cb as u32 | (cr as u32) << 8;
+            t[2 * i + 1] = dl.to_bits();
+        }
+    }
+    t
+}
+
+/// The colour wheels' and the colour balance's tables (1024 words): the
+/// wheels' Cb and Cr push (x 224, f32 bits) for each luma value, then the
+/// balanced Cb and Cr for each value. Also whether each is in use.
+pub(crate) fn wheel_warm_table(fx: &VideoFx) -> (Vec<u32>, bool, bool) {
+    let wheels = fx.wheels.iter().any(|v| *v != 0.0);
+    let warm = fx.warmth != 0.0 || fx.tint != 0.0;
+    let mut t = vec![0u32; 1024];
+    for i in 0..256 {
+        let l = ((i as f32 - 16.0) / 219.0).clamp(0.0, 1.0);
+        let (du, dv) = wheel_shift(fx, l);
+        t[i] = (du * 224.0).to_bits();
+        t[256 + i] = (dv * 224.0).to_bits();
+    }
+    let (dcb, dcr) = ((-fx.warmth + fx.tint) * BALANCE, (fx.warmth + fx.tint) * BALANCE);
+    for v in 0..256 {
+        t[512 + v] = (v as f32 + dcb).round().clamp(16.0, 240.0) as u32;
+        t[768 + v] = (v as f32 + dcr).round().clamp(16.0, 240.0) as u32;
+    }
+    (t, wheels, warm)
+}
+
 /// Applies `fx` to an exported frame (planar Y'CbCr 4:2:0: Y, Cb, Cr; limited range).
 pub fn apply_i420(fx: &VideoFx, buf: &mut [u8], w: usize, h: usize) {
     if fx.is_empty() {
@@ -491,13 +565,8 @@ pub fn apply_i420(fx: &VideoFx, buf: &mut [u8], w: usize, h: usize) {
             *v = (*v as f32 + d * fx.sharpen).round().clamp(0.0, 255.0) as u8;
         }
     }
-    if fx.brightness != 0.0 || fx.contrast != 1.0 || fx.shadows != 0.0 || fx.highlights != 0.0 || fx.blacks != 0.0 || fx.whites != 0.0 || fx.lift != 0.0 || fx.gamma != 1.0 || fx.gain != 1.0 || fx.curve != CURVE_STRAIGHT {
-        let mut lut = [0u8; 256];
-        for (i, l) in lut.iter_mut().enumerate() {
-            let y = (i as f32 - 16.0) / 219.0;
-            let y = tone(fx, y);
-            *l = (16.0 + y * 219.0).round().clamp(0.0, 255.0) as u8;
-        }
+    if tone_on(fx) {
+        let lut = tone_table(fx);
         for v in &mut buf[..ysz] {
             *v = lut[*v as usize];
         }

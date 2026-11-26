@@ -556,6 +556,9 @@ impl Editor {
             if c.keep_pitch {
                 r = r.s("keeppitch", "1");
             }
+            if let Some(st) = &c.stab {
+                r = r.s("stab", &st.to_text());
+            }
             if !c.vfx.is_empty() {
                 r = r.s("vfx", &vfx_text(&c.vfx));
             }
@@ -793,6 +796,7 @@ impl Editor {
                         speed: f.f64("speed", 1.0).clamp(0.0, 16.0),
                         reverse: f.s("reverse") == "1",
                         keep_pitch: f.s("keeppitch") == "1",
+                        stab: super::super::stabilize::Stab::from_text(&f.s("stab")).map(std::sync::Arc::new),
                         keys: parse_keys(&f.s("keys"), &f.get("vfx").map(|v| parse_vfx(&unesc(v))).unwrap_or_default()),
                         hl: {
                             let hs = f.s("hlcopy");

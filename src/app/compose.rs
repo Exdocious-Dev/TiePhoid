@@ -331,7 +331,7 @@ impl Transform {
     /// Frame point (u, v in 0..1) -> picture point, if the picture covers it
     /// (`aspect`: the frame's width / height, for turning).
     #[inline]
-    fn source(&self, u: f32, v: f32, aspect: f32) -> Option<(f32, f32)> {
+    pub(crate) fn source(&self, u: f32, v: f32, aspect: f32) -> Option<(f32, f32)> {
         let (u, v) = if self.rot == 0.0 {
             (u, v)
         } else {
@@ -351,7 +351,16 @@ impl Transform {
 /// A clip's placement at timeline time `t`, its in / out animation applied
 /// (ease-out cubic coming in, ease-in cubic going out).
 pub fn xf_at(c: &Clip, t: f64) -> Transform {
-    xf_anim(&keyed(c, t), t - c.start, c.dur)
+    let mut x = xf_anim(&keyed(c, t), t - c.start, c.dur);
+    // Stabilization: the steadying shift (a share of the picture, so of its
+    // drawn size) and the zoom that hides the edges.
+    if let Some(st) = &c.stab {
+        let (dx, dy) = st.at(c.src_at(t));
+        x.scale *= st.zoom;
+        x.x += dx * x.scale;
+        x.y += dy * x.scale;
+    }
+    x
 }
 
 /// A keyframe: on source time `src` (so trims, splits, speed and reverse
@@ -701,6 +710,22 @@ pub fn composite_i420(dst: &mut [u8], src: &[u8], xf: &Transform, w: usize, h: u
     }
 }
 
+/// For every colour sample pair (index Cb * 256 + Cr): how solid it stays
+/// (0..=256) | the keyed Cb << 16 | Cr << 24, as `key_i420` works them out.
+pub(crate) fn key_table(k: &ChromaKey) -> Vec<u32> {
+    let mut t = vec![0u32; 65536];
+    for u in 0..256usize {
+        for v in 0..256usize {
+            let (s, cb, cr) = k.key((u as f32 - 128.0) / 224.0, (v as f32 - 128.0) / 224.0);
+            let solid = (s * 256.0).round() as u16 as u32;
+            let cb = (128.0 + cb * 224.0).round().clamp(16.0, 240.0) as u8 as u32;
+            let cr = (128.0 + cr * 224.0).round().clamp(16.0, 240.0) as u8 as u32;
+            t[u * 256 + v] = solid | cb << 16 | cr << 24;
+        }
+    }
+    t
+}
+
 /// A planar 4:2:0 frame keyed: its copy with the spill taken out, and how
 /// solid each colour sample is (0..=256 over the half-size colour planes).
 fn key_i420(src: &[u8], w: usize, h: usize, k: &ChromaKey) -> (Vec<u8>, Vec<u16>) {
@@ -803,7 +828,7 @@ mod tests {
     use super::*;
 
     fn clip(id: u64, track: usize, xf: Transform) -> Clip {
-        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0),
+        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None,
             id,
             media: id,
             stream: 0,

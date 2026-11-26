@@ -30,6 +30,22 @@ mod x11;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use x11::run;
 
+/// A message where the user sees it even without a terminal (started from a
+/// file manager): the desktop's own dialog tools if there are any (zenity,
+/// kdialog, notify-send; used only to report a problem), else stderr.
+#[cfg(not(windows))]
+pub fn tell_user(msg: &str, error: bool) {
+    use std::process::{Command, Stdio};
+    let quiet = |c: &mut Command| c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success());
+    let kind = if error { "--error" } else { "--info" };
+    let shown = quiet(Command::new("zenity").args([kind, "--title=Tiephoid", "--text", msg]))
+        || quiet(Command::new("kdialog").args(["--title", "Tiephoid", if error { "--error" } else { "--msgbox" }, msg]))
+        || quiet(Command::new("notify-send").args(["Tiephoid", msg]));
+    if !shown {
+        eprintln!("Tiephoid: {msg}");
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseButton {
     Left,
@@ -95,6 +111,9 @@ pub enum Event {
     MouseLeave,
     FocusLost,
     CloseRequested,
+    /// The system is ending the session (logout / shutdown; SIGTERM on Linux):
+    /// keep what's unsaved and quit without asking.
+    SessionEnding,
     /// The window was maximized (true) or restored (false).
     Maximized(bool),
     /// Shift / Ctrl / Alt changed (pressed or released).

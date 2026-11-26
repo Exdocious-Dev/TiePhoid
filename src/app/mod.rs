@@ -33,6 +33,9 @@ pub mod prefs_dialog;
 pub mod proxy;
 mod project_ops;
 pub mod quiet;
+pub mod gpu_fx;
+pub mod scenes;
+pub mod stabilize;
 pub mod sounds;
 pub mod sync;
 mod timeline_popups;
@@ -286,6 +289,7 @@ impl Tiephoid {
         };
         crate::platform::hwdec::set_enabled(p.hw_decode);
         crate::platform::set_hw_encode(p.hw_encode);
+        gpu_fx::set_enabled(p.gpu_effects);
         crate::media::LIGHT_PREVIEW.store(p.light_preview, std::sync::atomic::Ordering::Relaxed);
         crate::gfx::font::set_smooth(p.smooth_text);
         ed.tools_flow = p.tools_flow;
@@ -599,6 +603,12 @@ impl Tiephoid {
         if let Some(m) = self.editor.poll_quiet() {
             self.status = m;
         }
+        if let Some(m) = self.editor.poll_scenes() {
+            self.status = m;
+        }
+        if let Some(m) = self.editor.poll_stabilize() {
+            self.status = m;
+        }
         if let Some(m) = self.editor.poll_sync() {
             self.status = m;
         }
@@ -698,7 +708,13 @@ impl Tiephoid {
                 None => {
                     if !self.audio_error_shown {
                         self.audio_error_shown = true;
-                        self.status = format!("Audio output unavailable: {}", e.error().unwrap_or_default());
+                        let why = e.error().unwrap_or_default();
+                        self.status = if why.contains("not available") {
+                            // (No sound system library at all: say it plainly.)
+                            "Sound is unavailable on this system. Editing and export still work.".into()
+                        } else {
+                            format!("Sound output stopped ({why}). Editing and export still work.")
+                        };
                     }
                 }
             }
@@ -2790,6 +2806,7 @@ impl App for Tiephoid {
                 self.dock.split_drag = None;
             }
             Event::CloseRequested => self.close_requested = true,
+            Event::SessionEnding => self.session_ending(),
             Event::Maximized(m) => self.maximized = m,
             Event::Mods(m) => self.input.mods = m,
         }

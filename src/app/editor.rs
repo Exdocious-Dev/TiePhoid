@@ -330,6 +330,8 @@ pub struct Clip {
     /// A placed copy of a highlight: (highlight id, placement id, where the
     /// placement starts, the track this clip had in the highlight); id 0 = not one.
     pub hl: (u64, u64, f64, usize),
+    /// Stabilization (video): the steadying shift per moment and its zoom.
+    pub stab: Option<std::sync::Arc<super::stabilize::Stab>>,
 }
 
 impl Clip {
@@ -690,6 +692,10 @@ pub struct Editor {
     pub fav_fx: Vec<String>,
     /// Quiet-time detection: settings, the running listen, measured levels.
     pub quiet: super::quiet::QuietState,
+    /// Scene cuts being looked for (see scenes.rs).
+    pub scenes: Option<super::scenes::SceneJob>,
+    /// A clip being steadied (see stabilize.rs).
+    pub stab_job: Option<super::stabilize::StabJob>,
     /// A running audio sync.
     pub sync: Option<super::sync::SyncJob>,
     /// Effects panel: tab (0 video, 1 audio), closed sub-categories, scroll.
@@ -862,6 +868,8 @@ impl Default for Editor {
             smooth_seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             fav_fx: Vec::new(),
             quiet: Default::default(),
+            scenes: None,
+            stab_job: None,
             sync: None,
             fx_tab: 0,
             fx_closed: HashSet::new(),
@@ -1087,7 +1095,7 @@ impl Editor {
     }
 
     /// Record the current state before an edit.
-    fn begin_edit(&mut self, label: &str) {
+    pub(crate) fn begin_edit(&mut self, label: &str) {
         let s = self.snapshot(label);
         self.commit(s);
     }
@@ -1711,7 +1719,7 @@ impl Editor {
 
         let link = self.new_id();
         let mut new_ids = Vec::new();
-        let base = Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0),
+        let base = Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None,
             id: 0,
             media,
             stream: 0,

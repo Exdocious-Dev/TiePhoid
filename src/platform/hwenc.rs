@@ -73,6 +73,20 @@ struct OwnVideo {
     mux: crate::media::mp4_write::Mp4Mux,
     /// One frame's length in 90 kHz ticks.
     dur: u32,
+    /// Pictures written so far (decoding order).
+    written: u64,
+}
+
+impl OwnVideo {
+    /// Coded pictures into the file, each shown at its display time (B pictures: reordered).
+    fn put(&mut self, coded: Vec<crate::media::h264_enc::Coded>) -> Result<(), String> {
+        for c in coded {
+            let cts = (c.display + self.enc.delay()).saturating_sub(self.written) as u32 * self.dur;
+            self.mux.write(0, &c.data, self.dur, cts, c.key).map_err(|e| format!("writing the picture: {e}"))?;
+            self.written += 1;
+        }
+        Ok(())
+    }
 }
 
 pub struct Mp4Writer {
@@ -110,6 +124,8 @@ impl Mp4Writer {
             bitrate: s.video_bitrate as u64,
             qp: 24,
             gop: (fps * 2.0).round().max(1.0) as u32,
+            cabac: true,
+            bframes: true,
         });
         use crate::media::mp4_write::{Mp4Mux, TrackSpec, VideoKind};
         let spec = TrackSpec::Video { kind: VideoKind::H264, width: s.width as u16, height: s.height as u16, config: enc.avcc(), timescale: 90_000 };
@@ -118,7 +134,7 @@ impl Mp4Writer {
         Ok(Mp4Writer {
             #[cfg(windows)]
             inner: None,
-            own: Some(OwnVideo { enc, mux, dur }),
+            own: Some(OwnVideo { enc, mux, dur, written: 0 }),
             path: path.to_path_buf(),
             sound,
             sound_len: 0,
@@ -137,8 +153,8 @@ impl Mp4Writer {
             }
             let (y, rest) = i420.split_at(w * h);
             let (u, v) = rest.split_at(cw * ch);
-            let (sample, key) = o.enc.encode(y, u, &v[..cw * ch]);
-            return o.mux.write(0, &sample, o.dur, 0, key).map_err(|e| format!("writing the picture: {e}"));
+            let coded = o.enc.push(y, u, &v[..cw * ch]);
+            return o.put(coded);
         }
         #[cfg(windows)]
         if let Some(w) = self.inner.as_mut() {
@@ -164,7 +180,9 @@ impl Mp4Writer {
     /// Flush the encoders and close the file: the picture as Windows wrote
     /// it, then the sound added with Tiephoid's MP4 writer.
     pub fn finish(self) -> Result<(), String> {
-        if let Some(o) = self.own {
+        if let Some(mut o) = self.own {
+            let rest = o.enc.flush();
+            o.put(rest)?;
             o.mux.finish().map_err(|e| format!("finishing the file: {e}"))?;
         }
         #[cfg(windows)]
@@ -260,8 +278,16 @@ mod win {
                 CoInitializeEx(null_mut(), 0);
                 check(MFStartup(0x0002_0070, 0), "MFStartup")?;
                 let mut attrs: P = null_mut();
-                check(MFCreateAttributes(&mut attrs, 1), "MFCreateAttributes")?;
+                check(MFCreateAttributes(&mut attrs, 2), "MFCreateAttributes")?;
                 set_u32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, super::super::hw_encode_enabled() as u32);
+                // The graphics card's device (the one the decoders use), if there is one.
+                if super::super::hw_encode_enabled() && std::env::var_os("TIEPHOID_ENC_NO_D3D").is_none() {
+                    if let Some(mgr) = dxgi_manager() {
+                        // MF_SINK_WRITER_D3D_MANAGER
+                        const D3D_MANAGER: GUID = guid(0xec822da2, 0xe1e9, 0x4b29, [0xa0, 0xd8, 0x56, 0x3c, 0x71, 0x9f, 0x52, 0x69]);
+                        set_unknown(attrs, &D3D_MANAGER, mgr);
+                    }
+                }
                 let url: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
                 // The URL only picks the container (.mp4); the bytes go through `out`.
                 let out = super::super::mfstream::OutputStream::create(path)?;

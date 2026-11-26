@@ -7,7 +7,7 @@ use super::{Codec, Container, MediaInfo, MediaError, Result, StreamInfo, StreamK
 use std::path::Path;
 
 /// Extensions offered for import as audio files.
-pub const AUDIO_EXTENSIONS: [&str; 12] = ["wav", "wave", "mp3", "flac", "aac", "wma", "aif", "aiff", "ogg", "opus", "alac", "caf"];
+pub const AUDIO_EXTENSIONS: [&str; 13] = ["wav", "wave", "mp3", "flac", "aac", "wma", "aif", "aiff", "ogg", "opus", "alac", "caf", "ac3"];
 
 /// WAV header facts: (format code, channels, rate, bits, data offset, data length).
 struct Wav {
@@ -98,6 +98,7 @@ fn codec_for(path: &Path) -> (Codec, &'static str) {
         Some("flac") => (Codec::Flac, "FLAC"),
         Some("aac") => (Codec::Aac, "AAC"),
         Some("ogg") => (Codec::Vorbis, "Ogg"),
+        Some("ac3") => (Codec::Ac3, "AC-3"),
         Some("opus") => (Codec::Opus, "Opus"),
         Some("wma") => (Codec::Unknown, "WMA"),
         Some("aif") | Some("aiff") => (Codec::Pcm, "AIFF"),
@@ -129,6 +130,20 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         st.sample_rate = rate;
         st.channels = ch;
         (Container::AudioFile, dur)
+    } else if let Some((rate, ch, len)) = super::ac3::probe(&head) {
+        // Constant bit rate: the length from the file size.
+        st.codec = Codec::Ac3;
+        st.codec_tag = "AC-3".into();
+        st.sample_rate = rate;
+        st.channels = ch;
+        (Container::AudioFile, file_size as f64 / len.max(1) as f64 * 1536.0 / rate.max(1) as f64)
+    } else if let Some((dur, rate, ch)) = ogg_vorbis_probe(path, &head, file_size) {
+        let opus = head.get(27 + head[26] as usize..).is_some_and(|id| id.starts_with(b"OpusHead"));
+        st.codec = if opus { Codec::Opus } else { Codec::Vorbis };
+        st.codec_tag = if opus { "Opus" } else { "Ogg" }.into();
+        st.sample_rate = rate;
+        st.channels = ch;
+        (Container::AudioFile, dur)
     } else {
         let (dur, rate, ch) = crate::platform::hwaudio::probe(path).map_err(MediaError)?;
         let (codec, tag) = codec_for(path);
@@ -143,6 +158,45 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         st.detail = format!("{} {} kHz {}", st.codec_tag, st.sample_rate as f64 / 1000.0, super::channel_name(st.channels));
     }
     Ok(MediaInfo { path: path.to_path_buf(), container, file_size, duration, title: String::new(), streams: vec![st] })
+}
+
+/// Ogg Vorbis duration, rate and channels: the identification header on the
+/// first page, the length from the last page's granule position.
+fn ogg_vorbis_probe(path: &Path, head: &[u8], file_size: u64) -> Option<(f64, u32, u16)> {
+    if !head.starts_with(b"OggS") || head.len() < 28 {
+        return None;
+    }
+    let id = head.get(27 + head[26] as usize..)?;
+    // Opus (RFC 7845): always 48 kHz in time stamps; pre-skip off the length.
+    let (opus_skip, ch, rate) = if id.starts_with(b"OpusHead") && id.len() >= 19 {
+        (u16::from_le_bytes([id[10], id[11]]) as u64, id[9] as u16, 48000)
+    } else if id.len() >= 16 && id.starts_with(b"vorbis") {
+        (0, id[11] as u16, u32::from_le_bytes([id[12], id[13], id[14], id[15]]))
+    } else {
+        return None;
+    };
+    if ch == 0 || rate == 0 {
+        return None;
+    }
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let tail = file_size.min(65536);
+    f.seek(SeekFrom::Start(file_size - tail)).ok()?;
+    let mut t = Vec::new();
+    f.read_to_end(&mut t).ok()?;
+    let mut g = None;
+    let mut i = 0;
+    while let Some(k) = t[i..].windows(4).position(|w| w == b"OggS") {
+        let at = i + k;
+        if let Some(b) = t.get(at + 6..at + 14) {
+            let v = u64::from_le_bytes(b.try_into().ok()?);
+            if v != u64::MAX {
+                g = Some(v);
+            }
+        }
+        i = at + 4;
+    }
+    Some((g?.saturating_sub(opus_skip) as f64 / rate as f64, rate, ch))
 }
 
 /// MP3 duration, rate and channels from the first frame (skipping any ID3 tag).
@@ -208,6 +262,27 @@ pub fn decode(path: &Path, progress: &dyn Fn(f64)) -> Result<(u32, u16, Vec<f32>
     // MPEG audio (MP3): Tiephoid's own decoder on every system.
     if path.extension().map(|e| e.eq_ignore_ascii_case("mp3")).unwrap_or(false) || super::mp3::looks_like_mp3(&d) {
         if let Ok(r) = super::mp3::decode(&d) {
+            progress(1.0);
+            return Ok(r);
+        }
+    }
+    // AC-3: Tiephoid's own decoder.
+    if super::ac3::probe(&d).is_some() {
+        if let Ok(r) = super::ac3::decode(&d) {
+            progress(1.0);
+            return Ok(r);
+        }
+    }
+    // Ogg Opus: Tiephoid's own decoder.
+    if d.starts_with(b"OggS") && d.get(27 + d.get(26).copied().unwrap_or(0) as usize..).is_some_and(|id| id.starts_with(b"OpusHead")) {
+        if let Ok(r) = super::opus::decode_ogg(&d) {
+            progress(1.0);
+            return Ok(r);
+        }
+    }
+    // Ogg Vorbis: Tiephoid's own decoder.
+    if d.starts_with(b"OggS") {
+        if let Ok(r) = super::vorbis::decode_ogg(&d) {
             progress(1.0);
             return Ok(r);
         }

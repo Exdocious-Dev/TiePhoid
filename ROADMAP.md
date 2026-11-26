@@ -4,21 +4,24 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Next
 
-1. **Exports that stay on the graphics card** from start to finish, for faster exports.
-2. **More formats read by Tiephoid itself**: Opus, Vorbis, AC-3 and VP9.
-3. **Tiephoid's own video encoder** (H.264 first), so exports need nothing from Windows.
-4. **Linux**: drawing on the graphics card, dropping files in, choosing audio devices, popups as their own
+1. **More formats read by Tiephoid itself**: Opus, Vorbis, AC-3 and VP9 done; faster VP9 (threads) next.
+2. **Tiephoid's own video encoder** (H.264 first), so exports need nothing from Windows.
+3. **Linux**: drawing on the graphics card, dropping files in, choosing audio devices, popups as their own
    windows.
-5. **Stabilization and scene detection.**
-6. **Better speech-to-text**: more accurate captions, faster recognition, more languages.
+4. **Stabilization and scene detection.**
+5. **Better speech-to-text**: more accurate captions, faster recognition, more languages.
 
 ## Later
 
 - **Creator art packs**: transparent videos, glowing and outlined text, a 9:16 safe-zone guide.
 - **Faster 4K without a graphics card.**
+- **Frames straight from the graphics card's decoder to its encoder** (no trips through the CPU), and effects on
+  the card in the preview too.
 
 ## Done
 
 - **Smooth playback without a graphics card**: busy 1080p60 video plays smoothly in H.264, HEVC and AV1.
+- **Decoding on the graphics card for real**: 4K plays at 170-190 frames a second, 4K exports at about 60.
+- **Export effects on the graphics card**: busy 4K edits export about 10 times faster, the same picture exactly.
 
 See the [features](README.md#-features) and [what's in each version](CHANGELOG.md).

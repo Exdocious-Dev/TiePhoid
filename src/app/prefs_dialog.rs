@@ -215,6 +215,7 @@ impl PrefsDialog {
                 p.hw_encode = d.hw_encode;
                 p.light_preview = d.light_preview;
                 p.gpu_draw = d.gpu_draw;
+                p.gpu_effects = d.gpu_effects;
                 p.use_proxies = d.use_proxies;
             }
             QUIET_PAGE => {
@@ -426,6 +427,15 @@ impl PrefsDialog {
             "p-gpudraw",
             &mut p.gpu_draw,
         );
+        toggle(
+            ui,
+            r,
+            y,
+            "Export effects with the graphics card",
+            "Grades, blur, masks, keying, layers, transitions, titles and captions are worked out by the graphics card during export (OpenGL 4.3, about 2012 on): several times faster on busy edits, and the picture is exactly the same as on the CPU. Turn off if exports fail with an old driver.",
+            "p-gpufx",
+            &mut p.gpu_effects,
+        );
         heading(ui, r, y, "Proxies");
         toggle(
             ui,
@@ -490,7 +500,7 @@ impl PrefsDialog {
         ui.text_left(Rect::new(r.x, *y, r.w, 18 * s), note, th.text_faint);
         *y += 22 * s;
         let sr = Rect::new(r.x, *y, (r.w - 10 * s).min(360 * s), 24 * s);
-        self.search.ui(ui, sr, "Search actions or keys (:d = the D key, down arrow, page down)");
+        self.search.ui(ui, sr, "Search actions or keys (:d = the D key, down, page down)");
         *y += 30 * s;
         let q = self.search.text.clone();
         let mut group = "";

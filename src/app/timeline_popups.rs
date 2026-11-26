@@ -596,6 +596,10 @@ pub fn draw_ruler_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Acti
         ("Add editor's recommendation".into(), true),
         ("Add editor's recommendation In to Out".into(), has_marks),
         ("Quiet times...".into(), true),
+        (match &ed.scenes {
+            Some(j) => format!("Finding scene cuts ({} / {} clips)...", j.done.load(std::sync::atomic::Ordering::Relaxed), j.total),
+            None => "Find scene cuts (markers)".into(),
+        }, ed.scenes.is_none()),
         (format!("Finish all flags ({n_flags})"), n_flags > 0),
     ];
     let (picked, close) = menu_list(ui, "ruler-menu", ax, ay, &items);
@@ -629,6 +633,11 @@ pub fn draw_ruler_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Acti
                     ed.add_area(a, bb, MarkKind::Review, "", false);
                 }
                 6 => act = Some(Action::OpenQuiet),
+                7 => {
+                    act = Some(Action::Notify(match ed.start_scenes() {
+                        Ok(m) | Err(m) => m,
+                    }))
+                }
                 _ => act = Some(Action::Finish),
             }
         }
@@ -848,6 +857,13 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
     if c.speed != 0.0 {
         rows.push((MItem::act(if c.reverse { "Play forwards" } else { "Reverse" }, true), "reverse"));
     }
+    if c.kind == TrackKind::Video && c.speed != 0.0 {
+        match &ed.stab_job {
+            Some(j) => rows.push((MItem::act(format!("Steadying... {}%", j.done.load(std::sync::atomic::Ordering::Relaxed) / 10), false), "")),
+            None if c.stab.is_some() => rows.push((MItem::act("Remove stabilization", true), "unstab")),
+            None => rows.push((MItem::act("Stabilize (steady a shaky shot)", true), "stab")),
+        }
+    }
     rows.push((MItem::sep(), ""));
     // Volume zones: on the audio track right-clicked; with more audio tracks
     // selected, on all of them.
@@ -914,6 +930,10 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         "delete" => Some(Action::Delete),
         "ripple" => Some(Action::RippleDelete),
         "reverse" => note(ed.set_reverse(cid, !c.reverse)),
+        "stab" => note(match ed.start_stabilize(cid) {
+            Ok(m) | Err(m) => m,
+        }),
+        "unstab" => note(ed.remove_stabilize(cid)),
         "link" => Some(if group.len() > 1 { Action::Unlink } else { Action::Link }),
         "tr_in" => note(match ed.drop_effect(fav_tr.id, cid, c.start) {
             Ok(m) | Err(m) => m,

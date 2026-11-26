@@ -36,6 +36,7 @@ pub mod fuzz;
 pub mod mp3;
 pub mod png;
 pub mod pool;
+pub mod vorbis;
 pub mod jpeg;
 pub mod jpeg_enc;
 pub mod tiepx;
@@ -45,8 +46,16 @@ pub mod mp3_tables;
 pub mod mp4;
 pub mod mp4_write;
 pub mod speech;
+pub mod ac3;
+pub mod opus;
+pub mod opus_silk;
+pub mod opus_silk_tables;
+pub mod opus_tables;
 pub mod speech_gpu;
 pub mod video;
+pub mod vp9;
+pub mod vp9_source;
+pub mod vp9_tables;
 
 /// Light preview (Preferences > Performance, for older PCs): preview decoders
 /// skip the in-loop smoothing filters (H.264 deblocking, AV1 loop filter and

@@ -115,55 +115,275 @@ struct PollFd {
     revents: i16,
 }
 
-#[link(name = "X11")]
-extern "C" {
-    fn XOpenDisplay(name: *const c_char) -> *mut Display;
-    fn XCloseDisplay(d: *mut Display) -> c_int;
-    fn XDefaultScreen(d: *mut Display) -> c_int;
-    fn XRootWindow(d: *mut Display, screen: c_int) -> Window;
-    fn XDefaultVisual(d: *mut Display, screen: c_int) -> *mut Visual;
-    fn XDefaultDepth(d: *mut Display, screen: c_int) -> c_int;
-    fn XDefaultGC(d: *mut Display, screen: c_int) -> GC;
-    fn XBlackPixel(d: *mut Display, screen: c_int) -> c_ulong;
-    fn XCreateSimpleWindow(
-        d: *mut Display, parent: Window, x: c_int, y: c_int, w: c_uint, h: c_uint,
-        border_w: c_uint, border: c_ulong, bg: c_ulong,
-    ) -> Window;
-    fn XDestroyWindow(d: *mut Display, w: Window) -> c_int;
-    fn XSelectInput(d: *mut Display, w: Window, mask: c_long) -> c_int;
-    fn XMapWindow(d: *mut Display, w: Window) -> c_int;
-    fn XStoreName(d: *mut Display, w: Window, name: *const c_char) -> c_int;
-    fn XInternAtom(d: *mut Display, name: *const c_char, only_if_exists: c_int) -> Atom;
-    fn XSendEvent(d: *mut Display, w: Window, propagate: c_int, mask: c_long, ev: *mut XEvent) -> c_int;
-    fn XSetWMProtocols(d: *mut Display, w: Window, atoms: *mut Atom, n: c_int) -> c_int;
-    fn XChangeProperty(
-        d: *mut Display, w: Window, property: Atom, ty: Atom, format: c_int, mode: c_int, data: *const u8, n: c_int,
-    ) -> c_int;
-    fn XSetWMNormalHints(d: *mut Display, w: Window, hints: *mut XSizeHints);
-    fn XNextEvent(d: *mut Display, ev: *mut XEvent) -> c_int;
-    fn XPending(d: *mut Display) -> c_int;
-    fn XConnectionNumber(d: *mut Display) -> c_int;
-    fn XCreateImage(
-        d: *mut Display, v: *mut Visual, depth: c_uint, format: c_int, offset: c_int,
-        data: *mut c_char, w: c_uint, h: c_uint, pad: c_int, bpl: c_int,
-    ) -> *mut XImage;
-    fn XPutImage(
-        d: *mut Display, dr: Window, gc: GC, img: *mut XImage, sx: c_int, sy: c_int,
-        dx: c_int, dy: c_int, w: c_uint, h: c_uint,
-    ) -> c_int;
-    fn XFree(p: *mut c_void) -> c_int;
-    fn XFlush(d: *mut Display) -> c_int;
-    fn XCreateFontCursor(d: *mut Display, shape: c_uint) -> XCursor;
-    fn XCreateBitmapFromData(d: *mut Display, dr: Window, data: *const c_char, w: c_uint, h: c_uint) -> c_ulong;
-    fn XCreatePixmapCursor(d: *mut Display, source: c_ulong, mask: c_ulong, fg: *mut XColor, bg: *mut XColor, x: c_uint, y: c_uint) -> XCursor;
-    fn XDefineCursor(d: *mut Display, w: Window, c: XCursor) -> c_int;
-    fn XLookupKeysym(ev: *mut XButtonEvent, index: c_int) -> c_ulong;
-    fn XLookupString(ev: *mut XButtonEvent, buf: *mut c_char, len: c_int, ks: *mut c_ulong, status: *mut c_void) -> c_int;
-    fn XGetDefault(d: *mut Display, program: *const c_char, option: *const c_char) -> *mut c_char;
+/// libX11, loaded when the window opens rather than linked: a system without
+/// it gets a message saying so instead of a program that won't start.
+#[allow(non_snake_case)]
+struct XLib {
+    XOpenDisplay: unsafe extern "C" fn(*const c_char) -> *mut Display,
+    XCloseDisplay: unsafe extern "C" fn(*mut Display) -> c_int,
+    XDefaultScreen: unsafe extern "C" fn(*mut Display) -> c_int,
+    XRootWindow: unsafe extern "C" fn(*mut Display, c_int) -> Window,
+    XDefaultVisual: unsafe extern "C" fn(*mut Display, c_int) -> *mut Visual,
+    XDefaultDepth: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
+    XDefaultGC: unsafe extern "C" fn(*mut Display, c_int) -> GC,
+    XBlackPixel: unsafe extern "C" fn(*mut Display, c_int) -> c_ulong,
+    XCreateSimpleWindow: unsafe extern "C" fn(*mut Display, Window, c_int, c_int, c_uint, c_uint, c_uint, c_ulong, c_ulong) -> Window,
+    XDestroyWindow: unsafe extern "C" fn(*mut Display, Window) -> c_int,
+    XSelectInput: unsafe extern "C" fn(*mut Display, Window, c_long) -> c_int,
+    XMapWindow: unsafe extern "C" fn(*mut Display, Window) -> c_int,
+    XStoreName: unsafe extern "C" fn(*mut Display, Window, *const c_char) -> c_int,
+    XInternAtom: unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom,
+    XSendEvent: unsafe extern "C" fn(*mut Display, Window, c_int, c_long, *mut XEvent) -> c_int,
+    XSetWMProtocols: unsafe extern "C" fn(*mut Display, Window, *mut Atom, c_int) -> c_int,
+    XChangeProperty: unsafe extern "C" fn(*mut Display, Window, Atom, Atom, c_int, c_int, *const u8, c_int) -> c_int,
+    XSetWMNormalHints: unsafe extern "C" fn(*mut Display, Window, *mut XSizeHints),
+    XNextEvent: unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int,
+    XPending: unsafe extern "C" fn(*mut Display) -> c_int,
+    XConnectionNumber: unsafe extern "C" fn(*mut Display) -> c_int,
+    XCreateImage: unsafe extern "C" fn(*mut Display, *mut Visual, c_uint, c_int, c_int, *mut c_char, c_uint, c_uint, c_int, c_int) -> *mut XImage,
+    XPutImage: unsafe extern "C" fn(*mut Display, Window, GC, *mut XImage, c_int, c_int, c_int, c_int, c_uint, c_uint) -> c_int,
+    XFree: unsafe extern "C" fn(*mut c_void) -> c_int,
+    XFlush: unsafe extern "C" fn(*mut Display) -> c_int,
+    XCreateFontCursor: unsafe extern "C" fn(*mut Display, c_uint) -> XCursor,
+    XCreateBitmapFromData: unsafe extern "C" fn(*mut Display, Window, *const c_char, c_uint, c_uint) -> c_ulong,
+    XCreatePixmapCursor: unsafe extern "C" fn(*mut Display, c_ulong, c_ulong, *mut XColor, *mut XColor, c_uint, c_uint) -> XCursor,
+    XDefineCursor: unsafe extern "C" fn(*mut Display, Window, XCursor) -> c_int,
+    XLookupKeysym: unsafe extern "C" fn(*mut XButtonEvent, c_int) -> c_ulong,
+    XLookupString: unsafe extern "C" fn(*mut XButtonEvent, *mut c_char, c_int, *mut c_ulong, *mut c_void) -> c_int,
+    XGetDefault: unsafe extern "C" fn(*mut Display, *const c_char, *const c_char) -> *mut c_char,
+}
+
+static XLIB: std::sync::OnceLock<Option<XLib>> = std::sync::OnceLock::new();
+
+/// Loads libX11 (once); None if it isn't on this system.
+#[allow(clippy::missing_transmute_annotations)] // each symbol becomes its field's function type
+fn load_xlib() -> Option<&'static XLib> {
+    XLIB.get_or_init(|| unsafe {
+        let h = dlopen(c"libX11.so.6".as_ptr(), 2 /* RTLD_NOW */);
+        if h.is_null() {
+            return None;
+        }
+        let sym = |n: &std::ffi::CStr| {
+            let p = dlsym(h, n.as_ptr());
+            (!p.is_null()).then_some(p)
+        };
+        Some(XLib {
+            XOpenDisplay: std::mem::transmute(sym(c"XOpenDisplay")?),
+            XCloseDisplay: std::mem::transmute(sym(c"XCloseDisplay")?),
+            XDefaultScreen: std::mem::transmute(sym(c"XDefaultScreen")?),
+            XRootWindow: std::mem::transmute(sym(c"XRootWindow")?),
+            XDefaultVisual: std::mem::transmute(sym(c"XDefaultVisual")?),
+            XDefaultDepth: std::mem::transmute(sym(c"XDefaultDepth")?),
+            XDefaultGC: std::mem::transmute(sym(c"XDefaultGC")?),
+            XBlackPixel: std::mem::transmute(sym(c"XBlackPixel")?),
+            XCreateSimpleWindow: std::mem::transmute(sym(c"XCreateSimpleWindow")?),
+            XDestroyWindow: std::mem::transmute(sym(c"XDestroyWindow")?),
+            XSelectInput: std::mem::transmute(sym(c"XSelectInput")?),
+            XMapWindow: std::mem::transmute(sym(c"XMapWindow")?),
+            XStoreName: std::mem::transmute(sym(c"XStoreName")?),
+            XInternAtom: std::mem::transmute(sym(c"XInternAtom")?),
+            XSendEvent: std::mem::transmute(sym(c"XSendEvent")?),
+            XSetWMProtocols: std::mem::transmute(sym(c"XSetWMProtocols")?),
+            XChangeProperty: std::mem::transmute(sym(c"XChangeProperty")?),
+            XSetWMNormalHints: std::mem::transmute(sym(c"XSetWMNormalHints")?),
+            XNextEvent: std::mem::transmute(sym(c"XNextEvent")?),
+            XPending: std::mem::transmute(sym(c"XPending")?),
+            XConnectionNumber: std::mem::transmute(sym(c"XConnectionNumber")?),
+            XCreateImage: std::mem::transmute(sym(c"XCreateImage")?),
+            XPutImage: std::mem::transmute(sym(c"XPutImage")?),
+            XFree: std::mem::transmute(sym(c"XFree")?),
+            XFlush: std::mem::transmute(sym(c"XFlush")?),
+            XCreateFontCursor: std::mem::transmute(sym(c"XCreateFontCursor")?),
+            XCreateBitmapFromData: std::mem::transmute(sym(c"XCreateBitmapFromData")?),
+            XCreatePixmapCursor: std::mem::transmute(sym(c"XCreatePixmapCursor")?),
+            XDefineCursor: std::mem::transmute(sym(c"XDefineCursor")?),
+            XLookupKeysym: std::mem::transmute(sym(c"XLookupKeysym")?),
+            XLookupString: std::mem::transmute(sym(c"XLookupString")?),
+            XGetDefault: std::mem::transmute(sym(c"XGetDefault")?),
+        })
+    })
+    .as_ref()
+}
+
+/// The loaded library (`run` loads it before any call).
+fn xlib() -> &'static XLib {
+    load_xlib().expect("libX11 is loaded before the window opens")
+}
+
+#[allow(non_snake_case)]
+unsafe fn XOpenDisplay(name: *const c_char) -> *mut Display {
+    (xlib().XOpenDisplay)(name)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XCloseDisplay(d: *mut Display) -> c_int {
+    (xlib().XCloseDisplay)(d)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XDefaultScreen(d: *mut Display) -> c_int {
+    (xlib().XDefaultScreen)(d)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XRootWindow(d: *mut Display, screen: c_int) -> Window {
+    (xlib().XRootWindow)(d, screen)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XDefaultVisual(d: *mut Display, screen: c_int) -> *mut Visual {
+    (xlib().XDefaultVisual)(d, screen)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XDefaultDepth(d: *mut Display, screen: c_int) -> c_int {
+    (xlib().XDefaultDepth)(d, screen)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XDefaultGC(d: *mut Display, screen: c_int) -> GC {
+    (xlib().XDefaultGC)(d, screen)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XBlackPixel(d: *mut Display, screen: c_int) -> c_ulong {
+    (xlib().XBlackPixel)(d, screen)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XCreateSimpleWindow(d: *mut Display, parent: Window, x: c_int, y: c_int, w: c_uint, h: c_uint, border_w: c_uint, border: c_ulong, bg: c_ulong) -> Window {
+    (xlib().XCreateSimpleWindow)(d, parent, x, y, w, h, border_w, border, bg)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XDestroyWindow(d: *mut Display, w: Window) -> c_int {
+    (xlib().XDestroyWindow)(d, w)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XSelectInput(d: *mut Display, w: Window, mask: c_long) -> c_int {
+    (xlib().XSelectInput)(d, w, mask)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XMapWindow(d: *mut Display, w: Window) -> c_int {
+    (xlib().XMapWindow)(d, w)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XStoreName(d: *mut Display, w: Window, name: *const c_char) -> c_int {
+    (xlib().XStoreName)(d, w, name)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XInternAtom(d: *mut Display, name: *const c_char, only_if_exists: c_int) -> Atom {
+    (xlib().XInternAtom)(d, name, only_if_exists)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XSendEvent(d: *mut Display, w: Window, propagate: c_int, mask: c_long, ev: *mut XEvent) -> c_int {
+    (xlib().XSendEvent)(d, w, propagate, mask, ev)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XSetWMProtocols(d: *mut Display, w: Window, atoms: *mut Atom, n: c_int) -> c_int {
+    (xlib().XSetWMProtocols)(d, w, atoms, n)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XChangeProperty(d: *mut Display, w: Window, property: Atom, ty: Atom, format: c_int, mode: c_int, data: *const u8, n: c_int) -> c_int {
+    (xlib().XChangeProperty)(d, w, property, ty, format, mode, data, n)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XSetWMNormalHints(d: *mut Display, w: Window, hints: *mut XSizeHints) {
+    (xlib().XSetWMNormalHints)(d, w, hints)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XNextEvent(d: *mut Display, ev: *mut XEvent) -> c_int {
+    (xlib().XNextEvent)(d, ev)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XPending(d: *mut Display) -> c_int {
+    (xlib().XPending)(d)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XConnectionNumber(d: *mut Display) -> c_int {
+    (xlib().XConnectionNumber)(d)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XCreateImage(d: *mut Display, v: *mut Visual, depth: c_uint, format: c_int, offset: c_int, data: *mut c_char, w: c_uint, h: c_uint, pad: c_int, bpl: c_int) -> *mut XImage {
+    (xlib().XCreateImage)(d, v, depth, format, offset, data, w, h, pad, bpl)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XPutImage(d: *mut Display, dr: Window, gc: GC, img: *mut XImage, sx: c_int, sy: c_int, dx: c_int, dy: c_int, w: c_uint, h: c_uint) -> c_int {
+    (xlib().XPutImage)(d, dr, gc, img, sx, sy, dx, dy, w, h)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XFree(p: *mut c_void) -> c_int {
+    (xlib().XFree)(p)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XFlush(d: *mut Display) -> c_int {
+    (xlib().XFlush)(d)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XCreateFontCursor(d: *mut Display, shape: c_uint) -> XCursor {
+    (xlib().XCreateFontCursor)(d, shape)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XCreateBitmapFromData(d: *mut Display, dr: Window, data: *const c_char, w: c_uint, h: c_uint) -> c_ulong {
+    (xlib().XCreateBitmapFromData)(d, dr, data, w, h)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XCreatePixmapCursor(d: *mut Display, source: c_ulong, mask: c_ulong, fg: *mut XColor, bg: *mut XColor, x: c_uint, y: c_uint) -> XCursor {
+    (xlib().XCreatePixmapCursor)(d, source, mask, fg, bg, x, y)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XDefineCursor(d: *mut Display, w: Window, c: XCursor) -> c_int {
+    (xlib().XDefineCursor)(d, w, c)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XLookupKeysym(ev: *mut XButtonEvent, index: c_int) -> c_ulong {
+    (xlib().XLookupKeysym)(ev, index)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XLookupString(ev: *mut XButtonEvent, buf: *mut c_char, len: c_int, ks: *mut c_ulong, status: *mut c_void) -> c_int {
+    (xlib().XLookupString)(ev, buf, len, ks, status)
+}
+
+#[allow(non_snake_case)]
+unsafe fn XGetDefault(d: *mut Display, program: *const c_char, option: *const c_char) -> *mut c_char {
+    (xlib().XGetDefault)(d, program, option)
 }
 
 extern "C" {
     fn poll(fds: *mut PollFd, n: c_ulong, timeout: c_int) -> c_int;
+    fn signal(sig: c_int, handler: usize) -> usize;
+    fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
+}
+
+/// Set by SIGTERM (logout / shutdown asks programs to end with it); the event
+/// loop then lets the app keep its unsaved work and quit.
+static TERM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_term(_: c_int) {
+    // (Only an atomic store: all a signal handler may safely do here.)
+    TERM.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
 const KeyPress: c_int = 2;
@@ -243,10 +463,14 @@ unsafe fn detect_scale(d: *mut Display) -> f32 {
 
 /// Create the main window and run the event loop until the app quits.
 pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
+    if load_xlib().is_none() {
+        super::tell_user("X11 support (libX11) is missing, so the window can't open. Install your distribution's \"libX11\" package (libx11-6 on Debian / Ubuntu).", true);
+        std::process::exit(1);
+    }
     unsafe {
         let d = XOpenDisplay(null());
         if d.is_null() {
-            eprintln!("Tiephoid: cannot open X display (is DISPLAY set?)");
+            super::tell_user("no X11 display was found, so the window can't open (is DISPLAY set? On Wayland, XWayland is needed for now).", true);
             std::process::exit(1);
         }
         let screen = XDefaultScreen(d);
@@ -298,6 +522,18 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
         }
         const XA_CARDINAL: Atom = 6;
         XChangeProperty(d, win, net_wm_icon, XA_CARDINAL, 32, 0 /* PropModeReplace */, data.as_ptr() as *const u8, data.len() as c_int);
+        // _NET_WM_PID and WM_CLIENT_MACHINE: window managers group windows and
+        // offer "force quit" by them (EWMH; ICCCM).
+        let pid_name = CString::new("_NET_WM_PID").unwrap();
+        let net_wm_pid = XInternAtom(d, pid_name.as_ptr(), 0);
+        let pid: c_ulong = std::process::id() as c_ulong;
+        XChangeProperty(d, win, net_wm_pid, XA_CARDINAL, 32, 0, &pid as *const c_ulong as *const u8, 1);
+        if let Ok(host) = std::fs::read_to_string("/proc/sys/kernel/hostname") {
+            const XA_STRING: Atom = 31;
+            const XA_WM_CLIENT_MACHINE: Atom = 36;
+            let host = host.trim();
+            XChangeProperty(d, win, XA_WM_CLIENT_MACHINE, XA_STRING, 8, 0, host.as_ptr(), host.len() as c_int);
+        }
 
         let cursors = [
             XCreateFontCursor(d, 68),  // left_ptr
@@ -408,7 +644,15 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
             }
         };
 
+        const SIGTERM: c_int = 15;
+        signal(SIGTERM, on_term as extern "C" fn(c_int) as usize);
         while !quit {
+            if TERM.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                app.on_event(Event::SessionEnding);
+                if app.should_quit() {
+                    break;
+                }
+            }
             while XPending(d) > 0 {
                 XNextEvent(d, &mut ev);
                 need_redraw |= handle(&mut ev, &mut app, &mut w, &mut h);
@@ -485,15 +729,17 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                 continue;
             }
 
-            // Idle: block until the next event arrives (or a wake-up is due).
-            if let Some(t) = wake {
-                let ms = t.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
-                let mut pfd = PollFd { fd, events: 1 /* POLLIN */, revents: 0 };
-                if XPending(d) == 0 && poll(&mut pfd, 1, ms) == 0 {
+            // Idle: block until the next event arrives (or a wake-up is due),
+            // looking up at least every 250 ms for a SIGTERM.
+            let ms = wake.map_or(250, |t| (t.saturating_duration_since(std::time::Instant::now()).as_millis() as i32).min(250));
+            let mut pfd = PollFd { fd, events: 1 /* POLLIN */, revents: 0 };
+            // (-1: a signal interrupted the wait; look round again.)
+            if XPending(d) == 0 && poll(&mut pfd, 1, ms) <= 0 {
+                if wake.is_some_and(|t| std::time::Instant::now() >= t) {
                     wake = None;
                     need_redraw = true;
-                    continue;
                 }
+                continue;
             }
             XNextEvent(d, &mut ev);
             need_redraw |= handle(&mut ev, &mut app, &mut w, &mut h);

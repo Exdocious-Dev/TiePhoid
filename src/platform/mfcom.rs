@@ -234,3 +234,74 @@ pub unsafe fn get_u64(a: P, key: &GUID) -> Option<u64> {
     (f(a, key, &mut v) >= 0).then_some(v)
 }
 
+pub const SET_UNKNOWN: usize = 27;
+
+pub unsafe fn set_unknown(a: P, key: &GUID, v: P) -> HRESULT {
+    let f: unsafe extern "system" fn(P, *const GUID, P) -> HRESULT = method(a, SET_UNKNOWN);
+    f(a, key, v)
+}
+
+/// The graphics card for Media Foundation: a Direct3D 11 device (video
+/// support, safe from several threads) in a DXGI device manager, made once and
+/// shared by every reader / writer. Given to a source reader, its decoder runs
+/// on the graphics card (without one, Windows decodes in software). None if
+/// there is no such device (or TIEPHOID_NO_D3D is set): callers go on without.
+pub fn dxgi_manager() -> Option<P> {
+    static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    M.get_or_init(|| unsafe { make_dxgi_manager() }).map(|p| p as P)
+}
+
+unsafe fn make_dxgi_manager() -> Option<usize> {
+    if std::env::var_os("TIEPHOID_NO_D3D").is_some() {
+        return None;
+    }
+    let load = |n: &str| {
+        let w: Vec<u16> = n.encode_utf16().chain(Some(0)).collect();
+        LoadLibraryW(w.as_ptr())
+    };
+    let (d3d, plat) = (load("d3d11.dll"), load("mfplat.dll"));
+    if d3d.is_null() || plat.is_null() {
+        return None;
+    }
+    let create = GetProcAddress(d3d, c"D3D11CreateDevice".as_ptr() as *const u8);
+    let make_mgr = GetProcAddress(plat, c"MFCreateDXGIDeviceManager".as_ptr() as *const u8);
+    if create.is_null() || make_mgr.is_null() {
+        return None;
+    }
+    type Create = unsafe extern "system" fn(P, u32, P, u32, *const u32, u32, u32, *mut P, *mut u32, *mut P) -> HRESULT;
+    type MakeMgr = unsafe extern "system" fn(*mut u32, *mut P) -> HRESULT;
+    let create: Create = std::mem::transmute(create);
+    let make_mgr: MakeMgr = std::mem::transmute(make_mgr);
+    const DRIVER_HARDWARE: u32 = 1;
+    const VIDEO_SUPPORT: u32 = 0x800;
+    const BGRA_SUPPORT: u32 = 0x20;
+    const SDK_VERSION: u32 = 7;
+    let (mut dev, mut ctx, mut level) = (std::ptr::null_mut(), std::ptr::null_mut(), 0u32);
+    if create(std::ptr::null_mut(), DRIVER_HARDWARE, std::ptr::null_mut(), VIDEO_SUPPORT | BGRA_SUPPORT, std::ptr::null(), 0, SDK_VERSION, &mut dev, &mut level, &mut ctx) < 0 || dev.is_null() {
+        return None;
+    }
+    release(ctx);
+    // ID3D10Multithread::SetMultithreadProtected(TRUE): readers on several threads share it.
+    const IID_MULTITHREAD: GUID = guid(0x9b7e4e00, 0x342c, 0x4106, [0xa1, 0x9f, 0x4f, 0x27, 0x04, 0xf6, 0x89, 0xf0]);
+    let qi: unsafe extern "system" fn(P, *const GUID, *mut P) -> HRESULT = method(dev, 0);
+    let mut mt: P = std::ptr::null_mut();
+    if qi(dev, &IID_MULTITHREAD, &mut mt) >= 0 && !mt.is_null() {
+        let protect: unsafe extern "system" fn(P, i32) -> i32 = method(mt, 5);
+        protect(mt, 1);
+        release(mt);
+    }
+    let (mut token, mut mgr) = (0u32, std::ptr::null_mut());
+    if make_mgr(&mut token, &mut mgr) < 0 || mgr.is_null() {
+        release(dev);
+        return None;
+    }
+    // IMFDXGIDeviceManager::ResetDevice
+    let reset: unsafe extern "system" fn(P, P, u32) -> HRESULT = method(mgr, 7);
+    let ok = reset(mgr, dev, token) >= 0;
+    release(dev); // (the manager holds it)
+    if !ok {
+        release(mgr);
+        return None;
+    }
+    Some(mgr as usize)
+}

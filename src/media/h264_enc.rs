@@ -14,7 +14,7 @@
 //! Output: an avcC configuration record and, per picture, length-prefixed NAL
 //! units (MP4 samples).
 
-use super::h264_spec::{CBP_INTER, CBP_INTRA, CHROMA_QP, COEFF_TOKEN, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_CDC};
+use super::h264_spec::{CBP_INTER, CBP_INTRA, CHROMA_QP, COEFF_TOKEN, RUN_BEFORE, TOTAL_ZEROS, TOTAL_ZEROS_CDC, ZIGZAG_8X8};
 
 // ---------------------------------------------------------------------------
 // Bits
@@ -367,6 +367,29 @@ pub struct Settings {
     pub qp: i32,
     /// A key (IDR) picture at least this often, in pictures.
     pub gop: u32,
+    /// CABAC entropy coding (Main profile; ~10-15% smaller) instead of CAVLC
+    /// (Constrained Baseline).
+    pub cabac: bool,
+    /// A B picture between reference pictures (CABAC streams only).
+    pub bframes: bool,
+}
+
+/// A coded picture: its access unit, in decoding order.
+pub struct Coded {
+    pub data: Vec<u8>,
+    pub key: bool,
+    /// Its place in display order (input order).
+    pub display: u64,
+    /// The picture as decoders show it (cropped Y, U, V), when asked for (`keep_rebuilt`).
+    pub rebuilt: Option<[Vec<u8>; 3]>,
+}
+
+/// A B picture's macroblock motion (for its neighbours' predictions): reference
+/// index (-1: list not used) and vector per list.
+#[derive(Clone, Copy, Default)]
+struct BInfo {
+    r: [i8; 2],
+    mv: [(i32, i32); 2],
 }
 
 pub struct Encoder {
@@ -395,6 +418,602 @@ pub struct Encoder {
     ext_w: usize,
     /// Motion searched for every macroblock first, on all cores: (vector, SAD).
     searched: Vec<((i32, i32), u32)>,
+    /// Each macroblock's syntax, as decided (written with CABAC from here).
+    syn: Vec<Syn>,
+    /// B pictures: the previous reference (list 0; `refp` / `ext` is the last
+    /// one, list 1), the last reference's macroblocks (co-located motion), the
+    /// B picture's own motion, the picture held back to be coded as B.
+    refp0: [Plane; 3],
+    ext0: [Vec<u8>; 4],
+    ext0_w: usize,
+    anchor_info: Vec<MbInfo>,
+    binfo: Vec<BInfo>,
+    held: Option<(Vec<u8>, Vec<u8>, Vec<u8>, u64)>,
+    /// Pictures pushed so far; the display index of the last IDR.
+    display: u64,
+    idr_display: u64,
+    /// The picture being coded: a B picture, its pic_order_cnt_lsb.
+    bpic: bool,
+    poc_lsb: u32,
+    keep: bool,
+}
+
+// ---------------------------------------------------------------------------
+// CABAC (9.3): the arithmetic coder, and the macroblock syntax from its record
+
+const SYN_SKIP: u8 = 1;
+const SYN_I16: u8 = 2;
+const SYN_I4: u8 = 3;
+const SYN_P16: u8 = 4;
+const SYN_BSKIP: u8 = 5;
+const SYN_BDIR: u8 = 6;
+const SYN_BL0: u8 = 7;
+const SYN_BL1: u8 = 8;
+const SYN_BBI: u8 = 9;
+
+/// A macroblock's syntax as decided (raster 4x4 blocks, raster coefficients).
+#[derive(Clone, Copy)]
+struct Syn {
+    kind: u8,
+    i16_pred: u8,
+    /// Intra_4x4: per block in coding order, -1 = the predicted mode, else rem_intra4x4_pred_mode.
+    rem: [i8; 16],
+    mvd: (i32, i32),
+    /// B pictures: the list 1 vector difference.
+    mvd1: (i32, i32),
+    cbp_l: u8,
+    cbp_c: u8,
+    /// Intra_16x16 luma DC levels (raster).
+    dc: [i32; 16],
+    /// Luma 4x4 levels (Intra_16x16: the AC; position 0 unused).
+    luma: [[i32; 16]; 16],
+    cdc: [[i32; 4]; 2],
+    cac: [[[i32; 16]; 4]; 2],
+    /// transform_size_8x8_flag (only with luma coefficients) and the 8x8 levels (raster).
+    t8: bool,
+    luma8: [[i32; 64]; 4],
+}
+
+impl Default for Syn {
+    fn default() -> Syn {
+        Syn { kind: 0, i16_pred: 0, rem: [0; 16], mvd: (0, 0), mvd1: (0, 0), cbp_l: 0, cbp_c: 0, dc: [0; 16], luma: [[0; 16]; 16], cdc: [[0; 4]; 2], cac: [[[0; 16]; 4]; 2], t8: false, luma8: [[0; 64]; 4] }
+    }
+}
+
+impl Syn {
+    fn intra(&self) -> bool {
+        self.kind == SYN_I16 || self.kind == SYN_I4
+    }
+    fn skip(&self) -> bool {
+        self.kind == SYN_SKIP || self.kind == SYN_BSKIP
+    }
+    /// |mvd| of list l's component (0 where the list isn't used).
+    fn abs_mvd(&self, l: usize, comp: usize) -> u32 {
+        let d = match (self.kind, l) {
+            (SYN_P16 | SYN_BL0 | SYN_BBI, 0) => self.mvd,
+            (SYN_BL1 | SYN_BBI, 1) => self.mvd1,
+            _ => return 0,
+        };
+        if comp == 0 { d.0 } else { d.1 }.unsigned_abs()
+    }
+    /// coded_block_flag of luma 4x4 block (bx, by).
+    fn cbf_luma(&self, bx: usize, by: usize) -> bool {
+        let b = &self.luma[by * 4 + bx];
+        match self.kind {
+            SYN_I16 => self.cbp_l == 15 && ZZ4[1..].iter().any(|&i| b[i] != 0),
+            // (A block of an 8x8 transform counts as coded when its 8x8 is.)
+            SYN_I4 | SYN_P16 | SYN_BDIR | SYN_BL0 | SYN_BL1 | SYN_BBI => (self.cbp_l >> ((by / 2) * 2 + bx / 2)) & 1 == 1 && (self.t8 || b.iter().any(|v| *v != 0)),
+            _ => false,
+        }
+    }
+    fn cbf_cdc(&self, c: usize) -> bool {
+        self.cbp_c != 0 && self.cdc[c].iter().any(|v| *v != 0)
+    }
+    fn cbf_cac(&self, c: usize, b: usize) -> bool {
+        self.cbp_c == 2 && ZZ4[1..].iter().any(|&i| self.cac[c][b][i] != 0)
+    }
+}
+
+/// The CABAC arithmetic coder (9.3.4.2 - 9.3.4.6) and its contexts.
+struct CabacW {
+    w: BitWriter,
+    low: u32,
+    range: u32,
+    outstanding: u32,
+    first: bool,
+    ctx: [(u8, u8); 460],
+}
+
+impl CabacW {
+    /// Contexts for the slice QP and model (0: I slices, 1: cabac_init_idc 0).
+    fn new(qp: i32, model: usize) -> CabacW {
+        use super::h264_spec::CABAC_INIT_MN;
+        let qp = qp.clamp(0, 51);
+        let ctx = std::array::from_fn(|i| {
+            let (m, n) = (CABAC_INIT_MN[i][model][0] as i32, CABAC_INIT_MN[i][model][1] as i32);
+            let pre = (((m * qp) >> 4) + n).clamp(1, 126);
+            if pre <= 63 {
+                ((63 - pre) as u8, 0)
+            } else {
+                ((pre - 64) as u8, 1)
+            }
+        });
+        CabacW { w: BitWriter::new(), low: 0, range: 510, outstanding: 0, first: true, ctx }
+    }
+
+    fn put_bit(&mut self, b: u32) {
+        if self.first {
+            self.first = false;
+        } else {
+            self.w.u(1, b);
+        }
+        while self.outstanding > 0 {
+            self.w.u(1, 1 - b);
+            self.outstanding -= 1;
+        }
+    }
+
+    fn renorm(&mut self) {
+        while self.range < 256 {
+            if self.low < 256 {
+                self.put_bit(0);
+            } else if self.low >= 512 {
+                self.low -= 512;
+                self.put_bit(1);
+            } else {
+                self.low -= 256;
+                self.outstanding += 1;
+            }
+            self.range <<= 1;
+            self.low <<= 1;
+        }
+    }
+
+    fn bin(&mut self, ci: usize, bin: u32) {
+        use super::h264_spec::{RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS};
+        let (state, mps) = self.ctx[ci];
+        let lps = RANGE_TAB_LPS[state as usize][((self.range >> 6) & 3) as usize] as u32;
+        self.range -= lps;
+        if bin != mps as u32 {
+            self.low += self.range;
+            self.range = lps;
+            let mps = if state == 0 { 1 - mps } else { mps };
+            self.ctx[ci] = (TRANS_IDX_LPS[state as usize], mps);
+        } else {
+            self.ctx[ci] = (TRANS_IDX_MPS[state as usize], mps);
+        }
+        self.renorm();
+    }
+
+    fn bypass(&mut self, bin: u32) {
+        self.low <<= 1;
+        if bin != 0 {
+            self.low += self.range;
+        }
+        if self.low >= 1024 {
+            self.put_bit(1);
+            self.low -= 1024;
+        } else if self.low < 512 {
+            self.put_bit(0);
+        } else {
+            self.low -= 512;
+            self.outstanding += 1;
+        }
+    }
+
+    /// A terminating bin (end_of_slice_flag, the I_PCM bin); 1 also flushes:
+    /// its last bit is the RBSP stop bit.
+    fn terminate(&mut self, last: bool) {
+        self.range -= 2;
+        if last {
+            self.low += self.range;
+            self.range = 2;
+            self.renorm();
+            self.put_bit((self.low >> 9) & 1);
+            self.w.u(2, ((self.low >> 7) & 3) | 1);
+        } else {
+            self.renorm();
+        }
+    }
+
+    /// Exp-Golomb (k) suffix in bypass bins (UEGk, 9.3.2.3).
+    fn exp_golomb(&mut self, mut v: u32, mut k: u32) {
+        loop {
+            if v >= 1 << k {
+                self.bypass(1);
+                v -= 1 << k;
+                k += 1;
+            } else {
+                self.bypass(0);
+                while k > 0 {
+                    k -= 1;
+                    self.bypass((v >> k) & 1);
+                }
+                break;
+            }
+        }
+    }
+
+    /// residual_block_cabac for one block: `coef` in scan order, `cat` the
+    /// ctxBlockCat (0 DC, 1 AC, 2 luma 4x4, 3 chroma DC, 4 chroma AC).
+    fn block(&mut self, cat: usize, cbf_inc: usize, coef: &[i32]) {
+        use super::h264_spec::{LAST_CTX_8X8, SIG_CTX_8X8};
+        const CBF_OFF: [usize; 5] = [0, 4, 8, 12, 16];
+        const SIG_OFF: [usize; 5] = [0, 15, 29, 44, 47];
+        const ABS_OFF: [usize; 5] = [0, 10, 20, 30, 39];
+        let last = coef.iter().rposition(|v| *v != 0);
+        // (8x8 blocks in 4:2:0 have no coded_block_flag: cbp says it.)
+        if cat != 5 {
+            self.bin(85 + CBF_OFF[cat] + cbf_inc, last.is_some() as u32);
+        }
+        let Some(last) = last else { return };
+        let max = coef.len();
+        let (sig_base, last_base) = if cat == 5 { (402, 417) } else { (105 + SIG_OFF[cat], 166 + SIG_OFF[cat]) };
+        let sig_of = |i: usize| match cat {
+            3 => i.min(2),
+            5 => SIG_CTX_8X8[i] as usize,
+            _ => i,
+        };
+        let last_of = |i: usize| match cat {
+            3 => i.min(2),
+            5 => LAST_CTX_8X8[i] as usize,
+            _ => i,
+        };
+        for (i, v) in coef.iter().enumerate().take(max - 1) {
+            let sig = *v != 0;
+            self.bin(sig_base + sig_of(i), sig as u32);
+            if sig {
+                self.bin(last_base + last_of(i), (i == last) as u32);
+                if i == last {
+                    break;
+                }
+            }
+        }
+        let (mut gt1, mut eq1) = (0usize, 0usize);
+        let abs_base = if cat == 5 { 426 } else { 227 + ABS_OFF[cat] };
+        for &v in coef[..=last].iter().rev() {
+            if v == 0 {
+                continue;
+            }
+            let a = v.unsigned_abs() - 1;
+            let inc0 = if gt1 != 0 { 0 } else { (1 + eq1).min(4) };
+            self.bin(abs_base + inc0, (a > 0) as u32);
+            if a > 0 {
+                let inc = 5 + gt1.min(4 - (cat == 3) as usize);
+                for k in 1..14 {
+                    self.bin(abs_base + inc, (a > k) as u32);
+                    if a <= k {
+                        break;
+                    }
+                }
+                if a >= 14 {
+                    self.exp_golomb(a - 14, 0);
+                }
+                gt1 += 1;
+            } else {
+                eq1 += 1;
+            }
+            self.bypass((v < 0) as u32);
+        }
+    }
+}
+
+/// The decoder's 8x8 inverse transform basis (8.5.13: its butterflies without
+/// the shifts' rounding), column k = the samples of coefficient k, and its norms.
+fn basis8() -> &'static ([[f64; 8]; 8], [f64; 8]) {
+    static B: std::sync::OnceLock<([[f64; 8]; 8], [f64; 8])> = std::sync::OnceLock::new();
+    B.get_or_init(|| {
+        let inv = |d: [f64; 8]| -> [f64; 8] {
+            let (a0, a4, a2, a6) = (d[0] + d[4], d[0] - d[4], d[2] / 2.0 - d[6], d[2] + d[6] / 2.0);
+            let (b0, b2, b4, b6) = (a0 + a6, a4 + a2, a4 - a2, a0 - a6);
+            let a1 = -d[3] + d[5] - d[7] - d[7] / 2.0;
+            let a3 = d[1] + d[7] - d[3] - d[3] / 2.0;
+            let a5 = -d[1] + d[7] + d[5] + d[5] / 2.0;
+            let a7 = d[3] + d[5] + d[1] + d[1] / 2.0;
+            let (b1, b7, b3, b5) = (a1 + a7 / 4.0, a7 - a1 / 4.0, a3 + a5 / 4.0, a3 / 4.0 - a5);
+            [b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7]
+        };
+        let cols: [[f64; 8]; 8] = std::array::from_fn(|k| inv(std::array::from_fn(|i| (i == k) as u8 as f64)));
+        let norms = std::array::from_fn(|k| cols[k].iter().map(|v| v * v).sum());
+        (cols, norms)
+    })
+}
+
+/// An 8x8 residual's levels: projected onto the decoder's basis and scaled so
+/// the decoder's dequantisation (flat weights) gives them back; inter dead zone.
+fn quant8(res: &[i32; 64], qp: i32) -> [i32; 64] {
+    use super::h264_spec::NORM_ADJUST_8X8;
+    let (cols, n) = basis8();
+    // Rows (horizontal frequencies j), then columns (vertical i).
+    let mut t = [[0f64; 8]; 8];
+    for y in 0..8 {
+        for (j, c) in cols.iter().enumerate() {
+            t[y][j] = (0..8).map(|x| c[x] * res[y * 8 + x] as f64).sum();
+        }
+    }
+    let scale = 2f64.powi(qp / 6);
+    let m = (qp % 6) as usize;
+    std::array::from_fn(|idx| {
+        let (i, j) = (idx / 8, idx % 8);
+        let x: f64 = (0..8).map(|y| cols[i][y] * t[y][j]).sum();
+        let l = 256.0 * x / (n[i] * n[j] * NORM_ADJUST_8X8[m][i][j] as f64 * scale);
+        let a = (l.abs() + 1.0 / 6.0).floor() as i32;
+        if l < 0.0 {
+            -a.min(2047)
+        } else {
+            a.min(2047)
+        }
+    })
+}
+
+/// The decoder's 8x8 dequantisation (8.5.13.1, flat weights 16).
+fn dequant8(blk: &mut [i32; 64], qp: i32) {
+    use super::h264_spec::NORM_ADJUST_8X8;
+    let (m, e) = ((qp % 6) as usize, qp / 6);
+    for (idx, b) in blk.iter_mut().enumerate() {
+        let v = *b * 16 * NORM_ADJUST_8X8[m][idx / 8][idx % 8] as i32;
+        *b = if qp >= 36 { v << (e - 6) } else { (v + (1 << (5 - e))) >> (6 - e) };
+    }
+}
+
+/// The decoder's 8x8 inverse transform (8.5.13.2), rows then columns.
+fn idct8(blk: &mut [i32; 64]) {
+    let one = |d: [i32; 8]| -> [i32; 8] {
+        let (a0, a4, a2, a6) = (d[0] + d[4], d[0] - d[4], (d[2] >> 1) - d[6], d[2] + (d[6] >> 1));
+        let (b0, b2, b4, b6) = (a0 + a6, a4 + a2, a4 - a2, a0 - a6);
+        let a1 = -d[3] + d[5] - d[7] - (d[7] >> 1);
+        let a3 = d[1] + d[7] - d[3] - (d[3] >> 1);
+        let a5 = -d[1] + d[7] + d[5] + (d[5] >> 1);
+        let a7 = d[3] + d[5] + d[1] + (d[1] >> 1);
+        let (b1, b7, b3, b5) = (a1 + (a7 >> 2), a7 - (a1 >> 2), a3 + (a5 >> 2), (a3 >> 2) - a5);
+        [b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7]
+    };
+    for i in 0..8 {
+        let r = one(blk[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        blk[i * 8..i * 8 + 8].copy_from_slice(&r);
+    }
+    for j in 0..8 {
+        let o = one(std::array::from_fn(|i| blk[i * 8 + j]));
+        for i in 0..8 {
+            blk[i * 8 + j] = (o[i] + 32) >> 6;
+        }
+    }
+}
+
+/// A rough bit count of a block's levels in scan order (for choosing 4x4 / 8x8).
+fn level_bits(scan: &[i32]) -> f64 {
+    let Some(last) = scan.iter().rposition(|v| *v != 0) else { return 1.0 };
+    let mut b = 2.0;
+    for v in &scan[..=last] {
+        b += if *v == 0 { 0.6 } else { 3.0 + 2.0 * (v.unsigned_abs() as f64).log2() };
+    }
+    b
+}
+
+/// ctxIdx increments of the mvd prefix bins after the first (Table 9-39).
+const MVD_INC: [usize; 8] = [3, 4, 5, 6, 6, 6, 6, 6];
+
+impl Encoder {
+    /// The neighbour's record, if it's in the picture and in this slice.
+    fn syn_at(&self, mbx: isize, mby: isize) -> Option<&Syn> {
+        self.mb(mbx, mby)?;
+        Some(&self.syn[mby as usize * self.mbw + mbx as usize])
+    }
+
+    /// Macroblock (mbx, mby) from its record (7.3.5 with the CABAC
+    /// binarisations and contexts of 9.3.2 / 9.3.3).
+    /// (`slice`: 0 I, 1 P, 2 B.)
+    fn cabac_mb(&self, c: &mut CabacW, mbx: usize, mby: usize, slice: u8) {
+        let s = self.syn[mby * self.mbw + mbx];
+        let (x, y) = (mbx as isize, mby as isize);
+        let (a, b) = (self.syn_at(x - 1, y), self.syn_at(x, y - 1));
+        let p_slice = slice != 0;
+        if p_slice {
+            let inc = a.is_some_and(|m| !m.skip()) as usize + b.is_some_and(|m| !m.skip()) as usize;
+            c.bin(if slice == 2 { 24 } else { 11 } + inc, s.skip() as u32);
+            if s.skip() {
+                return;
+            }
+        }
+        let is_b_inter = matches!(s.kind, SYN_BDIR | SYN_BL0 | SYN_BL1 | SYN_BBI);
+        if slice == 2 {
+            // B mb_type prefix (ctx 27..35): Direct "0", L0 "100", L1 "101", Bi "110000", intra "111101".
+            let inc = a.is_some_and(|m| !matches!(m.kind, SYN_BSKIP | SYN_BDIR)) as usize + b.is_some_and(|m| !matches!(m.kind, SYN_BSKIP | SYN_BDIR)) as usize;
+            let bins: &[u32] = match s.kind {
+                SYN_BDIR => &[0],
+                SYN_BL0 => &[1, 0, 0],
+                SYN_BL1 => &[1, 0, 1],
+                SYN_BBI => &[1, 1, 0, 0, 0, 0],
+                _ => &[1, 1, 1, 1, 0, 1],
+            };
+            for (k, &bn) in bins.iter().enumerate() {
+                let ci = match k {
+                    0 => 27 + inc,
+                    1 => 30,
+                    2 => 27 + if bins[1] != 0 { 4 } else { 5 },
+                    _ => 32,
+                };
+                c.bin(ci, bn);
+            }
+        }
+        // mb_type (P_L0_16x16 "000"; intra in a P slice: prefix 1, then the I suffix at ctx 17; in B at 32).
+        let sb = if slice == 2 { 32 } else { 17 };
+        if is_b_inter {
+        } else if s.kind == SYN_P16 {
+            c.bin(14, 0);
+            c.bin(15, 0);
+            c.bin(16, 0);
+        } else {
+            if slice == 1 {
+                c.bin(14, 1);
+            }
+            let b0 = if p_slice { sb } else { 3 + a.is_some_and(|m| m.kind != SYN_I4) as usize + b.is_some_and(|m| m.kind != SYN_I4) as usize };
+            if s.kind == SYN_I4 {
+                c.bin(b0, 0);
+            } else {
+                c.bin(b0, 1);
+                c.terminate(false); // not I_PCM
+                // (I slice ctx 3 + 3..7; P suffix 17 + 1..3.)
+                let (luma, chroma, chroma2, pa, pb, pa2, pb2) = if p_slice { (sb + 1, sb + 2, sb + 2, sb + 3, sb + 3, sb + 3, sb + 3) } else { (6, 7, 8, 9, 10, 9, 10) };
+                c.bin(luma, (s.cbp_l == 15) as u32);
+                c.bin(chroma, (s.cbp_c != 0) as u32);
+                let (p0, p1) = if s.cbp_c != 0 {
+                    c.bin(chroma2, (s.cbp_c == 2) as u32);
+                    (pa2, pb2)
+                } else if p_slice {
+                    (pa, pb)
+                } else {
+                    // binIdx 4 / 5 when b3 == 0: ctxIdxInc 6 / 7
+                    (9, 10)
+                };
+                c.bin(p0, (s.i16_pred >> 1) as u32 & 1);
+                c.bin(p1, s.i16_pred as u32 & 1);
+            }
+        }
+        if s.kind == SYN_I4 {
+            // transform_size_8x8_flag: 0 (the PPS allows 8x8; these use 4x4).
+            let t = |m: Option<&Syn>| m.is_some_and(|m| m.t8) as usize;
+            c.bin(399 + t(a) + t(b), 0);
+            for &r in &s.rem {
+                if r < 0 {
+                    c.bin(68, 1);
+                } else {
+                    c.bin(68, 0);
+                    for k in 0..3 {
+                        c.bin(69, (r as u32 >> k) & 1);
+                    }
+                }
+            }
+        }
+        if s.intra() {
+            // intra_chroma_pred_mode: DC (no neighbour uses another).
+            c.bin(64, 0);
+        }
+        // mvd_l0 then mvd_l1 (the lists used), x then y: UEG3, signed, uCoff 9.
+        let lists: &[usize] = match s.kind {
+            SYN_P16 | SYN_BL0 => &[0],
+            SYN_BL1 => &[1],
+            SYN_BBI => &[0, 1],
+            _ => &[],
+        };
+        for &l in lists {
+            for (comp, base) in [(0usize, 40usize), (1, 47)] {
+                let absn = |m: Option<&Syn>| m.map_or(0, |m| m.abs_mvd(l, comp));
+                let sum = absn(a) + absn(b);
+                let inc0 = if sum < 3 { 0 } else if sum <= 32 { 1 } else { 2 };
+                let d = if l == 0 { s.mvd } else { s.mvd1 };
+                let v = if comp == 0 { d.0 } else { d.1 };
+                let av = v.unsigned_abs();
+                let ci = |k: u32| base + if k == 0 { inc0 } else { MVD_INC[(k as usize - 1).min(7)] };
+                for k in 0..av.min(9) {
+                    c.bin(ci(k), 1);
+                }
+                if av < 9 {
+                    c.bin(ci(av), 0);
+                } else {
+                    c.exp_golomb(av - 9, 3);
+                }
+                if av != 0 {
+                    c.bypass((v < 0) as u32);
+                }
+            }
+        }
+        if s.kind != SYN_I16 {
+            // coded_block_pattern: four luma bits (ctx by the 8x8 blocks left
+            // and above), then chroma (TU, cMax 2).
+            // (condTermFlagN: 1 for a skipped neighbour or one whose 8x8 block has nothing.)
+            let zero = |m: &Syn, b8: usize| m.skip() || (m.cbp_l >> b8) & 1 == 0;
+            for b8 in 0..4usize {
+                let (bx, by) = (b8 % 2, b8 / 2);
+                let ca = if bx == 1 { (s.cbp_l >> (b8 - 1)) & 1 == 0 } else { a.is_some_and(|m| zero(m, b8 + 1)) } as usize;
+                let cb = if by == 1 { (s.cbp_l >> (b8 - 2)) & 1 == 0 } else { b.is_some_and(|m| zero(m, b8 + 2)) } as usize;
+                c.bin(73 + ca + 2 * cb, (s.cbp_l >> b8) as u32 & 1);
+            }
+            let cc = |m: Option<&Syn>, two: bool| m.is_some_and(|m| !m.skip() && if two { m.cbp_c == 2 } else { m.cbp_c != 0 }) as usize;
+            c.bin(77 + cc(a, false) + 2 * cc(b, false), (s.cbp_c != 0) as u32);
+            if s.cbp_c != 0 {
+                c.bin(77 + 4 + cc(a, true) + 2 * cc(b, true), (s.cbp_c == 2) as u32);
+            }
+        }
+        if s.kind != SYN_I16 && s.cbp_l == 0 && s.cbp_c == 0 {
+            return;
+        }
+        if (s.kind == SYN_P16 || is_b_inter) && s.cbp_l != 0 {
+            // transform_size_8x8_flag
+            let t = |m: Option<&Syn>| m.is_some_and(|m| m.t8) as usize;
+            c.bin(399 + t(a) + t(b), s.t8 as u32);
+        }
+        // mb_qp_delta: 0 (one QP a slice, so the last one was 0 too).
+        c.bin(60, 0);
+        let intra = s.intra();
+        // coded_block_flag contexts from the blocks left of / above (bx, by).
+        let luma_inc = |bx: usize, by: usize| -> usize {
+            let side = |dx: isize, dy: isize| -> usize {
+                let (xx, yy) = (bx as isize + dx, by as isize + dy);
+                if (0..4).contains(&xx) && (0..4).contains(&yy) {
+                    return s.cbf_luma(xx as usize, yy as usize) as usize;
+                }
+                match if dx < 0 { a } else { b } {
+                    None => intra as usize,
+                    Some(m) => m.cbf_luma(xx.rem_euclid(4) as usize, yy.rem_euclid(4) as usize) as usize,
+                }
+            };
+            side(-1, 0) + 2 * side(0, -1)
+        };
+        if s.kind == SYN_I16 {
+            let side = |m: Option<&Syn>| m.map_or(intra as usize, |m| (m.kind == SYN_I16 && m.dc.iter().any(|v| *v != 0)) as usize);
+            let scan: Vec<i32> = ZZ4.iter().map(|&i| s.dc[i]).collect();
+            c.block(0, side(a) + 2 * side(b), &scan);
+            if s.cbp_l == 15 {
+                for blk in 0..16 {
+                    let (bx, by) = blk_pos(blk);
+                    let scan: Vec<i32> = ZZ4[1..].iter().map(|&i| s.luma[by * 4 + bx][i]).collect();
+                    c.block(1, luma_inc(bx, by), &scan);
+                }
+            }
+        } else if s.t8 {
+            for b8 in 0..4 {
+                if (s.cbp_l >> b8) & 1 != 0 {
+                    let scan: Vec<i32> = ZIGZAG_8X8.iter().map(|&i| s.luma8[b8][i as usize]).collect();
+                    c.block(5, 0, &scan);
+                }
+            }
+        } else {
+            for blk in 0..16 {
+                let (bx, by) = blk_pos(blk);
+                if (s.cbp_l >> ((by / 2) * 2 + bx / 2)) & 1 == 0 {
+                    continue;
+                }
+                let scan: Vec<i32> = ZZ4.iter().map(|&i| s.luma[by * 4 + bx][i]).collect();
+                c.block(2, luma_inc(bx, by), &scan);
+            }
+        }
+        if s.cbp_c != 0 {
+            for ch in 0..2 {
+                let side = |m: Option<&Syn>| m.map_or(intra as usize, |m| m.cbf_cdc(ch) as usize);
+                c.block(3, side(a) + 2 * side(b), &s.cdc[ch]);
+            }
+        }
+        if s.cbp_c == 2 {
+            for ch in 0..2 {
+                for blk in 0..4 {
+                    let (bx, by) = (blk % 2, blk / 2);
+                    let side = |dx: isize, dy: isize| -> usize {
+                        let (xx, yy) = (bx as isize + dx, by as isize + dy);
+                        if (0..2).contains(&xx) && (0..2).contains(&yy) {
+                            return s.cbf_cac(ch, (yy * 2 + xx) as usize) as usize;
+                        }
+                        match if dx < 0 { a } else { b } {
+                            None => intra as usize,
+                            Some(m) => m.cbf_cac(ch, (yy.rem_euclid(2) * 2 + xx.rem_euclid(2)) as usize) as usize,
+                        }
+                    };
+                    let scan: Vec<i32> = ZZ4[1..].iter().map(|&i| s.cac[ch][blk][i]).collect();
+                    c.block(4, side(-1, 0) + 2 * side(0, -1), &scan);
+                }
+            }
+        }
+    }
 }
 
 thread_local! {
@@ -412,6 +1031,14 @@ impl SharedEnc {
     fn get(&self) -> *mut Encoder {
         self.0
     }
+}
+
+/// One reference picture as the motion search and prediction read it: its
+/// planes and its luma's half-sample planes.
+struct RefSet<'a> {
+    refp: &'a [Plane; 3],
+    ext: &'a [Vec<u8>; 4],
+    ext_w: usize,
 }
 
 /// Edge round the reference's luma for motion vectors pointing outside.
@@ -449,7 +1076,20 @@ impl Encoder {
             ext: Default::default(),
             ext_w: 0,
             searched: Vec::new(),
+            syn: vec![Syn::default(); mbw * mbh],
+            refp0: [Plane::new(1, 1, 0), Plane::new(1, 1, 0), Plane::new(1, 1, 0)],
+            ext0: Default::default(),
+            ext0_w: 0,
+            anchor_info: vec![MbInfo::default(); mbw * mbh],
+            binfo: vec![BInfo::default(); mbw * mbh],
+            held: None,
+            display: 0,
+            idr_display: 0,
+            bpic: false,
+            poc_lsb: 0,
+            keep: false,
         };
+        e.s.bframes &= e.s.cabac;
         e.sps = e.make_sps();
         e.pps = e.make_pps();
         e.dec = super::h264::H264Decoder::new(&e.avcc()).ok();
@@ -470,13 +1110,26 @@ impl Encoder {
 
     fn make_sps(&self) -> Vec<u8> {
         let mut w = BitWriter::new();
-        w.u(8, 66); // profile_idc: Baseline
+        w.u(8, if self.s.cabac { 100 } else { 66 }); // profile_idc: High (CABAC, 8x8 transform) / Baseline
         w.u(8, 0b1100_0000); // constraint_set0 / set1: Constrained Baseline
         w.u(8, self.level_idc() as u32);
         w.ue(0); // seq_parameter_set_id
+        if self.s.cabac {
+            w.ue(1); // chroma_format_idc 4:2:0
+            w.ue(0); // bit_depth_luma_minus8
+            w.ue(0); // bit_depth_chroma_minus8
+            w.flag(false); // qpprime_y_zero_transform_bypass_flag
+            w.flag(false); // seq_scaling_matrix_present_flag
+        }
         w.ue(LOG2_MAX_FRAME_NUM - 4);
-        w.ue(2); // pic_order_cnt_type 2: order = decoding order
-        w.ue(1); // max_num_ref_frames
+        if self.s.bframes {
+            w.ue(0); // pic_order_cnt_type 0: the order sent with each picture
+            w.ue(16 - 4); // log2_max_pic_order_cnt_lsb_minus4
+            w.ue(2); // max_num_ref_frames: the two references either side of a B picture
+        } else {
+            w.ue(2); // pic_order_cnt_type 2: order = decoding order
+            w.ue(1); // max_num_ref_frames
+        }
         w.flag(false); // gaps_in_frame_num_value_allowed_flag
         w.ue(self.mbw as u32 - 1);
         w.ue(self.mbh as u32 - 1);
@@ -499,7 +1152,7 @@ impl Encoder {
         let mut w = BitWriter::new();
         w.ue(0); // pic_parameter_set_id
         w.ue(0); // seq_parameter_set_id
-        w.flag(false); // entropy_coding_mode_flag: CAVLC
+        w.flag(self.s.cabac); // entropy_coding_mode_flag: CABAC / CAVLC
         w.flag(false); // bottom_field_pic_order_in_frame_present_flag
         w.ue(0); // num_slice_groups_minus1
         w.ue(0); // num_ref_idx_l0_default_active_minus1
@@ -512,6 +1165,11 @@ impl Encoder {
         w.flag(true); // deblocking_filter_control_present_flag
         w.flag(false); // constrained_intra_pred_flag
         w.flag(false); // redundant_pic_cnt_present_flag
+        if self.s.cabac {
+            w.flag(true); // transform_8x8_mode_flag
+            w.flag(false); // pic_scaling_matrix_present_flag
+            w.se(0); // second_chroma_qp_index_offset
+        }
         w.trailing();
         nal(3, 8, &w.into_bytes())
     }
@@ -537,13 +1195,91 @@ impl Encoder {
 
     /// Encodes one picture (I420, 8-bit: Y w x h, U and V (w+1)/2 x (h+1)/2).
     /// Returns the MP4 sample (length-prefixed NAL units) and whether it's a key picture.
-    pub fn encode(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> (Vec<u8>, bool) {
+    /// Keep each coded picture's rebuilt planes in its `Coded` (checks only:
+    /// waits for each reference).
+    pub fn keep_rebuilt(&mut self, on: bool) {
+        self.keep = on;
+    }
+
+    /// Pictures the output is behind the input (B pictures wait for the next reference).
+    pub fn delay(&self) -> u64 {
+        self.s.bframes as u64
+    }
+
+    /// The next picture (display order); the pictures that are coded now, in
+    /// decoding order (none while one is held back to be a B picture).
+    pub fn push(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Vec<Coded> {
+        let n = self.display;
+        self.display += 1;
+        let key = n.is_multiple_of(self.s.gop.max(1) as u64);
+        let mut out = Vec::new();
+        if !self.s.bframes {
+            out.push(self.code_anchor(y, u, v, n, key));
+            return out;
+        }
+        if key {
+            // (A held picture becomes a P picture before the key.)
+            out.extend(self.flush());
+            out.push(self.code_anchor(y, u, v, n, true));
+            return out;
+        }
+        match self.held.take() {
+            None => self.held = Some((y.to_vec(), u.to_vec(), v.to_vec(), n)),
+            Some((hy, hu, hv, hn)) => {
+                out.push(self.code_anchor(y, u, v, n, false));
+                out.push(self.code_b(&hy, &hu, &hv, hn));
+            }
+        }
+        out
+    }
+
+    /// The picture still held back (at the end of the stream), as a P picture.
+    pub fn flush(&mut self) -> Vec<Coded> {
+        match self.held.take() {
+            Some((y, u, v, n)) => vec![self.code_anchor(&y, &u, &v, n, false)],
+            None => Vec::new(),
+        }
+    }
+
+    /// A B picture: list 0 the previous reference, list 1 the last one.
+    fn code_b(&mut self, y: &[u8], u: &[u8], v: &[u8], display: u64) -> Coded {
         self.load(y, u, v);
         self.take_ref();
-        let key = self.frame.is_multiple_of(self.s.gop.max(1) as u64);
+        self.bpic = true;
+        self.poc_lsb = (2 * (display - self.idr_display)) as u32 & 0xFFFF;
+        let qp = (self.qp + 2).min(51);
+        let mut sample = Vec::new();
+        for rbsp in self.slices(false, qp) {
+            let n = nal(0, 1, &rbsp);
+            sample.extend_from_slice(&(n.len() as u32).to_be_bytes());
+            sample.extend_from_slice(&n);
+        }
+        self.bpic = false;
+        // (Not a reference: frame_num stays for the next reference picture.)
+        let rebuilt = if self.keep {
+            let (w, h) = (self.s.width, self.s.height);
+            self.dec.as_mut().and_then(|d| d.decode(&sample).ok().flatten()).map(|(f, _)| {
+                std::array::from_fn(|k| {
+                    let p = &f.planes[k];
+                    let (pw, ph) = if k == 0 { (w, h) } else { (w.div_ceil(2), h.div_ceil(2)) };
+                    (0..ph).flat_map(|yy| p.data[yy * p.stride..yy * p.stride + pw].iter().map(|v| *v as u8).collect::<Vec<u8>>()).collect()
+                })
+            })
+        } else {
+            None
+        };
+        Coded { data: sample, key: false, display, rebuilt }
+    }
+
+    /// An I or P picture (a reference).
+    fn code_anchor(&mut self, y: &[u8], u: &[u8], v: &[u8], display: u64, key: bool) -> Coded {
+        self.load(y, u, v);
+        self.take_ref();
         if key {
             self.frame_num = 0;
+            self.idr_display = display;
         }
+        self.poc_lsb = (2 * (display - self.idr_display)) as u32 & 0xFFFF;
         // Rate control: the quantiser of this picture from how the last ones did.
         let qp = self.qp;
         let t0 = std::time::Instant::now();
@@ -570,6 +1306,17 @@ impl Encoder {
             };
             self.qp = (self.qp + step).clamp(12, 48);
         }
+        // B pictures: this one's macroblocks (co-located motion), and the last
+        // reference becomes the previous one (its buffers are reused for the new).
+        if self.s.bframes {
+            self.anchor_info.copy_from_slice(&self.info);
+            std::mem::swap(&mut self.refp0, &mut self.refp);
+            std::mem::swap(&mut self.ext0, &mut self.ext);
+            std::mem::swap(&mut self.ext0_w, &mut self.ext_w);
+            if self.refp[0].w != self.refp0[0].w || self.refp[0].h != self.refp0[0].h {
+                self.refp = self.refp0.clone();
+            }
+        }
         // The next reference (the picture as decoders show it, deblocked, and
         // its half samples) is made on its own thread; the next picture waits for it.
         let t1 = std::time::Instant::now();
@@ -594,7 +1341,8 @@ impl Encoder {
         if key {
             self.idr_id = (self.idr_id + 1) % 2;
         }
-        (sample, key)
+        let rebuilt = self.keep.then(|| self.rebuilt());
+        Coded { data: sample, key, display, rebuilt }
     }
 
     /// The source picture into the padded planes (edges repeated).
@@ -616,12 +1364,12 @@ impl Encoder {
     /// The picture's slices (bands of macroblock rows, one per core, coded at
     /// once: nothing is predicted across a slice's top edge); their RBSPs in order.
     fn slices(&mut self, key: bool, qp: i32) -> Vec<Vec<u8>> {
-        if !key {
+        if !key && !self.bpic {
             // The motion search reads only the pictures: every macroblock at once.
             let rows: Vec<std::sync::Mutex<Vec<((i32, i32), u32)>>> = (0..self.mbh).map(|_| std::sync::Mutex::new(Vec::new())).collect();
             let me = &*self;
             super::pool::run(self.mbh, &|r| {
-                let v: Vec<_> = (0..me.mbw).map(|x| me.search(x, r, (0, 0))).collect();
+                let v: Vec<_> = (0..me.mbw).map(|x| me.search(&me.rs_last(), x, r, (0, 0))).collect();
                 *rows[r].lock().unwrap_or_else(|e| e.into_inner()) = v;
             });
             self.searched = rows.into_iter().flat_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
@@ -651,22 +1399,34 @@ impl Encoder {
     fn slice(&mut self, key: bool, qp: i32, first: usize, last: usize) -> Vec<u8> {
         let mut w = BitWriter::new();
         w.ue((first * self.mbw) as u32); // first_mb_in_slice
-        w.ue(if key { 7 } else { 5 }); // slice_type: all I / all P
+        w.ue(if key { 7 } else if self.bpic { 6 } else { 5 }); // slice_type: all I / B / P
         w.ue(0); // pic_parameter_set_id
         w.u(LOG2_MAX_FRAME_NUM, self.frame_num);
         if key {
             w.ue(self.idr_id);
         }
+        if self.s.bframes {
+            w.u(16, self.poc_lsb); // pic_order_cnt_lsb
+        }
+        if self.bpic {
+            w.flag(true); // direct_spatial_mv_pred_flag
+        }
         if !key {
             w.flag(false); // num_ref_idx_active_override_flag
             w.flag(false); // ref_pic_list_modification_flag_l0
+            if self.bpic {
+                w.flag(false); // ref_pic_list_modification_flag_l1
+            }
         }
-        // dec_ref_pic_marking
+        // dec_ref_pic_marking (B pictures aren't references: none)
         if key {
             w.flag(false); // no_output_of_prior_pics_flag
             w.flag(false); // long_term_reference_flag
-        } else {
+        } else if !self.bpic {
             w.flag(false); // adaptive_ref_pic_marking_mode_flag
+        }
+        if self.s.cabac && !key {
+            w.ue(0); // cabac_init_idc
         }
         w.se(qp - 26); // slice_qp_delta
         w.ue(0); // disable_deblocking_filter_idc: the filter on (across slices too)
@@ -674,6 +1434,30 @@ impl Encoder {
         w.se(0); // slice_beta_offset_div2
         let mut skip_run = 0u32;
         let mut last_qp = qp;
+        if self.s.cabac {
+            // cabac_alignment_one_bit, then the macroblocks: each decided (its
+            // CAVLC form only for the costs), then written from its record.
+            while w.n != 0 {
+                w.flag(true);
+            }
+            let mut cab = CabacW::new(qp, if key { 0 } else { 1 });
+            for mby in first..last {
+                for mbx in 0..self.mbw {
+                    let mut scratch = BitWriter::new();
+                    if key {
+                        self.intra_mb(&mut scratch, mbx, mby, qp, &mut last_qp, false);
+                    } else if self.bpic {
+                        self.b_mb(&mut scratch, mbx, mby, qp, &mut last_qp);
+                    } else {
+                        self.p_mb(&mut scratch, mbx, mby, qp, &mut last_qp, &mut skip_run);
+                    }
+                    self.cabac_mb(&mut cab, mbx, mby, if key { 0 } else if self.bpic { 2 } else { 1 });
+                    cab.terminate(mby + 1 == last && mbx + 1 == self.mbw); // end_of_slice_flag
+                }
+            }
+            w.append(&cab.w);
+            return w.into_bytes();
+        }
         for mby in first..last {
             for mbx in 0..self.mbw {
                 if key {
@@ -868,10 +1652,12 @@ impl Encoder {
     /// The Intra_4x4 prediction (8.3.1.2) of the 4x4 block at (x0, y0) (luma
     /// samples) in `mode`, from the rebuilt picture; `avail` = (left, top,
     /// top-left). Only modes that need no samples above-right are used.
-    fn pred4(&self, x0: usize, y0: usize, mode: u8, avail: (bool, bool, bool)) -> [u8; 16] {
+    fn pred4(&self, x0: usize, y0: usize, mode: u8, avail: (bool, bool, bool), has_tr: bool) -> [u8; 16] {
         let r = &self.rec[0];
         // p(x, -1) for x in -1..3 and p(-1, y) for y in -1..3.
         let t = |x: isize| r.d[(y0 - 1) * r.w + (x0 as isize + x) as usize] as i32;
+        // p(x, -1) for x in 0..7: the top-right four repeat p(3, -1) when not yet decoded.
+        let tr = |x: isize| if x < 4 || has_tr { t(x) } else { t(3) };
         let l = |y: isize| r.d[(y0 as isize + y) as usize * r.w + x0 - 1] as i32;
         let (has_l, has_t, _) = avail;
         let mut p = [0u8; 16];
@@ -883,6 +1669,23 @@ impl Encoder {
                 let v = match mode {
                     0 => t(x),
                     1 => l(y),
+                    3 => {
+                        // diagonal down-left
+                        if x == 3 && y == 3 {
+                            (tr(6) + 3 * tr(7) + 2) >> 2
+                        } else {
+                            (tr(x + y) + 2 * tr(x + y + 1) + tr(x + y + 2) + 2) >> 2
+                        }
+                    }
+                    7 => {
+                        // vertical-left
+                        let k = x + (y >> 1);
+                        if y % 2 == 0 {
+                            (tr(k) + tr(k + 1) + 1) >> 1
+                        } else {
+                            (tr(k) + 2 * tr(k + 1) + tr(k + 2) + 2) >> 2
+                        }
+                    }
                     2 => {
                         let st: i32 = if has_t { (0..4).map(t).sum() } else { 0 };
                         let sl: i32 = if has_l { (0..4).map(l).sum() } else { 0 };
@@ -971,16 +1774,27 @@ impl Encoder {
         let mut modes = [2u8; 16];
         let mut lv = [[0i32; 16]; 16]; // raster blocks
         let mut mode_bits = BitWriter::new();
+        let mut rem: Vec<i8> = Vec::with_capacity(16);
         for blk in 0..16 {
             let (bx, by) = blk_pos(blk);
             let (px, py) = (x0 + bx * 4, y0 + by * 4);
             let has_l = bx > 0 || mbx > 0;
             let has_t = by > 0 || mby > top_row;
             let has_tl = (bx > 0 || mbx > 0) && (by > 0 || mby > top_row);
+            // The 4x4 block above-right: decoded already? (Above the macroblock:
+            // the one above / above-right; inside: earlier in coding order.)
+            let has_tr = if by == 0 {
+                mby > top_row && (bx < 3 || mbx + 1 < self.mbw)
+            } else if bx == 3 {
+                false
+            } else {
+                let (tx, ty) = (bx + 1, by - 1);
+                ((ty / 2) * 2 + tx / 2) * 4 + (ty % 2) * 2 + tx % 2 < blk
+            };
             let mut best = (2u8, u32::MAX, [0u8; 16]);
-            for mode in [0u8, 1, 2, 4, 5, 6, 8] {
+            for mode in [0u8, 1, 2, 3, 4, 5, 6, 7, 8] {
                 let ok = match mode {
-                    0 => has_t,
+                    0 | 3 | 7 => has_t,
                     1 | 8 => has_l,
                     2 => true,
                     _ => has_l && has_t && has_tl,
@@ -988,7 +1802,7 @@ impl Encoder {
                 if !ok {
                     continue;
                 }
-                let p = self.pred4(px, py, mode, (has_l, has_t, has_tl));
+                let p = self.pred4(px, py, mode, (has_l, has_t, has_tl), has_tr);
                 let mut sad = 0u32;
                 for yy in 0..4 {
                     for xx in 0..4 {
@@ -1003,9 +1817,11 @@ impl Encoder {
             let pm = self.pred_mode4(mbx, mby, &modes, bx, by);
             if mode == pm {
                 mode_bits.flag(true);
+                rem.push(-1);
             } else {
                 mode_bits.flag(false);
                 mode_bits.u(3, if mode < pm { mode } else { mode - 1 } as u32);
+                rem.push(if mode < pm { mode } else { mode - 1 } as i8);
             }
             modes[by * 4 + bx] = mode;
             // Residual, quantised, and rebuilt now (the next blocks predict from it).
@@ -1064,6 +1880,9 @@ impl Encoder {
         }
         self.put_chroma(mbx, mby, &crec);
         self.info[mby * self.mbw + mbx] = MbInfo { intra: true, modes: Some(modes), mv: (0, 0), nz };
+        let mut sy = Syn { kind: SYN_I4, cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, ..Default::default() };
+        sy.rem.copy_from_slice(&rem[..16]);
+        self.syn[mby * self.mbw + mbx] = sy;
     }
 
     /// An Intra_16x16 macroblock (in an I or a P slice).
@@ -1149,6 +1968,7 @@ impl Encoder {
         }
         self.put_chroma(mbx, mby, &crec);
         self.info[mby * self.mbw + mbx] = MbInfo { intra: true, modes: None, mv: (0, 0), nz };
+        self.syn[mby * self.mbw + mbx] = Syn { kind: SYN_I16, i16_pred: mode, cbp_l: cbp_luma, cbp_c: cbp_chroma, dc: dc_lv, luma: ac, cdc, cac, ..Default::default() };
         true
     }
 
@@ -1290,14 +2110,14 @@ impl Encoder {
 
     /// The prediction for motion vector `mv` (quarter samples; whole samples
     /// only here): 16x16 luma and two 8x8 chroma blocks.
-    fn mc(&self, mbx: usize, mby: usize, mv: (i32, i32)) -> ([u8; 256], [[u8; 64]; 2]) {
-        let l = self.luma16(mbx, mby, mv);
+    fn mc(&self, rs: &RefSet, mbx: usize, mby: usize, mv: (i32, i32)) -> ([u8; 256], [[u8; 64]; 2]) {
+        let l = self.luma16(rs, mbx, mby, mv);
         // Chroma: eighth samples, bilinear (8.4.2.2.2).
         let mut c = [[0u8; 64]; 2];
         let (fx, fy) = ((mv.0 & 7) as u32, (mv.1 & 7) as u32);
         let (cx, cy) = ((mbx * 8) as isize + (mv.0 >> 3) as isize, (mby * 8) as isize + (mv.1 >> 3) as isize);
         for (k, out) in c.iter_mut().enumerate() {
-            let r = &self.refp[1 + k];
+            let r = &rs.refp[1 + k];
             for y in 0..8 {
                 for x in 0..8 {
                     let (px, py) = (cx + x as isize, cy + y as isize);
@@ -1307,6 +2127,165 @@ impl Encoder {
             }
         }
         (l, c)
+    }
+
+    /// The last reference picture (P pictures' reference; B pictures' list 1).
+    fn rs_last(&self) -> RefSet<'_> {
+        RefSet { refp: &self.refp, ext: &self.ext, ext_w: self.ext_w }
+    }
+
+    /// The reference before it (B pictures' list 0).
+    fn rs_prev(&self) -> RefSet<'_> {
+        RefSet { refp: &self.refp0, ext: &self.ext0, ext_w: self.ext0_w }
+    }
+
+    /// A B picture's macroblock: spatial direct (B_Skip without coefficients),
+    /// list 0, list 1 or both (averaged), or intra; by SAD and vector bits.
+    fn b_mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32) {
+        let idx = mby * self.mbw + mbx;
+        let (x, y) = (mbx as isize, mby as isize);
+        let nb = |dx: isize, dy: isize| -> Option<BInfo> { self.mb(x + dx, y + dy).map(|_| self.binfo[(y + dy) as usize * self.mbw + (x + dx) as usize]) };
+        let (a, b) = (nb(-1, 0), nb(0, -1));
+        let c = nb(1, -1).or_else(|| nb(-1, -1));
+        // Vector prediction for list l, reference r (8.4.1.3, 16x16).
+        let pred = |l: usize, r: i8| -> (i32, i32) {
+            let get = |n: Option<BInfo>| n.map_or((false, -1i8, (0, 0)), |n| (true, n.r[l], if n.r[l] >= 0 { n.mv[l] } else { (0, 0) }));
+            let (a, b, c) = (get(a), get(b), get(c));
+            if !b.0 && !c.0 && a.0 {
+                return a.2;
+            }
+            let same: Vec<_> = [a, b, c].into_iter().filter(|n| n.1 == r).collect();
+            if same.len() == 1 {
+                return same[0].2;
+            }
+            let med = |p: i32, q: i32, s: i32| p.max(q).min(p.min(q).max(s));
+            (med(a.2 .0, b.2 .0, c.2 .0), med(a.2 .1, b.2 .1, c.2 .1))
+        };
+        // Spatial direct (8.4.1.2.2): the neighbours' smallest references,
+        // vectors predicted; zero where the co-located block barely moves.
+        let minpos = |p: i8, q: i8| if p >= 0 && q >= 0 { p.min(q) } else { p.max(q) };
+        let rf = |n: Option<BInfo>, l: usize| n.map_or(-1, |n| n.r[l]);
+        let mut dref = [minpos(rf(a, 0), minpos(rf(b, 0), rf(c, 0))), minpos(rf(a, 1), minpos(rf(b, 1), rf(c, 1)))];
+        let mut dmv = [(0, 0); 2];
+        if dref[0] < 0 && dref[1] < 0 {
+            dref = [0, 0];
+        } else {
+            let col = self.anchor_info[idx];
+            let col_zero = !col.intra && col.mv.0.abs() <= 1 && col.mv.1.abs() <= 1;
+            for l in 0..2 {
+                if dref[l] >= 0 {
+                    dmv[l] = if dref[l] == 0 && col_zero { (0, 0) } else { pred(l, dref[l]) };
+                }
+            }
+        }
+        let avg = |p: &[u8], q: &[u8], out: &mut [u8]| {
+            for ((o, a), b) in out.iter_mut().zip(p).zip(q) {
+                *o = ((*a as u16 + *b as u16 + 1) >> 1) as u8;
+            }
+        };
+        let (rs0, rs1) = (self.rs_prev(), self.rs_last());
+        let both = |m0: (i32, i32), m1: (i32, i32)| -> ([u8; 256], [[u8; 64]; 2]) {
+            let (l0, c0) = self.mc(&rs0, mbx, mby, m0);
+            let (l1, c1) = self.mc(&rs1, mbx, mby, m1);
+            let (mut l, mut cc) = ([0u8; 256], [[0u8; 64]; 2]);
+            avg(&l0, &l1, &mut l);
+            avg(&c0[0], &c1[0], &mut cc[0]);
+            avg(&c0[1], &c1[1], &mut cc[1]);
+            (l, cc)
+        };
+        let direct = match (dref[0] >= 0, dref[1] >= 0) {
+            (true, true) => both(dmv[0], dmv[1]),
+            (true, false) => self.mc(&rs0, mbx, mby, dmv[0]),
+            _ => self.mc(&rs1, mbx, mby, dmv[1]),
+        };
+        let (p0, p1) = (pred(0, 0), pred(1, 0));
+        let (mv0, sad0) = self.search(&rs0, mbx, mby, p0);
+        let (mv1, sad1) = self.search(&rs1, mbx, mby, p1);
+        let bi = both(mv0, mv1);
+        let bits = |d: i32| 2 * (32 - (d.unsigned_abs() * 2 + 1).leading_zeros());
+        let vb = |m: (i32, i32), p: (i32, i32)| bits(m.0 - p.0) + bits(m.1 - p.1);
+        let sad_d = self.sad16(&direct.0, mbx, mby);
+        let sad_bi = self.sad16(&bi.0, mbx, mby) + vb(mv0, p0) + vb(mv1, p1) + 6;
+        // (kind, cost): direct is favoured a little (it sends no vectors).
+        // Sending a type and vectors costs bits: direct (none) wins unless
+        // another is clearly better (about 20 bits' worth, lambda for SAD).
+        let bias = (20.0 * 0.85 * 2f64.powf((qp - 12) as f64 / 6.0)) as u32;
+        let cands = [(SYN_BDIR, sad_d), (SYN_BL0, sad0 + bias), (SYN_BL1, sad1 + bias), (SYN_BBI, sad_bi + bias)];
+        let (kind, best) = cands.iter().copied().min_by_key(|c| c.1).unwrap_or((SYN_BDIR, sad_d));
+        let (_, isad) = self.best_intra(mbx, mby);
+        if isad + 300 < best {
+            self.intra_mb(w, mbx, mby, qp, last_qp, true);
+            self.binfo[idx] = BInfo { r: [-1, -1], mv: [(0, 0); 2] };
+            return;
+        }
+        let (lp, cp, info) = match kind {
+            SYN_BDIR => (direct.0, direct.1, BInfo { r: dref, mv: dmv }),
+            SYN_BL0 => {
+                let (l, c) = self.mc(&rs0, mbx, mby, mv0);
+                (l, c, BInfo { r: [0, -1], mv: [mv0, (0, 0)] })
+            }
+            SYN_BL1 => {
+                let (l, c) = self.mc(&rs1, mbx, mby, mv1);
+                (l, c, BInfo { r: [-1, 0], mv: [(0, 0), mv1] })
+            }
+            _ => (bi.0, bi.1, BInfo { r: [0, 0], mv: [mv0, mv1] }),
+        };
+        // Residual (4x4), with stray small 8x8 blocks dropped as in P pictures.
+        let (x0, y0) = (mbx * 16, mby * 16);
+        let mut lv = [[0i32; 16]; 16];
+        for bk in 0..16 {
+            let (bx, by) = ((bk % 4) * 4, (bk / 4) * 4);
+            let mut res = [0i32; 16];
+            for yy in 0..4 {
+                for xx in 0..4 {
+                    res[yy * 4 + xx] = self.cur[0].d[(y0 + by + yy) * self.cur[0].w + x0 + bx + xx] as i32 - lp[(by + yy) * 16 + bx + xx] as i32;
+                }
+            }
+            lv[bk] = quant4(&fdct4(&res), qp, false, false);
+        }
+        let mut cbp_luma = 0u8;
+        for b8 in 0..4 {
+            let blocks = [0, 1, 4, 5].map(|k| (b8 % 2) * 2 + (b8 / 2) * 8 + k);
+            let energy: i32 = blocks.iter().map(|&bk| lv[bk].iter().map(|v| v.abs()).sum::<i32>()).sum();
+            let ones = blocks.iter().all(|&bk| lv[bk].iter().all(|v| v.abs() <= 1));
+            if energy > 0 && !(ones && energy <= 3) {
+                cbp_luma |= 1 << b8;
+            } else {
+                for &bk in &blocks {
+                    lv[bk] = [0; 16];
+                }
+            }
+        }
+        let (cdc, cac, crec) = self.chroma_residual(mbx, mby, qp, false, Some(&cp));
+        let cbp_chroma = Self::cbp_chroma(&cdc, &cac);
+        let kind = if kind == SYN_BDIR && cbp_luma == 0 && cbp_chroma == 0 { SYN_BSKIP } else { kind };
+        let mvd = if info.r[0] >= 0 { (info.mv[0].0 - p0.0, info.mv[0].1 - p0.1) } else { (0, 0) };
+        let mvd1 = if info.r[1] >= 0 { (info.mv[1].0 - p1.0, info.mv[1].1 - p1.1) } else { (0, 0) };
+        let is_direct = kind == SYN_BDIR || kind == SYN_BSKIP;
+        self.syn[idx] = Syn { kind, mvd: if is_direct { (0, 0) } else { mvd }, mvd1: if is_direct { (0, 0) } else { mvd1 }, cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, ..Default::default() };
+        self.binfo[idx] = info;
+        // Rebuild (intra neighbours predict from it).
+        for bk in 0..16 {
+            let (bx, by) = ((bk % 4) * 4, (bk / 4) * 4);
+            let mut blk = lv[bk];
+            let res = if blk.iter().any(|v| *v != 0) {
+                dequant4(&mut blk, qp, false);
+                idct4(&mut blk);
+                blk
+            } else {
+                [0; 16]
+            };
+            let rr = &mut self.rec[0];
+            for yy in 0..4 {
+                for xx in 0..4 {
+                    let p = lp[(by + yy) * 16 + bx + xx] as i32 + res[yy * 4 + xx];
+                    rr.d[(y0 + by + yy) * rr.w + x0 + bx + xx] = p.clamp(0, 255) as u8;
+                }
+            }
+        }
+        let crec = if cbp_chroma == 0 { cp } else { crec };
+        self.put_chroma(mbx, mby, &crec);
+        self.info[idx] = MbInfo { intra: false, modes: None, mv: (0, 0), nz: [0; 24] };
     }
 
     /// Waits for the reference being made for this picture (if any) and puts it in place.
@@ -1437,8 +2416,8 @@ impl Encoder {
     /// Where the samples of quarter offset (fx, fy) come from (Table 8-12):
     /// one plane (whole or half samples) or the average of two, each with its
     /// own offset (0 or one sample right / down) in the extended planes.
-    fn qsrc(&self, fx: i32, fy: i32) -> ((usize, usize), Option<(usize, usize)>) {
-        let w = self.ext_w;
+    fn qsrc(&self, rs: &RefSet, fx: i32, fy: i32) -> ((usize, usize), Option<(usize, usize)>) {
+        let w = rs.ext_w;
         let (g, b, h, j) = ((0, 0), (1, 0), (2, 0), (3, 0));
         let right = |p: (usize, usize)| (p.0, p.1 + 1);
         let down = |p: (usize, usize)| (p.0, p.1 + w);
@@ -1464,16 +2443,16 @@ impl Encoder {
 
     /// Row `y` (16 samples) of the prediction for `mv` (quarter samples) at block (x0, y0).
     #[inline]
-    fn pred_row(&self, x0: usize, y0: usize, mv: (i32, i32), y: usize, out: &mut [u8; 16]) {
-        let w = self.ext_w;
+    fn pred_row(&self, rs: &RefSet, x0: usize, y0: usize, mv: (i32, i32), y: usize, out: &mut [u8; 16]) {
+        let w = rs.ext_w;
         let (bx, by) = (x0 as isize + (mv.0 >> 2) as isize + EXT as isize, y0 as isize + (mv.1 >> 2) as isize + EXT as isize);
         let base = (by as usize + y) * w + bx as usize;
-        let (a, b) = self.qsrc(mv.0 & 3, mv.1 & 3);
-        let pa = &self.ext[a.0][base + a.1..base + a.1 + 16];
+        let (a, b) = self.qsrc(rs, mv.0 & 3, mv.1 & 3);
+        let pa = &rs.ext[a.0][base + a.1..base + a.1 + 16];
         match b {
             None => out.copy_from_slice(pa),
             Some(b) => {
-                let pb = &self.ext[b.0][base + b.1..base + b.1 + 16];
+                let pb = &rs.ext[b.0][base + b.1..base + b.1 + 16];
                 for ((o, p), q) in out.iter_mut().zip(pa).zip(pb) {
                     *o = ((*p as u32 + *q as u32 + 1) >> 1) as u8;
                 }
@@ -1482,23 +2461,23 @@ impl Encoder {
     }
 
     /// The 16x16 luma prediction for `mv` (quarter samples).
-    fn luma16(&self, mbx: usize, mby: usize, mv: (i32, i32)) -> [u8; 256] {
+    fn luma16(&self, rs: &RefSet, mbx: usize, mby: usize, mv: (i32, i32)) -> [u8; 256] {
         let mut l = [0u8; 256];
         let mut row = [0u8; 16];
         for y in 0..16 {
-            self.pred_row(mbx * 16, mby * 16, mv, y, &mut row);
+            self.pred_row(rs, mbx * 16, mby * 16, mv, y, &mut row);
             l[y * 16..y * 16 + 16].copy_from_slice(&row);
         }
         l
     }
 
-    fn sad_q(&self, mbx: usize, mby: usize, mv: (i32, i32), best: u32) -> u32 {
+    fn sad_q(&self, rs: &RefSet, mbx: usize, mby: usize, mv: (i32, i32), best: u32) -> u32 {
         let c = &self.cur[0];
         let (x0, y0) = (mbx * 16, mby * 16);
         let mut row = [0u8; 16];
         let mut s = 0u32;
         for y in 0..16 {
-            self.pred_row(x0, y0, mv, y, &mut row);
+            self.pred_row(rs, x0, y0, mv, y, &mut row);
             let src = &c.d[(y0 + y) * c.w + x0..(y0 + y) * c.w + x0 + 16];
             for (a, b) in src.iter().zip(&row) {
                 s += (*a as i32 - *b as i32).unsigned_abs();
@@ -1510,9 +2489,9 @@ impl Encoder {
         s
     }
 
-    fn sad_ref(&self, mbx: usize, mby: usize, dx: i32, dy: i32, best: u32) -> u32 {
+    fn sad_ref(&self, rs: &RefSet, mbx: usize, mby: usize, dx: i32, dy: i32, best: u32) -> u32 {
         let c = &self.cur[0];
-        let r = &self.refp[0];
+        let r = &rs.refp[0];
         let (x0, y0) = (mbx * 16, mby * 16);
         let (rx, ry) = (x0 as isize + dx as isize, y0 as isize + dy as isize);
         let inside = rx >= 0 && ry >= 0 && rx as usize + 16 <= r.w && ry as usize + 16 <= r.h;
@@ -1538,7 +2517,7 @@ impl Encoder {
 
     /// Whole-sample motion search: the predictor, zero, then a small diamond
     /// walk from the best (and a wider first step). Returns (mv in quarter samples, SAD).
-    fn search(&self, mbx: usize, mby: usize, pred: (i32, i32)) -> ((i32, i32), u32) {
+    fn search(&self, rs: &RefSet, mbx: usize, mby: usize, pred: (i32, i32)) -> ((i32, i32), u32) {
         let range = RANGE;
         // The vector's bits weigh in a little (lambda ~ the quantiser).
         let bits = |d: i32| 2 * (32 - (d.unsigned_abs() * 2 + 1).leading_zeros());
@@ -1548,7 +2527,7 @@ impl Encoder {
             if dx.abs() > range || dy.abs() > range {
                 return;
             }
-            let s = self.sad_ref(mbx, mby, dx, dy, best.1).saturating_add(cost(dx, dy));
+            let s = self.sad_ref(rs, mbx, mby, dx, dy, best.1).saturating_add(cost(dx, dy));
             if s < best.1 {
                 *best = ((dx, dy), s);
             }
@@ -1578,7 +2557,7 @@ impl Encoder {
             let (cx, cy) = q.0;
             for (dx, dy) in [(step, 0), (-step, 0), (0, step), (0, -step), (step, step), (step, -step), (-step, step), (-step, -step)] {
                 let mv = (cx + dx, cy + dy);
-                let s = self.sad_q(mbx, mby, mv, q.1).saturating_add(bits(mv.0 - pred.0) + bits(mv.1 - pred.1));
+                let s = self.sad_q(rs, mbx, mby, mv, q.1).saturating_add(bits(mv.0 - pred.0) + bits(mv.1 - pred.1));
                 if s < q.1 {
                     q = (mv, s);
                 }
@@ -1591,11 +2570,11 @@ impl Encoder {
     fn p_mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, skip_run: &mut u32) -> bool {
         let (pred, skip_mv) = self.mv_pred(mbx, mby);
         // The searched vector, or the skip vector when it's (almost) as good: skipping costs nothing.
-        let (mut mv, mut sad) = self.searched.get(mby * self.mbw + mbx).copied().unwrap_or_else(|| self.search(mbx, mby, pred));
+        let (mut mv, mut sad) = self.searched.get(mby * self.mbw + mbx).copied().unwrap_or_else(|| self.search(&self.rs_last(), mbx, mby, pred));
         let bits = |d: i32| 2 * (32 - (d.unsigned_abs() * 2 + 1).leading_zeros());
         sad = sad.saturating_sub(bits(mv.0) + bits(mv.1)) + bits(mv.0 - pred.0) + bits(mv.1 - pred.1);
         if mv != skip_mv {
-            let s = self.sad_q(mbx, mby, skip_mv, sad.saturating_add(64));
+            let s = self.sad_q(&self.rs_last(), mbx, mby, skip_mv, sad.saturating_add(64));
             if s <= sad + 48 {
                 (mv, sad) = (skip_mv, s);
             }
@@ -1606,7 +2585,7 @@ impl Encoder {
             *skip_run = 0;
             return self.intra_mb(w, mbx, mby, qp, last_qp, true);
         }
-        let (lp, cp) = self.mc(mbx, mby, mv);
+        let (lp, cp) = self.mc(&self.rs_last(), mbx, mby, mv);
         let (x0, y0) = (mbx * 16, mby * 16);
         let mut lv = [[0i32; 16]; 16]; // raster blocks
         for b in 0..16 {
@@ -1634,9 +2613,76 @@ impl Encoder {
                 }
             }
         }
+        // The 8x8 transform instead (CABAC streams), when it costs less.
+        let mut t8: Option<[[i32; 64]; 4]> = None;
+        // (TIEPHOID_NO_8X8: 4x4 only, for comparing.)
+        static NO_8X8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if self.s.cabac && !*NO_8X8.get_or_init(|| std::env::var_os("TIEPHOID_NO_8X8").is_some()) {
+            let lambda = 0.85 * 2f64.powf((qp - 12) as f64 / 3.0);
+            let src = |x: usize, y: usize| self.cur[0].d[(y0 + y) * self.cur[0].w + x0 + x] as i32;
+            let (mut ssd4, mut ssd8, mut bits4, mut bits8) = (0f64, 0f64, 0f64, 0f64);
+            let mut l8 = [[0i32; 64]; 4];
+            let mut cbp8 = 0u8;
+            for b8 in 0..4 {
+                let (ox, oy) = ((b8 % 2) * 8, (b8 / 2) * 8);
+                let mut res = [0i32; 64];
+                for y in 0..8 {
+                    for x in 0..8 {
+                        res[y * 8 + x] = src(ox + x, oy + y) - lp[(oy + y) * 16 + ox + x] as i32;
+                    }
+                }
+                let mut l = quant8(&res, qp);
+                let energy: i32 = l.iter().map(|v| v.abs()).sum();
+                if energy == 0 || (l.iter().all(|v| v.abs() <= 1) && energy <= 3) {
+                    l = [0; 64];
+                } else {
+                    cbp8 |= 1 << b8;
+                }
+                bits8 += level_bits(&ZIGZAG_8X8.map(|i| l[i as usize]));
+                let mut d = l;
+                let rec8 = if l.iter().any(|v| *v != 0) {
+                    dequant8(&mut d, qp);
+                    idct8(&mut d);
+                    d
+                } else {
+                    [0; 64]
+                };
+                for i in 0..64 {
+                    ssd8 += ((res[i] - rec8[i]) as f64).powi(2);
+                }
+                l8[b8] = l;
+            }
+            for b in 0..16 {
+                let (bx, by) = ((b % 4) * 4, (b / 4) * 4);
+                bits4 += level_bits(&ZZ4.map(|i| lv[b][i]));
+                let mut d = lv[b];
+                let rr = if d.iter().any(|v| *v != 0) {
+                    dequant4(&mut d, qp, false);
+                    idct4(&mut d);
+                    d
+                } else {
+                    [0; 16]
+                };
+                for yy in 0..4 {
+                    for xx in 0..4 {
+                        let e = src(bx + xx, by + yy) - lp[(by + yy) * 16 + bx + xx] as i32 - rr[yy * 4 + xx];
+                        ssd4 += (e as f64).powi(2);
+                    }
+                }
+            }
+            if cbp8 != 0 && ssd8 + lambda * bits8 < ssd4 + lambda * bits4 {
+                cbp_luma = cbp8;
+                t8 = Some(l8);
+            }
+        }
         let (cdc, cac, crec) = self.chroma_residual(mbx, mby, qp, false, Some(&cp));
         let cbp_chroma = Self::cbp_chroma(&cdc, &cac);
         let cbp = cbp_luma | (cbp_chroma << 4);
+        self.syn[mby * self.mbw + mbx] = if cbp == 0 && mv == skip_mv {
+            Syn { kind: SYN_SKIP, ..Default::default() }
+        } else {
+            Syn { kind: SYN_P16, mvd: (mv.0 - pred.0, mv.1 - pred.1), cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, t8: t8.is_some(), luma8: t8.unwrap_or([[0; 64]; 4]), ..Default::default() }
+        };
         if cbp == 0 && mv == skip_mv {
             *skip_run += 1;
         } else {
@@ -1648,7 +2694,8 @@ impl Encoder {
             w.ue(cbp_code_inter(cbp));
         }
         let mut nz = [0u8; 24];
-        if cbp != 0 {
+        // (CABAC streams: the record is written instead; nothing reads this.)
+        if cbp != 0 && !self.s.cabac {
             w.se(qp - *last_qp);
             *last_qp = qp;
             for blk in 0..16 {
@@ -1664,7 +2711,30 @@ impl Encoder {
             self.write_chroma(w, mbx, mby, &cdc, &cac, cbp_chroma, &mut nz);
         }
         // Rebuild.
+        if let Some(l8) = &t8 {
+            for (b8, l) in l8.iter().enumerate() {
+                let (ox, oy) = ((b8 % 2) * 8, (b8 / 2) * 8);
+                let mut d = *l;
+                let res = if d.iter().any(|v| *v != 0) {
+                    dequant8(&mut d, qp);
+                    idct8(&mut d);
+                    d
+                } else {
+                    [0; 64]
+                };
+                let r = &mut self.rec[0];
+                for y in 0..8 {
+                    for x in 0..8 {
+                        let p = lp[(oy + y) * 16 + ox + x] as i32 + res[y * 8 + x];
+                        r.d[(y0 + oy + y) * r.w + x0 + ox + x] = p.clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
         for b in 0..16 {
+            if t8.is_some() {
+                break;
+            }
             let (bx, by) = ((b % 4) * 4, (b / 4) * 4);
             let mut blk = lv[b];
             let res = if blk.iter().any(|v| *v != 0) {
@@ -1742,17 +2812,27 @@ mod tests {
     /// encoder's rebuilt pictures; those are close to the source.
     #[test]
     fn our_decoder_shows_what_the_encoder_rebuilt() {
-        for (w, h) in [(64usize, 48usize), (70, 38)] {
-            let mut enc = Encoder::new(Settings { width: w, height: h, fps: 30.0, bitrate: 0, qp: 26, gop: 5 });
+        for (w, h, cabac, bframes) in [(64usize, 48usize, false, false), (70, 38, false, false), (64, 48, true, false), (70, 38, true, false), (160, 96, true, false), (64, 48, true, true), (70, 38, true, true), (160, 96, true, true)] {
+            let mut enc = Encoder::new(Settings { width: w, height: h, fps: 30.0, bitrate: 0, qp: 26, gop: 5, cabac, bframes });
+            enc.keep_rebuilt(true);
             let mut dec = crate::media::h264::H264Decoder::new(&enc.avcc()).expect("our decoder takes the avcC");
-            let mut sizes = Vec::new();
-            for t in 0..12 {
-                let (y, u, v) = picture(w, h, t);
-                let (sample, key) = enc.encode(&y, &u, &v);
-                assert_eq!(key, t % 5 == 0);
-                sizes.push(sample.len());
-                let (f, _) = dec.decode(&sample).expect("decodes").expect("a picture");
-                let rec = enc.rebuilt();
+            let mut sizes = vec![0usize; 12];
+            let mut seen = 0;
+            for k in 0..=12 {
+                let coded = if k < 12 {
+                    let (y, u, v) = picture(w, h, k);
+                    enc.push(&y, &u, &v)
+                } else {
+                    enc.flush()
+                };
+                for c in coded {
+                let t = c.display as usize;
+                seen += 1;
+                let (y, _, _) = picture(w, h, t);
+                assert_eq!(c.key, t % 5 == 0, "{w}x{h} picture {t}");
+                sizes[t] = c.data.len();
+                let (f, _) = dec.decode(&c.data).expect("decodes").expect("a picture");
+                let rec = c.rebuilt.expect("kept");
                 assert_eq!((f.width, f.height), (w, h));
                 for (k, plane) in rec.iter().enumerate() {
                     let p = &f.planes[k];
@@ -1766,8 +2846,10 @@ mod tests {
                 }
                 let q = psnr(&rec[0], &y);
                 assert!(q > 30.0, "{w}x{h} picture {t}: PSNR {q:.1} dB");
+                }
             }
-            // P pictures are much smaller than key pictures.
+            assert_eq!(seen, 12);
+            // P / B pictures are much smaller than key pictures.
             assert!(sizes[2] * 2 < sizes[0], "P {} vs I {}", sizes[2], sizes[0]);
         }
     }

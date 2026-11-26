@@ -281,8 +281,8 @@ fn show_message(msg: &str, ok: bool) {
     }
     #[cfg(not(windows))]
     {
-        let _ = ok;
         println!("{msg}");
+        platform::tell_user(msg, !ok);
     }
 }
 
@@ -329,7 +329,7 @@ fn h264_encode(args: &[String]) -> i32 {
     };
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let fsz = w * h + 2 * cw * ch;
-    let mut enc = media::h264_enc::Encoder::new(media::h264_enc::Settings { width: w, height: h, fps, bitrate, qp, gop: (fps * 2.0).round() as u32 });
+    let mut enc = media::h264_enc::Encoder::new(media::h264_enc::Settings { width: w, height: h, fps, bitrate, qp, gop: (fps * 2.0).round() as u32, cabac: std::env::var_os("TIEPHOID_CAVLC").is_none(), bframes: std::env::var_os("TIEPHOID_NO_B").is_none() });
     let spec = media::mp4_write::TrackSpec::Video { kind: media::mp4_write::VideoKind::H264, width: w as u16, height: h as u16, config: enc.avcc(), timescale: 90_000 };
     let mut mux = match media::mp4_write::Mp4Mux::create(std::path::Path::new(out), &[spec]) {
         Ok(m) => m,
@@ -342,23 +342,43 @@ fn h264_encode(args: &[String]) -> i32 {
     let dur = (90_000.0 / fps).round() as u32;
     let t0 = std::time::Instant::now();
     let (mut bytes, mut n, mut se) = (0usize, 0usize, 0f64);
-    for f in data.chunks_exact(fsz) {
-        let (y, rest) = f.split_at(w * h);
-        let (u, v) = rest.split_at(cw * ch);
-        let (sample, key) = enc.encode(y, u, v);
-        bytes += sample.len();
-        if let Err(e) = mux.write(0, &sample, dur, 0, key) {
-            eprintln!("{out}: {e}");
-            return 1;
+    enc.keep_rebuilt(true);
+    let frames: Vec<&[u8]> = data.chunks_exact(fsz).collect();
+    let mut shown: Vec<(u64, [Vec<u8>; 3])> = Vec::new();
+    let mut written = 0u64;
+    for k in 0..=frames.len() {
+        let coded = match frames.get(k) {
+            Some(f) => {
+                let (y, rest) = f.split_at(w * h);
+                let (u, v) = rest.split_at(cw * ch);
+                enc.push(y, u, v)
+            }
+            None => enc.flush(),
+        };
+        for c in coded {
+            bytes += c.data.len();
+            // Shown at its display time (B pictures come after the picture they precede).
+            let cts = (c.display + enc.delay()).saturating_sub(written) as u32 * dur;
+            if let Err(e) = mux.write(0, &c.data, dur, cts, c.key) {
+                eprintln!("{out}: {e}");
+                return 1;
+            }
+            written += 1;
+            if let Some(r) = c.rebuilt {
+                let src = &frames[c.display as usize][..w * h];
+                se += r[0].iter().zip(src).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
+                shown.push((c.display, r));
+            }
+            n += 1;
         }
-        let rec = enc.rebuilt();
-        se += rec[0].iter().zip(y).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
-        if let Some(r) = rec_out.as_mut() {
-            for p in &rec {
+    }
+    shown.sort_by_key(|s| s.0);
+    if let Some(r) = rec_out.as_mut() {
+        for (_, planes) in &shown {
+            for p in planes {
                 r.extend_from_slice(p);
             }
         }
-        n += 1;
     }
     if let Err(e) = mux.finish() {
         eprintln!("{out}: {e}");
@@ -376,6 +396,75 @@ fn h264_encode(args: &[String]) -> i32 {
         bytes as f64 * 8.0 / (n.max(1) as f64 / fps) / 1000.0,
         if mse > 0.0 { 10.0 * (255.0f64 * 255.0 / mse).log10() } else { 99.0 }
     );
+    0
+}
+
+/// --vp9-decode <file> <out.yuv | NUL | crc | crc16> [max frames]: Tiephoid's
+/// own VP9 decoder on a file ("crc": ffmpeg framecrc-style adler32 per frame).
+fn vp9_decode(args: &[String]) -> i32 {
+    let (Some(file), Some(out)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: --vp9-decode <file> <out.yuv | NUL | crc | crc16> [max frames]");
+        return 2;
+    };
+    let max: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+    let mut dmx = match media::open(std::path::Path::new(file)) {
+        Ok(d) => d,
+        Err(e) => {
+            println!("error: {e}");
+            return 1;
+        }
+    };
+    let info = dmx.info().clone();
+    let Some(v) = info.streams.iter().find(|s| s.codec == media::Codec::Vp9) else {
+        println!("no VP9 stream");
+        return 1;
+    };
+    let mut dec = media::vp9::Vp9Decoder::new();
+    let mut yuv = Vec::new();
+    let keep = !(out.eq_ignore_ascii_case("nul") || out == "crc" || out == "crc16");
+    let mut n = 0;
+    let t0 = std::time::Instant::now();
+    'packets: while let Ok(Some(p)) = dmx.next_packet() {
+        if p.stream != v.index {
+            continue;
+        }
+        let frames = match dec.decode(&p.data) {
+            Ok(f) => f,
+            Err(e) => {
+                println!("stopped after {n} frame(s): {e}");
+                return 1;
+            }
+        };
+        for f in frames {
+            if n >= max {
+                break 'packets;
+            }
+            if out == "crc" || out == "crc16" {
+                let d = if out == "crc16" { f.to_yuv16le() } else { f.to_yuv8() };
+                let (mut a, mut b) = (0u32, 0u32);
+                for chunk in d.chunks(5552) {
+                    for &v in chunk {
+                        a += v as u32;
+                        b += a;
+                    }
+                    a %= 65521;
+                    b %= 65521;
+                }
+                println!("{n} 0x{:08x}", (b << 16) | a);
+            } else if keep {
+                yuv.extend_from_slice(&f.to_yuv8());
+            }
+            n += 1;
+        }
+    }
+    let secs = t0.elapsed().as_secs_f64();
+    println!("{n} frames in {secs:.2} s ({:.1} ms/frame)", secs * 1000.0 / n.max(1) as f64);
+    if keep {
+        if let Err(e) = std::fs::write(out, &yuv) {
+            println!("error writing {out}: {e}");
+            return 1;
+        }
+    }
     0
 }
 
@@ -1038,6 +1127,16 @@ fn install_crash_log() {
 fn main() {
     install_crash_log();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Command-line runs on Unix: output piped into `head` and the like ends
+    // quietly when the reader goes (default SIGPIPE), not with a panic.
+    #[cfg(unix)]
+    if args.first().is_some_and(|a| a.starts_with("--")) {
+        extern "C" {
+            fn signal(sig: i32, handler: usize) -> usize;
+        }
+        // SAFETY: SIGPIPE (13) back to its default action (SIG_DFL = 0).
+        unsafe { signal(13, 0) };
+    }
     if let Some(mode) = args.first().filter(|a| *a == "--install" || *a == "--uninstall") {
         let r = if mode == "--install" { platform::install::install() } else { platform::install::uninstall() };
         let (ok, msg) = match r {
@@ -1091,6 +1190,10 @@ fn main() {
     if args.first().map(|a| a == "--av1-decode").unwrap_or(false) {
         attach_console();
         std::process::exit(av1_decode(&args[1..]));
+    }
+    if args.first().map(|a| a == "--vp9-decode").unwrap_or(false) {
+        attach_console();
+        std::process::exit(vp9_decode(&args[1..]));
     }
     if args.first().map(|a| a.starts_with("--")).unwrap_or(false) {
         attach_console();

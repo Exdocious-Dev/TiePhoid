@@ -460,6 +460,8 @@ pub struct Prefs {
     pub light_preview: bool,
     /// Draw the interface with the graphics card (OpenGL 2.1); off = on the CPU (next start).
     pub gpu_draw: bool,
+    /// Export effects, transitions and layers with the graphics card's shaders (same picture, faster).
+    pub gpu_effects: bool,
     /// Preview from proxies when a video has one.
     pub use_proxies: bool,
     // Quiet times (the active settings) and smooth cuts
@@ -537,6 +539,7 @@ impl Default for Prefs {
             hw_encode: true,
             light_preview: false,
             gpu_draw: true,
+            gpu_effects: true,
             use_proxies: true,
             quiet_threshold: -42.0,
             quiet_keep: 0.6,
@@ -701,6 +704,7 @@ impl Prefs {
                 "performance.hw_encode" => p.hw_encode = b(v),
                 "performance.light_preview" => p.light_preview = b(v),
                 "performance.gpu_draw" => p.gpu_draw = b(v),
+                "performance.gpu_effects" => p.gpu_effects = b(v),
                 "performance.use_proxies" => p.use_proxies = b(v),
                 "quiet.threshold_db" => p.quiet_threshold = v.parse::<f32>().ok().filter(|x| (-90.0..=0.0).contains(x)).unwrap_or(p.quiet_threshold),
                 "quiet.keep_around" => p.quiet_keep = v.parse::<f64>().ok().filter(|x| (0.0..=5.0).contains(x)).unwrap_or(p.quiet_keep),
@@ -785,6 +789,7 @@ impl Prefs {
         kv("performance.hw_encode", self.hw_encode.to_string());
         kv("performance.light_preview", self.light_preview.to_string());
         kv("performance.gpu_draw", self.gpu_draw.to_string());
+        kv("performance.gpu_effects", self.gpu_effects.to_string());
         kv("performance.use_proxies", self.use_proxies.to_string());
         kv("quiet.threshold_db", self.quiet_threshold.to_string());
         kv("quiet.keep_around", self.quiet_keep.to_string());

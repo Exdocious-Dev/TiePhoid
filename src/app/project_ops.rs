@@ -459,6 +459,26 @@ impl Tiephoid {
             return;
         }
         self.last_autosave = Instant::now();
+        self.write_autosave();
+    }
+
+    /// The session is ending (logout / shutdown): unsaved work goes to an
+    /// autosave and the session stays marked, so the next start offers it, as
+    /// after a crash; with nothing unsaved it's a normal close. No questions.
+    pub(super) fn session_ending(&mut self) {
+        if self.is_dirty(true) {
+            self.write_autosave();
+            self.quit = true;
+        } else {
+            self.run_then(Then::Quit);
+        }
+    }
+
+    /// The project as it is now into this session's autosave (if it differs).
+    fn write_autosave(&mut self) {
+        if !self.session {
+            return;
+        }
         let content = self.editor.project_text(None, false);
         if content == self.saved_text || content == self.autosaved_text {
             return; // nothing unsaved, or already written

@@ -81,6 +81,9 @@ pub struct ExportJob {
     /// transition between two clips of one file needs no seeking.
     lanes: HashMap<u64, usize>,
     fps: f64,
+    /// Effects, transitions and layers drawn on the graphics card when it can
+    /// (the picture is the same either way).
+    pub gpu: bool,
 }
 
 /// Shared state of a running export.
@@ -158,6 +161,7 @@ impl ExportJob {
             media,
             audio,
             fps: ed.fps,
+            gpu: super::gpu_fx::enabled(),
         })
     }
 
@@ -214,7 +218,17 @@ impl ExportJob {
     }
 
 
-    /// Render and encode; returns the number of frames written.
+    /// Clip `c`'s source frame at `st` (its file's reader made when first needed).
+    fn frame_of<'r>(&self, readers: &'r mut HashMap<(u64, usize), Reader>, c: &Clip, st: f64) -> Result<Option<&'r Frame>, String> {
+        let Some((file, stream, codec)) = self.media.get(&c.media).cloned() else { return Ok(None) };
+        let key = (c.media, self.lanes.get(&c.id).copied().unwrap_or(0));
+        let r = match readers.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => v.insert(Reader::open(&file, stream, codec)?),
+        };
+        r.frame_at(st)
+    }
+
     /// Whether this export is sound only (a .wav file).
     pub fn is_wav(&self) -> bool {
         self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
@@ -294,7 +308,13 @@ impl ExportJob {
                 let mut readers: HashMap<(u64, usize), Reader> = HashMap::new();
                 let mut incoming = vec![0u8; w * h * 3 / 2];
                 let mut layer = vec![0u8; w * h * 3 / 2];
-                let (mut t_dec, t_draw) = (0f64, 0f64);
+                let (mut t_dec, mut t_draw) = (0f64, 0f64);
+                // The graphics card's shaders, made when the first frame with
+                // work on it comes (and not again if that fails).
+                let mut gpu: Option<super::gpu_fx::GpuFx> = None;
+                let mut gpu_failed = !self.gpu;
+                let gpu_always = std::env::var_os("TIEPHOID_GPU_FX").is_some();
+                let mut gpu_frames = 0u64;
                 for n in 0..frames {
                     if p.cancel.load(Ordering::Relaxed) {
                         break;
@@ -303,90 +323,184 @@ impl ExportJob {
                     let t = a + (n as u128 * den) as f64 / num as f64;
                     let t0 = std::time::Instant::now();
                     let mut err = None;
-                    // Draws clip `c` at source time `st` into `buf`: false if it has no frame there.
-                    let mut draw = |c: &Clip, st: f64, buf: &mut [u8]| -> bool {
-                        let Some((file, stream, codec)) = self.media.get(&c.media).cloned() else { return false };
-                        let key = (c.media, self.lanes.get(&c.id).copied().unwrap_or(0));
-                        let r = match readers.entry(key) {
-                            std::collections::hash_map::Entry::Occupied(e) => Ok(e.into_mut()),
-                            std::collections::hash_map::Entry::Vacant(v) => Reader::open(&file, stream, codec).map(|r| v.insert(r)),
-                        };
-                        match r.and_then(|r| r.frame_at(st)) {
-                            Ok(Some(f)) => {
-                                draw_fit(f, buf, w, h, self.fill);
-                                let base = super::compose::keyed_fx(c, t);
-                                let fx = self.tracks.get(c.track).map_or(std::borrow::Cow::Borrowed(&base), |tr| super::fxregion::grade_at(&base, &tr.fx, t));
-                                super::videofx::apply_i420(&fx, buf, w, h);
-                                true
-                            }
-                            Ok(None) => false,
-                            Err(e) => {
-                                err = Some(e);
-                                false
-                            }
-                        }
-                    };
-                    use super::transitions::{blend_i420, fade_i420, Shot};
-                    // One track's shot drawn full frame into `buf`.
-                    let mut render = |shot: &Shot, buf: &mut [u8], incoming: &mut [u8]| -> bool {
-                        match *shot {
-                            Shot::None => false,
-                            Shot::One(c, st) => draw(c, st, buf),
-                            Shot::Fade { clip: (c, st), black: k } => {
-                                let d = draw(c, st, buf);
-                                if d {
-                                    fade_i420(buf, w, h, k);
-                                }
-                                d
-                            }
-                            Shot::Mix { a, b, kind, p } => {
-                                if !draw(a.0, a.1, buf) {
-                                    black(buf, w, h);
-                                }
-                                if !draw(b.0, b.1, incoming) {
-                                    black(incoming, w, h);
-                                }
-                                blend_i420(kind, p, buf, incoming, w, h);
-                                true
-                            }
-                        }
-                    };
                     // The tracks that show, bottom first (moved / small / see-through
                     // clips let the ones below show).
                     let layers = super::compose::layers_at(&self.clips, |c| self.tracks.get(c.track).is_some_and(|t| t.enabled), t, self.fps);
+                    use super::transitions::{blend_i420, fade_i420, Shot};
+                    // A clip's look at `t`: its own effects with the track's placed ones.
+                    let fx_of = |c: &Clip| {
+                        let base = super::compose::keyed_fx(c, t);
+                        match self.tracks.get(c.track) {
+                            Some(tr) => super::fxregion::grade_at(&base, &tr.fx, t).into_owned(),
+                            None => base,
+                        }
+                    };
+                    // Anything beyond one plain picture goes to the card.
+                    let busy = gpu_always || layers.len() > 1 || layers.iter().any(|(shot, xf)| !xf.is_identity() || match shot { Shot::One(c, _) => !fx_of(c).is_empty(), Shot::None => false, _ => true });
+                    if busy && gpu.is_none() && !gpu_failed {
+                        match super::gpu_fx::GpuFx::new(w, h) {
+                            Ok(g) => {
+                                if prof {
+                                    eprintln!("export effects on {}", g.renderer());
+                                }
+                                gpu = Some(g);
+                            }
+                            Err(e) => {
+                                if prof {
+                                    eprintln!("export effects on the CPU ({e})");
+                                }
+                                gpu_failed = true;
+                            }
+                        }
+                    }
                     let mut drawn = false;
-                    for (i, (shot, xf)) in layers.iter().enumerate() {
-                        if i == 0 && xf.is_identity() {
-                            drawn = render(shot, &mut out, &mut incoming);
-                            continue;
+                    let tb = std::time::Instant::now();
+                    if let (true, Some(g)) = (busy, gpu.as_mut()) {
+                        use super::gpu_fx::Slot;
+                        gpu_frames += 1;
+                        // Clip `c` at source time `st` into slot `s`: false if it has no frame there.
+                        let mut draw = |g: &mut super::gpu_fx::GpuFx, c: &Clip, st: f64, s: Slot| -> bool {
+                            match self.frame_of(&mut readers, c, st) {
+                                Ok(Some(f)) => {
+                                    g.draw_fit(f, s, self.fill);
+                                    g.fx(&fx_of(c), s);
+                                    true
+                                }
+                                Ok(None) => false,
+                                Err(e) => {
+                                    err = Some(e);
+                                    false
+                                }
+                            }
+                        };
+                        let mut render = |g: &mut super::gpu_fx::GpuFx, shot: &Shot, s: Slot| -> bool {
+                            match *shot {
+                                Shot::None => false,
+                                Shot::One(c, st) => draw(g, c, st, s),
+                                Shot::Fade { clip: (c, st), black: k } => {
+                                    let d = draw(g, c, st, s);
+                                    if d {
+                                        g.fade(s, k);
+                                    }
+                                    d
+                                }
+                                Shot::Mix { a, b, kind, p } => {
+                                    if !draw(g, a.0, a.1, s) {
+                                        g.black(s);
+                                    }
+                                    if !draw(g, b.0, b.1, Slot::Incoming) {
+                                        g.black(Slot::Incoming);
+                                    }
+                                    g.transition(kind, p, s, Slot::Incoming);
+                                    true
+                                }
+                            }
+                        };
+                        for (i, (shot, xf)) in layers.iter().enumerate() {
+                            if i == 0 && xf.is_identity() {
+                                drawn = render(g, shot, Slot::Out);
+                                continue;
+                            }
+                            if !drawn {
+                                g.black(Slot::Out);
+                                drawn = true;
+                            }
+                            if render(g, shot, Slot::Layer) {
+                                g.composite(Slot::Out, Slot::Layer, xf);
+                            }
                         }
                         if !drawn {
-                            black(&mut out, w, h);
-                            drawn = true;
+                            g.black(Slot::Out);
                         }
-                        if render(shot, &mut layer, &mut incoming) {
-                            super::compose::composite_i420(&mut out, &layer, xf, w, h);
+                        for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
+                            for pt in super::design::render(&ti.design, t - ti.start, w as i32, h as i32) {
+                                g.patch(Slot::Out, &pt);
+                            }
                         }
-                    }
-                    for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
-                        if !drawn {
-                            black(&mut out, w, h);
-                            drawn = true;
+                        if self.burn {
+                            if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
+                                let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
+                                for pt in super::captions::caption_patches(w, h, c, t, &self.cap_style, top) {
+                                    g.patch(Slot::Out, &pt);
+                                }
+                            }
                         }
-                        super::titles::burn_i420(&mut out, w, h, ti, t);
-                    }
-                    if self.burn {
-                        if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
+                        g.read(Slot::Out, &mut out);
+                        drawn = true;
+                    } else {
+                        // Draws clip `c` at source time `st` into `buf`: false if it has no frame there.
+                        let mut draw = |c: &Clip, st: f64, buf: &mut [u8]| -> bool {
+                            match self.frame_of(&mut readers, c, st) {
+                                Ok(Some(f)) => {
+                                    draw_fit(f, buf, w, h, self.fill);
+                                    super::videofx::apply_i420(&fx_of(c), buf, w, h);
+                                    true
+                                }
+                                Ok(None) => false,
+                                Err(e) => {
+                                    err = Some(e);
+                                    false
+                                }
+                            }
+                        };
+                        // One track's shot drawn full frame into `buf`.
+                        let mut render = |shot: &Shot, buf: &mut [u8], incoming: &mut [u8]| -> bool {
+                            match *shot {
+                                Shot::None => false,
+                                Shot::One(c, st) => draw(c, st, buf),
+                                Shot::Fade { clip: (c, st), black: k } => {
+                                    let d = draw(c, st, buf);
+                                    if d {
+                                        fade_i420(buf, w, h, k);
+                                    }
+                                    d
+                                }
+                                Shot::Mix { a, b, kind, p } => {
+                                    if !draw(a.0, a.1, buf) {
+                                        black(buf, w, h);
+                                    }
+                                    if !draw(b.0, b.1, incoming) {
+                                        black(incoming, w, h);
+                                    }
+                                    blend_i420(kind, p, buf, incoming, w, h);
+                                    true
+                                }
+                            }
+                        };
+                        for (i, (shot, xf)) in layers.iter().enumerate() {
+                            if i == 0 && xf.is_identity() {
+                                drawn = render(shot, &mut out, &mut incoming);
+                                continue;
+                            }
                             if !drawn {
                                 black(&mut out, w, h);
                                 drawn = true;
                             }
-                            // Out of the way of a title at the bottom.
-                            let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
-                            super::captions::burn_styled(&mut out, w, h, c, t, &self.cap_style, top);
+                            if render(shot, &mut layer, &mut incoming) {
+                                super::compose::composite_i420(&mut out, &layer, xf, w, h);
+                            }
+                        }
+                        for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
+                            if !drawn {
+                                black(&mut out, w, h);
+                                drawn = true;
+                            }
+                            super::titles::burn_i420(&mut out, w, h, ti, t);
+                        }
+                        if self.burn {
+                            if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
+                                if !drawn {
+                                    black(&mut out, w, h);
+                                    drawn = true;
+                                }
+                                // Out of the way of a title at the bottom.
+                                let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
+                                super::captions::burn_styled(&mut out, w, h, c, t, &self.cap_style, top);
+                            }
                         }
                     }
-                    t_dec += t0.elapsed().as_secs_f64();
+                    t_draw += tb.elapsed().as_secs_f64();
+                    t_dec += (tb - t0).as_secs_f64();
                     if !drawn {
                         black(&mut out, w, h);
                     }
@@ -398,6 +512,9 @@ impl ExportJob {
                     if tx_frame.send(msg).is_err() || stop {
                         break;
                     }
+                }
+                if prof {
+                    eprintln!("{gpu_frames} of {frames} frames drawn on the graphics card");
                 }
                 (t_dec, t_draw)
             });
@@ -435,7 +552,7 @@ impl ExportJob {
             if prof {
                 let f = written.max(1) as f64 * 1e-3;
                 eprintln!(
-                    "export per frame: decode {:.2} ms, draw {:.2} ms (helper thread) | encode {:.2} ms, audio {:.2} ms (main)",
+                    "export per frame: plan {:.2} ms, decode + draw {:.2} ms (helper thread) | encode {:.2} ms, audio {:.2} ms (main)",
                     t_dec / f,
                     t_draw / f,
                     t_enc / f,
@@ -508,7 +625,7 @@ fn black(out: &mut [u8], w: usize, h: usize) {
 }
 
 /// Draw `f` scaled to fit inside w x h (aspect kept, black bars), as I420.
-fn draw_fit(f: &Frame, out: &mut [u8], w: usize, h: usize, fill: bool) {
+pub(crate) fn draw_fit(f: &Frame, out: &mut [u8], w: usize, h: usize, fill: bool) {
     let (fw, fh) = (f.width.max(1), f.height.max(1));
     // Fill: the middle of the picture in the frame's shape (crop), scaled to all of it.
     // Else: fitted size, even, centred on even offsets.
@@ -531,10 +648,12 @@ fn draw_fit(f: &Frame, out: &mut [u8], w: usize, h: usize, fill: bool) {
     for (pi, &(base, stride, _ph, x0, y0, pw, ph)) in planes.iter().enumerate() {
         let src = &f.planes[pi];
         // Visible size (planes can be padded, e.g. 1088 rows for 1080p H.264).
-        let (sw, sh) = if pi == 0 { (fw, fh) } else { (fw.div_ceil(2), fh.div_ceil(2)) };
+        // Chroma planes as the frame has them: halved for 4:2:0, full width for 4:4:4 / 4:4:0, full height for 4:2:2 / 4:4:4.
+            let (csx, csy) = (f.sub_x as usize, f.sub_y as usize);
+            let (sw, sh) = if pi == 0 { (fw, fh) } else { ((fw + csx) >> csx, (fh + csy) >> csy) };
         let (sw, sh) = (sw.min(src.width).max(1), sh.min(src.height).max(1));
         // The part of the plane used (all of it unless filling).
-        let (ox_s, oy_s, sw, sh) = if pi == 0 { (cx, cy, cw.min(sw), ch.min(sh)) } else { (cx / 2, cy / 2, (cw / 2).min(sw).max(1), (ch / 2).min(sh).max(1)) };
+        let (ox_s, oy_s, sw, sh) = if pi == 0 { (cx, cy, cw.min(sw), ch.min(sh)) } else { (cx >> csx, cy >> csy, (cw >> csx).min(sw).max(1), (ch >> csy).min(sh).max(1)) };
         let same = sw == pw && sh == ph && ox_s == 0 && oy_s == 0;
         for y in 0..ph {
             let row = &mut out[base + (y0 + y) * stride + x0..base + (y0 + y) * stride + x0 + pw];
@@ -628,6 +747,15 @@ impl FrameSource for media::av1_source::Av1Source {
     }
 }
 
+impl FrameSource for media::vp9_source::Vp9Source {
+    fn seek(&mut self, t: f64) -> Result<(), String> {
+        media::vp9_source::Vp9Source::seek(self, t)
+    }
+    fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+        media::vp9_source::Vp9Source::next(self)
+    }
+}
+
 impl FrameSource for HwReader {
     fn seek(&mut self, t: f64) -> Result<(), String> {
         HwReader::seek(self, t)
@@ -653,6 +781,8 @@ impl Reader {
             }
             // No HEVC decoder in the OS: Tiephoid's own.
             Err(_) if codec == Codec::Hevc => Box::new(media::hevc_source::HevcSource::open(path, stream)?),
+            // No VP9 decoder on the graphics card: Tiephoid's own.
+            Err(_) if codec == Codec::Vp9 => Box::new(media::vp9_source::Vp9Source::open(path, stream)?),
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
         Ok(Reader { src, cur: None, next: None, eof: false, back: Vec::new(), back_to: f64::NEG_INFINITY })
@@ -1108,6 +1238,85 @@ mod tests {
     /// Picture in picture (TIEPHOID_EXPORT_PIP = output file): the sample full
     /// frame, and 30 s later of it in the top-right corner, half see-through
     /// for the second half.
+    /// TIEPHOID_GPU_EXPORT=1: a busy edit (grades, blur, a mask, a turned
+    /// picture-in-picture, a wipe, a fade and burned captions) exported with
+    /// the effects on the graphics card and on the CPU, with our own
+    /// (repeatable) encoder: the two files must be the same byte for byte.
+    #[test]
+    fn gpu_and_cpu_exports_are_the_same() {
+        if std::env::var_os("TIEPHOID_GPU_EXPORT").is_none() {
+            return;
+        }
+        let h264 = std::path::Path::new("../samples/Cinestudy Project 1 Shot 01.mp4");
+        if !h264.exists() {
+            return;
+        }
+        let mut ed = Editor::default();
+        let info = media::probe(h264).unwrap();
+        let en = super::super::editor::default_enabled_with(&info, false);
+        let id = ed.add_media(info, en);
+        ed.insert_media(id, 0.0, None);
+        ed.clips.retain(|c| c.kind == TrackKind::Video);
+        // Two shots on the main track with a wipe between them, the second fading out.
+        ed.clips[0].dur = 2.0;
+        ed.clips[0].vfx = super::super::videofx::VideoFx { saturation: 1.4, contrast: 1.2, warmth: 0.3, blur: 3.0, ..Default::default() };
+        let mut second = ed.clips[0].clone();
+        second.id = 500;
+        second.link = 500;
+        second.start = 2.0;
+        second.in_point = 20.0;
+        second.vfx = super::super::videofx::VideoFx { brightness: 0.1, sharpen: 0.8, qual: [30.0, 50.0, 20.0, 0.2, 0.0, 0.08], mask: Some(super::super::compose::Mask::new(true)), ..Default::default() };
+        second.tin = Some(super::super::transitions::Transition { kind: "wipe_left".into(), dur: 0.8, ..Default::default() });
+        second.tout = Some(super::super::transitions::Transition { kind: "dissolve".into(), dur: 0.6, ..Default::default() });
+        ed.clips.push(second);
+        // A turned, masked picture-in-picture above.
+        let top = ed.add_track(TrackKind::Video, "PiP");
+        let mut pip = ed.clips[0].clone();
+        pip.id = 999;
+        pip.link = 999;
+        pip.track = top;
+        pip.start = 0.5;
+        pip.in_point = 30.0;
+        pip.dur = 2.5;
+        pip.vfx = Default::default();
+        super::super::compose::apply("p_pip_tr", &mut pip.xf);
+        pip.xf.rot = 12.0;
+        pip.xf.mask = Some(super::super::compose::Mask { feather: 0.1, ..super::super::compose::Mask::new(true) });
+        pip.xf.blend = 1;
+        ed.clips.push(pip);
+        ed.captions.push(super::super::captions::Caption { start: 0.3, end: 3.5, text: "Scene four, take one.".into(), top: false, color: 0, check: false });
+        ed.cap_burn = true;
+        let dir = std::env::temp_dir().join(format!("tie-gpuexp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // TIEPHOID_GPU_EXPORT=3840x2160: that size; TIEPHOID_GPU_EXPORT_HW=1: the
+        // hardware encoder (for timing; its files aren't compared).
+        let size = std::env::var("TIEPHOID_GPU_EXPORT").ok().and_then(|v| v.split_once('x').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)))).unwrap_or((640usize, 360usize));
+        let hw = std::env::var_os("TIEPHOID_GPU_EXPORT_HW").is_some();
+        let mut files = Vec::new();
+        for gpu in [true, false] {
+            let out = dir.join(if gpu { "gpu.mp4" } else { "cpu.mp4" });
+            let mut job = ExportJob::from_editor(&ed, out.clone(), (0.0, 4.0), size.0, size.1, Quality::Small).unwrap();
+            job.settings.own_encoder = !hw;
+            job.settings.audio = false;
+            job.gpu = gpu;
+            let t0 = std::time::Instant::now();
+            let p = job.start();
+            let r = loop {
+                if let Some(r) = p.result.lock().unwrap().take() {
+                    break r;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            println!("{} {r:?} in {:.2} s", if gpu { "GPU" } else { "CPU" }, t0.elapsed().as_secs_f64());
+            assert!(r.is_ok());
+            files.push(std::fs::read(&out).unwrap());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        if !hw {
+            assert!(files[0] == files[1], "the GPU and CPU exports differ ({} / {} bytes)", files[0].len(), files[1].len());
+        }
+    }
+
     #[test]
     fn exports_picture_in_picture() {
         let Ok(out) = std::env::var("TIEPHOID_EXPORT_PIP") else { return };

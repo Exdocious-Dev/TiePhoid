@@ -296,10 +296,10 @@ impl Drop for Player {
     }
 }
 
-/// Codecs with frame-exact playback: H.264 with Tiephoid's own decoder, AV1
-/// with the hardware decoder (Tiephoid's own AV1 decoder covers key frames).
+/// Codecs with frame-exact playback: H.264, AV1 and VP9 (the graphics card's
+/// decoder when there is one, else Tiephoid's own).
 fn has_player(c: Codec) -> bool {
-    matches!(c, Codec::H264 | Codec::Av1)
+    matches!(c, Codec::H264 | Codec::Av1 | Codec::Vp9)
 }
 
 fn next_id() -> u64 {
@@ -500,6 +500,7 @@ enum Reader {
     Hw(crate::platform::hwdec::HwReader),
     Own(crate::media::av1_source::Av1Source),
     OwnHevc(crate::media::hevc_source::HevcSource),
+    OwnVp9(crate::media::vp9_source::Vp9Source),
 }
 
 impl Reader {
@@ -508,6 +509,7 @@ impl Reader {
             Reader::Hw(r) => r.seek(t),
             Reader::Own(r) => r.seek(t),
             Reader::OwnHevc(r) => r.seek(t),
+            Reader::OwnVp9(r) => r.seek(t),
         }
     }
     fn next(&mut self) -> Result<Option<(f64, crate::media::av1_decode::Frame)>, String> {
@@ -515,6 +517,7 @@ impl Reader {
             Reader::Hw(r) => r.next(),
             Reader::Own(r) => r.next(),
             Reader::OwnHevc(r) => r.next(),
+            Reader::OwnVp9(r) => r.next(),
         }
     }
 }
@@ -527,6 +530,8 @@ fn hw_worker(path: &std::path::Path, stream: usize, idx: &KeyIndex, sh: &(Mutex<
         }
         // No HEVC decoder on the graphics card / in Windows: Tiephoid's own.
         Err(_) if idx.codec == Codec::Hevc => Reader::OwnHevc(crate::media::hevc_source::HevcSource::open(path, stream)?),
+        // No VP9 decoder on the graphics card: Tiephoid's own.
+        Err(_) if idx.codec == Codec::Vp9 => Reader::OwnVp9(crate::media::vp9_source::Vp9Source::open(path, stream)?),
         // No hardware H.264 (turned off, old driver, no GPU): our own decoder.
         Err(_) if idx.codec == Codec::H264 => return player_worker(path, stream, idx, sh, cpu_rgb),
         Err(e) => return Err(e),

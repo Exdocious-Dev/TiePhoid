@@ -56,6 +56,11 @@ pub fn parse(text: &str) -> Result<Lut, String> {
 }
 
 impl Lut {
+    /// The table as it is held: points per side, 3D or not, the colours, the domain.
+    pub(crate) fn raw(&self) -> (usize, bool, &[[f32; 3]], [f32; 3], [f32; 3]) {
+        (self.size, self.three_d, &self.data, self.dmin, self.dmax)
+    }
+
     /// The table's colour for (r, g, b) in 0..1.
     pub fn sample(&self, c: [f32; 3]) -> [f32; 3] {
         let n = self.size;

@@ -101,10 +101,11 @@ fn empty_index(info: &super::MediaInfo, stream: usize) -> Result<KeyIndex> {
             let matrix = if sps.matrix_coefficients == 2 && st.height < 720 { 6 } else { sps.matrix_coefficients };
             (None, ColorParams::from_parts(matrix, sps.full_range, 8))
         }
-        // HEVC (iPhones, cameras): no decoder of our own yet; the graphics card's
-        // decoder (through Windows) plays it when the PC has one.
-        // VP9 / VP8 (WebM from browsers and YouTube) the same way.
-        Codec::Hevc | Codec::Vp9 | Codec::Vp8 => (None, ColorParams::from_parts(if st.height < 720 { 6 } else { 1 }, false, 8)),
+        // VP9 (WebM from browsers and YouTube): the colour and bit depth from
+        // the first frame's header.
+        Codec::Vp9 => (None, vp9_color(info, stream, st.height)),
+        // HEVC (iPhones, cameras) and VP8: unspecified colour as for H.264.
+        Codec::Hevc | Codec::Vp8 => (None, ColorParams::from_parts(if st.height < 720 { 6 } else { 1 }, false, 8)),
         c => return err(format!("{} video decoding is not supported yet", c.name())),
     };
     let idx = KeyIndex {
@@ -241,6 +242,46 @@ fn hevc_key(idx: &KeyIndex, i: usize) -> Result<Frame> {
     Ok(super::hevc_source::to_frame(&p.pic))
 }
 
+/// A VP9 stream's colour, read from its first frame (BT.601 below 720 lines
+/// and BT.709 above when the stream doesn't say).
+fn vp9_color(info: &super::MediaInfo, stream: usize, height: u32) -> ColorParams {
+    let guess = if height < 720 { 6 } else { 1 };
+    let first = super::open(&info.path).ok().and_then(|mut dmx| {
+        for _ in 0..64 {
+            match dmx.next_packet() {
+                Ok(Some(p)) if p.stream == stream => return super::vp9::Vp9Decoder::color_info(&p.data),
+                Ok(Some(_)) => {}
+                _ => return None,
+            }
+        }
+        None
+    });
+    match first {
+        Some((cs, full, bd)) => {
+            let matrix = match cs {
+                1 | 3 => 6,
+                2 => 1,
+                4 => 7,
+                5 => 9,
+                _ => guess,
+            };
+            ColorParams::from_parts(matrix, full, bd)
+        }
+        None => ColorParams::from_parts(guess, false, 8),
+    }
+}
+
+/// VP9 key frame `i` with Tiephoid's own decoder.
+fn vp9_key(idx: &KeyIndex, i: usize) -> Result<Frame> {
+    let mut d = super::vp9::Vp9Decoder::new();
+    let frames = d.decode(&idx.data[i]).map_err(super::MediaError)?;
+    match frames.into_iter().next() {
+        Some(f) => Ok(f),
+        // A key frame that is shown later: the graphics card's decoder handles that.
+        None => hw_key(idx, i),
+    }
+}
+
 /// Key frame `i` through the graphics card's decoder (codecs we can't decode ourselves).
 fn hw_key(idx: &KeyIndex, i: usize) -> Result<Frame> {
     let t = idx.times[i];
@@ -286,7 +327,9 @@ pub fn decode_key(idx: &KeyIndex, i: usize) -> Result<VideoFrame> {
         }
         // HEVC: Tiephoid's own decoder (the key frame's packet alone is a whole picture).
         Codec::Hevc => hevc_key(idx, i)?,
-        Codec::Vp9 | Codec::Vp8 => hw_key(idx, i)?,
+        // VP9: Tiephoid's own decoder (a key frame decodes on its own).
+        Codec::Vp9 => vp9_key(idx, i)?,
+        Codec::Vp8 => hw_key(idx, i)?,
         Codec::Mjpeg => proxy_frame(idx, i)?,
         _ => {
             let seq = idx.seq.clone().ok_or_else(|| super::MediaError("missing sequence header".into()))?;

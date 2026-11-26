@@ -263,6 +263,11 @@ enum K {
     ZoomIn,
 }
 
+/// The transition's number for the GPU shader (the order of `K`).
+pub(crate) fn kind_index(id: &str) -> i32 {
+    kind_of(id) as i32
+}
+
 fn kind_of(id: &str) -> K {
     match id {
         "dip_black" => K::DipBlack,
@@ -515,14 +520,20 @@ pub fn blend_rgb(kind: &str, p: f32, a: &crate::media::video::Image, b: &crate::
 
 /// Fade an I420 frame toward black: 0 = as is, 1 = black.
 pub fn fade_i420(out: &mut [u8], w: usize, h: usize, black: f32) {
-    let k = 1.0 - black.clamp(0.0, 1.0);
+    let (ly, lc) = fade_tables(black);
     let ysz = w * h;
     for v in &mut out[..ysz] {
-        *v = (16.0 + (*v as f32 - 16.0) * k).round() as u8;
+        *v = ly[*v as usize];
     }
     for v in &mut out[ysz..] {
-        *v = (128.0 + (*v as f32 - 128.0) * k).round() as u8;
+        *v = lc[*v as usize];
     }
+}
+
+/// The fade toward black for each value: luma, colour.
+pub(crate) fn fade_tables(black: f32) -> ([u8; 256], [u8; 256]) {
+    let k = 1.0 - black.clamp(0.0, 1.0);
+    (std::array::from_fn(|v| (16.0 + (v as f32 - 16.0) * k).round() as u8), std::array::from_fn(|v| (128.0 + (v as f32 - 128.0) * k).round() as u8))
 }
 
 #[cfg(test)]
@@ -543,7 +554,7 @@ mod tests {
     use super::*;
 
     fn clip(id: u64, track: usize, start: f64, dur: f64) -> Clip {
-        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0),
+        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None,
             id,
             media: id,
             stream: 0,

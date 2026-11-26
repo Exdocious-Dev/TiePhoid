@@ -568,6 +568,21 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
                 b"lpcm" | b"sowt" | b"twos" | b"ipcm" => Codec::Pcm,
                 _ => Codec::Unknown,
             };
+            if s.codec == Codec::Opus {
+                // dOps (big-endian) -> the OpusHead form Ogg / Matroska use.
+                if let Some(d) = find(kids, b"dOps") {
+                    if d.len() >= 11 {
+                        let mut h = b"OpusHead".to_vec();
+                        h.push(1);
+                        h.push(d[1]);
+                        h.extend_from_slice(&u16::from_be_bytes([d[2], d[3]]).to_le_bytes());
+                        h.extend_from_slice(&u32::from_be_bytes([d[4], d[5], d[6], d[7]]).to_le_bytes());
+                        h.extend_from_slice(&i16::from_be_bytes([d[8], d[9]]).to_le_bytes());
+                        h.extend_from_slice(&d[10..]);
+                        s.extradata = h;
+                    }
+                }
+            }
             if s.codec == Codec::Aac {
                 if let Some(esds) = find(kids, b"esds") {
                     if let Some((oti, dsi)) = parse_esds(esds) {

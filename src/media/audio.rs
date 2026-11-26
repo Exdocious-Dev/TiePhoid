@@ -250,6 +250,27 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 continue;
             }
         }
+        if st.codec == Codec::Ac3 {
+            // AC-3 (camera files, broadcasts, DVDs): Tiephoid's own decoder.
+            if let Some(p) = own_ac3(path, stream, out_rate, progress[i]) {
+                results[i] = Some(Ok(p));
+                continue;
+            }
+        }
+        if st.codec == Codec::Opus {
+            // Opus (WebM / MKV / MP4): Tiephoid's own decoder.
+            if let Some(p) = own_opus(path, stream, &st.extradata, out_rate, progress[i]) {
+                results[i] = Some(Ok(p));
+                continue;
+            }
+        }
+        if st.codec == Codec::Vorbis {
+            // Vorbis (WebM / MKV): Tiephoid's own decoder (floor 0 streams fall through to Windows').
+            if let Some(p) = own_vorbis(path, stream, &st.extradata, out_rate, progress[i]) {
+                results[i] = Some(Ok(p));
+                continue;
+            }
+        }
         if st.codec != Codec::Aac {
             // No decoder of our own: Windows' (it reads the file itself).
             let nth = info.streams.iter().filter(|s| s.kind == super::StreamKind::Audio && s.index < stream).count();
@@ -427,6 +448,65 @@ fn own_mp3(path: &Path, stream: usize, out_rate: u32, progress: &AtomicU32) -> O
     }
     let (rate, ch, s) = super::mp3::decode(&bytes[sync..]).ok()?;
     // Silence before its first time stamp, so it lines up with the picture.
+    let lead = (first.unwrap_or(0.0).max(0.0) * rate as f64) as usize * ch.max(1) as usize;
+    let mut all = vec![0f32; lead];
+    all.extend_from_slice(&s);
+    Some(stereo_pcm(rate, ch, &all, out_rate, progress))
+}
+
+/// A Vorbis stream inside a video file (its headers from the codec private
+/// data), placed from its first time stamp. None if it won't decode.
+fn own_vorbis(path: &Path, stream: usize, extradata: &[u8], out_rate: u32, progress: &AtomicU32) -> Option<Pcm> {
+    let headers = super::vorbis::split_xiph(extradata)?;
+    let mut dmx = super::open(path).ok()?;
+    let mut packets = Vec::new();
+    let mut first: Option<f64> = None;
+    while let Some(p) = dmx.next_packet().ok()? {
+        if p.stream == stream {
+            first.get_or_insert(p.pts);
+            packets.push(p.data);
+        }
+    }
+    let (rate, ch, s) = super::vorbis::decode_packets(headers, packets.iter().map(|p| p.as_slice())).ok()?;
+    let lead = (first.unwrap_or(0.0).max(0.0) * rate as f64) as usize * ch.max(1) as usize;
+    let mut all = vec![0f32; lead];
+    all.extend_from_slice(&s);
+    Some(stereo_pcm(rate, ch, &all, out_rate, progress))
+}
+
+/// An Opus stream inside a video file (its OpusHead from the codec private
+/// data; pre-skip removed), placed from its first time stamp.
+fn own_opus(path: &Path, stream: usize, extradata: &[u8], out_rate: u32, progress: &AtomicU32) -> Option<Pcm> {
+    let head = super::opus::parse_head(extradata)?;
+    let mut dmx = super::open(path).ok()?;
+    let mut packets = Vec::new();
+    let mut first: Option<f64> = None;
+    while let Some(p) = dmx.next_packet().ok()? {
+        if p.stream == stream {
+            first.get_or_insert(p.pts);
+            packets.push(p.data);
+        }
+    }
+    let (rate, ch, s) = super::opus::decode_packets(&head, packets.iter().map(|p| p.as_slice()), None).ok()?;
+    let lead = (first.unwrap_or(0.0).max(0.0) * rate as f64) as usize * ch.max(1) as usize;
+    let mut all = vec![0f32; lead];
+    all.extend_from_slice(&s);
+    Some(stereo_pcm(rate, ch, &all, out_rate, progress))
+}
+
+/// An AC-3 stream inside a video file: its packets joined (transport streams
+/// may split frames across them), decoded, placed from its first time stamp.
+fn own_ac3(path: &Path, stream: usize, out_rate: u32, progress: &AtomicU32) -> Option<Pcm> {
+    let mut dmx = super::open(path).ok()?;
+    let mut bytes = Vec::new();
+    let mut first: Option<f64> = None;
+    while let Some(p) = dmx.next_packet().ok()? {
+        if p.stream == stream {
+            first.get_or_insert(p.pts);
+            bytes.extend_from_slice(&p.data);
+        }
+    }
+    let (rate, ch, s) = super::ac3::decode(&bytes).ok()?;
     let lead = (first.unwrap_or(0.0).max(0.0) * rate as f64) as usize * ch.max(1) as usize;
     let mut all = vec![0f32; lead];
     all.extend_from_slice(&s);

@@ -514,7 +514,7 @@ mod tests {
         }
         std::fs::write(&path, wav).unwrap();
         assert!(list().contains(&"hit.wav".to_string()));
-        let mk = |id: u64, start: f64| Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0),
+        let mk = |id: u64, start: f64| Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None,
             id,
             media: 1,
             stream: 0,
