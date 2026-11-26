@@ -471,7 +471,9 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
         if let (false, Some((mid, si, t))) = (blended, want) {
             let path = ed.media_item(mid).map(|m| m.info.path.clone()).unwrap_or_default();
             use super::video::FrameState;
-            let img = match ed.video.frame_at(mid, si, &path, t) {
+            // The Source monitor has players of its own (it may show the file the Program plays).
+            let got = if program { ed.video.frame_at(mid, si, &path, t) } else { ed.video.frame_at_source(mid, si, &path, t) };
+            let img = match got {
                 FrameState::Ready(img) => Some(img),
                 FrameState::Pending(prev) => {
                     badge = Some("decoding...".to_string());

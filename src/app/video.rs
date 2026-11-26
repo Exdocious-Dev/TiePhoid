@@ -658,6 +658,10 @@ pub struct VideoCache {
     /// A second player per stream: the other side of a transition between
     /// two parts of one file (so neither has to seek back and forth).
     players2: HashMap<Key, Player>,
+    /// The Source monitor's own players: it can show a file the Program is
+    /// playing, at another time, without pulling that player back and forth.
+    src_players: HashMap<Key, Player>,
+    src_last_exact: HashMap<Key, (f64, Arc<VideoFrame>)>,
     last_exact2: HashMap<Key, (f64, Arc<VideoFrame>)>,
     /// A request this UI frame was answered with a stand-in: keep repainting.
     waiting: bool,
@@ -699,6 +703,8 @@ impl Default for VideoCache {
             player_retries: HashMap::new(),
             last_exact: HashMap::new(),
             players2: HashMap::new(),
+            src_players: HashMap::new(),
+            src_last_exact: HashMap::new(),
             last_exact2: HashMap::new(),
             waiting: false,
             thumbs: HashMap::new(),
@@ -751,6 +757,8 @@ impl VideoCache {
         self.index_failed.retain(|k, _| !mine(k));
         self.players.retain(|k, _| !mine(k));
         self.players2.retain(|k, _| !mine(k));
+        self.src_players.retain(|k, _| !mine(k));
+        self.src_last_exact.retain(|k, _| !mine(k));
         self.player_retries.retain(|k, _| !mine(k));
         self.frames.retain(|k, _| !mine(&k.0));
         self.key_failed.retain(|k, _| !mine(&k.0));
@@ -773,6 +781,8 @@ impl VideoCache {
         self.index_failed.retain(|k, _| k.0 != pid);
         self.players.retain(|k, _| k.0 != pid);
         self.players2.retain(|k, _| k.0 != pid);
+        self.src_players.retain(|k, _| k.0 != pid);
+        self.src_last_exact.retain(|k, _| k.0 != pid);
         self.frames.retain(|k, _| k.0 .0 != pid);
         self.last.retain(|k, _| k.0 != pid);
         self.last_exact.retain(|k, _| k.0 != pid);
@@ -853,6 +863,7 @@ impl VideoCache {
         // Stop players nobody has asked for in a while.
         self.players.retain(|_, p| p.last_used.elapsed() < Duration::from_secs(10));
         self.players2.retain(|_, p| p.last_used.elapsed() < Duration::from_secs(5));
+        self.src_players.retain(|_, p| p.last_used.elapsed() < Duration::from_secs(10));
         changed
     }
 
@@ -860,7 +871,7 @@ impl VideoCache {
         if self.waiting || !self.pending.is_empty() || !self.indexing.is_empty() || !self.thumb_pending.is_empty() {
             return true;
         }
-        self.players.values().any(|p| {
+        self.players.values().chain(self.src_players.values()).any(|p| {
             let s = p.lock();
             s.error.is_none() && !(s.target >= s.seg_start && s.target < s.complete_until)
         })
@@ -943,6 +954,16 @@ impl VideoCache {
         if matches!(r, FrameState::Pending(_)) {
             self.waiting = true;
         }
+        r
+    }
+
+    /// `frame_at` for the Source monitor, with players of its own.
+    pub fn frame_at_source(&mut self, media: u64, stream: usize, path: &Path, t: f64) -> FrameState {
+        std::mem::swap(&mut self.players, &mut self.src_players);
+        std::mem::swap(&mut self.last_exact, &mut self.src_last_exact);
+        let r = self.frame_at(media, stream, path, t);
+        std::mem::swap(&mut self.players, &mut self.src_players);
+        std::mem::swap(&mut self.last_exact, &mut self.src_last_exact);
         r
     }
 

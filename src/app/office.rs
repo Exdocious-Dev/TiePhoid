@@ -130,12 +130,23 @@ pub fn dir_of(name: &str) -> Option<PathBuf> {
     Some(root()?.join(safe_name(name)))
 }
 
-/// Every office, by name.
+/// Every office, oldest first (by when its folder was made; the same moment
+/// by name).
 pub fn list() -> Vec<Office> {
     let Some(r) = root() else { return Vec::new() };
-    let mut v: Vec<Office> = std::fs::read_dir(r).into_iter().flatten().flatten().filter_map(|e| load_file(&e.path().join(FILE))).collect();
-    v.sort_by_key(|o| o.name.to_lowercase());
-    v
+    let mut v: Vec<(std::time::SystemTime, Office)> = std::fs::read_dir(r)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let o = load_file(&e.path().join(FILE))?;
+            let m = std::fs::metadata(e.path()).ok();
+            let made = m.and_then(|m| m.created().or_else(|_| m.modified()).ok()).unwrap_or(std::time::UNIX_EPOCH);
+            Some((made, o))
+        })
+        .collect();
+    v.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase())));
+    v.into_iter().map(|x| x.1).collect()
 }
 
 pub fn load(name: &str) -> Option<Office> {

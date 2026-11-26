@@ -75,6 +75,50 @@ const HTH: [[i32; 50]; 3] = [
 const BAPTAB: [u8; 64] = [0, 1, 1, 1, 1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5, 6, 6, 6, 6, 7, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 14, 14, 14, 14, 15, 15, 15, 15, 15, 15, 15, 15, 15];
 
 /// Table 7.18: mantissa bits for the plain (asymmetric) quantizers.
+/// E-AC-3 high efficiency bit allocation pointers (Annex E, Table E3.1).
+const HEBAPTAB: [u8; 64] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 8, 8, 8, 9, 9, 9, 10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 13, 14, 14, 14, 14, 15, 15, 15, 15, 16, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 18, 18, 18, 18, 18, 19, 19, 19, 19, 19, 19, 19, 19, 19];
+/// Bits per VQ index (hebap 1-7) and per scalar mantissa (hebap 8-19) (Table E3.2).
+const HEBAP_BITS: [u32; 20] = [0, 2, 3, 4, 5, 7, 8, 9, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
+/// Large mantissa remapping (Table E3.6), 16-bit fractions: for hebap 8..19,
+/// G = 1: a; G = 2 and 4: (a, b for x >= 0, b for x < 0).
+const GAQ_A1: [i32; 12] = [0x1249, 0x0889, 0x0421, 0x0208, 0x0102, 0x0081, 0x0040, 0x0020, 0x0010, 0x0008, 0x0002, 0x0000];
+const GAQ_24: [[(i32, i32, i32); 2]; 9] = [
+    [(0xd555, 0x4000, 0xeaab), (0xedb7, 0x2000, 0xfb6e)],
+    [(0xc925, 0x4000, 0xd249), (0xe666, 0x2000, 0xeccd)],
+    [(0xc444, 0x4000, 0xc889), (0xe319, 0x2000, 0xe632)],
+    [(0xc211, 0x4000, 0xc421), (0xe186, 0x2000, 0xe30c)],
+    [(0xc104, 0x4000, 0xc208), (0xe0c2, 0x2000, 0xe183)],
+    [(0xc081, 0x4000, 0xc102), (0xe060, 0x2000, 0xe0c1)],
+    [(0xc040, 0x4000, 0xc081), (0xe030, 0x2000, 0xe060)],
+    [(0xc020, 0x4000, 0xc040), (0xe018, 0x2000, 0xe030)],
+    [(0xc010, 0x4000, 0xc020), (0xe00c, 0x2000, 0xe018)],
+];
+/// Frame exponent strategies (Table E2.10): 0 reuse, 1 D15, 2 D25, 3 D45.
+const FRM_EXPSTR: [[u8; 6]; 32] = [
+    [1, 0, 0, 0, 0, 0], [1, 0, 0, 0, 0, 3], [1, 0, 0, 0, 2, 0], [1, 0, 0, 0, 3, 3],
+    [2, 0, 0, 2, 0, 0], [2, 0, 0, 2, 0, 3], [2, 0, 0, 3, 2, 0], [2, 0, 0, 3, 3, 3],
+    [2, 0, 1, 0, 0, 0], [2, 0, 2, 0, 0, 3], [2, 0, 2, 0, 2, 0], [2, 0, 2, 0, 3, 3],
+    [2, 0, 3, 2, 0, 0], [2, 0, 3, 2, 0, 3], [2, 0, 3, 3, 2, 0], [2, 0, 3, 3, 3, 3],
+    [3, 1, 0, 0, 0, 0], [3, 1, 0, 0, 0, 3], [3, 2, 0, 0, 2, 0], [3, 2, 0, 0, 3, 3],
+    [3, 2, 0, 2, 0, 0], [3, 2, 0, 2, 0, 3], [3, 2, 0, 3, 2, 0], [3, 2, 0, 3, 3, 3],
+    [3, 3, 1, 0, 0, 0], [3, 3, 2, 0, 0, 3], [3, 3, 2, 0, 2, 0], [3, 3, 2, 0, 3, 3],
+    [3, 3, 3, 2, 0, 0], [3, 3, 3, 2, 0, 3], [3, 3, 3, 3, 2, 0], [3, 3, 3, 3, 3, 3],
+];
+/// Default coupling and spectral extension band structures (Tables E2.12, E2.11).
+const DEF_CPL_BNDSTRC: [bool; 18] = [false, false, false, false, false, false, false, false, true, false, true, true, false, true, true, true, true, true];
+const DEF_SPX_BNDSTRC: [bool; 17] = [false, false, false, false, false, false, false, false, true, false, true, false, true, false, true, false, true];
+/// Spectral extension notch filter gains (Table E3.14).
+const SPX_ATTEN: [[f32; 3]; 32] = [
+    [0.954841604, 0.911722489, 0.870550563], [0.911722489, 0.831237896, 0.757858283], [0.870550563, 0.757858283, 0.659753955], [0.831237896, 0.690956440, 0.574349177],
+    [0.793700526, 0.629960525, 0.500000000], [0.757858283, 0.574349177, 0.435275282], [0.723634619, 0.523647061, 0.378929142], [0.690956440, 0.477420802, 0.329876978],
+    [0.659753955, 0.435275282, 0.287174589], [0.629960525, 0.396850263, 0.250000000], [0.601512518, 0.361817309, 0.217637641], [0.574349177, 0.329876978, 0.189464571],
+    [0.548412490, 0.300756259, 0.164938489], [0.523647061, 0.274206245, 0.143587294], [0.500000000, 0.250000000, 0.125000000], [0.477420802, 0.227930622, 0.108818820],
+    [0.455861244, 0.207809474, 0.094732285], [0.435275282, 0.189464571, 0.082469244], [0.415618948, 0.172739110, 0.071793647], [0.396850263, 0.157490131, 0.062500000],
+    [0.378929142, 0.143587294, 0.054409410], [0.361817309, 0.130911765, 0.047366143], [0.345478220, 0.119355200, 0.041234622], [0.329876978, 0.108818820, 0.035896824],
+    [0.314980262, 0.099212566, 0.031250000], [0.300756259, 0.090454327, 0.027204705], [0.287174589, 0.082469244, 0.023683071], [0.274206245, 0.075189065, 0.020617311],
+    [0.261823531, 0.068551561, 0.017948412], [0.250000000, 0.062500000, 0.015625000], [0.238710401, 0.056982656, 0.013602353], [0.227930622, 0.051952369, 0.011841536],
+];
+
 const QNTZTAB: [u32; 16] = [0, 0, 0, 3, 0, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 16];
 
 /// Table 7.13: band of each bin.
@@ -127,6 +171,12 @@ impl<'a> Bits<'a> {
 /// The parametric bit allocation (7.2.2) for one exponent set: bap[start..end].
 #[allow(clippy::too_many_arguments)]
 fn bit_alloc(exp: &[u8; 256], start: usize, end: usize, fscod: usize, p: &BaParams, fgain: i32, snroffset: i32, cpl_leak: Option<(i32, i32)>, is_lfe: bool, dba: Option<&[(u8, u8, u8)]>, bap: &mut [u8; 256]) {
+    bit_alloc_with(exp, start, end, fscod, p, fgain, snroffset, cpl_leak, is_lfe, dba, &BAPTAB, bap)
+}
+
+/// `bit_alloc` with the pointer table: BAPTAB, or HEBAPTAB for E-AC-3's AHT channels.
+#[allow(clippy::too_many_arguments)]
+fn bit_alloc_with(exp: &[u8; 256], start: usize, end: usize, fscod: usize, p: &BaParams, fgain: i32, snroffset: i32, cpl_leak: Option<(i32, i32)>, is_lfe: bool, dba: Option<&[(u8, u8, u8)]>, table: &[u8; 64], bap: &mut [u8; 256]) {
     if start >= end {
         return;
     }
@@ -269,7 +319,7 @@ fn bit_alloc(exp: &[u8; 256], start: usize, end: usize, fscod: usize, p: &BaPara
         m += p.floor;
         while i < lastbin {
             let addr = ((psd[i] - m) >> 5).clamp(0, 63);
-            bap[i] = BAPTAB[addr as usize];
+            bap[i] = table[addr as usize];
             i += 1;
         }
         j += 1;
@@ -436,6 +486,13 @@ impl Imdct {
     }
 }
 
+#[path = "eac3.rs"]
+mod eac3;
+
+/// What the user is told when E-AC-3 sound uses enhanced coupling (an
+/// optional tool, rarely used, that Tiephoid's decoder doesn't have).
+pub const ENHANCED_COUPLING: &str = "This E-AC-3 (Dolby Digital Plus) sound uses enhanced coupling, which Tiephoid's own decoder doesn't support yet (it is rarely used). If you need it, please send it in as a feature request: it will be added if enough people use it.";
+
 #[cfg(test)]
 thread_local! {
     /// The dither flags' bit positions in the frame being decoded (tests).
@@ -526,6 +583,9 @@ impl Ac3Decoder {
     pub fn decode_frame(&mut self, d: &[u8], out: &mut Vec<f32>) -> Result<(u32, u16), String> {
         if d.len() < 7 || d[0] != 0x0B || d[1] != 0x77 {
             return Err("no AC-3 sync word".into());
+        }
+        if d[5] >> 3 > 10 {
+            return self.decode_eframe(d, out);
         }
         let mut b = Bits::new(d);
         b.skip(32); // syncword, crc1
@@ -1042,6 +1102,9 @@ fn wav_slots(acmod: u8, lfe: bool) -> Vec<Option<&'static [(usize, f64)]>> {
 pub fn probe(d: &[u8]) -> Option<(u32, u16, usize)> {
     let i = d.windows(2).take(64).position(|w| w == [0x0B, 0x77])?;
     let h = d.get(i..i + 8)?;
+    if h[5] >> 3 > 10 {
+        return eac3::probe_frame(h);
+    }
     let len = frame_bytes(h[4] >> 6, h[4] & 63)?;
     let bsid = h[5] >> 3;
     if bsid > 10 {
@@ -1056,24 +1119,53 @@ pub fn probe(d: &[u8]) -> Option<(u32, u16, usize)> {
     Some((RATES[(h[4] >> 6) as usize] >> bsid.saturating_sub(8), Ac3Decoder::out_channels(acmod, lfe), len))
 }
 
-/// Decodes a whole AC-3 elementary stream (sync frames back to back, any
+/// Whether the first sync frame in `d` is E-AC-3, and the sample frames it
+/// holds (1536 for AC-3; 256 per block for E-AC-3).
+pub fn frame_kind(d: &[u8]) -> (bool, usize) {
+    let Some(i) = d.windows(2).take(64).position(|w| w == [0x0B, 0x77]) else { return (false, 1536) };
+    match d.get(i..i + 6) {
+        Some(h) if h[5] >> 3 > 10 => (true, 256 * if h[4] >> 6 == 3 { 6 } else { [1, 2, 3, 6][((h[4] >> 4) & 3) as usize] }),
+        _ => (false, 1536),
+    }
+}
+
+/// Decodes a whole AC-3 or E-AC-3 elementary stream (sync frames back to back, any
 /// junk between them skipped). Returns (rate, channels, interleaved samples).
 pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>), String> {
     let mut dec = Ac3Decoder::new();
     let mut out = Vec::new();
     let mut fmt: Option<(u32, u16)> = None;
+    let mut enhanced = false;
     let mut i = 0;
     while i + 7 <= d.len() {
         if d[i] != 0x0B || d[i + 1] != 0x77 {
             i += 1;
             continue;
         }
-        let Some(len) = frame_bytes(d[i + 4] >> 6, d[i + 4] & 63) else {
-            i += 1;
-            continue;
+        // E-AC-3: only independent substream 0 is decoded (3.8.2).
+        let (len, decode_it) = if d[i + 5] >> 3 > 10 {
+            match eac3::frame_info(&d[i..]) {
+                Some(x) => x,
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else {
+            match frame_bytes(d[i + 4] >> 6, d[i + 4] & 63) {
+                Some(l) => (l, true),
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
         };
         if i + len > d.len() {
             break;
+        }
+        if !decode_it {
+            i += len;
+            continue;
         }
         let before = out.len();
         match dec.decode_frame(&d[i..i + len], &mut out) {
@@ -1090,15 +1182,23 @@ pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>), String> {
                 }
                 i += len;
             }
-            Err(_) => {
+            Err(e) => {
+                enhanced |= e == ENHANCED_COUPLING;
                 out.truncate(before);
                 // Lost frame: keep the time line with silence.
                 if let Some((_, c)) = fmt {
-                    out.resize(before + 1536 * c as usize, 0.0);
+                    // (E-AC-3 frames can be shorter; their block count is in the header.)
+                    let blocks = if d[i + 5] >> 3 > 10 && d[i + 4] >> 6 != 3 { [1, 2, 3, 6][((d[i + 4] >> 4) & 3) as usize] } else { 6 };
+                    out.resize(before + 256 * blocks * c as usize, 0.0);
                 }
                 i += len.max(1);
             }
         }
+    }
+    // Enhanced coupling anywhere: the whole stream goes to another decoder
+    // (Windows' Dolby decoder may have it), else the user is told.
+    if enhanced {
+        return Err(ENHANCED_COUPLING.into());
     }
     let (rate, ch) = fmt.ok_or("no AC-3 frames")?;
     Ok((rate, ch, out))

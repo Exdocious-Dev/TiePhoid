@@ -47,6 +47,7 @@ pub mod mp4;
 pub mod mp4_write;
 pub mod speech;
 pub mod ac3;
+pub mod eac3_tables;
 pub mod opus;
 pub mod opus_silk;
 pub mod opus_silk_tables;

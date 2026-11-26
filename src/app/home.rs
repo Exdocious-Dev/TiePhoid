@@ -50,6 +50,16 @@ fn masked() -> TextField {
 }
 
 impl OfficeForm {
+    /// Tab moves to the next text box (Shift+Tab the one before), round the form.
+    fn tab_from(&mut self, from: usize, back: bool) {
+        let n = if self.original.is_none() { 5 } else { 3 };
+        let to = if back { (from + n - 1) % n } else { (from + 1) % n };
+        let fields = [&mut self.name, &mut self.project_name, &mut self.export_name, &mut self.phrase, &mut self.phrase2];
+        for (i, fl) in fields.into_iter().enumerate() {
+            fl.focused = i == to;
+        }
+    }
+
     fn new(o: Option<&Office>) -> OfficeForm {
         let base = o.cloned().unwrap_or_default();
         let field = |s: &str| {
@@ -184,6 +194,8 @@ pub struct Home {
     pub form: Option<Form>,
     /// Offices with their episodes, read every few seconds (not every frame).
     cache: Option<(Instant, Vec<(Office, Vec<(office::Entry, String)>)>)>,
+    /// Offices oldest first (else newest first); None until read from the settings folder.
+    oldest_first: Option<bool>,
     /// The project open behind the home screen (it can't be renamed or deleted).
     open_path: Option<PathBuf>,
     /// Recent project details: (path, exists, "modified" text, office).
@@ -214,7 +226,25 @@ fn stem(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
+/// Where the Offices order is kept (one word: "oldest" or "newest").
+fn order_file() -> Option<PathBuf> {
+    Some(super::prefs::config_dir()?.join("offices_order.txt"))
+}
+
 impl Home {
+    /// Whether offices are listed oldest first (newest first unless chosen).
+    fn oldest_first(&mut self) -> bool {
+        *self.oldest_first.get_or_insert_with(|| order_file().and_then(|p| std::fs::read_to_string(p).ok()).is_some_and(|t| t.trim() == "oldest"))
+    }
+
+    fn set_oldest_first(&mut self, v: bool) {
+        self.oldest_first = Some(v);
+        self.cache = None;
+        if let Some(p) = order_file() {
+            let _ = std::fs::write(p, if v { "oldest" } else { "newest" });
+        }
+    }
+
     /// Opens the New office form.
     pub fn new_office(&mut self) {
         self.form = Some(Form::Office(OfficeForm::new(None)));
@@ -257,7 +287,11 @@ impl Home {
             }
         }
         // Episodes with their dates, read here (every few seconds), not each frame.
-        let v: Vec<(Office, Vec<(office::Entry, String)>)> = office::list()
+        let mut offices = office::list();
+        if !self.oldest_first() {
+            offices.reverse();
+        }
+        let v: Vec<(Office, Vec<(office::Entry, String)>)> = offices
             .into_iter()
             .map(|o| {
                 let eps = office::entries(&o)
@@ -454,6 +488,15 @@ impl Home {
             self.new_office();
         }
         ui.tip(br, "An office keeps one series together: its episodes, exports, media and sounds, with automatic episode names");
+        // The order, left of New office: newest first or oldest first (by when each was made).
+        let oldest = self.oldest_first();
+        let ol = if oldest { "Oldest first" } else { "Newest first" };
+        let ow = ui.measure(ol) + 20 * s;
+        let or = Rect::new(br.x - ow - 6 * s, title_r.y, ow, rh + 4 * s);
+        if ui.button(id("home-office-order"), or, ol) {
+            self.set_oldest_first(!oldest);
+        }
+        ui.tip(or, "Offices in the order they were made; click to turn it round");
         let offices = self.offices();
         if offices.is_empty() {
             let t = "No offices yet. New office... makes one: give it the series' name, and each New episode gets its folder and its name (\"S1E001 - Title\") by itself.";
@@ -609,6 +652,10 @@ impl Home {
                 let (l, rr) = row(y);
                 ui.text_left(l, "Name", th.text_dim);
                 let ev = f.name.ui(ui, rr, "The series' name, e.g. Dog Walking Daily");
+                // Tab / Shift+Tab: the box it was pressed in, and which way.
+                let mut tab = ev.tab.map(|b| (0, b));
+                // Enter in any box makes (or saves) the office.
+                let mut enter = ev.enter;
                 y += rh + 6 * s;
                 let (l, rr) = row(y);
                 ui.text_left(l, "Seasons", th.text_dim);
@@ -637,12 +684,20 @@ impl Home {
                 let help = office::token_help(&o, &ep);
                 let (l, rr) = row(y);
                 ui.text_left(l, "Project names", th.text_dim);
-                f.project_name.ui(ui, rr, office::DEFAULT_PROJECT);
+                let e = f.project_name.ui(ui, rr, office::DEFAULT_PROJECT);
+                enter |= e.enter;
+                if let Some(b) = e.tab {
+                    tab = Some((1, b));
+                }
                 ui.tip(rr, &help);
                 y += rh + 2 * s;
                 let (l, rr) = row(y);
                 ui.text_left(l, "Export names", th.text_dim);
-                f.export_name.ui(ui, rr, office::DEFAULT_EXPORT);
+                let e = f.export_name.ui(ui, rr, office::DEFAULT_EXPORT);
+                enter |= e.enter;
+                if let Some(b) = e.tab {
+                    tab = Some((2, b));
+                }
                 ui.tip(rr, &help);
                 y += rh + 2 * s;
                 let ex = format!("e.g. {}.tieproj  /  {}.mp4", office::expand(&o.project_name, &o, &ep, true), office::expand(&o.export_name, &o, &ep, false));
@@ -686,12 +741,23 @@ impl Home {
                     // A new office: its supervisor's pass phrase, typed twice.
                     let (l, rr) = row(y);
                     ui.text_left(l, "Pass phrase", th.text_dim);
-                    f.phrase.ui(ui, rr, "The supervisor's: renaming / deleting episodes needs it");
-                    ui.tip(rr, "You become the office's supervisor. Renaming or deleting episodes, and deleting the office, will ask for this phrase on any PC. Only a fingerprint of it is saved: keep it somewhere safe.");
+                    let e = f.phrase.ui(ui, rr, "Optional: leave empty for an office without a supervisor");
+                    enter |= e.enter;
+                    if let Some(b) = e.tab {
+                        tab = Some((3, b));
+                    }
+                    ui.tip(rr, "Optional. With a pass phrase you become the office's supervisor: renaming or deleting episodes, and deleting the office, will ask for it on any PC (only a fingerprint of it is saved: keep it somewhere safe). Left empty, the office has no supervisor; one can be set later in Office settings.");
                     y += rh + 4 * s;
                     let (l, rr) = row(y);
                     ui.text_left(l, "Repeat it", th.text_dim);
-                    f.phrase2.ui(ui, rr, "The same phrase again");
+                    let e = f.phrase2.ui(ui, rr, "The same phrase again");
+                enter |= e.enter;
+                if let Some(b) = e.tab {
+                        tab = Some((4, b));
+                    }
+                }
+                if let Some((from, back)) = tab {
+                    f.tab_from(from, back);
                 }
                 if !f.error.is_empty() {
                     ui.text_left(Rect::new(inner.x, pr.bottom() - 14 * s - 2 * rh - 8 * s, inner.w, rh), &f.error, crate::gfx::rgb(240, 110, 110));
@@ -702,7 +768,7 @@ impl Home {
                 if ui.button(id("home-of-cancel"), Rect::new(pr.right() - 14 * s - ow - 100 * s, by, 92 * s, rh + 6 * s), "Cancel") || ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape) {
                     close = true;
                 }
-                if ui.accent_button(id("home-of-ok"), Rect::new(pr.right() - 14 * s - ow, by, ow, rh + 6 * s), ok_label) || ev.enter {
+                if ui.accent_button(id("home-of-ok"), Rect::new(pr.right() - 14 * s - ow, by, ow, rh + 6 * s), ok_label) || enter {
                     let o = f.office();
                     let renamed = f.original.as_deref().is_some_and(|n| office::safe_name(n) != office::safe_name(&o.name));
                     if office::safe_name(&o.name).is_empty() {
@@ -713,12 +779,13 @@ impl Home {
                         err = Some("Renaming an office isn't possible yet (its folder keeps the name)".into());
                     } else if f.original.is_none() && f.phrase.text != f.phrase2.text {
                         err = Some("The two pass phrases are different".into());
-                    } else if let (true, Some(why)) = (f.original.is_none(), super::passphrase::too_weak(&f.phrase.text)) {
+                    } else if let (true, Some(why)) = (f.original.is_none() && !f.phrase.text.is_empty(), super::passphrase::too_weak(&f.phrase.text)) {
                         err = Some(why.into());
                     } else {
                         let mut o = o;
                         if f.original.is_none() {
-                            o.guard = super::passphrase::make(&f.phrase.text);
+                            // No pass phrase: an office without a supervisor.
+                            o.guard = if f.phrase.text.is_empty() { Default::default() } else { super::passphrase::make(&f.phrase.text) };
                         } else if let Some(cur) = office::load(&o.name) {
                             // Settings never touch the pass phrase or the episode list.
                             (o.guard, o.register, o.registered) = (cur.guard, cur.register, cur.registered);

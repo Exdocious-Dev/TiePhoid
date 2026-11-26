@@ -121,8 +121,9 @@ impl Mp4Writer {
             width: s.width,
             height: s.height,
             fps,
-            bitrate: s.video_bitrate as u64,
-            qp: 24,
+            // TIEPHOID_ENC_QP=n: a fixed quantiser instead of the bit rate (encoder tests).
+            bitrate: if std::env::var_os("TIEPHOID_ENC_QP").is_some() { 0 } else { s.video_bitrate as u64 },
+            qp: std::env::var("TIEPHOID_ENC_QP").ok().and_then(|v| v.parse().ok()).unwrap_or(24),
             gop: (fps * 2.0).round().max(1.0) as u32,
             cabac: true,
             bframes: true,

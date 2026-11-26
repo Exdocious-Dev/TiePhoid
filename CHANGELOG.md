@@ -3,6 +3,10 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Smaller exports:** Tiephoid's own H.264 encoder makes files about 10% smaller at the same quality: all chroma and 16x16 prediction modes, better 4x4 mode choices, and each macroblock decided by its real cost (squared error and CABAC bits).
+- **Added:** Tiephoid's own E-AC-3 (Dolby Digital Plus) decoder: E-AC-3 sound in MKV, MP4 and MPEG-TS, and .eac3 / .ec3 files, no longer goes through Windows (which played it about 7 dB too loud); spectral extension and the adaptive hybrid transform included, 7.1 streams play their 5.1 mix. (Enhanced coupling, rarely used, isn't supported yet: such sound plays through Windows where it can, otherwise Tiephoid says so; it's a feature request.)
+- **Fixed:** playback could start stuttering badly (after full screen, or a pause) when the Source monitor showed the file the Program was playing: each now has its own player. The picture also follows the sound clock more evenly.
+- **Offices:** listed by when they were made, newest first, with a button to turn the order round; in the New office form Tab moves between the boxes and Enter in any box makes the office; the supervisor's pass phrase is optional (no phrase: an office without a supervisor).
 
 ## [0.1.2] (pre-release)
 Release notes: [changelogs/v0.1.2.md](changelogs/v0.1.2.md).

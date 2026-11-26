@@ -320,16 +320,30 @@ fn h264_encode(args: &[String]) -> i32 {
         Some(q) => (q.parse().unwrap_or(26), 0),
         None => (26, 0),
     };
-    let data = match std::fs::read(input) {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("{input}: {e}");
-            return 1;
+    // A video file instead of raw I420: its H.264 pictures through our decoder
+    // (TIEPHOID_ENC_FRAMES of them, 240 unless set), in display order.
+    let is_raw = input.to_ascii_lowercase().ends_with(".yuv");
+    let data = if is_raw {
+        match std::fs::read(input) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{input}: {e}");
+                return 1;
+            }
+        }
+    } else {
+        let max: usize = std::env::var("TIEPHOID_ENC_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(240);
+        match decoded_frames(input, w, h, max) {
+            Ok(d) => d,
+            Err(e) => {
+                eprintln!("{input}: {e}");
+                return 1;
+            }
         }
     };
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let fsz = w * h + 2 * cw * ch;
-    let mut enc = media::h264_enc::Encoder::new(media::h264_enc::Settings { width: w, height: h, fps, bitrate, qp, gop: (fps * 2.0).round() as u32, cabac: std::env::var_os("TIEPHOID_CAVLC").is_none(), bframes: std::env::var_os("TIEPHOID_NO_B").is_none() });
+    let mut enc = media::h264_enc::Encoder::new(media::h264_enc::Settings { width: w, height: h, fps, bitrate, qp, gop: std::env::var("TIEPHOID_ENC_GOP").ok().and_then(|v| v.parse().ok()).unwrap_or((fps * 2.0).round() as u32), cabac: std::env::var_os("TIEPHOID_CAVLC").is_none(), bframes: std::env::var_os("TIEPHOID_NO_B").is_none() });
     let spec = media::mp4_write::TrackSpec::Video { kind: media::mp4_write::VideoKind::H264, width: w as u16, height: h as u16, config: enc.avcc(), timescale: 90_000 };
     let mut mux = match media::mp4_write::Mp4Mux::create(std::path::Path::new(out), &[spec]) {
         Ok(m) => m,
@@ -366,7 +380,12 @@ fn h264_encode(args: &[String]) -> i32 {
             written += 1;
             if let Some(r) = c.rebuilt {
                 let src = &frames[c.display as usize][..w * h];
-                se += r[0].iter().zip(src).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
+                let e = r[0].iter().zip(src).map(|(a, b)| (*a as f64 - *b as f64).powi(2)).sum::<f64>();
+                se += e;
+                if std::env::var_os("TIEPHOID_ENC_PERFRAME").is_some() {
+                    let m = e / (w * h) as f64;
+                    eprintln!("frame {} {} {:.2} dB {} bytes", c.display, if c.key { "I" } else { "P/B" }, 10.0 * (65025.0 / m.max(1e-9)).log10(), c.data.len());
+                }
                 shown.push((c.display, r));
             }
             n += 1;
@@ -397,6 +416,37 @@ fn h264_encode(args: &[String]) -> i32 {
         if mse > 0.0 { 10.0 * (255.0f64 * 255.0 / mse).log10() } else { 99.0 }
     );
     0
+}
+
+/// The first `max` pictures of a file's H.264 video, decoded by Tiephoid's
+/// decoder, as I420 of the given size (which must be the stream's), in display order.
+fn decoded_frames(file: &str, w: usize, h: usize, max: usize) -> Result<Vec<u8>, String> {
+    let mut dmx = media::open(std::path::Path::new(file)).map_err(|e| e.to_string())?;
+    let info = dmx.info().clone();
+    let v = info.streams.iter().find(|s| s.codec == media::Codec::H264).ok_or("no H.264 stream")?;
+    let mut dec = media::h264::H264Decoder::new(&v.extradata).map_err(|e| e.to_string())?;
+    let mut pics: Vec<((usize, i32), Vec<u8>)> = Vec::new();
+    let mut run = 0usize;
+    while let Some(p) = dmx.next_packet().map_err(|e| e.to_string())? {
+        if p.stream != v.index {
+            continue;
+        }
+        if p.key {
+            run += 1;
+        }
+        if let Some((f, poc)) = dec.decode(&p.data).map_err(|e| e.to_string())? {
+            if f.width != w || f.height != h {
+                return Err(format!("the video is {}x{}", f.width, f.height));
+            }
+            pics.push(((run, poc), f.to_yuv8()));
+        }
+        // (A few extra for the reordering, then the display order's first `max`.)
+        if pics.len() >= max + 16 {
+            break;
+        }
+    }
+    pics.sort_by_key(|p| p.0);
+    Ok(pics.into_iter().take(max).flat_map(|p| p.1).collect())
 }
 
 /// --vp9-decode <file> <out.yuv | NUL | crc | crc16> [max frames]: Tiephoid's

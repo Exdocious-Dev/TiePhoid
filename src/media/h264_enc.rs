@@ -436,6 +436,9 @@ pub struct Encoder {
     bpic: bool,
     poc_lsb: u32,
     keep: bool,
+    /// Lambda for motion costs (SAD units per bit): sqrt of the mode lambda
+    /// 0.85 * 2^((qp - 12) / 3), for the picture being coded.
+    lm: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -456,6 +459,8 @@ const SYN_BBI: u8 = 9;
 struct Syn {
     kind: u8,
     i16_pred: u8,
+    /// intra_chroma_pred_mode (0 DC, 1 horizontal, 2 vertical, 3 plane).
+    cmode: u8,
     /// Intra_4x4: per block in coding order, -1 = the predicted mode, else rem_intra4x4_pred_mode.
     rem: [i8; 16],
     mvd: (i32, i32),
@@ -476,7 +481,7 @@ struct Syn {
 
 impl Default for Syn {
     fn default() -> Syn {
-        Syn { kind: 0, i16_pred: 0, rem: [0; 16], mvd: (0, 0), mvd1: (0, 0), cbp_l: 0, cbp_c: 0, dc: [0; 16], luma: [[0; 16]; 16], cdc: [[0; 4]; 2], cac: [[[0; 16]; 4]; 2], t8: false, luma8: [[0; 64]; 4] }
+        Syn { kind: 0, i16_pred: 0, cmode: 0, rem: [0; 16], mvd: (0, 0), mvd1: (0, 0), cbp_l: 0, cbp_c: 0, dc: [0; 16], luma: [[0; 16]; 16], cdc: [[0; 4]; 2], cac: [[[0; 16]; 4]; 2], t8: false, luma8: [[0; 64]; 4] }
     }
 }
 
@@ -522,6 +527,22 @@ struct CabacW {
     outstanding: u32,
     first: bool,
     ctx: [(u8, u8); 460],
+    /// An estimator (no output): the bits the bins would take, from the
+    /// context states (which still adapt).
+    est: Option<f64>,
+}
+
+/// -log2 of a bin's probability in each state: (as the MPS, as the LPS).
+fn bin_cost(state: u8) -> (f64, f64) {
+    static T: std::sync::OnceLock<[(f64, f64); 64]> = std::sync::OnceLock::new();
+    T.get_or_init(|| {
+        // pLPS of state s: 0.5 * a^s, a = (0.01875 / 0.5)^(1/63) (9.3.1.2).
+        let a = (0.01875f64 / 0.5).powf(1.0 / 63.0);
+        std::array::from_fn(|s| {
+            let p = 0.5 * a.powi(s as i32);
+            (-(1.0 - p).log2(), -p.log2())
+        })
+    })[state as usize]
 }
 
 impl CabacW {
@@ -538,7 +559,12 @@ impl CabacW {
                 ((pre - 64) as u8, 1)
             }
         });
-        CabacW { w: BitWriter::new(), low: 0, range: 510, outstanding: 0, first: true, ctx }
+        CabacW { w: BitWriter::new(), low: 0, range: 510, outstanding: 0, first: true, ctx, est: None }
+    }
+
+    /// An estimator starting from this coder's context states.
+    fn estimator(&self) -> CabacW {
+        CabacW { w: BitWriter::new(), low: 0, range: 510, outstanding: 0, first: true, ctx: self.ctx, est: Some(0.0) }
     }
 
     fn put_bit(&mut self, b: u32) {
@@ -572,6 +598,18 @@ impl CabacW {
     fn bin(&mut self, ci: usize, bin: u32) {
         use super::h264_spec::{RANGE_TAB_LPS, TRANS_IDX_LPS, TRANS_IDX_MPS};
         let (state, mps) = self.ctx[ci];
+        if let Some(e) = self.est.as_mut() {
+            let (cm, cl) = bin_cost(state);
+            if bin != mps as u32 {
+                *e += cl;
+                let mps = if state == 0 { 1 - mps } else { mps };
+                self.ctx[ci] = (TRANS_IDX_LPS[state as usize], mps);
+            } else {
+                *e += cm;
+                self.ctx[ci] = (TRANS_IDX_MPS[state as usize], mps);
+            }
+            return;
+        }
         let lps = RANGE_TAB_LPS[state as usize][((self.range >> 6) & 3) as usize] as u32;
         self.range -= lps;
         if bin != mps as u32 {
@@ -586,6 +624,10 @@ impl CabacW {
     }
 
     fn bypass(&mut self, bin: u32) {
+        if let Some(e) = self.est.as_mut() {
+            *e += 1.0;
+            return;
+        }
         self.low <<= 1;
         if bin != 0 {
             self.low += self.range;
@@ -604,6 +646,9 @@ impl CabacW {
     /// A terminating bin (end_of_slice_flag, the I_PCM bin); 1 also flushes:
     /// its last bit is the RBSP stop bit.
     fn terminate(&mut self, last: bool) {
+        if self.est.is_some() {
+            return;
+        }
         self.range -= 2;
         if last {
             self.low += self.range;
@@ -790,6 +835,39 @@ fn level_bits(scan: &[i32]) -> f64 {
     b
 }
 
+/// The sum of absolute Hadamard-transformed differences of a 4x4 block,
+/// halved (closer to the coded cost than the plain SAD).
+fn satd4(d: &[i32; 16]) -> u32 {
+    let mut t = [0i32; 16];
+    for i in 0..4 {
+        let (a, b, c, e) = (d[i * 4], d[i * 4 + 1], d[i * 4 + 2], d[i * 4 + 3]);
+        let (s0, s1, d0, d1) = (a + b, c + e, a - b, c - e);
+        t[i * 4] = s0 + s1;
+        t[i * 4 + 1] = s0 - s1;
+        t[i * 4 + 2] = d0 + d1;
+        t[i * 4 + 3] = d0 - d1;
+    }
+    let mut sum = 0u32;
+    for j in 0..4 {
+        let (a, b, c, e) = (t[j], t[4 + j], t[8 + j], t[12 + j]);
+        let (s0, s1, d0, d1) = (a + b, c + e, a - b, c - e);
+        sum += ((s0 + s1).unsigned_abs() + (s0 - s1).unsigned_abs() + (d0 + d1).unsigned_abs() + (d0 - d1).unsigned_abs()) as u32;
+    }
+    sum.div_ceil(2)
+}
+
+/// About the bits of a motion vector difference component (its Exp-Golomb length).
+fn mvd_bits(d: i32) -> u32 {
+    2 * (32 - (d.unsigned_abs() * 2 + 1).leading_zeros()) - 1
+}
+
+/// The motion lambda for a quantiser (TIEPHOID_ENC_LM scales it, for tuning).
+fn motion_lambda(qp: i32) -> u32 {
+    static MULT: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let m = *MULT.get_or_init(|| std::env::var("TIEPHOID_ENC_LM").ok().and_then(|v| v.parse().ok()).unwrap_or(1.0));
+    ((0.85 * 2f64.powf((qp - 12) as f64 / 3.0)).sqrt() * m).round().max(1.0) as u32
+}
+
 /// ctxIdx increments of the mvd prefix bins after the first (Table 9-39).
 const MVD_INC: [usize; 8] = [3, 4, 5, 6, 6, 6, 6, 6];
 
@@ -886,8 +964,16 @@ impl Encoder {
             }
         }
         if s.intra() {
-            // intra_chroma_pred_mode: DC (no neighbour uses another).
-            c.bin(64, 0);
+            // intra_chroma_pred_mode: TU, cMax 3; bin 0 from the neighbours (9.3.3.1.1.8).
+            let cond = |m: Option<&Syn>| m.is_some_and(|m| m.intra() && m.cmode != 0) as usize;
+            let inc = cond(a) + cond(b);
+            c.bin(64 + inc, (s.cmode > 0) as u32);
+            if s.cmode > 0 {
+                c.bin(67, (s.cmode > 1) as u32);
+                if s.cmode > 1 {
+                    c.bin(67, (s.cmode > 2) as u32);
+                }
+            }
         }
         // mvd_l0 then mvd_l1 (the lists used), x then y: UEG3, signed, uCoff 9.
         let lists: &[usize] = match s.kind {
@@ -1088,6 +1174,7 @@ impl Encoder {
             bpic: false,
             poc_lsb: 0,
             keep: false,
+            lm: 1,
         };
         e.s.bframes &= e.s.cabac;
         e.sps = e.make_sps();
@@ -1248,6 +1335,7 @@ impl Encoder {
         self.bpic = true;
         self.poc_lsb = (2 * (display - self.idr_display)) as u32 & 0xFFFF;
         let qp = (self.qp + 2).min(51);
+        self.lm = motion_lambda(qp);
         let mut sample = Vec::new();
         for rbsp in self.slices(false, qp) {
             let n = nal(0, 1, &rbsp);
@@ -1280,8 +1368,11 @@ impl Encoder {
             self.idr_display = display;
         }
         self.poc_lsb = (2 * (display - self.idr_display)) as u32 & 0xFFFF;
-        // Rate control: the quantiser of this picture from how the last ones did.
-        let qp = self.qp;
+        // Rate control: the quantiser of this picture from how the last ones did;
+        // key pictures finer (everything after predicts from them).
+        let ioff: i32 = std::env::var("TIEPHOID_ENC_IOFF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let qp = if key { (self.qp - ioff).max(10) } else { self.qp };
+        self.lm = motion_lambda(qp);
         let t0 = std::time::Instant::now();
         let mut sample = Vec::new();
         for rbsp in self.slices(key, qp) {
@@ -1449,7 +1540,7 @@ impl Encoder {
                     } else if self.bpic {
                         self.b_mb(&mut scratch, mbx, mby, qp, &mut last_qp);
                     } else {
-                        self.p_mb(&mut scratch, mbx, mby, qp, &mut last_qp, &mut skip_run);
+                        self.p_mb(&mut scratch, mbx, mby, qp, &mut last_qp, &mut skip_run, Some(&cab));
                     }
                     self.cabac_mb(&mut cab, mbx, mby, if key { 0 } else if self.bpic { 2 } else { 1 });
                     cab.terminate(mby + 1 == last && mbx + 1 == self.mbw); // end_of_slice_flag
@@ -1463,7 +1554,7 @@ impl Encoder {
                 if key {
                     self.intra_mb(&mut w, mbx, mby, qp, &mut last_qp, false);
                 } else {
-                    self.p_mb(&mut w, mbx, mby, qp, &mut last_qp, &mut skip_run);
+                    self.p_mb(&mut w, mbx, mby, qp, &mut last_qp, &mut skip_run, None);
                 }
             }
         }
@@ -1505,7 +1596,7 @@ impl Encoder {
 
     // ----- intra ----------------------------------------------------------------
 
-    /// 16x16 luma prediction mode `mode` (0 V, 1 H, 2 DC) from the rebuilt picture.
+    /// 16x16 luma prediction mode `mode` (0 V, 1 H, 2 DC, 3 plane) from the rebuilt picture.
     fn pred16(&self, mbx: usize, mby: usize, mode: u8) -> [u8; 256] {
         let r = &self.rec[0];
         let (x0, y0) = (mbx * 16, mby * 16);
@@ -1525,6 +1616,22 @@ impl Encoder {
                     p[y * 16..y * 16 + 16].iter_mut().for_each(|o| *o = v);
                 }
             }
+            3 => {
+                // Plane (8.3.3.4): needs the top, left and corner samples.
+                let corner = r.d[(y0 - 1) * r.w + x0 - 1] as i32;
+                let t = |x: isize| if x < 0 { corner } else { r.d[(y0 - 1) * r.w + x0 + x as usize] as i32 };
+                let l = |y: isize| if y < 0 { corner } else { r.d[(y0 + y as usize) * r.w + x0 - 1] as i32 };
+                let hh: i32 = (0..8).map(|k| (k + 1) * (t(8 + k as isize) - t(6 - k as isize))).sum();
+                let vv: i32 = (0..8).map(|k| (k + 1) * (l(8 + k as isize) - l(6 - k as isize))).sum();
+                let a = 16 * (l(15) + t(15));
+                let b = (5 * hh + 32) >> 6;
+                let c = (5 * vv + 32) >> 6;
+                for y in 0..16i32 {
+                    for x in 0..16i32 {
+                        p[(y * 16 + x) as usize] = ((a + b * (x - 7) + c * (y - 7) + 16) >> 5).clamp(0, 255) as u8;
+                    }
+                }
+            }
             _ => {
                 let st: u32 = if has_t { (0..16).map(|x| r.d[(y0 - 1) * r.w + x0 + x] as u32).sum() } else { 0 };
                 let sl: u32 = if has_l { (0..16).map(|y| r.d[(y0 + y) * r.w + x0 - 1] as u32).sum() } else { 0 };
@@ -1538,6 +1645,76 @@ impl Encoder {
             }
         }
         p
+    }
+
+    /// Chroma prediction (8.3.4) of plane `c` in mode `mode` (0 DC, 1
+    /// horizontal, 2 vertical, 3 plane) for the 8x8 block.
+    fn pred_chroma(&self, c: usize, mbx: usize, mby: usize, mode: u8) -> [u8; 64] {
+        let r = &self.rec[c];
+        let (x0, y0) = (mbx * 8, mby * 8);
+        let top = |x: isize| r.d[(y0 - 1) * r.w + (x0 as isize + x) as usize] as i32;
+        let left = |y: isize| r.d[(y0 as isize + y) as usize * r.w + x0 - 1] as i32;
+        let mut p = [0u8; 64];
+        match mode {
+            1 => {
+                for y in 0..8 {
+                    let v = left(y as isize) as u8;
+                    p[y * 8..y * 8 + 8].iter_mut().for_each(|o| *o = v);
+                }
+            }
+            2 => {
+                for y in 0..8 {
+                    for x in 0..8 {
+                        p[y * 8 + x] = top(x as isize) as u8;
+                    }
+                }
+            }
+            3 => {
+                // p[-1, -1] is the corner (both neighbours are there in plane mode).
+                let corner = r.d[(y0 - 1) * r.w + x0 - 1] as i32;
+                let t = |x: isize| if x < 0 { corner } else { top(x) };
+                let l = |y: isize| if y < 0 { corner } else { left(y) };
+                let hh: i32 = (0..4).map(|k| (k + 1) * (t(4 + k as isize) - t(2 - k as isize))).sum();
+                let vv: i32 = (0..4).map(|k| (k + 1) * (l(4 + k as isize) - l(2 - k as isize))).sum();
+                let a = 16 * (l(7) + t(7));
+                let b = (34 * hh + 32) >> 6;
+                let cc = (34 * vv + 32) >> 6;
+                for y in 0..8i32 {
+                    for x in 0..8i32 {
+                        p[(y * 8 + x) as usize] = ((a + b * (x - 3) + cc * (y - 3) + 16) >> 5).clamp(0, 255) as u8;
+                    }
+                }
+            }
+            _ => return self.pred_chroma_dc(c, mbx, mby),
+        }
+        p
+    }
+
+    /// The chroma mode (both planes) with the least SAD, among those available.
+    fn best_chroma(&self, mbx: usize, mby: usize) -> u8 {
+        let (has_t, has_l) = (mby > SLICE_TOP.with(|t| t.get()), mbx > 0);
+        let mut best = (0u8, u32::MAX);
+        for mode in 0..4u8 {
+            if (mode == 1 && !has_l) || (mode == 2 && !has_t) || (mode == 3 && !(has_t && has_l)) {
+                continue;
+            }
+            let mut sad = 0u32;
+            for c in 1..3 {
+                let p = self.pred_chroma(c, mbx, mby, mode);
+                let src = &self.cur[c];
+                for y in 0..8 {
+                    for x in 0..8 {
+                        sad += (src.d[(mby * 8 + y) * src.w + mbx * 8 + x] as i32 - p[y * 8 + x] as i32).unsigned_abs();
+                    }
+                }
+            }
+            // DC costs one bin, the others two or three.
+            let sad = sad + if mode == 0 { 0 } else { 2 * self.lm };
+            if sad < best.1 {
+                best = (mode, sad);
+            }
+        }
+        best.0
     }
 
     /// DC chroma prediction (8.3.4.1-3) of plane `c` for the 8x8 block.
@@ -1593,11 +1770,41 @@ impl Encoder {
         s
     }
 
+    /// The best Intra_16x16 mode by SATD (for coding it; `best_intra` is the
+    /// SAD for comparing with inter prediction).
+    fn best_intra_satd(&self, mbx: usize, mby: usize) -> u8 {
+        let mut best = (2u8, u32::MAX);
+        let has_t = mby > SLICE_TOP.with(|t| t.get());
+        let c = &self.cur[0];
+        for mode in 0..4u8 {
+            if (mode == 0 && !has_t) || (mode == 1 && mbx == 0) || (mode == 3 && !(has_t && mbx > 0)) {
+                continue;
+            }
+            let p = self.pred16(mbx, mby, mode);
+            let mut cost = 0u32;
+            for b in 0..16 {
+                let (bx, by) = ((b % 4) * 4, (b / 4) * 4);
+                let mut d = [0i32; 16];
+                for y in 0..4 {
+                    for x in 0..4 {
+                        d[y * 4 + x] = c.d[(mby * 16 + by + y) * c.w + mbx * 16 + bx + x] as i32 - p[(by + y) * 16 + bx + x] as i32;
+                    }
+                }
+                cost += satd4(&d);
+            }
+            if cost < best.1 {
+                best = (mode, cost);
+            }
+        }
+        best.0
+    }
+
     /// The best Intra_16x16 mode and its SAD.
     fn best_intra(&self, mbx: usize, mby: usize) -> (u8, u32) {
         let mut best = (2u8, u32::MAX);
-        for mode in 0..3u8 {
-            if (mode == 0 && mby <= SLICE_TOP.with(|t| t.get())) || (mode == 1 && mbx == 0) {
+        let has_t = mby > SLICE_TOP.with(|t| t.get());
+        for mode in 0..4u8 {
+            if (mode == 0 && !has_t) || (mode == 1 && mbx == 0) || (mode == 3 && !(has_t && mbx > 0)) {
                 continue;
             }
             let s = self.sad16(&self.pred16(mbx, mby, mode), mbx, mby);
@@ -1634,6 +1841,21 @@ impl Encoder {
             *last_qp = q;
         }
         true
+    }
+
+    /// Squared chroma error (both planes) of the rebuilt macroblock.
+    fn ssd_chroma(&self, mbx: usize, mby: usize) -> u64 {
+        let mut e = 0u64;
+        for c in 1..3 {
+            let (s, r) = (&self.cur[c], &self.rec[c]);
+            for y in mby * 8..mby * 8 + 8 {
+                for x in mbx * 8..mbx * 8 + 8 {
+                    let d = s.d[y * s.w + x] as i64 - r.d[y * r.w + x] as i64;
+                    e += (d * d) as u64;
+                }
+            }
+        }
+        e
     }
 
     /// Squared luma error of the rebuilt macroblock.
@@ -1791,6 +2013,8 @@ impl Encoder {
                 let (tx, ty) = (bx + 1, by - 1);
                 ((ty / 2) * 2 + tx / 2) * 4 + (ty % 2) * 2 + tx % 2 < blk
             };
+            // Each mode by its SATD and its bits (1 for the predicted mode, 4 for another).
+            let pm = self.pred_mode4(mbx, mby, &modes, bx, by);
             let mut best = (2u8, u32::MAX, [0u8; 16]);
             for mode in [0u8, 1, 2, 3, 4, 5, 6, 7, 8] {
                 let ok = match mode {
@@ -1803,18 +2027,18 @@ impl Encoder {
                     continue;
                 }
                 let p = self.pred4(px, py, mode, (has_l, has_t, has_tl), has_tr);
-                let mut sad = 0u32;
+                let mut d = [0i32; 16];
                 for yy in 0..4 {
                     for xx in 0..4 {
-                        sad += (self.cur[0].d[(py + yy) * self.cur[0].w + px + xx] as i32 - p[yy * 4 + xx] as i32).unsigned_abs();
+                        d[yy * 4 + xx] = self.cur[0].d[(py + yy) * self.cur[0].w + px + xx] as i32 - p[yy * 4 + xx] as i32;
                     }
                 }
+                let sad = satd4(&d) + self.lm * if mode == pm { 1 } else { 4 };
                 if sad < best.1 {
                     best = (mode, sad, p);
                 }
             }
             let (mode, _, pred) = best;
-            let pm = self.pred_mode4(mbx, mby, &modes, bx, by);
             if mode == pm {
                 mode_bits.flag(true);
                 rem.push(-1);
@@ -1855,12 +2079,13 @@ impl Encoder {
                 cbp_luma |= 1 << b8;
             }
         }
-        let (cdc, cac, crec) = self.chroma_residual(mbx, mby, qp, true, None);
+        let cmode = self.best_chroma(mbx, mby);
+        let (cdc, cac, crec) = self.chroma_residual_mode(mbx, mby, qp, true, None, cmode);
         let cbp_chroma = Self::cbp_chroma(&cdc, &cac);
         let cbp = cbp_luma | (cbp_chroma << 4);
         w.ue(if in_p { 5 } else { 0 }); // mb_type I_NxN
         w.append(&mode_bits);
-        w.ue(0); // intra_chroma_pred_mode: DC
+        w.ue(cmode as u32); // intra_chroma_pred_mode
         w.ue(CBP_INTRA.iter().position(|c| *c == cbp).unwrap_or(0) as u32);
         let mut nz = [0u8; 24];
         if cbp != 0 {
@@ -1880,14 +2105,14 @@ impl Encoder {
         }
         self.put_chroma(mbx, mby, &crec);
         self.info[mby * self.mbw + mbx] = MbInfo { intra: true, modes: Some(modes), mv: (0, 0), nz };
-        let mut sy = Syn { kind: SYN_I4, cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, ..Default::default() };
+        let mut sy = Syn { kind: SYN_I4, cmode, cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, ..Default::default() };
         sy.rem.copy_from_slice(&rem[..16]);
         self.syn[mby * self.mbw + mbx] = sy;
     }
 
     /// An Intra_16x16 macroblock (in an I or a P slice).
     fn intra16_mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, in_p: bool) -> bool {
-        let (mode, _) = self.best_intra(mbx, mby);
+        let mode = self.best_intra_satd(mbx, mby);
         let pred = self.pred16(mbx, mby, mode);
         let (x0, y0) = (mbx * 16, mby * 16);
         // Luma: per 4x4 block, its transform; DC apart.
@@ -1917,13 +2142,14 @@ impl Encoder {
             dc_lv[i] = if hd[i] < 0 { -v } else { v }.clamp(-2047, 2047);
         }
         let cbp_luma = if ac.iter().any(|b| b.iter().any(|v| *v != 0)) { 15 } else { 0 };
-        // Chroma (DC prediction).
-        let (cdc, cac, crec) = self.chroma_residual(mbx, mby, qp, true, None);
+        // Chroma (its best prediction mode).
+        let cmode = self.best_chroma(mbx, mby);
+        let (cdc, cac, crec) = self.chroma_residual_mode(mbx, mby, qp, true, None, cmode);
         let cbp_chroma = Self::cbp_chroma(&cdc, &cac);
         // Syntax.
         let mb_type = 1 + mode as u32 + 4 * cbp_chroma as u32 + if cbp_luma == 15 { 12 } else { 0 };
         w.ue(mb_type + if in_p { 5 } else { 0 });
-        w.ue(0); // intra_chroma_pred_mode: DC
+        w.ue(cmode as u32); // intra_chroma_pred_mode
         w.se(qp - *last_qp);
         *last_qp = qp;
         let mut nz = [0u8; 24];
@@ -1968,7 +2194,7 @@ impl Encoder {
         }
         self.put_chroma(mbx, mby, &crec);
         self.info[mby * self.mbw + mbx] = MbInfo { intra: true, modes: None, mv: (0, 0), nz };
-        self.syn[mby * self.mbw + mbx] = Syn { kind: SYN_I16, i16_pred: mode, cbp_l: cbp_luma, cbp_c: cbp_chroma, dc: dc_lv, luma: ac, cdc, cac, ..Default::default() };
+        self.syn[mby * self.mbw + mbx] = Syn { kind: SYN_I16, i16_pred: mode, cmode, cbp_l: cbp_luma, cbp_c: cbp_chroma, dc: dc_lv, luma: ac, cdc, cac, ..Default::default() };
         true
     }
 
@@ -1986,6 +2212,12 @@ impl Encoder {
     /// 8x8 blocks, from DC intra prediction or `inter` (the motion-compensated prediction).
     #[allow(clippy::type_complexity)]
     fn chroma_residual(&self, mbx: usize, mby: usize, qp: i32, intra: bool, inter: Option<&[[u8; 64]; 2]>) -> ([[i32; 4]; 2], [[[i32; 16]; 4]; 2], [[u8; 64]; 2]) {
+        self.chroma_residual_mode(mbx, mby, qp, intra, inter, 0)
+    }
+
+    /// `chroma_residual` with intra prediction mode `cmode`.
+    #[allow(clippy::type_complexity)]
+    fn chroma_residual_mode(&self, mbx: usize, mby: usize, qp: i32, intra: bool, inter: Option<&[[u8; 64]; 2]>, cmode: u8) -> ([[i32; 4]; 2], [[[i32; 16]; 4]; 2], [[u8; 64]; 2]) {
         let qpc = chroma_qp(qp);
         let (m, e) = ((qpc % 6) as usize, qpc / 6);
         let mut cdc = [[0i32; 4]; 2];
@@ -1994,7 +2226,7 @@ impl Encoder {
         for c in 0..2 {
             let pred = match inter {
                 Some(p) => p[c],
-                None => self.pred_chroma_dc(1 + c, mbx, mby),
+                None => self.pred_chroma(1 + c, mbx, mby, cmode),
             };
             let src = &self.cur[1 + c];
             let (x0, y0) = (mbx * 8, mby * 8);
@@ -2202,7 +2434,8 @@ impl Encoder {
         let (mv0, sad0) = self.search(&rs0, mbx, mby, p0);
         let (mv1, sad1) = self.search(&rs1, mbx, mby, p1);
         let bi = both(mv0, mv1);
-        let bits = |d: i32| 2 * (32 - (d.unsigned_abs() * 2 + 1).leading_zeros());
+        let lm = self.lm;
+        let bits = |d: i32| lm * mvd_bits(d);
         let vb = |m: (i32, i32), p: (i32, i32)| bits(m.0 - p.0) + bits(m.1 - p.1);
         let sad_d = self.sad16(&direct.0, mbx, mby);
         let sad_bi = self.sad16(&bi.0, mbx, mby) + vb(mv0, p0) + vb(mv1, p1) + 6;
@@ -2520,7 +2753,8 @@ impl Encoder {
     fn search(&self, rs: &RefSet, mbx: usize, mby: usize, pred: (i32, i32)) -> ((i32, i32), u32) {
         let range = RANGE;
         // The vector's bits weigh in a little (lambda ~ the quantiser).
-        let bits = |d: i32| 2 * (32 - (d.unsigned_abs() * 2 + 1).leading_zeros());
+        let lm = self.lm;
+        let bits = |d: i32| lm * mvd_bits(d);
         let cost = |dx: i32, dy: i32| -> u32 { bits(dx * 4 - pred.0) + bits(dy * 4 - pred.1) };
         let mut best = ((0i32, 0i32), u32::MAX);
         let try_at = |dx: i32, dy: i32, best: &mut ((i32, i32), u32)| {
@@ -2567,24 +2801,88 @@ impl Encoder {
     }
 
     /// A macroblock of a P slice: skipped, P_L0_16x16 or intra.
-    fn p_mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, skip_run: &mut u32) -> bool {
+    fn p_mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, skip_run: &mut u32, cab: Option<&CabacW>) -> bool {
         let (pred, skip_mv) = self.mv_pred(mbx, mby);
         // The searched vector, or the skip vector when it's (almost) as good: skipping costs nothing.
         let (mut mv, mut sad) = self.searched.get(mby * self.mbw + mbx).copied().unwrap_or_else(|| self.search(&self.rs_last(), mbx, mby, pred));
-        let bits = |d: i32| 2 * (32 - (d.unsigned_abs() * 2 + 1).leading_zeros());
+        let lm = self.lm;
+        let bits = |d: i32| lm * mvd_bits(d);
         sad = sad.saturating_sub(bits(mv.0) + bits(mv.1)) + bits(mv.0 - pred.0) + bits(mv.1 - pred.1);
-        if mv != skip_mv {
-            let s = self.sad_q(&self.rs_last(), mbx, mby, skip_mv, sad.saturating_add(64));
-            if s <= sad + 48 {
-                (mv, sad) = (skip_mv, s);
+        // (TIEPHOID_ENC_RESEARCH: searched again from the real predictor, for comparing.)
+        static RESEARCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *RESEARCH.get_or_init(|| std::env::var_os("TIEPHOID_ENC_RESEARCH").is_some()) {
+            let (m2, s2) = self.search(&self.rs_last(), mbx, mby, pred);
+            if s2 < sad {
+                (mv, sad) = (m2, s2);
             }
         }
+        // Rate-distortion choice (squared error + lambda x bits, each candidate
+        // coded for real): the searched vector, the skip vector, and intra
+        // where its prediction is anywhere near.
+        let lambda = 0.85 * 2f64.powf((qp - 12) as f64 / 3.0);
         let (_, isad) = self.best_intra(mbx, mby);
-        if isad + 300 < sad {
-            w.ue(*skip_run);
-            *skip_run = 0;
-            return self.intra_mb(w, mbx, mby, qp, last_qp, true);
+        #[derive(Clone, Copy, PartialEq)]
+        enum Pick {
+            Inter((i32, i32)),
+            Intra,
         }
+        let mut cands = vec![Pick::Inter(mv)];
+        if mv != skip_mv {
+            cands.push(Pick::Inter(skip_mv));
+        }
+        if isad < sad + sad / 2 {
+            cands.push(Pick::Intra);
+        }
+        let mut best = (f64::INFINITY, cands[0]);
+        if cands.len() > 1 {
+            for &c in &cands {
+                let mut tw = BitWriter::new();
+                let (mut tq, mut tsr) = (*last_qp, *skip_run);
+                match c {
+                    Pick::Inter(m) => {
+                        self.p_inter(&mut tw, mbx, mby, qp, &mut tq, &mut tsr, m, pred, skip_mv);
+                    }
+                    Pick::Intra => {
+                        tw.ue(tsr);
+                        self.intra_mb(&mut tw, mbx, mby, qp, &mut tq, true);
+                    }
+                }
+                // Bits: CABAC's own estimate where it codes the stream, else CAVLC's count.
+                let bits = match cab {
+                    Some(cab) => {
+                        let mut e = cab.estimator();
+                        self.cabac_mb(&mut e, mbx, mby, 1);
+                        e.est.unwrap_or(0.0)
+                    }
+                    None => {
+                        let skipped = self.syn[mby * self.mbw + mbx].kind == SYN_SKIP;
+                        if skipped {
+                            1.0
+                        } else {
+                            tw.bits().max(1) as f64
+                        }
+                    }
+                };
+                let j = self.ssd_mb(mbx, mby) as f64 + self.ssd_chroma(mbx, mby) as f64 + lambda * bits;
+                if j < best.0 {
+                    best = (j, c);
+                }
+            }
+        }
+        match best.1 {
+            Pick::Intra => {
+                w.ue(*skip_run);
+                *skip_run = 0;
+                self.intra_mb(w, mbx, mby, qp, last_qp, true)
+            }
+            Pick::Inter(m) => self.p_inter(w, mbx, mby, qp, last_qp, skip_run, m, pred, skip_mv),
+        }
+    }
+
+    /// A P macroblock coded with vector `mv`: P_Skip when it is the skip
+    /// vector and no coefficients are left, else P_L0_16x16.
+    #[allow(clippy::too_many_arguments)]
+    fn p_inter(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, skip_run: &mut u32, mv: (i32, i32), pred: (i32, i32), skip_mv: (i32, i32)) -> bool {
         let (lp, cp) = self.mc(&self.rs_last(), mbx, mby, mv);
         let (x0, y0) = (mbx * 16, mby * 16);
         let mut lv = [[0i32; 16]; 16]; // raster blocks
@@ -2605,7 +2903,9 @@ impl Encoder {
             let blocks = [0, 1, 4, 5].map(|k| (b8 % 2) * 2 + (b8 / 2) * 8 + k);
             let energy: i32 = blocks.iter().map(|&b| lv[b].iter().map(|v| v.abs()).sum::<i32>()).sum();
             let ones = blocks.iter().all(|&b| lv[b].iter().all(|v| v.abs() <= 1));
-            if energy > 0 && !(ones && energy <= 3) {
+            static NODECIM: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let nodecim = *NODECIM.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NODECIM").is_some());
+            if energy > 0 && (nodecim || !(ones && energy <= 3)) {
                 cbp_luma |= 1 << b8;
             } else {
                 for &b in &blocks {

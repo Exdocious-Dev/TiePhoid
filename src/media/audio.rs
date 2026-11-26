@@ -250,11 +250,20 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 continue;
             }
         }
-        if st.codec == Codec::Ac3 {
-            // AC-3 (camera files, broadcasts, DVDs): Tiephoid's own decoder.
-            if let Some(p) = own_ac3(path, stream, out_rate, progress[i]) {
-                results[i] = Some(Ok(p));
-                continue;
+        if st.codec == Codec::Ac3 || st.codec == Codec::Eac3 {
+            // AC-3 and E-AC-3 (camera files, broadcasts, DVDs, streaming downloads): Tiephoid's own decoder.
+            match own_ac3(path, stream, out_rate, progress[i]) {
+                Ok(p) => {
+                    results[i] = Some(Ok(p));
+                    continue;
+                }
+                // Enhanced coupling: Windows' decoder if it can, else the notice for the user.
+                Err(e) if e == super::ac3::ENHANCED_COUPLING => {
+                    let nth = info.streams.iter().filter(|s| s.kind == super::StreamKind::Audio && s.index < stream).count();
+                    results[i] = Some(decode_with_os(path, nth, st.codec, out_rate, progress[i]).map_err(|_| super::MediaError(e)));
+                    continue;
+                }
+                Err(_) => {}
             }
         }
         if st.codec == Codec::Opus {
@@ -496,21 +505,21 @@ fn own_opus(path: &Path, stream: usize, extradata: &[u8], out_rate: u32, progres
 
 /// An AC-3 stream inside a video file: its packets joined (transport streams
 /// may split frames across them), decoded, placed from its first time stamp.
-fn own_ac3(path: &Path, stream: usize, out_rate: u32, progress: &AtomicU32) -> Option<Pcm> {
-    let mut dmx = super::open(path).ok()?;
+fn own_ac3(path: &Path, stream: usize, out_rate: u32, progress: &AtomicU32) -> std::result::Result<Pcm, String> {
+    let mut dmx = super::open(path).map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
     let mut first: Option<f64> = None;
-    while let Some(p) = dmx.next_packet().ok()? {
+    while let Some(p) = dmx.next_packet().map_err(|e| e.to_string())? {
         if p.stream == stream {
             first.get_or_insert(p.pts);
             bytes.extend_from_slice(&p.data);
         }
     }
-    let (rate, ch, s) = super::ac3::decode(&bytes).ok()?;
+    let (rate, ch, s) = super::ac3::decode(&bytes)?;
     let lead = (first.unwrap_or(0.0).max(0.0) * rate as f64) as usize * ch.max(1) as usize;
     let mut all = vec![0f32; lead];
     all.extend_from_slice(&s);
-    Some(stereo_pcm(rate, ch, &all, out_rate, progress))
+    Ok(stereo_pcm(rate, ch, &all, out_rate, progress))
 }
 
 /// An audio stream of a video file in a format Tiephoid can't decode itself

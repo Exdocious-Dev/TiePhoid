@@ -7,7 +7,7 @@ use super::{Codec, Container, MediaInfo, MediaError, Result, StreamInfo, StreamK
 use std::path::Path;
 
 /// Extensions offered for import as audio files.
-pub const AUDIO_EXTENSIONS: [&str; 13] = ["wav", "wave", "mp3", "flac", "aac", "wma", "aif", "aiff", "ogg", "opus", "alac", "caf", "ac3"];
+pub const AUDIO_EXTENSIONS: [&str; 15] = ["wav", "wave", "mp3", "flac", "aac", "wma", "aif", "aiff", "ogg", "opus", "alac", "caf", "ac3", "eac3", "ec3"];
 
 /// WAV header facts: (format code, channels, rate, bits, data offset, data length).
 struct Wav {
@@ -99,6 +99,7 @@ fn codec_for(path: &Path) -> (Codec, &'static str) {
         Some("aac") => (Codec::Aac, "AAC"),
         Some("ogg") => (Codec::Vorbis, "Ogg"),
         Some("ac3") => (Codec::Ac3, "AC-3"),
+        Some("eac3") | Some("ec3") => (Codec::Eac3, "E-AC-3"),
         Some("opus") => (Codec::Opus, "Opus"),
         Some("wma") => (Codec::Unknown, "WMA"),
         Some("aif") | Some("aiff") => (Codec::Pcm, "AIFF"),
@@ -132,11 +133,12 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         (Container::AudioFile, dur)
     } else if let Some((rate, ch, len)) = super::ac3::probe(&head) {
         // Constant bit rate: the length from the file size.
-        st.codec = Codec::Ac3;
-        st.codec_tag = "AC-3".into();
+        let (eac3, samples) = super::ac3::frame_kind(&head);
+        st.codec = if eac3 { Codec::Eac3 } else { Codec::Ac3 };
+        st.codec_tag = if eac3 { "E-AC-3" } else { "AC-3" }.into();
         st.sample_rate = rate;
         st.channels = ch;
-        (Container::AudioFile, file_size as f64 / len.max(1) as f64 * 1536.0 / rate.max(1) as f64)
+        (Container::AudioFile, file_size as f64 / len.max(1) as f64 * samples as f64 / rate.max(1) as f64)
     } else if let Some((dur, rate, ch)) = ogg_vorbis_probe(path, &head, file_size) {
         let opus = head.get(27 + head[26] as usize..).is_some_and(|id| id.starts_with(b"OpusHead"));
         st.codec = if opus { Codec::Opus } else { Codec::Vorbis };
@@ -266,11 +268,17 @@ pub fn decode(path: &Path, progress: &dyn Fn(f64)) -> Result<(u32, u16, Vec<f32>
             return Ok(r);
         }
     }
-    // AC-3: Tiephoid's own decoder.
+    // AC-3 and E-AC-3: Tiephoid's own decoder.
+    let mut ac3_note = None;
     if super::ac3::probe(&d).is_some() {
-        if let Ok(r) = super::ac3::decode(&d) {
-            progress(1.0);
-            return Ok(r);
+        match super::ac3::decode(&d) {
+            Ok(r) => {
+                progress(1.0);
+                return Ok(r);
+            }
+            // Enhanced coupling: Windows' decoder below, and this notice if it can't.
+            Err(e) if e == super::ac3::ENHANCED_COUPLING => ac3_note = Some(e),
+            Err(_) => {}
         }
     }
     // Ogg Opus: Tiephoid's own decoder.
@@ -289,7 +297,7 @@ pub fn decode(path: &Path, progress: &dyn Fn(f64)) -> Result<(u32, u16, Vec<f32>
     }
     let gapless = mp3_gapless(&d);
     drop(d);
-    let (rate, ch, mut s) = crate::platform::hwaudio::decode(path, progress).map_err(MediaError)?;
+    let (rate, ch, mut s) = crate::platform::hwaudio::decode(path, progress).map_err(|e| MediaError(ac3_note.unwrap_or(e)))?;
     if let Some((skip, pad)) = gapless {
         // Encoder delay / padding from the LAME header (as ffmpeg does).
         let c = ch.max(1) as usize;

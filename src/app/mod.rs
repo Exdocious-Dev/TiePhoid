@@ -121,6 +121,9 @@ pub struct Tiephoid {
     /// last position scrubbed, when, when the drag last moved).
     scrub_engine: Option<(audio::Engine, u64, f64, std::time::Instant, std::time::Instant)>,
     audio_error_shown: bool,
+    /// The sound clock between its steps: (last reported position, when it
+    /// changed, last position given out), all in played time.
+    audio_smooth: Option<(f64, std::time::Instant, f64)>,
     /// Name of the GPU renderer in use, if any.
     gpu_name: Option<String>,
     /// (program, source) playing state at the end of the previous frame.
@@ -202,6 +205,7 @@ impl Tiephoid {
             engine: None,
             scrub_engine: None,
             audio_error_shown: false,
+            audio_smooth: None,
             gpu_name: None,
             was_playing: (false, false),
             last_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -594,6 +598,9 @@ impl Tiephoid {
     }
 
     fn update_audio(&mut self) {
+        if self.engine.is_none() {
+            self.audio_smooth = None;
+        }
         if let Some(m) = self.editor.notice.take() {
             self.status = m;
         }
@@ -699,6 +706,7 @@ impl Tiephoid {
             e.set_track_mix(ed.track_mixes(true));
             match e.position() {
                 Some(pos) => {
+                    let pos = smooth_clock(&mut self.audio_smooth, pos);
                     let pos = if *program { ed.to_edit(pos) } else { pos };
                     let tr = if *program { &mut ed.program } else { &mut ed.source };
                     if tr.playing {
@@ -3980,5 +3988,39 @@ mod tests {
                 app.frame(&mut c);
             }
         }
+    }
+}
+
+/// The sound device's position moves in steps of a block (about 21 ms), and
+/// several at once after a hitch. Between steps the picture follows the wall
+/// clock (up to 40 ms past the last step), and it never goes back by less
+/// than 80 ms (bigger jumps are seeks and loops, followed at once).
+fn smooth_clock(st: &mut Option<(f64, std::time::Instant, f64)>, pos: f64) -> f64 {
+    let now = std::time::Instant::now();
+    let (last, at, shown) = match *st {
+        Some((l, a, s)) if l == pos => (l, a, s),
+        Some((_, _, s)) => (pos, now, s),
+        None => (pos, now, pos),
+    };
+    let est = last + now.duration_since(at).as_secs_f64().min(0.04);
+    let out = if est < shown && shown - est < 0.08 { shown } else { est };
+    *st = Some((last, at, out));
+    out
+}
+
+#[cfg(test)]
+mod clock_tests {
+    #[test]
+    fn the_sound_clock_is_smooth_and_never_steps_back() {
+        let mut st = None;
+        let a = super::smooth_clock(&mut st, 1.0);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let b = super::smooth_clock(&mut st, 1.0);
+        assert!(b > a && b - a < 0.04, "{a} {b}");
+        // A small step back is held, a seek is followed.
+        let c = super::smooth_clock(&mut st, b - 0.02);
+        assert!(c >= b, "{b} {c}");
+        let d = super::smooth_clock(&mut st, 0.2);
+        assert!((d - 0.2).abs() < 0.01, "{d}");
     }
 }
