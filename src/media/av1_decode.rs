@@ -5453,9 +5453,14 @@ impl Av1Decoder {
             let slot = slot.clone();
             let h = h.clone();
             move || {
-                let r = decode_frame(&seq, &h, &tgs, refs, dims, ref_mf, cdf, light, &mut |c, m| {
-                    let _ = tx.send(Ok((c, m)));
-                });
+                // A panic (damaged data the checks missed) is this frame's
+                // error: its slot is always filled, so frames waiting on it go on.
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    decode_frame(&seq, &h, &tgs, refs, dims, ref_mf, cdf, light, &mut |c, m| {
+                        let _ = tx.send(Ok((c, m)));
+                    })
+                }))
+                .unwrap_or_else(|_| Err("the AV1 frame could not be decoded (damaged data)".into()));
                 match r {
                     Ok(f) => slot.set(Ok(Arc::new(f))),
                     Err(e) => {
@@ -5631,7 +5636,9 @@ pub fn decode_frame(
             }
             d.pixels = false;
             d.tape = Some(Box::new(Tape::recorder(txs)));
-            let read = run_tiles(&mut d, fh, tile_groups);
+            // A panic while parsing (damaged data) must still end the record, or
+            // the rebuilding sides wait for it for ever (and the scope for them).
+            let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_tiles(&mut d, fh, tile_groups))).unwrap_or_else(|_| Err("damaged AV1 tile data".into()));
             d.tape = None; // (the rest of the record goes out; the rebuilding sides see the end)
             d.pixels = true;
             if read.is_ok() {
@@ -5759,7 +5766,9 @@ fn rebuild_side(
     d.ref_dims = dims;
     d.tape = Some(Box::new(Tape::player(rx)));
     d.rows = rows;
-    d.wave = Some(wave);
+    // One side makes every row in order and waits for nobody (its waits,
+    // counted per tile, could never be met in a frame of several tiles).
+    d.wave = (rows.0 > 1).then_some(wave);
     for (p, &(ptr, len, cap)) in d.frame.planes.iter_mut().zip(raw) {
         // SAFETY: the shared frame outlives every side (they're joined before
         // it is used); the sides write only their own superblock rows.
