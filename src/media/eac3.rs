@@ -1083,7 +1083,8 @@ fn read_aht(b: &mut Bits, st: &mut EState, slot: usize, start: usize, end: usize
         }
         3 => {
             for _ in 0..active.div_ceil(3) {
-                let g = b.get(5);
+                // Three gains of 0-2 each (a damaged word above 26 keeps them in range).
+                let g = b.get(5).min(26);
                 gains.extend([g / 9, (g % 9) / 3, g % 3]);
             }
         }

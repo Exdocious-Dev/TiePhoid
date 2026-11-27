@@ -94,7 +94,9 @@ impl Finisher {
                 let Ok((seq, mut j)) = next else { break };
                 j.st.wait_for_references();
                 let t0 = std::time::Instant::now();
-                j.st.finish(&j.sps, &j.pps);
+                // Damaged data that makes finishing panic: the picture as far as
+                // it got (its slot must be filled, and this worker must live on).
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| j.st.finish(&j.sps, &j.pps)));
                 prof_add(1, t0);
                 let pic = Arc::new(std::mem::replace(&mut j.st.pic, Picture { w: 0, h: 0, cw: 0, ch: 0, planes: [Vec::new(), Vec::new(), Vec::new()], bit_depth: 8, crop: [0; 4] }));
                 j.slot.set(pic.clone());

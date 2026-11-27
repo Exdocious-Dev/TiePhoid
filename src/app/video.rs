@@ -276,6 +276,7 @@ impl Player {
                 Err(_) => Some("video decoder crashed".to_string()),
             };
             if let Some(e) = err {
+                log_player(&path, &format!("stopped: {e}"));
                 if let Ok(mut s) = sh.0.lock() {
                     s.error = Some(e);
                 }
@@ -522,6 +523,26 @@ impl Reader {
     }
 }
 
+/// The graphics card's reader opened again (after it failed).
+fn reopen(path: &std::path::Path, idx: &KeyIndex) -> Option<Reader> {
+    crate::platform::hwdec::HwReader::open(path, idx.width, idx.height).ok().map(Reader::Hw)
+}
+
+/// A player problem, kept in player.log in the settings folder (for finding
+/// playback faults that leave no other trace).
+fn log_player(path: &std::path::Path, what: &str) {
+    #[cfg(not(test))]
+    if let Some(dir) = super::prefs::config_dir() {
+        use std::io::Write;
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("player.log")) {
+            let _ = writeln!(f, "{secs} {}: {what}", path.display());
+        }
+    }
+    #[cfg(test)]
+    eprintln!("player: {}: {what}", path.display());
+}
+
 fn hw_worker(path: &std::path::Path, stream: usize, idx: &KeyIndex, sh: &(Mutex<PlayerState>, Condvar), cpu_rgb: bool) -> Result<(), String> {
     let mut reader = match crate::platform::hwdec::HwReader::open(path, idx.width, idx.height) {
         Ok(r) => Reader::Hw(r),
@@ -543,6 +564,7 @@ fn hw_worker(path: &std::path::Path, stream: usize, idx: &KeyIndex, sh: &(Mutex<
     // Typical frame step (from the stream's rate, refined from timestamps).
     let mut step = if idx.fps > 0.0 { 1.0 / idx.fps } else { 1.0 / 30.0 };
     let mut last_pts: Option<f64> = None;
+    let mut read_failures = 0u32;
     loop {
         let (target, restart, aim) = {
             let mut s = lock();
@@ -582,7 +604,13 @@ fn hw_worker(path: &std::path::Path, stream: usize, idx: &KeyIndex, sh: &(Mutex<
             // A refill starts below the frames kept (and keeps them).
             let k = idx.key_at(aim.map_or(target, |a| a - step * 0.5)).ok_or("no key frames")?;
             let kt = idx.times[k];
-            reader.seek(kt)?;
+            // A reader that fails here (the graphics card's decoder can, after
+            // a seek) is opened again once rather than stopping the player.
+            if let Err(e) = reader.seek(kt) {
+                log_player(path, &format!("seek to {kt:.2} s: {e}"));
+                reader = reopen(path, idx).ok_or(e)?;
+                reader.seek(kt)?;
+            }
             eof = false;
             last_pts = None;
             let mut s = lock();
@@ -601,7 +629,23 @@ fn hw_worker(path: &std::path::Path, stream: usize, idx: &KeyIndex, sh: &(Mutex<
             sh.1.notify_all();
             continue;
         }
-        let got = reader.next()?;
+        let got = match reader.next() {
+            Ok(g) => {
+                read_failures = 0;
+                g
+            }
+            Err(e) => {
+                // Opened again and started over from the target (a few times in a row at most).
+                log_player(path, &format!("reading: {e}"));
+                read_failures += 1;
+                if read_failures > 3 {
+                    return Err(e);
+                }
+                reader = reopen(path, idx).ok_or(e)?;
+                running = false;
+                continue;
+            }
+        };
         let mut s = lock();
         match got {
             Some((pts, f)) => {
@@ -1103,7 +1147,8 @@ impl VideoCache {
         let failed = self.players.get(&key).and_then(|p| p.lock().error.clone().map(|e| (e, p.started.elapsed())));
         if let Some((e, age)) = failed {
             let n = self.player_retries.entry(key).or_insert(0);
-            if *n >= MAX_RETRIES || age < RETRY_AFTER {
+            // After a few quick retries, still every 15 s: never key frames only for good.
+            if age < if *n >= MAX_RETRIES { Duration::from_secs(15) } else { RETRY_AFTER } {
                 return Err(e);
             }
             *n += 1;
@@ -1278,6 +1323,63 @@ mod tests {
 
     /// Playing backwards: every frame of two seconds comes, last first,
     /// quickly enough to play (hardware or our own decoder, both samples).
+    #[test]
+    fn player_recovers_after_jumping_back_while_playing() {
+        // The user's steps: play to about 15 s, jump back to about 4 s while
+        // playing, keep playing: frames must keep coming, in order, on time.
+        let path = PathBuf::from("../samples/Cinestudy Project 1 Shot 01.mp4");
+        if !path.exists() {
+            return;
+        }
+        let info = media::probe(&path).unwrap();
+        let v = info.video().unwrap().clone();
+        let idx = Arc::new(build_key_index(&path, v.index).unwrap());
+        let fps = if v.fps > 0.0 { v.fps } else { 30.0 };
+        let p = Player::spawn(path.clone(), v.index, idx.clone(), false, 13.0);
+        // The Source monitor showing the same file (its own player, idle).
+        let _source = Player::spawn(path, v.index, idx.clone(), false, 4.0);
+        // Plays a stretch at playing speed from `from`: (late frames, out of order, worst wait).
+        let play = |from: f64, secs: f64| -> (usize, usize, Duration) {
+            let n = (secs * fps) as usize;
+            let t0 = Instant::now();
+            let (mut late, mut disorder, mut worst, mut last) = (0, 0, Duration::ZERO, f64::NEG_INFINITY);
+            for i in 0..n {
+                let t = from + i as f64 / fps;
+                let due = t0 + Duration::from_secs_f64(i as f64 / fps);
+                if let Some(w) = due.checked_duration_since(Instant::now()) {
+                    std::thread::sleep(w);
+                }
+                if p.lock().set_target(t) {
+                    p.shared.1.notify_all();
+                }
+                let start = Instant::now();
+                let pts = loop {
+                    let s = p.lock();
+                    assert!(s.error.is_none(), "player error: {:?}", s.error);
+                    if let Some((pts, _)) = s.frame_for(&idx, t) {
+                        break pts;
+                    }
+                    drop(s);
+                    assert!(start.elapsed() < Duration::from_secs(10), "no frame for t = {t}");
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                if i > 0 {
+                    worst = worst.max(start.elapsed());
+                    late += (Instant::now() > due + Duration::from_secs_f64(1.0 / fps)) as usize;
+                }
+                disorder += (pts < last - 1e-6) as usize;
+                last = pts;
+            }
+            (late, disorder, worst)
+        };
+        let before = play(13.0, 2.0);
+        // The jump back, then a small step back too (the clock settling).
+        let after = play(4.0, 3.0);
+        eprintln!("before the jump: {before:?}; after: {after:?}");
+        assert_eq!(after.1, 0, "frames out of order after the jump");
+        assert!(after.0 * 10 <= (3.0 * fps) as usize, "{} of {} frames late after the jump", after.0, (3.0 * fps) as usize);
+    }
+
     #[test]
     fn player_plays_backwards() {
         for (file, from) in [("../samples/Cinestudy Project 1 Shot 01.mp4", 6.0), ("../samples/Sample_1.mkv", 22.0)] {

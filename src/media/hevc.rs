@@ -1417,6 +1417,8 @@ pub fn chroma_qp_420(qpi: i32) -> i32 {
 pub fn dequant(levels: &mut [i32], log2n: u32, qp: i32, bit_depth: u32, m: &dyn Fn(usize, usize) -> i32) {
     let n = 1usize << log2n;
     let bd_shift = bit_depth as i32 + log2n as i32 - 5;
+    // (Damaged quantiser deltas can push it out of range: kept within it.)
+    let qp = qp.clamp(0, 63);
     let ls = LEVEL_SCALE[(qp % 6) as usize] << (qp / 6);
     let add = 1i64 << (bd_shift - 1);
     for y in 0..n {

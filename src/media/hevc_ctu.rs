@@ -714,7 +714,9 @@ fn decode_rows_parallel(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], ep:
         if k >= nrows {
             break;
         }
-        if let Err(e) = row_job(k) {
+        // A panic on damaged data is this row's error (the rows below must not wait for it).
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| row_job(k))).unwrap_or_else(|_| Err("damaged slice data".into()));
+        if let Err(e) = r {
             failed.store(true, Ordering::Relaxed);
             done[k].store(wc, Ordering::Release);
             let mut g = error.lock().unwrap_or_else(|e| e.into_inner());
@@ -1165,9 +1167,11 @@ fn record_inter(s: &mut Slice, x_pb: usize, y_pb: usize, w: usize, h: usize, m: 
             }
         }
     }
-    let slice = (s.st.defer.slices.len() - 1) as u16;
+    // (A damaged stream can bring a prediction with no picture set up for it.)
+    let Some(slice) = s.st.defer.slices.len().checked_sub(1) else { return Err("prediction outside a picture".into()) };
     let rs = ctb_of(s.sps, x_pb, y_pb);
-    s.st.defer.ops[rs].push(Op::Inter { x: x_pb as u32, y: y_pb as u32, w: w as u16, h: h as u16, m: *m, wts, slice });
+    let Some(ops) = s.st.defer.ops.get_mut(rs) else { return Err("prediction outside the picture".into()) };
+    ops.push(Op::Inter { x: x_pb as u32, y: y_pb as u32, w: w as u16, h: h as u16, m: *m, wts, slice: slice as u16 });
     Ok(())
 }
 
@@ -1291,6 +1295,9 @@ fn reconstruct_picture(st: &mut PicState, sps: &Sps, pps: &Pps) {
     } else {
         let done: Vec<AtomicUsize> = (0..hc).map(|_| AtomicUsize::new(0)).collect();
         let next_row = AtomicUsize::new(0);
+        // A panic in one CTB (damaged data) still marks its row done, so the
+        // rows below don't wait for ever; it is passed on once all have stopped.
+        let panicked = std::sync::atomic::AtomicBool::new(false);
         // Each job takes the next free row (in order, so the row above is
         // always taken by a running job) until none are left.
         super::pool::run(threads, &|_| loop {
@@ -1312,10 +1319,15 @@ fn reconstruct_picture(st: &mut PicState, sps: &Sps, pps: &Pps) {
                                 }
                             }
                         }
-                        run_ctb(r * wc + x);
+                        if !panicked.load(Ordering::Relaxed) && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_ctb(r * wc + x))).is_err() {
+                            panicked.store(true, Ordering::Relaxed);
+                        }
                         done[r].store(x + 1, Ordering::Release);
                     }
         });
+        if panicked.load(Ordering::Relaxed) {
+            panic!("HEVC picture rebuild failed (damaged data)");
+        }
     }
     st.pic.planes = planes;
     for o in defer.ops.iter_mut() {
@@ -1548,7 +1560,8 @@ fn reconstruct(s: &mut Slice, c: usize, x: usize, y: usize, log2: u32, mode: u32
     }
     let (xl, yl) = if c == 0 { (x, y) } else { (x << 1, y << 1) };
     let rs = ctb_of(s.sps, xl, yl);
-    s.st.defer.ops[rs].push(Op::Tu { c: c as u8, x: x as u32, y: y as u32, log2: log2 as u8, mode: mode as u8, inter: s.cu_inter, buf: s.res_buf as u16, res, xf });
+    let Some(ops) = s.st.defer.ops.get_mut(rs) else { return Err("block outside the picture".into()) };
+    ops.push(Op::Tu { c: c as u8, x: x as u32, y: y as u32, log2: log2 as u8, mode: mode as u8, inter: s.cu_inter, buf: s.res_buf as u16, res, xf });
     Ok(())
 }
 

@@ -1253,6 +1253,15 @@ fn decode_picture(mut pic: Pic, jobs: Vec<SliceJob>, sps: &Sps, light: bool) -> 
             // samples; the slices touch later rows only.
             deblock_behind(unsafe { &*ptr.0 }, light)
         });
+        // A panic in a slice must free the deblocking thread too, before the
+        // scope waits for it (else the picture never finishes).
+        struct Decoded<'a>(&'a RefPic);
+        impl Drop for Decoded<'_> {
+            fn drop(&mut self) {
+                self.0.decoded.set(usize::MAX);
+            }
+        }
+        let decoded = Decoded(&shared);
         let mut r = Ok(());
         for j in &jobs {
             if let Err(e) = run_slice(&mut pic, j) {
@@ -1260,7 +1269,7 @@ fn decode_picture(mut pic: Pic, jobs: Vec<SliceJob>, sps: &Sps, light: bool) -> 
                 break;
             }
         }
-        shared.decoded.set(usize::MAX);
+        drop(decoded);
         match follower {
             Ok(h) => {
                 let _ = h.join();
