@@ -4,7 +4,11 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-## [0.1.4] (pre-release)
+## [0.1.3] (pre-release)
+- **Fixed:** on Linux, FLAC files couldn't be imported (they were measured by Windows only); Tiephoid reads their length itself now, on every system.
+- **Fixed:** playing backwards on a slow PC could show a picture several frames too early for a moment; it now waits for the right one.
+- **Fixed:** the graphics card's decoder's frames are read only when the whole frame is really in its buffer (Windows 8 and later say how big it is).
+- **Added:** every push is built and tested on Windows and Linux (GitHub Actions).
 - **Changed:** Tiephoid is free and open source: GNU GPL version 3 or later, with additional terms (NOTICE.md) that keep Help > About > Support Tiephoid and the support reminder in every copy; no purchases. A plain notice says the authors aren't responsible for hardware failures or lost data.
 - **Added:** Preferences > General > Your name: needed when the offices folder is on another computer (a network share), so the people sharing it see who did what; each person gets their own file in the shared folder's Users folder, and Preferences lists who works there.
 - **Added:** Export warns when the drive may not have room for the file.

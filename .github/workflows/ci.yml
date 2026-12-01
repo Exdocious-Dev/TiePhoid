@@ -1,0 +1,30 @@
+# Builds Tiephoid and runs its tests on Windows and Linux for every push and pull request.
+# (Tests that need the developer's own sample media skip themselves; the codec fixtures in
+# tests/fixtures are part of the repository and always run.)
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust (stable)
+        run: rustup update stable && rustup default stable && rustc --version
+      - name: Build (no warnings)
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo build --profile fast --locked
+      - name: Tests
+        env:
+          RUSTFLAGS: -D warnings
+        run: cargo test --profile fast --locked

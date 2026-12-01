@@ -242,7 +242,11 @@ impl PlayerState {
         // Going backwards, frames kept while a refill runs below them: t
         // between two of them.
         let at = self.frames.partition_point(|f| f.0 <= t + 1e-6);
-        if self.back && at > 0 && at < self.frames.len() && self.frames[at - 1].0 >= self.complete_until - 1e-6 {
+        // (Only where the kept frames follow each other: across a gap in them
+        // the frame before would be a wrong, older picture; that time waits for
+        // the refill instead.)
+        let next_to_each_other = |a: f64, b: f64| idx.fps <= 0.0 || b - a <= 1.5 / idx.fps;
+        if self.back && at > 0 && at < self.frames.len() && self.frames[at - 1].0 >= self.complete_until - 1e-6 && next_to_each_other(self.frames[at - 1].0, self.frames[at].0) {
             return Some(self.frames[at - 1].clone());
         }
         // Times before the first picture of the run (e.g. before the first

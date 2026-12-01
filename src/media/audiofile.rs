@@ -92,6 +92,23 @@ fn parse_aiff(d: &[u8]) -> Option<Wav> {
     None
 }
 
+/// A FLAC file's length, rate and channels from its STREAMINFO block (the
+/// first metadata block, right after "fLaC").
+fn flac_probe(head: &[u8]) -> Option<(f64, u32, u16)> {
+    if !head.starts_with(b"fLaC") || head.get(4)? & 0x7F != 0 {
+        return None;
+    }
+    let si = head.get(8..8 + 34)?;
+    let v = u64::from_be_bytes(si[10..18].try_into().ok()?);
+    let rate = (v >> 44) as u32 & 0xF_FFFF;
+    let ch = ((v >> 41) & 7) as u16 + 1;
+    let total = v & 0xF_FFFF_FFFF;
+    if rate == 0 {
+        return None;
+    }
+    Some((total as f64 / rate as f64, rate, ch))
+}
+
 fn codec_for(path: &Path) -> (Codec, &'static str) {
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("mp3") => (Codec::Mp3, "MP3"),
@@ -125,6 +142,13 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         st.channels = w.channels;
         let frame_bytes = (w.bits as usize / 8).max(1) * w.channels.max(1) as usize;
         (Container::Wav, w.len as f64 / frame_bytes as f64 / w.rate.max(1) as f64)
+    } else if let Some((dur, rate, ch)) = flac_probe(&head) {
+        // FLAC: from its STREAMINFO (Tiephoid's own decoder plays it everywhere).
+        st.codec = Codec::Flac;
+        st.codec_tag = "FLAC".into();
+        st.sample_rate = rate;
+        st.channels = ch;
+        (Container::AudioFile, dur)
     } else if let Some((dur, rate, ch)) = mp3_probe(path, &head, file_size) {
         st.codec = Codec::Unknown;
         st.codec_tag = "MP3".into();
@@ -360,6 +384,19 @@ fn mp3_gapless(d: &[u8]) -> Option<(usize, usize)> {
 
 #[cfg(test)]
 mod tests {
+    /// FLAC is probed by Tiephoid itself (on every system): the fixture's
+    /// 0.2 s of 48 kHz stereo.
+    #[test]
+    fn flac_is_probed_everywhere() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codecs/flac.flac");
+        let head = std::fs::read(&p).unwrap();
+        let (dur, rate, ch) = super::flac_probe(&head).unwrap();
+        assert_eq!((rate, ch), (48000, 2));
+        assert!((dur - 0.2).abs() < 0.01, "{dur}");
+        let info = super::probe(&p).unwrap();
+        assert_eq!(info.streams[0].codec, super::Codec::Flac);
+    }
+
     use super::*;
 
     fn wav(bits: u16, float: bool, ch: u16, rate: u32, samples: &[u8]) -> Vec<u8> {

@@ -5576,6 +5576,11 @@ fn area_inspector(ui: &mut Ui, ed: &mut Editor, i: usize, r: Rect, kx: i32, kw: 
     let mut cx = kx + lw;
     for (cut, label, tip) in [(false, "Kept", "It plays (an open flag)"), (true, "Cut", "Cut when playing and exporting (a closed flag)")] {
         let w = super::timeline_popups::chip_w(ui, label);
+        // (On the next line when the panel is narrow.)
+        if cx + w > kx + kw && cx > kx + lw {
+            cx = kx + lw;
+            y += rh + 4 * s;
+        }
         let cr = Rect::new(cx, y, w, rh);
         ui.tip(cr, tip);
         if super::timeline_popups::chip(ui, id_n("insp-area-cut", cut as usize), cr, label, q.remove == cut) && q.remove != cut {

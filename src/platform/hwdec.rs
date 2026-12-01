@@ -272,6 +272,9 @@ mod win {
     const BUF_UNLOCK: usize = 4;
     const BUF2D_LOCK2D: usize = 3;
     const BUF2D_UNLOCK2D: usize = 4;
+    // IMF2DBuffer2 (Windows 8+): IMF2DBuffer's seven methods after IUnknown's three, then Lock2DSize.
+    const IID_IMF2DBUFFER2: GUID = guid(0x33ae5ea6, 0x4316, 0x436f, [0x8d, 0xdd, 0xd7, 0x3d, 0x22, 0xf8, 0x29, 0xec]);
+    const BUF2D2_LOCK2DSIZE: usize = 10;
 
     /// PROPVARIANT (24 bytes on 64-bit): vt, reserved, value.
     #[repr(C)]
@@ -429,7 +432,32 @@ mod win {
             // Prefer the 2D buffer: it reports the real row pitch.
             let qi: unsafe extern "system" fn(P, *const GUID, *mut P) -> HRESULT = method(buf, 0);
             let mut b2d: P = null_mut();
-            let out = if qi(buf, &IID_IMF2DBUFFER, &mut b2d) >= 0 && !b2d.is_null() {
+            // Windows 8 and later: Lock2DSize also says where the buffer ends,
+            // so the frame is read only if all of it is really there.
+            let mut b2d2: P = null_mut();
+            let out = if qi(buf, &IID_IMF2DBUFFER2, &mut b2d2) >= 0 && !b2d2.is_null() {
+                let lock: unsafe extern "system" fn(P, u32, *mut *mut u8, *mut i32, *mut *mut u8, *mut u32) -> HRESULT = method(b2d2, BUF2D2_LOCK2DSIZE);
+                let (mut p, mut pitch, mut start, mut len) = (null_mut(), 0i32, null_mut(), 0u32);
+                let r = if lock(b2d2, 1 /* MF2DBuffer_LockFlags_Read */, &mut p, &mut pitch, &mut start, &mut len) >= 0 {
+                    let pitch_u = pitch.max(0) as usize;
+                    let need = pitch_u * ch * 3 / 2;
+                    // From the first line to the buffer's end (lines going down: pitch > 0).
+                    let avail = if p.is_null() || start.is_null() || pitch <= 0 || (p as usize) < (start as usize) { 0 } else { (start as usize + len as usize).saturating_sub(p as usize) };
+                    let r = if need > 0 && need <= avail {
+                        let data = std::slice::from_raw_parts(p, need);
+                        Ok(super::nv12_to_frame(data, pitch_u, ch, w.min(cw), h.min(ch)))
+                    } else {
+                        Err(format!("the decoder's frame buffer is smaller than the frame ({avail} of {need} bytes)"))
+                    };
+                    let unlock: unsafe extern "system" fn(P) -> HRESULT = method(b2d2, BUF2D_UNLOCK2D);
+                    unlock(b2d2);
+                    r
+                } else {
+                    Err("could not lock the frame".to_string())
+                };
+                release(b2d2);
+                r
+            } else if qi(buf, &IID_IMF2DBUFFER, &mut b2d) >= 0 && !b2d.is_null() {
                 let lock: unsafe extern "system" fn(P, *mut *mut u8, *mut i32) -> HRESULT = method(b2d, BUF2D_LOCK2D);
                 let (mut p, mut pitch) = (null_mut(), 0i32);
                 let r = if lock(b2d, &mut p, &mut pitch) >= 0 && pitch > 0 && !p.is_null() {
