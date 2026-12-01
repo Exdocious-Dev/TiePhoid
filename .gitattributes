@@ -1,0 +1,2 @@
+# Test media and their reference decodes: bytes exactly as made (no line-ending changes).
+tests/fixtures/** binary
