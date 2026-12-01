@@ -225,7 +225,15 @@ unsafe extern "system" fn is_end_of_stream(s: *mut Stream, out: *mut i32) -> HRE
 }
 
 unsafe extern "system" fn read(s: *mut Stream, buf: *mut u8, n: u32, done: *mut u32) -> HRESULT {
-    if buf.is_null() && n > 0 {
+    // Nothing asked for: done, without making a slice (one needs a non-null
+    // pointer even when it is empty, and callers may pass null here).
+    if n == 0 {
+        if !done.is_null() {
+            *done = 0;
+        }
+        return S_OK;
+    }
+    if buf.is_null() {
         return E_POINTER;
     }
     let mut i = inner(s);
@@ -241,7 +249,14 @@ unsafe extern "system" fn read(s: *mut Stream, buf: *mut u8, n: u32, done: *mut 
 }
 
 unsafe extern "system" fn write(s: *mut Stream, buf: *const u8, n: u32, done: *mut u32) -> HRESULT {
-    if buf.is_null() && n > 0 {
+    // (As in read: an empty write needs no slice.)
+    if n == 0 {
+        if !done.is_null() {
+            *done = 0;
+        }
+        return S_OK;
+    }
+    if buf.is_null() {
         return E_POINTER;
     }
     let mut i = inner(s);
@@ -310,13 +325,16 @@ unsafe extern "system" fn seek(s: *mut Stream, origin: i32, offset: i64, _flags:
     let mut i = inner(s);
     let base = match origin {
         0 => 0i64,          // msoBegin
-        1 => i.pos as i64,  // msoCurrent
+        1 => match i64::try_from(i.pos) {
+            Ok(p) => p, // msoCurrent
+            Err(_) => return E_INVALIDARG,
+        },
         _ => return E_INVALIDARG,
     };
-    let to = base + offset;
-    if to < 0 {
-        return E_INVALIDARG;
-    }
+    let to = match base.checked_add(offset) {
+        Some(t) if t >= 0 => t,
+        _ => return E_INVALIDARG,
+    };
     i.pos = to as u64;
     if !out.is_null() {
         *out = i.pos;
@@ -437,6 +455,39 @@ mod tests {
         out.finish().unwrap();
         drop(out);
         assert_eq!(std::fs::read(&path).unwrap(), expect);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Empty reads / writes with a null buffer succeed and touch nothing; a
+    /// null buffer with a length is refused; a seek past i64 is refused.
+    #[test]
+    fn null_and_empty_buffers_are_safe() {
+        let path = std::env::temp_dir().join(format!("tiephoid-stream-null-{}.bin", std::process::id()));
+        let out = OutputStream::create(&path).unwrap();
+        let s = out.as_ptr() as *mut Stream;
+        unsafe {
+            let mut n = 7u32;
+            assert_eq!(write(s, std::ptr::null(), 0, &mut n), S_OK);
+            assert_eq!(n, 0);
+            n = 7;
+            assert_eq!(read(s, std::ptr::null_mut(), 0, &mut n), S_OK);
+            assert_eq!(n, 0);
+            assert_eq!(write(s, std::ptr::null(), 0, std::ptr::null_mut()), S_OK);
+            assert_eq!(read(s, std::ptr::null_mut(), 0, std::ptr::null_mut()), S_OK);
+            assert_eq!(write(s, std::ptr::null(), 4, &mut n), E_POINTER);
+            assert_eq!(read(s, std::ptr::null_mut(), 4, &mut n), E_POINTER);
+            // A valid write still works afterwards.
+            assert_eq!(write(s, [1u8, 2].as_ptr(), 2, &mut n), S_OK);
+            assert_eq!(n, 2);
+            let mut pos = 0;
+            assert_eq!(seek(s, 1, i64::MAX, 0, &mut pos), E_INVALIDARG);
+            assert_eq!(seek(s, 1, -3, 0, &mut pos), E_INVALIDARG);
+            assert_eq!(seek(s, 1, -2, 0, &mut pos), S_OK);
+            assert_eq!(pos, 0);
+        }
+        out.finish().unwrap();
+        drop(out);
+        assert_eq!(std::fs::read(&path).unwrap(), vec![1, 2]);
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -24,6 +24,11 @@ pub struct TranscriptView {
     no_zoom: bool,
     /// The sample drawn 3x as big, for the magnifier: (style, width, height, pixels).
     zoom_cache: Option<(super::captions::CaptionStyle, usize, usize, Vec<u32>)>,
+    /// The caption close up (drawn on a full-size frame, cut to it): (style, w, h, pixels).
+    closeup_cache: Option<(super::captions::CaptionStyle, usize, usize, Vec<u32>)>,
+    /// Caption style: the settings' scroll under the pinned sample, and how tall they were.
+    style_scroll: i32,
+    style_h: i32,
     /// Quiet times: the name being typed for a new preset (Save as preset).
     quiet_name: Option<crate::ui::textfield::TextField>,
     /// The font list is open (Caption style), and its scroll.
@@ -778,19 +783,52 @@ fn swatch_row(ui: &mut Ui, r: Rect, key: &str, cur: u32, none: bool) -> Option<u
 /// Caption style: how burned-in captions look, with a live sample.
 use super::captions::CaptionStyle;
 
+/// The sample's caption: long enough to run onto a second line (more with a
+/// larger size or a shorter longest line).
+const SAMPLE_TEXT: &str = "This is how your captions look on the video, and here is the second line of a longer caption";
+
+fn sample_caption() -> super::captions::Caption {
+    super::captions::Caption { start: 0.0, end: 2.0, text: SAMPLE_TEXT.into(), top: false, color: 0, check: false }
+}
+
+/// The sample frame's dusk colours: rows `y0..` of a frame `h` tall.
+fn dusk(c: &mut crate::gfx::Canvas, y0: usize, h: usize) {
+    for yy in 0..c.height() {
+        let k = (y0 + yy as usize) as f32 / h.max(1) as f32;
+        c.fill_rect(Rect::new(0, yy as i32, c.width() as i32, 1), crate::gfx::rgb((50.0 + 50.0 * k) as u8, (70.0 + 40.0 * k) as u8, (100.0 - 30.0 * k) as u8));
+    }
+}
+
 /// The caption style sample at w x h: a dusk-coloured frame with a caption
 /// drawn by the export's own caption drawing.
 fn caption_sample(w: usize, h: usize, st: &super::captions::CaptionStyle) -> Vec<u32> {
     let mut c = crate::gfx::Canvas::new(w as i32, h as i32);
-    for yy in 0..h {
-        let k = yy as f32 / h.max(1) as f32;
-        c.fill_rect(Rect::new(0, yy as i32, w as i32, 1), crate::gfx::rgb((50.0 + 50.0 * k) as u8, (70.0 + 40.0 * k) as u8, (100.0 - 30.0 * k) as u8));
-    }
-    let cap = super::captions::Caption { start: 0.0, end: 2.0, text: "This is how your captions look".into(), top: false, color: 0, check: false };
-    for p in super::captions::caption_patches(w, h, &cap, 1.0, st, false) {
+    dusk(&mut c, 0, h);
+    for p in super::captions::caption_patches(w, h, &sample_caption(), 1.0, st, false) {
         c.blit_argb_rect(p.x, p.y, p.w, p.h, &p.px);
     }
     c.pixels().to_vec()
+}
+
+/// The caption close up: drawn on a full-size (1920 x 1080) frame as an export
+/// draws it, then cut to the caption and a little around it. (w, h, pixels).
+fn caption_closeup(st: &super::captions::CaptionStyle) -> (usize, usize, Vec<u32>) {
+    let (fw, fh) = (1920i32, 1080i32);
+    let patches = super::captions::caption_patches(fw as usize, fh as usize, &sample_caption(), 1.0, st, false);
+    let Some(first) = patches.first() else { return (16, 9, vec![0; 16 * 9]) };
+    let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x + first.w, first.y + first.h);
+    for p in &patches {
+        (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x + p.w), y1.max(p.y + p.h));
+    }
+    let pad = fh * 3 / 100;
+    let (x0, y0, x1, y1) = ((x0 - pad).max(0), (y0 - pad).max(0), (x1 + pad).min(fw), (y1 + pad).min(fh));
+    let (w, h) = ((x1 - x0).max(16), (y1 - y0).max(9));
+    let mut c = crate::gfx::Canvas::new(w, h);
+    dusk(&mut c, y0 as usize, fh as usize);
+    for p in &patches {
+        c.blit_argb_rect(p.x - x0, p.y - y0, p.w, p.h, &p.px);
+    }
+    (w as usize, h as usize, c.pixels().to_vec())
 }
 
 fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out: &mut Vec<Action>) {
@@ -798,15 +836,47 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
     let s = ui.s();
     let rh = ui.m.row_h;
     let mut st = ed.cap_style.clone();
-    let mut y = r.y;
-    // A sample frame with a caption in the style, as wide as the panel (up to
-    // half its height), drawn by the export's own caption drawing.
-    let sh = (r.w * 9 / 16).min((r.h / 2).max(120 * s));
-    let sample = Rect::new(r.x, y, sh * 16 / 9, sh);
+    let panel = r;
+    // Pinned at the top (it stays in view while the settings below scroll):
+    // the whole frame as an export draws it, and the caption close up.
+    let gap = 6 * s;
+    let (sample, close) = if r.w >= 460 * s {
+        let fh = (r.h * 2 / 5).clamp(80 * s, 240 * s);
+        let fw = (fh * 16 / 9).min(r.w * 45 / 100);
+        let fh = fw * 9 / 16;
+        (Rect::new(r.x, r.y, fw, fh), Rect::new(r.x + fw + gap, r.y, r.w - fw - gap, fh))
+    } else {
+        let fh = (r.w * 9 / 16).min((r.h / 3).max(60 * s));
+        let fw = fh * 16 / 9;
+        (Rect::new(r.x, r.y, fw, fh), Rect::new(r.x, r.y + fh + gap, r.w, (fh * 3 / 4).max(48 * s)))
+    };
     let sample_px = caption_sample(sample.w.max(16) as usize, sample.h.max(9) as usize, &st);
     ui.c.blit_scaled(sample, &sample_px, sample.w.max(16) as usize, sample.h.max(9) as usize);
     ui.c.stroke_rect(sample, 1, with_alpha(0, 160));
-    y = sample.bottom() + 6 * s;
+    // The close-up: the caption alone, as large as the box allows.
+    if !matches!(&tv.closeup_cache, Some((cs, ..)) if *cs == st) {
+        let (w, h, px) = caption_closeup(&st);
+        tv.closeup_cache = Some((st.clone(), w, h, px));
+    }
+    ui.c.fill_rect(close, th.panel_alt);
+    if let Some((_, cw, ch, px)) = &tv.closeup_cache {
+        // Its lines fill the box's height (much larger than in the frame): the
+        // middle of the caption (lines are centred), as far as the box is wide.
+        let (cw, ch) = (*cw, *ch);
+        let sw = ((ch as f32 * close.w as f32 / close.h.max(1) as f32) as usize).clamp(1, cw);
+        let x0 = (cw - sw) / 2;
+        let mut part = vec![0u32; sw * ch];
+        for yy in 0..ch {
+            part[yy * sw..(yy + 1) * sw].copy_from_slice(&px[yy * cw + x0..yy * cw + x0 + sw]);
+        }
+        let k = (close.w as f32 / sw as f32).min(close.h as f32 / ch as f32);
+        let (dw, dh) = ((sw as f32 * k) as i32, (ch as f32 * k) as i32);
+        let dr = Rect::new(close.x + (close.w - dw) / 2, close.y + (close.h - dh) / 2, dw.max(1), dh.max(1));
+        ui.c.blit_scaled(dr, &part, sw, ch);
+        ui.c.stroke_rect(dr, 1, with_alpha(0, 160));
+    }
+    ui.tip(close, "The caption close up, as it is drawn on a 1080p export: its letters, outline, box and shadows");
+    let mut y = sample.bottom().max(close.bottom()) + gap;
     // Zoom on hover: a magnifier under the pointer, the caption drawn 3x as big.
     let zl = "Zoom on hover";
     let zw = chip_w(ui, zl);
@@ -815,8 +885,14 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
         tv.no_zoom = !tv.no_zoom;
     }
     ui.tip(zr, "Hover the sample to see the caption under the pointer magnified (its letters, outline and shadows up close)");
-    y += rh + 8 * s;
+    y += rh + 6 * s;
     let loupe = (!tv.no_zoom && ui.hover(sample) && !ui.blocked).then_some((ui.inp.mx, ui.inp.my));
+    // The settings: a scroll box under the pinned part.
+    ui.c.hline(r.x, r.right(), y - 3 * s, 1, th.border);
+    let view = ui.vscroll(id("cs-scroll"), Rect::new(r.x, y, r.w, (r.bottom() - y).max(0)), &mut tv.style_scroll, tv.style_h, rh * 3);
+    ui.c.push_clip(view);
+    let r = Rect::new(view.x, view.y - tv.style_scroll, view.w, view.h);
+    let mut y = r.y;
     // Ready-made styles.
     let mut x = r.x;
     for (k, (name, preset)) in super::captions::style_presets().into_iter().enumerate() {
@@ -938,6 +1014,9 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
         st = super::captions::CaptionStyle::default();
     }
     ui.text_wrap(Rect::new(r.x, y + rh + 6 * s, r.w, 3 * rh), "Used when captions are burned into exports (Burn into exports). In the preview, captions read as text under the picture. Each line can go to the top (v) or take a speaker's colour (o) in the Transcript.", th.text_faint);
+    tv.style_h = y + rh + 6 * s + 3 * rh - r.y;
+    ui.c.pop_clip();
+    let r = panel;
     // The magnifier, over everything else in the tab.
     if let Some((mx, my)) = loupe {
         const K: usize = 3;
@@ -972,7 +1051,9 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
     }
     // The font list, over the settings.
     if tv.fonts_open {
-        let fl = Rect::new(r.x, font_y, r.w, (r.bottom() - font_y).max(4 * rh));
+        // (Within the settings' box, from the Font row down.)
+        let top = font_y.clamp(view.y, view.bottom());
+        let fl = Rect::new(r.x, top, r.w, (view.bottom() - top).max(4 * rh));
         ui.c.fill_round_rect(fl.shrink(-2 * s), 4 * s, th.border);
         ui.c.fill_rect(fl, th.panel_alt);
         let fonts = tv.fonts.clone().unwrap_or_default();

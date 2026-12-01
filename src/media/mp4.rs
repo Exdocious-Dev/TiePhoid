@@ -1,6 +1,11 @@
 //! ISO-BMFF (MP4 / MOV) demuxer. Builds a per-track sample table from
 //! stts/ctts/stsc/stsz/stco/co64/stss and interleaves packets by time.
-//! Fragmented MP4 (moof) is detected and reported as unsupported for now.
+//! Fragmented MP4 (moof / trun) is read too.
+//!
+//! Every size and count comes from the file and is checked before it is used:
+//! boxes must fit in the file (a last box running past the end, as in a
+//! recording cut short, ends the walk), and a track holds at most
+//! `MAX_SAMPLES` samples.
 
 use super::{err, Codec, Container, Demuxer, MediaInfo, Packet, Result, StreamInfo, StreamKind};
 use std::fs::File;
@@ -39,6 +44,10 @@ fn be16(b: &[u8], o: usize) -> u16 {
 fn be32(b: &[u8], o: usize) -> u32 {
     u32::from_be_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]])
 }
+/// Samples per track at most (a day of 60 fps video is ~5 million): a
+/// damaged table can't ask for more memory than this (~3 GB) holds.
+const MAX_SAMPLES: usize = 100_000_000;
+
 fn be64(b: &[u8], o: usize) -> u64 {
     ((be32(b, o) as u64) << 32) | be32(b, o + 4) as u64
 }
@@ -94,8 +103,8 @@ impl Mp4Demuxer {
         // Locate moov among top-level boxes (it may be at the end).
         let mut pos = 0u64;
         let mut moov = None;
-        let mut moofs: Vec<(u64, u64)> = Vec::new(); // (box start, body size)
-        while pos + 8 <= len {
+        let mut moofs: Vec<(u64, u64, u64)> = Vec::new(); // (box start, header size, body size)
+        while len.saturating_sub(pos) >= 8 {
             f.seek(SeekFrom::Start(pos))?;
             let mut h = [0u8; 16];
             f.read_exact(&mut h[..8])?;
@@ -103,6 +112,9 @@ impl Mp4Demuxer {
             let typ = [h[4], h[5], h[6], h[7]];
             let mut hdr = 8;
             if size == 1 {
+                if len - pos < 16 {
+                    break; // a cut-off header at the very end
+                }
                 f.read_exact(&mut h[8..16])?;
                 size = be64(&h, 8);
                 hdr = 16;
@@ -112,6 +124,15 @@ impl Mp4Demuxer {
             if size < hdr {
                 return err("corrupt MP4 box header");
             }
+            if size > len - pos {
+                // Runs past the end of the file: a damaged index box can't be
+                // read; anything else (a cut-off mdat) ends the walk, and the
+                // samples that are there still play.
+                if &typ == b"moov" || &typ == b"moof" {
+                    return err("truncated MP4 (the index box runs past the end of the file)");
+                }
+                break;
+            }
             if &typ == b"moov" {
                 if size > 512 * 1024 * 1024 {
                     return err("moov box too large");
@@ -120,9 +141,9 @@ impl Mp4Demuxer {
                 f.read_exact(&mut body)?;
                 moov = Some(body);
             } else if &typ == b"moof" {
-                moofs.push((pos, size - hdr));
+                moofs.push((pos, hdr, size - hdr));
             }
-            pos += size;
+            pos += size; // (size <= len - pos: no overflow)
         }
         let Some(moov) = moov else { return err("no moov box (incomplete recording?)") };
 
@@ -161,11 +182,10 @@ impl Mp4Demuxer {
         }
         if !moofs.is_empty() {
             let trex = find(&moov, b"mvex").map(parse_trex).unwrap_or_default();
-            for (start, body) in moofs {
+            for (start, hdr, body) in moofs {
                 if body > 64 * 1024 * 1024 {
                     return err("moof box too large");
                 }
-                let hdr = if body + 8 > u32::MAX as u64 { 16 } else { 8 };
                 f.seek(SeekFrom::Start(start + hdr))?;
                 let mut buf = vec![0u8; body as usize];
                 f.read_exact(&mut buf)?;
@@ -269,6 +289,9 @@ fn parse_moof(moof: &[u8], moof_start: u64, trex: &[(u32, u32, u32, u32)], track
             }
             let per = 4 * ((tf & 0x100 != 0) as usize + (tf & 0x200 != 0) as usize + (tf & 0x400 != 0) as usize + (tf & 0x800 != 0) as usize);
             need(trun, o + per * count)?;
+            if count > MAX_SAMPLES - tr.samples.len().min(MAX_SAMPLES) {
+                return err("too many samples in an MP4 track");
+            }
             for i in 0..count {
                 let mut dur = def_dur;
                 let mut size = def_size;
@@ -294,8 +317,9 @@ fn parse_moof(moof: &[u8], moof_start: u64, trex: &[(u32, u32, u32, u32)], track
                 }
                 // sample_is_non_sync_sample is bit 16 of the sample flags.
                 tr.samples.push(Sample { offset: data, size, dts, cts, key: sflags & 0x1_0000 == 0 });
-                data += size as u64;
-                dts += dur as i64;
+                // (Damaged offsets just fail to read later; never overflow here.)
+                data = data.wrapping_add(size as u64);
+                dts = dts.wrapping_add(dur as i64);
             }
             next_data = data;
         }
@@ -381,6 +405,9 @@ fn parse_trak(trak: &[u8], index: usize, streams: &mut Vec<StreamInfo>) -> Resul
         need(stsz, 12)?;
         let fixed = be32(stsz, 4);
         let count = be32(stsz, 8) as usize;
+        if count > MAX_SAMPLES {
+            return err("too many samples in an MP4 track");
+        }
         if fixed == 0 {
             need(stsz, 12 + count * 4)?;
         }
@@ -397,7 +424,8 @@ fn parse_trak(trak: &[u8], index: usize, streams: &mut Vec<StreamInfo>) -> Resul
         let stsc_e: Vec<(usize, usize)> =
             (0..nstsc).map(|i| (be32(stsc, 8 + i * 12) as usize, be32(stsc, 12 + i * 12) as usize)).collect();
 
-        samples.reserve(count);
+        // (Grown as samples are found; the count alone doesn't get memory up front.)
+        samples.reserve(count.min(1 << 20));
         let mut si = 0usize;
         for (ei, (first, per)) in stsc_e.iter().enumerate() {
             let next_first = stsc_e.get(ei + 1).map(|e| e.0).unwrap_or(nchunks + 1);
@@ -412,7 +440,7 @@ fn parse_trak(trak: &[u8], index: usize, streams: &mut Vec<StreamInfo>) -> Resul
                     }
                     let sz = size_of(si);
                     samples.push(Sample { offset: off, size: sz, dts: 0, cts: 0, key: true });
-                    off += sz as u64;
+                    off = off.wrapping_add(sz as u64);
                     si += 1;
                 }
             }
@@ -424,14 +452,16 @@ fn parse_trak(trak: &[u8], index: usize, streams: &mut Vec<StreamInfo>) -> Resul
         need(stts, 8 + n * 8)?;
         let mut i = 0;
         let mut t: i64 = 0;
+        // (Counts past the last sample are ignored: no looping over them.)
         for e in 0..n {
+            if i >= samples.len() {
+                break;
+            }
             let (c, d) = (be32(stts, 8 + e * 8), be32(stts, 12 + e * 8));
-            for _ in 0..c {
-                if i < samples.len() {
-                    samples[i].dts = t;
-                    i += 1;
-                }
-                t += d as i64;
+            for _ in 0..(c as usize).min(samples.len() - i) {
+                samples[i].dts = t;
+                i += 1;
+                t = t.wrapping_add(d as i64);
             }
         }
         // Composition offsets
@@ -440,13 +470,14 @@ fn parse_trak(trak: &[u8], index: usize, streams: &mut Vec<StreamInfo>) -> Resul
                 let n = be32(ctts, 4) as usize;
                 let mut i = 0;
                 for e in 0..n.min((ctts.len() - 8) / 8) {
+                    if i >= samples.len() {
+                        break;
+                    }
                     let c = be32(ctts, 8 + e * 8);
                     let off = be32(ctts, 12 + e * 8) as i32; // v0 unsigned / v1 signed: same bits
-                    for _ in 0..c {
-                        if i < samples.len() {
-                            samples[i].cts = off;
-                            i += 1;
-                        }
+                    for _ in 0..(c as usize).min(samples.len() - i) {
+                        samples[i].cts = off;
+                        i += 1;
                     }
                 }
             }
@@ -680,6 +711,7 @@ impl Demuxer for Mp4Demuxer {
         self.f.read_exact(&mut data)?;
         Ok(Some(Packet {
             stream,
+            alpha: None,
             pts: (smp.dts + smp.cts as i64 - ms) as f64 / ts as f64,
             dur,
             key: smp.key,
@@ -697,5 +729,112 @@ impl Demuxer for Mp4Demuxer {
             tr.cursor = i;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Mp4Demuxer;
+    use crate::media::Demuxer;
+
+    fn bx(t: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut v = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        v.extend_from_slice(t);
+        v.extend_from_slice(body);
+        v
+    }
+    fn words(w: &[u32]) -> Vec<u8> {
+        w.iter().flat_map(|x| x.to_be_bytes()).collect()
+    }
+
+    /// A small sound track of `n` 4-byte samples: ftyp, moov, mdat. `stts` /
+    /// `stsz` / extra bytes after the mdat as given.
+    fn file(n: u32, stts: Vec<u8>, stsz_count: u32, tail: &[u8]) -> Vec<u8> {
+        let ftyp = bx(b"ftyp", b"isom\0\0\0\0isom");
+        let build = |mdat_at: u32| {
+            let mdhd = bx(b"mdhd", &words(&[0, 0, 0, 1000, n, 0]));
+            let hdlr = bx(b"hdlr", &[words(&[0, 0]), b"soun".to_vec(), vec![0; 13]].concat());
+            let stbl = bx(
+                b"stbl",
+                &[
+                    bx(b"stts", &stts),
+                    bx(b"stsz", &words(&[0, 4, stsz_count])),
+                    bx(b"stsc", &words(&[0, 1, 1, n.max(1), 1])),
+                    bx(b"stco", &words(&[0, 1, mdat_at])),
+                ]
+                .concat(),
+            );
+            let mdia = bx(b"mdia", &[mdhd, hdlr, bx(b"minf", &stbl)].concat());
+            bx(b"moov", &bx(b"trak", &mdia))
+        };
+        let moov_len = build(0).len() as u32;
+        let moov = build(ftyp.len() as u32 + moov_len + 8);
+        let mdat = bx(b"mdat", &vec![7u8; n as usize * 4]);
+        [ftyp, moov, mdat, tail.to_vec()].concat()
+    }
+    fn open(d: Vec<u8>) -> crate::media::Result<Mp4Demuxer> {
+        let len = d.len() as u64;
+        Mp4Demuxer::open_input(Box::new(std::io::Cursor::new(d)), len, std::path::Path::new("t.mp4"))
+    }
+    fn packets(m: &mut Mp4Demuxer) -> usize {
+        let mut k = 0;
+        while let Ok(Some(_)) = m.next_packet() {
+            k += 1;
+        }
+        k
+    }
+
+    #[test]
+    fn well_formed_file_reads_every_sample() {
+        let mut m = open(file(10, words(&[0, 1, 10, 1]), 10, &[])).unwrap();
+        assert_eq!(packets(&mut m), 10);
+    }
+
+    /// Damaged or cut-off box sizes: a bounded error or the readable part,
+    /// never an overflow, a hang or a huge allocation.
+    #[test]
+    fn damaged_box_sizes_are_bounded() {
+        let ok = || words(&[0, 1, 10, 1]);
+        // A last box claiming more than the file holds (a recording cut short):
+        // what is there still opens.
+        let mut cut = file(10, ok(), 10, &[]);
+        let at = cut.len() - 40 - 8;
+        cut[at..at + 4].copy_from_slice(&1_000_000u32.to_be_bytes());
+        assert!(open(cut).is_ok());
+        // An extended size of u64::MAX after the index (cursor overflow before).
+        let huge = [&1u32.to_be_bytes()[..], b"free", &u64::MAX.to_be_bytes()].concat();
+        assert_eq!(packets(&mut open(file(10, ok(), 10, &huge)).unwrap()), 10);
+        // An extended header cut off at the end of the file.
+        let half = [&1u32.to_be_bytes()[..], b"free", &[0, 0][..]].concat();
+        assert!(open(file(10, ok(), 10, &half)).is_ok());
+        // Sizes smaller than the header.
+        let small = [&4u32.to_be_bytes()[..], b"free"].concat();
+        assert!(open(file(10, ok(), 10, &small)).is_err());
+        let small16 = [&1u32.to_be_bytes()[..], b"free", &8u64.to_be_bytes()].concat();
+        assert!(open(file(10, ok(), 10, &small16)).is_err());
+        // A size-0 box (to the end of the file) after the index.
+        let to_end = [&0u32.to_be_bytes()[..], b"free", &[1, 2, 3][..]].concat();
+        assert!(open(file(10, ok(), 10, &to_end)).is_ok());
+        // An index box running past the end: refused (no 512 MB buffer first).
+        let ftyp = bx(b"ftyp", b"isom\0\0\0\0isom");
+        let moov = [&400_000_000u32.to_be_bytes()[..], b"moov", &[0u8; 64][..]].concat();
+        assert!(open([ftyp, moov].concat()).is_err());
+    }
+
+    /// Sample counts from the file can't ask for unbounded memory or work.
+    #[test]
+    fn damaged_sample_counts_are_bounded() {
+        // 4 billion fixed-size samples declared by a tiny file.
+        assert!(open(file(10, words(&[0, 1, 10, 1]), u32::MAX, &[])).is_err());
+        // Time entries claiming billions of samples each: ignored past the
+        // last one (this looped for minutes before).
+        let mut stts = words(&[0, 50]);
+        for _ in 0..50 {
+            stts.extend(words(&[u32::MAX, 1]));
+        }
+        let t = std::time::Instant::now();
+        let mut m = open(file(10, stts, 10, &[])).unwrap();
+        assert!(t.elapsed().as_secs() < 2);
+        assert_eq!(packets(&mut m), 10);
     }
 }

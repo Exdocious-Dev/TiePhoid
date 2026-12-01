@@ -80,11 +80,45 @@ struct XClientMessageEvent {
 }
 
 #[repr(C)]
+struct XSetWindowAttributes {
+    background_pixmap: c_ulong,
+    background_pixel: c_ulong,
+    border_pixmap: c_ulong,
+    border_pixel: c_ulong,
+    bit_gravity: c_int,
+    win_gravity: c_int,
+    backing_store: c_int,
+    backing_planes: c_ulong,
+    backing_pixel: c_ulong,
+    save_under: c_int,
+    event_mask: c_long,
+    do_not_propagate_mask: c_long,
+    override_redirect: c_int,
+    colormap: c_ulong,
+    cursor: c_ulong,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    requestor: Window,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+    time: c_ulong,
+}
+
+#[repr(C)]
 union XEvent {
     type_: c_int,
     button: XButtonEvent,
     configure: XConfigureEvent,
     client: XClientMessageEvent,
+    selection: XSelectionEvent,
     pad: [c_long; 24],
 }
 
@@ -151,6 +185,17 @@ struct XLib {
     XLookupKeysym: unsafe extern "C" fn(*mut XButtonEvent, c_int) -> c_ulong,
     XLookupString: unsafe extern "C" fn(*mut XButtonEvent, *mut c_char, c_int, *mut c_ulong, *mut c_void) -> c_int,
     XGetDefault: unsafe extern "C" fn(*mut Display, *const c_char, *const c_char) -> *mut c_char,
+    // Files dropped in (XDND): the dropped data as a selection.
+    XConvertSelection: unsafe extern "C" fn(*mut Display, Atom, Atom, Atom, Window, c_ulong) -> c_int,
+    XGetWindowProperty: unsafe extern "C" fn(*mut Display, Window, Atom, c_long, c_long, c_int, Atom, *mut Atom, *mut c_int, *mut c_ulong, *mut c_ulong, *mut *mut u8) -> c_int,
+    XTranslateCoordinates: unsafe extern "C" fn(*mut Display, Window, Window, c_int, c_int, *mut c_int, *mut c_int, *mut Window) -> c_int,
+    // Popup windows.
+    XResizeWindow: unsafe extern "C" fn(*mut Display, Window, c_uint, c_uint) -> c_int,
+    XRaiseWindow: unsafe extern "C" fn(*mut Display, Window) -> c_int,
+    XUngrabPointer: unsafe extern "C" fn(*mut Display, c_ulong) -> c_int,
+    // A window with the OpenGL visual.
+    XCreateWindow: unsafe extern "C" fn(*mut Display, Window, c_int, c_int, c_uint, c_uint, c_uint, c_int, c_uint, *mut Visual, c_ulong, *mut XSetWindowAttributes) -> Window,
+    XCreateColormap: unsafe extern "C" fn(*mut Display, Window, *mut Visual, c_int) -> c_ulong,
 }
 
 static XLIB: std::sync::OnceLock<Option<XLib>> = std::sync::OnceLock::new();
@@ -200,6 +245,14 @@ fn load_xlib() -> Option<&'static XLib> {
             XLookupKeysym: std::mem::transmute(sym(c"XLookupKeysym")?),
             XLookupString: std::mem::transmute(sym(c"XLookupString")?),
             XGetDefault: std::mem::transmute(sym(c"XGetDefault")?),
+            XConvertSelection: std::mem::transmute(sym(c"XConvertSelection")?),
+            XGetWindowProperty: std::mem::transmute(sym(c"XGetWindowProperty")?),
+            XTranslateCoordinates: std::mem::transmute(sym(c"XTranslateCoordinates")?),
+            XResizeWindow: std::mem::transmute(sym(c"XResizeWindow")?),
+            XRaiseWindow: std::mem::transmute(sym(c"XRaiseWindow")?),
+            XUngrabPointer: std::mem::transmute(sym(c"XUngrabPointer")?),
+            XCreateWindow: std::mem::transmute(sym(c"XCreateWindow")?),
+            XCreateColormap: std::mem::transmute(sym(c"XCreateColormap")?),
         })
     })
     .as_ref()
@@ -395,6 +448,43 @@ const FocusOut: c_int = 10;
 const Expose: c_int = 12;
 const ConfigureNotify: c_int = 22;
 const ClientMessage: c_int = 33;
+const SelectionNotify: c_int = 31;
+
+/// Paths from a text/uri-list (file:// lines, %XX escapes); other lines and schemes left out.
+fn uri_list_paths(text: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("file://") else { continue };
+        // file://host/path: the path starts at the first slash after the host.
+        let path = match rest.find('/') {
+            Some(i) => &rest[i..],
+            None => continue,
+        };
+        let b = path.as_bytes();
+        let mut bytes = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                if let Ok(v) = u8::from_str_radix(&path[i + 1..i + 3], 16) {
+                    bytes.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            bytes.push(b[i]);
+            i += 1;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            out.push(std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes)));
+        }
+        #[cfg(not(unix))]
+        out.push(std::path::PathBuf::from(String::from_utf8_lossy(&bytes).into_owned()));
+    }
+    out
+}
 
 const EVENT_MASK: c_long = (1 << 0)   // KeyPress
     | (1 << 2)   // ButtonPress
@@ -462,6 +552,107 @@ unsafe fn detect_scale(d: *mut Display) -> f32 {
 }
 
 /// Create the main window and run the event loop until the app quits.
+/// Drawing on the graphics card (OpenGL through GLX, libGL loaded at run
+/// time): the context on the window, and the compositor (gl.rs).
+struct Glx {
+    renderer: super::gl::GlRenderer,
+    swap: unsafe extern "C" fn(*mut Display, Window),
+}
+
+/// The main window made with an OpenGL visual (w x h), its context and the
+/// compositor; Err (the caller makes the plain window, drawing on the CPU)
+/// where there is no GLX or no suitable visual, or anything fails (the window
+/// made here is then destroyed).
+unsafe fn init_glx(d: *mut Display, screen: c_int, w: c_uint, h: c_uint) -> Result<(Window, Glx), String> {
+    #[link(name = "dl")]
+    extern "C" {
+        fn dlopen(name: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(h: *mut c_void, name: *const c_char) -> *mut c_void;
+    }
+    #[repr(C)]
+    struct XVisualInfo {
+        visual: *mut Visual,
+        visualid: c_ulong,
+        screen: c_int,
+        depth: c_int,
+        class: c_int,
+        red_mask: c_ulong,
+        green_mask: c_ulong,
+        blue_mask: c_ulong,
+        colormap_size: c_int,
+        bits_per_rgb: c_int,
+    }
+    let lib = dlopen(c"libGL.so.1".as_ptr(), 2);
+    if lib.is_null() {
+        return Err("no libGL.so.1".into());
+    }
+    let sym = |n: &std::ffi::CStr| -> Result<*mut c_void, String> {
+        let p = dlsym(lib, n.as_ptr());
+        if p.is_null() {
+            Err(format!("libGL: no {}", n.to_string_lossy()))
+        } else {
+            Ok(p)
+        }
+    };
+    type ChooseFn = unsafe extern "C" fn(*mut Display, c_int, *mut c_int) -> *mut XVisualInfo;
+    type CreateFn = unsafe extern "C" fn(*mut Display, *mut XVisualInfo, *mut c_void, c_int) -> *mut c_void;
+    type MakeFn = unsafe extern "C" fn(*mut Display, Window, *mut c_void) -> c_int;
+    type ProcFn = unsafe extern "C" fn(*const u8) -> *const c_void;
+    let choose: ChooseFn = std::mem::transmute(sym(c"glXChooseVisual")?);
+    let create: CreateFn = std::mem::transmute(sym(c"glXCreateContext")?);
+    let make: MakeFn = std::mem::transmute(sym(c"glXMakeCurrent")?);
+    let swap: unsafe extern "C" fn(*mut Display, Window) = std::mem::transmute(sym(c"glXSwapBuffers")?);
+    let proc_: ProcFn = std::mem::transmute(sym(c"glXGetProcAddressARB")?);
+    // GLX_RGBA, GLX_DOUBLEBUFFER, red / green / blue 8, end.
+    let mut attrs = [4, 5, 8, 8, 9, 8, 10, 8, 0];
+    let vi = choose(d, screen, attrs.as_mut_ptr());
+    if vi.is_null() {
+        return Err("no OpenGL visual".into());
+    }
+    // The window in that visual (its own colormap), black.
+    let root = XRootWindow(d, screen);
+    let cmap = (xlib().XCreateColormap)(d, root, (*vi).visual, 0 /* AllocNone */);
+    let mut attrs: XSetWindowAttributes = std::mem::zeroed();
+    attrs.colormap = cmap;
+    attrs.border_pixel = 0;
+    attrs.background_pixel = 0;
+    let win = (xlib().XCreateWindow)(d, root, 0, 0, w.max(1), h.max(1), 0, (*vi).depth, 1 /* InputOutput */, (*vi).visual, (1 << 1) | (1 << 3) | (1 << 13) /* CWBackPixel | CWBorderPixel | CWColormap */, &mut attrs);
+    if win == 0 {
+        XFree(vi as *mut c_void);
+        return Err("no window in the OpenGL visual".into());
+    }
+    let ctx = create(d, vi, std::ptr::null_mut(), 1);
+    XFree(vi as *mut c_void);
+    if ctx.is_null() || make(d, win, ctx) == 0 {
+        XDestroyWindow(d, win);
+        return Err("glXCreateContext / glXMakeCurrent failed".into());
+    }
+    let load = |name: &str| -> *const c_void {
+        let c = CString::new(name).unwrap_or_default();
+        let p = proc_(c.as_ptr() as *const u8);
+        if p.is_null() {
+            dlsym(lib, c.as_ptr()) as *const c_void
+        } else {
+            p
+        }
+    };
+    let renderer = match super::gl::GlRenderer::new(&load) {
+        Ok(r) => r,
+        Err(e) => {
+            make(d, 0, std::ptr::null_mut());
+            XDestroyWindow(d, win);
+            return Err(e);
+        }
+    };
+    // Vsync where the driver offers it.
+    let si = load("glXSwapIntervalMESA");
+    if !si.is_null() {
+        let f: unsafe extern "C" fn(c_uint) -> c_int = std::mem::transmute(si);
+        f(1);
+    }
+    Ok((win, Glx { renderer, swap }))
+}
+
 pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
     if load_xlib().is_none() {
         super::tell_user("X11 support (libX11) is missing, so the window can't open. Install your distribution's \"libX11\" package (libx11-6 on Debian / Ubuntu).", true);
@@ -485,7 +676,18 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
         app.on_dpi(scale);
 
         let (mut w, mut h) = ((width as f32 * scale) as i32, (height as f32 * scale) as i32);
-        let win = XCreateSimpleWindow(
+        // TIEPHOID_NO_GPU=1 (or Preferences): drawing on the CPU.
+        let glx_try = if std::env::var_os("TIEPHOID_NO_GPU").is_some() {
+            Err("turned off by TIEPHOID_NO_GPU".to_string())
+        } else if !app.wants_gpu() {
+            Err("turned off in Preferences > Performance".to_string())
+        } else {
+            init_glx(d, screen, w as c_uint, h as c_uint)
+        };
+        let (win, mut glx) = match glx_try {
+            Ok((gw, g)) => (gw, Ok(g)),
+            Err(e) => {
+                let win = XCreateSimpleWindow(
             d,
             XRootWindow(d, screen),
             0,
@@ -496,6 +698,9 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
             XBlackPixel(d, screen),
             XBlackPixel(d, screen),
         );
+                (win, Err(e))
+            }
+        };
         XSelectInput(d, win, EVENT_MASK);
         let ctitle = CString::new(title).unwrap_or_default();
         XStoreName(d, win, ctitle.as_ptr());
@@ -506,6 +711,29 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
         hints.min_height = 500;
         XSetWMNormalHints(d, win, &mut hints);
 
+        // Files can be dropped on the window (XDND version 5).
+        let atom = |n: &std::ffi::CStr| XInternAtom(d, n.as_ptr(), 0);
+        let (xdnd_aware, xdnd_enter, xdnd_position, xdnd_status, xdnd_drop, xdnd_finished, xdnd_selection, xdnd_copy, uri_list, xdnd_data) = (
+            atom(c"XdndAware"),
+            atom(c"XdndEnter"),
+            atom(c"XdndPosition"),
+            atom(c"XdndStatus"),
+            atom(c"XdndDrop"),
+            atom(c"XdndFinished"),
+            atom(c"XdndSelection"),
+            atom(c"XdndActionCopy"),
+            atom(c"text/uri-list"),
+            atom(c"TIEPHOID_DROP"),
+        );
+        {
+            const XA_ATOM: Atom = 4;
+            let version: c_ulong = 5;
+            XChangeProperty(d, win, xdnd_aware, XA_ATOM, 32, 0, &version as *const c_ulong as *const u8, 1);
+        }
+        // The drag's source window and where the pointer is (window pixels).
+        let mut dnd_source: Window = 0;
+        let mut dnd_at = (0i32, 0i32);
+        let root = XRootWindow(d, screen);
         let del_name = CString::new("WM_DELETE_WINDOW").unwrap();
         let mut wm_delete = XInternAtom(d, del_name.as_ptr(), 0);
         XSetWMProtocols(d, win, &mut wm_delete, 1);
@@ -552,6 +780,18 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
         XDefineCursor(d, win, cursors[0]);
         XMapWindow(d, win);
 
+        match &glx {
+            Ok(g) => app.on_gpu(Some(g.renderer.name.clone())),
+            Err(e) => {
+                eprintln!("Tiephoid: GPU compositing unavailable ({e}); using CPU");
+                app.on_gpu(None);
+            }
+        }
+        if std::env::var_os("TIEPHOID_GPU_LOG").is_some() {
+            if let Ok(g) = &glx {
+                eprintln!("Tiephoid: drawing on the graphics card ({})", g.renderer.name);
+            }
+        }
         let mut canvas = Canvas::new(w.max(1), h.max(1));
         let mut cur_cursor = Cursor::Arrow;
         let mut need_redraw = true;
@@ -561,9 +801,45 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
         let fd = XConnectionNumber(d);
         let mut ev: XEvent = std::mem::zeroed();
 
-        let handle = |ev: &mut XEvent, app: &mut Box<dyn App>, w: &mut i32, h: &mut i32| -> bool {
+        // The app's popups as windows of their own (see PopupSpec): their X
+        // window and canvas. (Shared with the event handler: which window an
+        // event is for.)
+        struct XPopup {
+            spec: super::PopupSpec,
+            win: Window,
+            canvas: Canvas,
+            cursor: Cursor,
+        }
+        let popups: std::cell::RefCell<Vec<XPopup>> = std::cell::RefCell::new(Vec::new());
+        let moveresize = XInternAtom(d, c"_NET_WM_MOVERESIZE".as_ptr(), 0);
+        let mut handle = |ev: &mut XEvent, app: &mut Box<dyn App>, w: &mut i32, h: &mut i32| -> bool {
             let ty = ev.type_;
-            let send = |app: &mut Box<dyn App>, e: Event| app.on_event(e);
+            // (Every event kind handled here has its window where a button event has it.)
+            let target = ev.button.window;
+            let popup = popups.borrow().iter().find(|p| p.win == target).map(|p| (p.spec.id, p.spec.drag));
+            let send = |app: &mut Box<dyn App>, e: Event| match popup {
+                Some((id, _)) => app.popup_event(id, e),
+                None => app.on_event(e),
+            };
+            if let Some((_, drag)) = popup {
+                // A popup: resizes are the app's own; a press on its drag strip
+                // moves it (the window manager does: _NET_WM_MOVERESIZE).
+                if ty == ConfigureNotify {
+                    return true;
+                }
+                if ty == ButtonPress && ev.button.button == 1 {
+                    let b = ev.button;
+                    let (dx, dy, dw, dh) = drag;
+                    if b.x >= dx && b.x < dx + dw && b.y >= dy && b.y < dy + dh {
+                        (xlib().XUngrabPointer)(d, b.time);
+                        let mut m: XEvent = std::mem::zeroed();
+                        m.client = XClientMessageEvent { type_: ClientMessage, serial: 0, send_event: 1, display: d, window: target, message_type: moveresize, format: 32, data: [b.x_root as c_long, b.y_root as c_long, 8 /* move */, 1, 1] };
+                        XSendEvent(d, root, 0, 0x0018_0000, &mut m);
+                        XFlush(d);
+                        return false;
+                    }
+                }
+            }
             // (X11 file drop via XDND is a later milestone; use File > Import.)
             match ty {
                 Expose => true,
@@ -634,10 +910,63 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                 FocusOut => send(app, Event::FocusLost),
                 ClientMessage => {
                     let c = ev.client;
-                    if c.data[0] as Atom == wm_delete {
+                    // A reply to the drag's source (XdndStatus / XdndFinished).
+                    let reply = |to: Window, kind: Atom, data: [c_long; 5]| {
+                        let mut r: XEvent = std::mem::zeroed();
+                        r.client = XClientMessageEvent { type_: ClientMessage, serial: 0, send_event: 1, display: d, window: to, message_type: kind, format: 32, data };
+                        XSendEvent(d, to, 0, 0, &mut r);
+                        (xlib().XFlush)(d);
+                    };
+                    if c.message_type == xdnd_enter {
+                        dnd_source = c.data[0] as Window;
+                        false
+                    } else if c.message_type == xdnd_position {
+                        dnd_source = c.data[0] as Window;
+                        let (rx, ry) = (((c.data[2] as c_ulong >> 16) & 0xFFFF) as c_int, (c.data[2] as c_ulong & 0xFFFF) as c_int);
+                        let (mut wx, mut wy, mut child) = (0, 0, 0 as Window);
+                        (xlib().XTranslateCoordinates)(d, root, win, rx, ry, &mut wx, &mut wy, &mut child);
+                        dnd_at = (wx, wy);
+                        // Accepted anywhere, as a copy.
+                        reply(dnd_source, xdnd_status, [win as c_long, 1, 0, 0, xdnd_copy as c_long]);
+                        false
+                    } else if c.message_type == xdnd_drop {
+                        dnd_source = c.data[0] as Window;
+                        // The dropped files as a list of URIs, into a property of this window.
+                        (xlib().XConvertSelection)(d, xdnd_selection, uri_list, xdnd_data, win, c.data[2] as c_ulong);
+                        false
+                    } else if c.data[0] as Atom == wm_delete {
                         send(app, Event::CloseRequested)
                     } else {
                         false
+                    }
+                }
+                SelectionNotify => {
+                    let sel = ev.selection;
+                    if sel.selection != xdnd_selection {
+                        return false;
+                    }
+                    let mut paths = Vec::new();
+                    if sel.property != 0 {
+                        let (mut ty, mut fmt, mut n, mut after, mut data) = (0 as Atom, 0 as c_int, 0 as c_ulong, 0 as c_ulong, std::ptr::null_mut::<u8>());
+                        if (xlib().XGetWindowProperty)(d, win, xdnd_data, 0, 1 << 20, 1, 0, &mut ty, &mut fmt, &mut n, &mut after, &mut data) == 0 && !data.is_null() {
+                            if fmt == 8 {
+                                let text = String::from_utf8_lossy(std::slice::from_raw_parts(data, n as usize)).into_owned();
+                                paths = uri_list_paths(&text);
+                            }
+                            (xlib().XFree)(data as *mut c_void);
+                        }
+                    }
+                    if dnd_source != 0 {
+                        let mut r: XEvent = std::mem::zeroed();
+                        r.client = XClientMessageEvent { type_: ClientMessage, serial: 0, send_event: 1, display: d, window: dnd_source, message_type: xdnd_finished, format: 32, data: [win as c_long, (!paths.is_empty()) as c_long, xdnd_copy as c_long, 0, 0] };
+                        XSendEvent(d, dnd_source, 0, 0, &mut r);
+                        (xlib().XFlush)(d);
+                        dnd_source = 0;
+                    }
+                    if paths.is_empty() {
+                        false
+                    } else {
+                        send(app, Event::FilesDropped { paths, x: dnd_at.0, y: dnd_at.1 })
                     }
                 }
                 _ => false,
@@ -671,7 +1000,11 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                     canvas.resize(w.max(1), h.max(1));
                 }
                 let out = app.frame(&mut canvas);
-                let img = XCreateImage(
+                if let Ok(g) = glx.as_mut() {
+                    g.renderer.render(&canvas, &out.video);
+                    (g.swap)(d, win);
+                }
+                let img = if glx.is_ok() { std::ptr::null_mut() } else { XCreateImage(
                     d,
                     visual,
                     depth as c_uint,
@@ -682,7 +1015,7 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                     canvas.height() as c_uint,
                     32,
                     canvas.width() * 4,
-                );
+                ) };
                 if !img.is_null() {
                     XPutImage(d, win, gc, img, 0, 0, 0, 0, canvas.width() as c_uint, canvas.height() as c_uint);
                     XFree(img); // frees the struct only; pixel data is ours
@@ -698,6 +1031,77 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                         Cursor::Hidden => 5,
                     };
                     XDefineCursor(d, win, cursors[i]);
+                }
+                // The popups: made, resized, raised, closed as the app wants, then drawn.
+                {
+                    let mut ps = popups.borrow_mut();
+                    ps.retain(|p| {
+                        let keep = out.popups.iter().any(|w| w.id == p.spec.id);
+                        if !keep {
+                            XDestroyWindow(d, p.win);
+                        }
+                        keep
+                    });
+                    for want in &out.popups {
+                        match ps.iter_mut().find(|p| p.spec.id == want.id) {
+                            Some(p) => {
+                                if (p.spec.w, p.spec.h) != (want.w, want.h) {
+                                    (xlib().XResizeWindow)(d, p.win, want.w.max(1) as c_uint, want.h.max(1) as c_uint);
+                                }
+                                if p.spec.raise != want.raise {
+                                    (xlib().XRaiseWindow)(d, p.win);
+                                }
+                                p.spec = want.clone();
+                            }
+                            None => {
+                                // Placed from the main window's corner on the screen.
+                                let (mut rx, mut ry, mut child) = (0, 0, 0 as Window);
+                                (xlib().XTranslateCoordinates)(d, win, root, want.x, want.y, &mut rx, &mut ry, &mut child);
+                                let pw = XCreateSimpleWindow(d, root, rx, ry, want.w.max(1) as c_uint, want.h.max(1) as c_uint, 0, 0, 0);
+                                if pw == 0 {
+                                    continue;
+                                }
+                                XSelectInput(d, pw, EVENT_MASK);
+                                let t = CString::new(want.title.as_str()).unwrap_or_default();
+                                XStoreName(d, pw, t.as_ptr());
+                                let mut del = wm_delete;
+                                XSetWMProtocols(d, pw, &mut del, 1);
+                                if want.on_top {
+                                    // _NET_WM_STATE_ABOVE, set before it is shown.
+                                    const XA_ATOM: Atom = 4;
+                                    let state = XInternAtom(d, c"_NET_WM_STATE".as_ptr(), 0);
+                                    let above: Atom = XInternAtom(d, c"_NET_WM_STATE_ABOVE".as_ptr(), 0);
+                                    XChangeProperty(d, pw, state, XA_ATOM, 32, 0, &above as *const Atom as *const u8, 1);
+                                }
+                                XMapWindow(d, pw);
+                                ps.push(XPopup { spec: want.clone(), win: pw, canvas: Canvas::new(want.w.max(1), want.h.max(1)), cursor: Cursor::Arrow });
+                            }
+                        }
+                    }
+                    for p in ps.iter_mut() {
+                        let (pw, ph) = (p.spec.w.max(1), p.spec.h.max(1));
+                        if p.canvas.width() != pw || p.canvas.height() != ph {
+                            p.canvas.resize(pw, ph);
+                        }
+                        let cur = app.popup_frame(p.spec.id, &mut p.canvas);
+                        let img = XCreateImage(d, visual, depth as c_uint, 2, 0, p.canvas.pixels_mut().as_mut_ptr() as *mut c_char, p.canvas.width() as c_uint, p.canvas.height() as c_uint, 32, p.canvas.width() * 4);
+                        if !img.is_null() {
+                            XPutImage(d, p.win, gc, img, 0, 0, 0, 0, p.canvas.width() as c_uint, p.canvas.height() as c_uint);
+                            XFree(img);
+                        }
+                        if cur != p.cursor {
+                            p.cursor = cur;
+                            let i = match cur {
+                                Cursor::Arrow => 0,
+                                Cursor::ResizeH => 1,
+                                Cursor::ResizeV => 2,
+                                Cursor::Move => 3,
+                                Cursor::Hand => 4,
+                                Cursor::Hidden => 5,
+                            };
+                            XDefineCursor(d, p.win, cursors[i]);
+                        }
+                    }
                 }
                 if let Some(super::WindowCmd::Fullscreen(on)) = out.window {
                     // Ask the window manager (EWMH _NET_WM_STATE_FULLSCREEN).
@@ -750,5 +1154,15 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
 
         XDestroyWindow(d, win);
         XCloseDisplay(d);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn dropped_uri_lists_become_paths() {
+        let p = super::uri_list_paths("# comment\r\nfile:///home/me/My%20Clips/a.mp4\r\nfile://host/tmp/b%C3%A9.mkv\r\nhttp://example.com/x\r\n");
+        let s: Vec<String> = p.iter().map(|x| x.to_string_lossy().replace('\\', "/")).collect();
+        assert_eq!(s, vec!["/home/me/My Clips/a.mp4", "/tmp/bé.mkv"]);
     }
 }

@@ -176,6 +176,7 @@ fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bo
             audio: false,
             codec: crate::platform::hwenc::VideoCodec::H264,
             own_encoder: false,
+            sound_names: Vec::new(),
         };
         if let Ok(w) = crate::platform::hwenc::Mp4Writer::create(&part, &es) {
             out = Some(Out::Hw(w));

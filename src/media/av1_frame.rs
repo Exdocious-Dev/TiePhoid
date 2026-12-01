@@ -448,7 +448,7 @@ impl HeaderParser {
         }
     }
 
-    fn frame_size(&self, r: &mut BitReader, h: &mut FrameHeader) {
+    fn frame_size(&self, r: &mut BitReader, h: &mut FrameHeader) -> HResult<()> {
         if h.frame_size_override_flag {
             h.frame_width = r.f(self.seq.frame_width_bits as u32) + 1;
             h.frame_height = r.f(self.seq.frame_height_bits as u32) + 1;
@@ -456,7 +456,12 @@ impl HeaderParser {
             h.frame_width = self.seq.max_frame_width;
             h.frame_height = self.seq.max_frame_height;
         }
+        // (Up to 65536 a side can be coded: checked before anything is sized from it.)
+        if !super::frame_size_ok(h.frame_width as usize, h.frame_height as usize) {
+            return Err(format!("AV1 picture size {}x{} is out of range (damaged?)", h.frame_width, h.frame_height));
+        }
         self.superres_params(r, h);
+        Ok(())
     }
 
     fn superres_params(&self, r: &mut BitReader, h: &mut FrameHeader) {
@@ -683,7 +688,7 @@ impl HeaderParser {
         }
 
         if frame_is_intra {
-            self.frame_size(r, &mut h);
+            self.frame_size(r, &mut h)?;
             self.render_size(r, &mut h);
             if h.allow_screen_content_tools && h.upscaled_width == h.frame_width {
                 h.allow_intrabc = r.flag();
@@ -719,13 +724,13 @@ impl HeaderParser {
                     }
                 }
                 if !found {
-                    self.frame_size(r, &mut h);
+                    self.frame_size(r, &mut h)?;
                     self.render_size(r, &mut h);
                 } else {
                     self.superres_params(r, &mut h);
                 }
             } else {
-                self.frame_size(r, &mut h);
+                self.frame_size(r, &mut h)?;
                 self.render_size(r, &mut h);
             }
             h.allow_high_precision_mv = if h.force_integer_mv { false } else { r.flag() };

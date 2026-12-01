@@ -98,7 +98,7 @@ fn write_user(v: &[(String, QuietSettings)]) -> Result<(), String> {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let text: String = v.iter().map(|(n, s)| format!("{}|{}|{}|{}|{}\n", n.replace(['|', '\n'], " "), s.threshold_db, s.keep_around, s.min_speech, s.min_quiet)).collect();
-    std::fs::write(f, text).map_err(|e| e.to_string())?;
+    crate::app::safe_write::write_atomic(f, text).map_err(|e| e.to_string())?;
     *USER_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
     Ok(())
 }

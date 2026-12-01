@@ -33,6 +33,7 @@ pub mod prefs_dialog;
 pub mod proxy;
 mod project_ops;
 pub mod quiet;
+pub mod safe_write;
 pub mod gpu_fx;
 pub mod scenes;
 pub mod stabilize;
@@ -44,6 +45,7 @@ pub mod transitions;
 pub mod titles;
 pub mod video;
 pub mod videofx;
+pub mod wavefx;
 
 use crate::gfx::{font, rgb, with_alpha, Canvas, Rect};
 use crate::platform::{App, Cursor, Event, FrameOutput, HitArea, Key, Mods};
@@ -271,6 +273,16 @@ impl Tiephoid {
         crate::platform::audio_out::set_device(&p.audio_device);
         crate::ui::theme::set(&p.theme);
         office::set_root(&p.offices_dir);
+        // A shared offices folder: your own file in its Users folder (on a
+        // thread: the other computer may be slow to answer).
+        if !p.user_name.trim().is_empty() {
+            let name = p.user_name.clone();
+            std::thread::spawn(move || {
+                if office::root_is_shared() {
+                    let _ = office::sign_in(&name);
+                }
+            });
+        }
         if p.ui_scale == 0 {
             self.auto_scale = true;
             self.scale = self.auto_scale_value();
@@ -288,6 +300,7 @@ impl Tiephoid {
             snap_px: p.snap_px as f64,
             filmstrips: p.filmstrips,
             waveforms: p.waveforms,
+            wave_fx: p.wave_fx,
             row_scale: [0.75, 1.0, 1.4][(p.row_size as usize).min(2)],
             track_ids: p.track_ids,
         };
@@ -1248,8 +1261,8 @@ impl Tiephoid {
             if self.ask.is_some() || self.list_window.is_some() {
                 continue; // the dialog reads its own keys
             }
-            if self.editor.pending_add.is_some() || self.editor.track_menu.is_some() || self.editor.markers_menu.is_some() {
-                continue; // timeline popups read their own keys
+            if self.editor.pending_add.is_some() || self.editor.menu_open() || self.editor.chan_fx.is_some() {
+                continue; // timeline popups and menus read their own keys (an open menu takes every key first)
             }
             let designer_here = self.designer.is_some() && !self.designer_popped();
             if (self.cc_win.as_ref().is_some_and(|w| w.typing() && !self.pop_windows) || self.editor.transcript.typing() || self.editor.title_field.focused || (designer_here && self.designer.as_ref().is_some_and(|d| d.typing()))) && self.browser.is_none() {
@@ -1330,6 +1343,7 @@ impl Tiephoid {
         canvas.clear(0);
         let full = canvas.bounds();
         self.ui.caret_shown = false;
+        self.ui.ring.new_frame();
         self.ui.animating = false;
         // Full screen: no tooltips over the picture.
         self.ui.no_tips = true;
@@ -1404,18 +1418,8 @@ impl Tiephoid {
             || self.ask.is_some()
             || self.list_window.is_some()
             || self.editor.pending_add.is_some()
-            || self.editor.track_menu.is_some()
-            || self.editor.markers_menu.is_some()
-            || self.editor.ruler_menu.is_some()
-            || self.editor.clip_menu.is_some()
-            || self.editor.lane_menu.is_some()
-            || self.editor.area_menu.is_some()
-            || self.editor.tr_menu.is_some()
-            || self.editor.fx_menu.is_some()
-            || self.editor.zone_menu.is_some()
-            || self.editor.cuts_dd.is_some()
-            || self.editor.lib.menu.is_some()
-            || self.editor.lib.hl_menu.is_some()
+            || self.editor.chan_fx.is_some()
+            || self.editor.menu_open()
             || self.editor.color_picker.is_some();
         // Quick windows (Quiet times, Captions) close when clicked off, unless
         // pinned or something of theirs (a dropdown, a dialog) is open.
@@ -1441,6 +1445,7 @@ impl Tiephoid {
         let lay = self.dock.layout(ws, &m);
 
         self.ui.caret_shown = false;
+        self.ui.ring.new_frame();
         self.ui.animating = false;
         self.ui.no_tips = false;
         let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet };
@@ -1628,6 +1633,12 @@ impl Tiephoid {
             timeline_popups::draw_track_menu(&mut ui, &mut self.editor, &mut self.track_field, &mut self.track_delete_armed);
             ui.blocked = was;
         }
+        if self.editor.chan_fx.is_some() {
+            let was = ui.blocked;
+            ui.blocked = false;
+            timeline_popups::draw_channel_fx(&mut ui, &mut self.editor);
+            ui.blocked = was;
+        }
         if self.editor.markers_menu.is_some() {
             let was = ui.blocked;
             ui.blocked = false;
@@ -1713,7 +1724,8 @@ impl Tiephoid {
         if !popped {
             if let Some(d) = self.designer.as_mut() {
                 let was = ui.blocked;
-                ui.blocked = overlay && self.browser.is_none();
+                // (Blocked under a dialog, its own file browser included.)
+                ui.blocked = overlay;
                 d.detached = false;
                 let res = d.draw(&mut ui);
                 if !matches!(res, designer::DesignerUi::None) {
@@ -1732,6 +1744,15 @@ impl Tiephoid {
             let was = ui.blocked;
             ui.blocked = false;
             library::draw_menus(&mut ui, &mut self.editor, &mut actions);
+            ui.blocked = was;
+        }
+        if self.editor.marker_menu.is_some() || self.editor.marker_naming.is_some() {
+            let was = ui.blocked;
+            ui.blocked = false;
+            timeline_popups::draw_marker_menu(&mut ui, &mut self.editor);
+            if self.editor.marker_menu.is_none() {
+                timeline_popups::draw_marker_naming(&mut ui, &mut self.editor);
+            }
             ui.blocked = was;
         }
         if self.editor.title_menu.is_some() {
@@ -1918,12 +1939,15 @@ impl Tiephoid {
         let mut to_save = None;
         let mut export_target: Option<PathBuf> = None;
         let mut used_folder: Option<PathBuf>;
-        if let Some(b) = self.browser.as_mut() {
+        // (The designer's file browser is drawn in its own window when it has one.)
+        let in_designer = designer_popped;
+        if let Some(b) = self.browser.as_mut().filter(|b| !(b.for_designer && in_designer)) {
             used_folder = b.dir.clone();
             ui.blocked = false;
             let for_export = b.is_export();
             let for_srt = b.save_ext == "srt";
             let for_png = b.save_ext == "png";
+            let for_sound = b.save_ext == "sound";
             let for_cube = b.save_ext == "cube";
             match b.draw(&mut ui) {
                 BrowserResult::Open(p) if for_cube => {
@@ -1937,13 +1961,7 @@ impl Tiephoid {
                         None => format!("Could not read the colour table {}", p.display()),
                     };
                 }
-                BrowserResult::Open(p) if for_png => {
-                    self.browser = None;
-                    if let Some(d) = self.designer.as_mut() {
-                        d.add_picture(&p.to_string_lossy());
-                        self.status = format!("Picture layer added: {}", p.display());
-                    }
-                }
+                BrowserResult::Open(p) if for_png || for_sound => designer_browser_result(&mut self.designer, &mut self.browser, &mut self.last_dir, &mut self.status, BrowserResult::Open(p)),
                 BrowserResult::Save(p) if for_srt => {
                     self.browser = None;
                     self.status = match std::fs::write(&p, captions::to_srt(&self.editor.captions)) {
@@ -2004,6 +2022,7 @@ impl Tiephoid {
         }
         if let Some(d) = self.export_dialog.as_ref() {
             self.editor.cap_burn = d.burn;
+            d.apply_sound(&mut self.editor);
         }
         if self.pop_windows && (self.export_dialog.is_some() || self.prefs_dialog.is_some()) {
             // In their own windows: the editor stays dimmed and waits for them.
@@ -2015,6 +2034,7 @@ impl Tiephoid {
                 ExportUi::None => {}
                 ExportUi::Browse => self.browser = Some(FileBrowser::export_target(&d.path)),
                 ExportUi::Close => self.export_dialog = None,
+                ExportUi::UnmuteAll => self.editor.unmute_all(),
                 ExportUi::Hide(b) => {
                     self.export_bg = Some(b);
                     self.export_dialog = None;
@@ -2193,6 +2213,36 @@ const POP_CC: u64 = 1;
 const POP_QUIET: u64 = 2;
 const POP_PREFS: u64 = 3;
 const POP_EXPORT: u64 = 4;
+/// The file browser opened for the Title designer has an answer: a picture
+/// becomes a layer, a sound is copied into the sounds folder and placed.
+fn designer_browser_result(designer: &mut Option<designer::Designer>, browser: &mut Option<FileBrowser>, last_dir: &mut PathBuf, status: &mut String, r: BrowserResult) {
+    let kind = browser.as_ref().map(|b| b.save_ext).unwrap_or("");
+    match r {
+        BrowserResult::None => return,
+        BrowserResult::Open(p) => {
+            if let Some(dir) = p.parent() {
+                *last_dir = dir.to_path_buf();
+            }
+            if let Some(d) = designer.as_mut() {
+                *status = if kind == "sound" {
+                    match sounds::import_file(&p) {
+                        Ok(name) => {
+                            d.add_sound(&name);
+                            format!("Sound added at the playhead: {name} (kept in the sounds folder)")
+                        }
+                        Err(e) => format!("Could not add the sound: {e}"),
+                    }
+                } else {
+                    d.add_picture(&p.to_string_lossy());
+                    format!("Picture layer added: {}", p.display())
+                };
+            }
+        }
+        _ => {}
+    }
+    *browser = None;
+}
+
 const POP_DESIGNER: u64 = 5;
 
 impl Tiephoid {
@@ -2203,8 +2253,9 @@ impl Tiephoid {
 
     /// Whether the Title designer is in its own window now.
     fn designer_popped(&self) -> bool {
-        self.designer.is_some() && self.pop_windows && self.browser.is_none() && self.home.is_none()
+        self.designer.is_some() && self.pop_windows && self.browser.as_ref().is_none_or(|b| b.for_designer) && self.home.is_none()
     }
+
 
     /// What the Title designer asked for this frame (either window), and a
     /// title being changed following it as you go.
@@ -2225,8 +2276,12 @@ impl Tiephoid {
                 self.status = "Title left as it was".into();
             }
             designer::DesignerUi::Notify(m) => self.status = m,
-            designer::DesignerUi::PickPicture => {
-                self.browser = Some(FileBrowser::open_with_ext(self.last_dir.clone(), "png"));
+            designer::DesignerUi::PickPicture | designer::DesignerUi::PickSound => {
+                let kind = if matches!(res, designer::DesignerUi::PickSound) { "sound" } else { "png" };
+                let mut b = FileBrowser::open_with_ext(self.last_dir.clone(), kind);
+                // In the designer's own window when it has one (no swapping windows).
+                b.for_designer = true;
+                self.browser = Some(b);
             }
             designer::DesignerUi::Apply => {
                 let design = d.design.clone();
@@ -2700,8 +2755,10 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> bool {
         Modal::About => vec![
             ("", format!("Version {VERSION}")),
             ("", "A video editor for creators, written from scratch.".into()),
-            ("", "Free for everyone; established brands buy a license.".into()),
-            ("", "If it helps you, please consider supporting it.".into()),
+            ("", "Copyright (C) 2026 Exdocious. Free and open source:".into()),
+            ("", "GNU GPL version 3 or later, with the terms in NOTICE.md.".into()),
+            ("", "No warranty (see LICENSE): use it at your own risk.".into()),
+            ("", "If it helps you, please support it: Support Tiephoid.".into()),
             ("", String::new()),
             ("Platform", std::env::consts::OS.to_string()),
             ("Architecture", std::env::consts::ARCH.to_string()),
@@ -2895,6 +2952,7 @@ impl App for Tiephoid {
         let (mut inp, mut st) = self.popup_io.remove(&id).unwrap_or_default();
         st.cursor = Cursor::Arrow;
         st.caret_shown = false;
+        st.ring.new_frame();
         let mut actions = Vec::new();
         let cursor;
         {
@@ -2942,11 +3000,20 @@ impl App for Tiephoid {
                     }
                 }
                 POP_DESIGNER => {
+                    // Its file browser (pictures, sounds) is drawn over it, in its window.
+                    let browsing = self.browser.as_ref().is_some_and(|b| b.for_designer);
                     if let Some(d) = self.designer.as_mut() {
                         d.detached = true;
+                        ui.blocked = browsing;
                         let res = d.draw(&mut ui);
+                        ui.blocked = false;
                         if !matches!(res, designer::DesignerUi::None) {
                             self.designer_res = Some(res);
+                        }
+                    }
+                    if browsing {
+                        if let Some(r) = self.browser.as_mut().map(|b| b.draw(&mut ui)) {
+                            designer_browser_result(&mut self.designer, &mut self.browser, &mut self.last_dir, &mut self.status, r);
                         }
                     }
                 }
@@ -2957,6 +3024,7 @@ impl App for Tiephoid {
                             ExportUi::None => {}
                             ExportUi::Browse => self.browser = Some(FileBrowser::export_target(&d.path)),
                             ExportUi::Close => self.export_dialog = None,
+                            ExportUi::UnmuteAll => self.editor.unmute_all(),
                             ExportUi::Hide(b) => {
                                 self.export_bg = Some(b);
                                 self.export_dialog = None;
@@ -3319,6 +3387,210 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The Title designer in its own window keeps it while its file browser is
+    /// open (the browser is drawn there), and a picture picked becomes a layer.
+    #[test]
+    fn designer_browses_in_its_own_window() {
+        let mut app = app_with_edit();
+        app.home = None;
+        app.pop_windows = true;
+        app.designer = Some(designer::Designer::new(None, design::builtin_presets()[0].clone()));
+        assert!(app.designer_popped());
+        app.designer_res = Some(designer::DesignerUi::PickPicture);
+        app.designer_after();
+        assert!(app.browser.as_ref().is_some_and(|b| b.for_designer && b.save_ext == "png"));
+        assert!(app.designer_popped(), "the designer keeps its window while browsing");
+        let layers = app.designer.as_ref().unwrap().design.layers.len();
+        designer_browser_result(&mut app.designer, &mut app.browser, &mut app.last_dir, &mut app.status, BrowserResult::Open(std::path::PathBuf::from("C:/pics/logo.png")));
+        assert!(app.browser.is_none());
+        assert_eq!(app.designer.as_ref().unwrap().design.layers.len(), layers + 1);
+        // Any other browser (importing media) is the main window's: the designer
+        // leaves its window while it is open, as before.
+        app.browser = Some(FileBrowser::new(std::env::temp_dir()));
+        assert!(!app.designer_popped());
+    }
+
+    /// A new chapter's naming box: what is typed (spaces too) names it, and
+    /// the keys don't reach the timeline's shortcuts (Space doesn't play).
+    #[test]
+    fn a_new_chapter_is_named_in_its_box() {
+        let mut c = Canvas::new(1440, 860);
+        let mut app = app_with_edit();
+        app.home = None;
+        app.frame(&mut c);
+        let i = app.editor.add_chapter(4.0).unwrap();
+        app.editor.name_marker(i, 400, 500);
+        app.frame(&mut c);
+        app.input.text = " Big opening".into();
+        app.input.keys = vec![(Key::Space, Mods::default()), (Key::Char('m'), Mods::default())];
+        let markers = app.editor.markers.len();
+        app.frame(&mut c);
+        assert!(!app.editor.program.playing, "Space typed into the name doesn't play");
+        assert_eq!(app.editor.markers.len(), markers, "M typed into the name adds no marker");
+        app.input.keys = vec![(Key::Enter, Mods::default())];
+        app.frame(&mut c);
+        assert!(app.editor.marker_naming.is_none());
+        let m = app.editor.markers.iter().find(|m| (m.t - 4.0).abs() < 0.1).unwrap();
+        assert!(m.name.ends_with("Big opening"), "{}", m.name);
+        // Undo takes the name back first.
+        app.editor.undo();
+        assert!(!app.editor.markers.iter().any(|m| m.name.ends_with("Big opening")));
+    }
+
+    /// The Colour tab keeps its picture in view: the settings scroll in a box
+    /// of their own, and the panel itself doesn't scroll (the picture with it).
+    #[test]
+    fn colour_picture_stays_in_view() {
+        let mut c = Canvas::new(1440, 860);
+        let mut app = app_with_edit();
+        app.home = None;
+        app.dock.show(crate::app::panels::PanelId::Effects);
+        app.editor.fx_tab = 1;
+        app.editor.selected = app.editor.clips.iter().filter(|c| c.kind == crate::app::editor::TrackKind::Video).map(|c| c.id).collect();
+        for _ in 0..4 {
+            app.frame(&mut c);
+        }
+        let k = crate::ui::id_n("panel-overflow", crate::app::panels::PanelId::Effects.index());
+        assert_eq!(app.ui.overflow.get(&k).map(|o| o.1), Some(0), "the panel itself has nothing to scroll");
+        assert!(app.editor.colour_h > 0, "the settings are in their own box");
+    }
+
+    /// Damaged project and office files: whatever is in them, loading gives a
+    /// project or an error (never a crash), and the editor draws what was loaded.
+    /// Values are swapped for hostile ones (negative, huge, NaN, empty) as well
+    /// as bytes flipped, cut and repeated. TIEPHOID_FUZZ_ROUNDS sets the rounds.
+    #[test]
+    fn damaged_projects_and_offices_never_crash() {
+        let rounds: usize = std::env::var("TIEPHOID_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(150);
+        // A project using most record kinds.
+        let mut app = app_with_edit();
+        app.home = None;
+        let v = app.editor.clips.iter().find(|c| c.kind == crate::app::editor::TrackKind::Video).map(|c| c.id).unwrap();
+        app.editor.add_title(design::builtin_presets()[0].clone());
+        app.editor.add_caption(1.0, "Hello and welcome");
+        app.editor.add_area(2.0, 3.0, crate::app::editor::areas::MarkKind::Cut, "", true);
+        app.editor.add_chapter(4.0);
+        app.editor.toggle_marker(6.0);
+        let _ = app.editor.add_highlight(1.0, 2.0);
+        let _ = app.editor.place_region("v_floater", v, 1.0);
+        if let Some(c) = app.editor.clips.iter_mut().find(|c| c.id == v) {
+            c.tin = Some(crate::app::transitions::Transition { kind: "dissolve".into(), dur: 1.0, ..Default::default() });
+        }
+        let project = app.editor.project_text(None, false);
+        let office = crate::app::office::to_text(&crate::app::office::Office { name: "Show".into(), register: vec!["S01E01".into()], ..Default::default() });
+        assert!(crate::app::office::from_text(&office).is_some());
+        let hostile = ["-1", "0", "1e308", "-1e308", "NaN", "inf", "18446744073709551615", "-9223372036854775808", "", "99999999", "0.0000001"];
+        let mut seed = 0x5EED_0F_F1CE_u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let damage = |text: &str, next: &mut dyn FnMut() -> u64| -> String {
+            let mut t = text.to_string();
+            for _ in 0..1 + next() % 6 {
+                match next() % 3 {
+                    // A value swapped for a hostile one.
+                    0 | 1 => {
+                        let eqs: Vec<usize> = t.match_indices('=').map(|(i, _)| i).collect();
+                        if let Some(&i) = eqs.get((next() % eqs.len().max(1) as u64) as usize) {
+                            let end = t[i + 1..].find(['\t', '\n']).map_or(t.len(), |k| i + 1 + k);
+                            let h = hostile[(next() % hostile.len() as u64) as usize];
+                            t.replace_range(i + 1..end, h);
+                        }
+                    }
+                    // Bytes changed, cut or repeated.
+                    _ => {
+                        let mut b = t.into_bytes();
+                        if !b.is_empty() {
+                            match next() % 3 {
+                                0 => {
+                                    let i = (next() % b.len() as u64) as usize;
+                                    b[i] ^= 1 << (next() % 7);
+                                }
+                                1 => b.truncate((next() % b.len() as u64) as usize),
+                                _ => {
+                                    let i = (next() % b.len() as u64) as usize;
+                                    let n = ((next() % 400) as usize).min(b.len() - i);
+                                    let c = b[i..i + n].to_vec();
+                                    b.splice(i..i, c);
+                                }
+                            }
+                        }
+                        t = String::from_utf8_lossy(&b).into_owned();
+                    }
+                }
+            }
+            t
+        };
+        let mut c = Canvas::new(1000, 640);
+        let mut failures = Vec::new();
+        let loaded = std::sync::atomic::AtomicUsize::new(0);
+        for r in 0..rounds {
+            let text = damage(&project, &mut next);
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut a = Tiephoid::new(Vec::new());
+                a.home = None;
+                if a.editor.load_project_text(&text, None).is_ok() {
+                    loaded.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // What was loaded is drawn, saved and loaded again.
+                    a.editor.program.position = 2.5;
+                    a.frame(&mut c);
+                    let again = a.editor.project_text(None, false);
+                    let _ = a.editor.load_project_text(&again, None);
+                }
+            }));
+            if res.is_err() {
+                failures.push((r, text.clone()));
+            }
+            let ot = damage(&office, &mut next);
+            if std::panic::catch_unwind(|| crate::app::office::from_text(&ot)).is_err() {
+                failures.push((r, ot));
+            }
+        }
+        // Most damaged copies must still load (else the drawing isn't tested).
+        let loaded = loaded.into_inner();
+        assert!(loaded * 2 > rounds, "only {loaded} of {rounds} damaged projects loaded");
+        if let Some((r, t)) = failures.first() {
+            let f = std::env::temp_dir().join("tiephoid-project-fuzz.txt");
+            let _ = std::fs::write(&f, t);
+            panic!("{} of {rounds} damaged files crashed (first: round {r}, kept in {})", failures.len(), f.display());
+        }
+    }
+
+    /// A title's right-click menu takes its clicks: picking an item does it,
+    /// and whatever is under the menu (the timeline) doesn't react.
+    #[test]
+    fn title_menu_takes_its_clicks() {
+        let mut c = Canvas::new(1440, 860);
+        let mut app = app_with_edit();
+        app.home = None;
+        let i = app.editor.add_title(crate::app::design::builtin_presets()[0].clone());
+        app.frame(&mut c);
+        app.editor.selected.clear();
+        // Over the lower part of the window (the timeline), "Duplicate" is the second row.
+        let m = crate::ui::Metrics::new(1);
+        let (ax, ay) = (300, 560);
+        app.editor.title_menu = Some((ax, ay, i));
+        let (x, y) = (ax + 40, ay + 8 + (m.row_h + 2) + (m.row_h + 2) / 2);
+        let n = app.editor.titles.len();
+        app.input.mx = x;
+        app.input.my = y;
+        app.input.inside = true;
+        app.input.pressed[0] = true;
+        app.input.down[0] = true;
+        app.input.press_pos = (x, y);
+        app.frame(&mut c);
+        app.input.down[0] = false;
+        app.input.released[0] = true;
+        app.frame(&mut c);
+        assert_eq!(app.editor.titles.len(), n + 1, "the menu's Duplicate was picked");
+        assert!(app.editor.title_menu.is_none(), "the menu closed");
+        assert!(app.editor.selected.is_empty(), "the timeline under the menu didn't take the click");
+        assert!(app.editor.lane_menu.is_none() && app.editor.clip_menu.is_none());
+    }
+
     /// Closing the window: no changes = closes at once; changes = asks first.
     #[test]
     fn escape_goes_back_to_the_select_tool() {
@@ -3655,7 +3927,7 @@ mod tests {
         // (window w, h, UI scale)
         let sizes = [(800, 500, 1), (1024, 640, 1), (1280, 720, 1), (1366, 768, 1), (1440, 860, 1), (1600, 900, 1), (1920, 1080, 1), (2560, 1440, 2), (3840, 2160, 2)];
         let mut found: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-        let states: Vec<&str> = vec!["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser"];
+        let states: Vec<&str> = vec!["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style"];
         for state in &states {
             // Set the state up.
             app.home = None;
@@ -3824,6 +4096,34 @@ mod tests {
                 })),
                 "track-menu" => variants.push(Box::new(|app: &mut Tiephoid| app.editor.track_menu = Some((0, 200, 300)))),
                 "browser" => variants.push(Box::new(|app: &mut Tiephoid| app.browser = Some(FileBrowser::new(app.last_dir.clone())))),
+                "area-inspector" => variants.push(Box::new(|app: &mut Tiephoid| {
+                    app.dock.show(crate::app::panels::PanelId::Inspector);
+                    if let Some(i) = app.editor.add_area(1.0, 6.0, crate::app::editor::areas::MarkKind::Review, "Too long", false) {
+                        app.editor.select_area(i);
+                    }
+                })),
+                "marker-menu" | "marker-naming" => {
+                    let naming = *state == "marker-naming";
+                    variants.push(Box::new(move |app: &mut Tiephoid| {
+                        if let Some(i) = app.editor.add_chapter(3.0) {
+                            if naming {
+                                app.editor.marker_menu = None;
+                                app.editor.name_marker(i, 300, 300);
+                            } else {
+                                app.editor.marker_menu = Some((300, 300, i));
+                            }
+                        }
+                    }))
+                }
+                "caption-style" => variants.push(Box::new(|app: &mut Tiephoid| {
+                    app.dock.show(crate::app::panels::PanelId::Transcript);
+                    app.editor.transcript.tab = 1;
+                    app.editor.selected_area().map(|_| ());
+                    app.editor.area_sel = None;
+                    app.editor.marker_menu = None;
+                    app.editor.marker_naming = None;
+                })),
+                "browser-picture" => variants.push(Box::new(|app: &mut Tiephoid| app.browser = Some(FileBrowser::open_with_ext(app.last_dir.clone(), "png")))),
                 _ => variants.push(Box::new(|_: &mut Tiephoid| {})),
             }
             for (vi, v) in variants.iter().enumerate() {
@@ -3913,11 +4213,30 @@ mod tests {
             } else {
                 app.home = None;
             }
+            // TIEPHOID_SHOT_CHANFX=1: the first audio channel's effects window, a few on.
+            if std::env::var_os("TIEPHOID_SHOT_CHANFX").is_some() {
+                if let Some(t) = app.editor.tracks.iter().position(|t| t.kind == crate::app::editor::TrackKind::Audio) {
+                    let tr = &mut app.editor.tracks[t];
+                    (tr.voice, tr.cc) = (true, true);
+                    tr.cfx.highpass = Some(80.0);
+                    tr.cfx.denoise = Some(0.5);
+                    tr.cfx.comp = Some((-18.0, 3.0));
+                    app.editor.chan_fx = Some((t, 300, 330));
+                }
+            }
             if let Ok(v) = std::env::var("TIEPHOID_SHOT_EXPORT") {
                 let mut d = ExportDialog::new(&app.editor, &app.prefs);
                 // TIEPHOID_SHOT_EXPORT=queue: two exports queued.
                 if v == "queue" {
                     d.queue_twice(&app.editor);
+                }
+                // =sound: the sound tracks page (English, Spanish); =ask: the
+                // question about a muted channel.
+                if v == "sound" || v == "ask" || v == "several" {
+                    d.shot_sound(&mut app.editor, v == "ask");
+                    if v == "several" {
+                        d.shot_settings();
+                    }
                 }
                 app.export_dialog = Some(d);
             }

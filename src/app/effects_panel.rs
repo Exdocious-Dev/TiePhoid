@@ -1088,6 +1088,19 @@ fn colour_tab(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let keyed_note = if first.keys.is_empty() { "" } else { " (keyframe at the playhead)" };
     ui.text_left(Rect::new(inner.x, pic.bottom() + 2 * s, inner.w, rh), &if n > 1 { format!("{n} clips: {}{keyed_note}", first.label) } else { format!("{}{keyed_note}", first.label) }, th.text_dim);
     y = pic.bottom() + rh + 4 * s;
+    // The picture stays in view: the settings scroll in their own box under it
+    // (when there's room for one; else the panel scrolls as a whole).
+    let pinned = inner.bottom() - y >= 5 * rh;
+    let inner = if pinned {
+        ui.c.hline(inner.x, inner.right(), y - 2 * s, 1, th.border);
+        let view = ui.vscroll(id("col-scroll"), Rect::new(inner.x, y, inner.w, inner.bottom() - y), &mut ed.colour_scroll, ed.colour_h, rh * 3);
+        ui.c.push_clip(view);
+        y = view.y - ed.colour_scroll;
+        Rect::new(view.x, y, view.w, view.h)
+    } else {
+        inner
+    };
+    let top = y;
     y = grade_controls(ui, inner, y, &mut fx);
     y += 6 * s;
     // Colour table (.cube): which, and how much.
@@ -1161,6 +1174,10 @@ fn colour_tab(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     ui.tip(br, "Before: the preview shows the clips without their grade (exports always have it)");
     if super::timeline_popups::chip(ui, id("col-before"), br, "Before", ed.grade_bypass) {
         ed.grade_bypass = !ed.grade_bypass;
+    }
+    if pinned {
+        ed.colour_h = y + rh + 6 * s - top;
+        ui.c.pop_clip();
     }
     if fx != before {
         // One undo step per slider drag (recorded at the press).
@@ -1317,7 +1334,7 @@ impl Editor {
         v.sort_by(|a, b| a.start.total_cmp(&b.start));
         self.select_region(id);
         let more = if fid == FLOATER { " Set its colour in Effects > Colour." } else { "" };
-        Ok(format!("{label} placed on {} for {len:.1} s: drag its ends to change the length (Shift+drop fills the whole clip).{more}", self.tracks[track].name))
+        Ok(format!("{label} placed on {} for {len:.1} s: drag its ends to change the length (a drop without Shift covers the whole clip).{more}", self.tracks[track].name))
     }
 
     /// Selects a placed effect (and nothing else).
@@ -1362,6 +1379,41 @@ impl Editor {
         let r = &mut self.tracks[t].fx[k];
         (r.start, r.end) = (a, b);
         r.tidy();
+    }
+
+    /// Effect `fid` dropped with Alt on clip `clip`: on its whole channel. A
+    /// sound effect goes into the channel's own effects (the audio channel of
+    /// the clip, or those of a video clip's sound), everything on it now and
+    /// later; a picture effect on every video clip of that channel.
+    pub fn channel_effect(&mut self, fid: &str, clip: u64) -> Result<String, String> {
+        let Some(c) = self.clip(clip).cloned() else { return Err("Drop it on a clip".into()) };
+        if is_video_fx(fid) {
+            let track = if c.kind == TrackKind::Video { Some(c.track) } else { self.clips.iter().find(|o| o.kind == TrackKind::Video && o.link == c.link).map(|o| o.track) };
+            let Some(track) = track else { return Err("That clip has no video".into()) };
+            let ids: Vec<u64> = self.clips.iter().filter(|o| o.track == track && o.kind == TrackKind::Video).map(|o| o.id).collect();
+            self.record_edit(&format!("Video effect on {}: {}", self.tracks[track].name, label_of(fid)));
+            for o in self.clips.iter_mut().filter(|o| ids.contains(&o.id)) {
+                apply_picture(fid, o);
+            }
+            return Ok(format!("{} on every clip of {} ({})", label_of(fid), self.tracks[track].name, ids.len()));
+        }
+        let mut tracks: Vec<usize> = if c.kind == TrackKind::Audio { vec![c.track] } else { self.clips.iter().filter(|o| o.kind == TrackKind::Audio && o.link == c.link).map(|o| o.track).collect() };
+        tracks.sort_unstable();
+        tracks.dedup();
+        if tracks.is_empty() {
+            return Err("That clip has no audio".into());
+        }
+        let mut probe = audiofx::AudioFx::default();
+        if !audiofx::apply(fid, &mut probe) {
+            // (Not a plain effect, e.g. Even out loudness: on the clip as usual.)
+            return self.drop_effect(fid, clip, c.start);
+        }
+        self.record_edit(&format!("Channel effect: {}", label_of(fid)));
+        for &t in &tracks {
+            audiofx::apply(fid, &mut self.tracks[t].cfx);
+        }
+        let names: Vec<String> = tracks.iter().map(|&t| self.tracks[t].name.clone()).collect();
+        Ok(format!("{} on channel {} (all its clips; change it with its Fx button)", label_of(fid), names.join(", ")))
     }
 
     /// Effect `fid` dropped on clip `clip`: a transition goes on the edge

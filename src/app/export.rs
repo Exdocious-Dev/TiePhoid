@@ -63,6 +63,8 @@ pub struct ExportJob {
     tracks: Vec<Track>,
     /// media id -> (file, video stream, codec)
     media: HashMap<u64, (PathBuf, usize, Codec)>,
+    /// Files whose picture has its own transparency.
+    alpha_media: std::collections::HashSet<u64>,
     audio: Vec<Source>,
     /// Captions in exported time, and whether they're burned into the picture.
     captions: Vec<super::captions::Caption>,
@@ -77,9 +79,14 @@ pub struct ExportJob {
     markers: Vec<(f64, String)>,
     /// Per track: fader, pan and level points (in exported time).
     mixes: Vec<super::audio::TrackMix>,
+    /// Several sound tracks (Editor::sound_sets): name, and per timeline
+    /// track whether it is in that one. Empty: one mix of everything.
+    sound_sets: Vec<(String, Vec<bool>)>,
     /// Decoder lane of each video clip: neighbours on a track alternate, so a
     /// transition between two clips of one file needs no seeking.
     lanes: HashMap<u64, usize>,
+    /// Every media file of the project (an export must not write over one).
+    sources: Vec<PathBuf>,
     fps: f64,
     /// Effects, transitions and layers drawn on the graphics card when it can
     /// (the picture is the same either way).
@@ -126,9 +133,13 @@ impl ExportJob {
             return Err("the audio is still loading - try again in a moment".into());
         }
         let mut media = HashMap::new();
+        let mut alpha_media = std::collections::HashSet::new();
         for m in &ed.media {
             if let Some(v) = m.info.video() {
                 media.insert(m.id, (m.info.path.clone(), v.index, v.codec));
+                if v.alpha {
+                    alpha_media.insert(m.id);
+                }
             }
         }
         let (fps_num, fps_den) = fps_fraction(ed.fps);
@@ -142,10 +153,23 @@ impl ExportJob {
         };
         Ok(ExportJob {
             path,
-            settings: EncodeSettings { width: w, height: h, fps_num, fps_den, video_bitrate, audio_bitrate, audio: any_audio, codec: Default::default(), own_encoder: std::env::var_os("TIEPHOID_OWN_ENCODER").is_some() },
+            settings: EncodeSettings {
+                width: w,
+                height: h,
+                fps_num,
+                fps_den,
+                video_bitrate,
+                audio_bitrate,
+                audio: any_audio,
+                codec: Default::default(),
+                own_encoder: std::env::var_os("TIEPHOID_OWN_ENCODER").is_some(),
+                sound_names: if any_audio { ed.sound_sets().into_iter().map(|s| s.0).collect() } else { Vec::new() },
+            },
             range,
             lanes: lanes_of(&clips),
+            sources: ed.media.iter().map(|m| m.info.path.clone()).collect(),
             mixes: ed.track_mixes(true),
+            sound_sets: if any_audio { ed.sound_sets() } else { Vec::new() },
             captions: ed.played_captions(),
             burn: ed.cap_burn,
             fill: false,
@@ -159,19 +183,57 @@ impl ExportJob {
                 t
             }).collect(),
             media,
+            alpha_media,
             audio,
             fps: ed.fps,
             gpu: super::gpu_fx::enabled(),
         })
     }
 
-    /// Start exporting on a background thread.
+    /// The export would write over one of the project's own media files.
+    pub fn overwrites_source(&self) -> bool {
+        let same = |a: &std::path::Path, b: &std::path::Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => if cfg!(windows) { a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()) } else { a == b },
+        };
+        self.media.values().map(|(m, _, _)| m).chain(self.sources.iter()).any(|m| same(m, &self.path))
+    }
+
+    /// Start exporting on a background thread. The video is written into a
+    /// temporary file beside the target (".part" before its extension) and
+    /// only replaces the target once it is complete: a failed or cancelled
+    /// export leaves an earlier file of that name as it was.
     pub fn start(self) -> Arc<ExportProgress> {
-        let p = Arc::new(ExportProgress::default());
+        self.start_with(Arc::new(ExportProgress::default()))
+    }
+
+    /// `start`, reporting into `p` (a test cancels it before it starts).
+    fn start_with(mut self, p: Arc<ExportProgress>) -> Arc<ExportProgress> {
         let pr = p.clone();
+        if self.overwrites_source() {
+            *p.result.lock().unwrap_or_else(|e| e.into_inner()) = Some(Err(format!("{} is one of this project's own media files: export under another name", self.path.display())));
+            return p;
+        }
+        let final_path = self.path.clone();
+        // (Several WAV tracks are written as files of their own, named after the target.)
+        let staged = !(self.is_wav() && self.sound_sets.len() > 1);
+        if staged {
+            self.path = part_path(&final_path);
+        }
         std::thread::spawn(move || {
             let t0 = std::time::Instant::now();
             let r = self.run(&pr);
+            // The finished file takes the target's place.
+            let r = match r {
+                Ok(n) if staged && !pr.cancel.load(Ordering::Relaxed) => match std::fs::rename(&self.path, &final_path) {
+                    Ok(()) => {
+                        self.path = final_path.clone();
+                        Ok(n)
+                    }
+                    Err(e) => Err(format!("the export is complete but couldn't replace {} (is it open somewhere?): {e}. It is kept as {}", final_path.display(), self.path.display())),
+                },
+                r => r,
+            };
             let r = match r {
                 Ok(n) if pr.cancel.load(Ordering::Relaxed) => {
                     let _ = (std::fs::remove_file(&self.path), n); // a cancelled export leaves nothing behind
@@ -201,12 +263,16 @@ impl ExportJob {
                         }
                     }
                     let secs = t0.elapsed().as_secs_f64();
-                    if self.is_wav() {
+                    if self.is_wav() && self.sound_sets.len() > 1 {
+                        let names: Vec<String> = self.wav_paths().iter().map(|p| p.file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default()).collect();
+                        Ok(format!("Exported {} WAV files ({:.0} s of sound each, in {secs:.1} s): {}{extra}", names.len(), n as f64 / 48000.0, names.join(", ")))
+                    } else if self.is_wav() {
                         Ok(format!("Exported {} ({:.0} s of sound in {secs:.1} s){extra}", self.path.display(), n as f64 / 48000.0))
                     } else {
                         Ok(format!("Exported {} ({n} frames in {secs:.1} s, {:.0} fps){extra}", self.path.display(), n as f64 / secs.max(0.001)))
                     }
                 }
+                Err(e) if e.contains("It is kept as") => Err(e),
                 Err(e) => {
                     let _ = std::fs::remove_file(&self.path); // a half-written file is no use (may not exist)
                     Err(e)
@@ -229,6 +295,44 @@ impl ExportJob {
         r.frame_at(st)
     }
 
+    /// Several sound tracks (name, per timeline track: in it); empty = one mix.
+    pub fn set_sound_sets(&mut self, sets: Vec<(String, Vec<bool>)>) {
+        if self.settings.audio {
+            self.settings.sound_names = sets.iter().map(|s| s.0.clone()).collect();
+            self.sound_sets = sets;
+        }
+    }
+
+    /// How many sound tracks it writes.
+    pub fn sound_count(&self) -> usize {
+        self.sound_sets.len().max(1)
+    }
+
+    /// The mixer sources of each sound track written: one set (everything)
+    /// or one per `sound_sets` entry. Sounds on no audio track (transition
+    /// and title sounds) are in every one.
+    fn sound_sources(&self) -> Vec<Vec<Source>> {
+        if self.sound_sets.is_empty() {
+            return vec![self.audio.clone()];
+        }
+        self.sound_sets.iter().map(|(_, ins)| self.audio.iter().filter(|s| ins.get(s.track).copied().unwrap_or(true)).cloned().collect()).collect()
+    }
+
+    /// The WAV files written: one, or one per sound track ("name - English.wav").
+    pub fn wav_paths(&self) -> Vec<PathBuf> {
+        if self.sound_sets.is_empty() {
+            return vec![self.path.clone()];
+        }
+        let stem = self.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        self.sound_sets
+            .iter()
+            .map(|(n, _)| {
+                let clean: String = n.chars().map(|c| if "\\/:*?\"<>|".contains(c) { '_' } else { c }).collect();
+                self.path.with_file_name(format!("{stem} - {clean}.wav"))
+            })
+            .collect()
+    }
+
     /// Whether this export is sound only (a .wav file).
     pub fn is_wav(&self) -> bool {
         self.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
@@ -237,6 +341,20 @@ impl ExportJob {
     /// Sound only: the mix as a 16-bit 48 kHz stereo WAV file (
     /// WAV preset). Returns the number of sample frames.
     fn run_wav(&self, p: &ExportProgress) -> Result<u64, String> {
+        let paths = self.wav_paths();
+        let sets = self.sound_sources();
+        let mut total = 0;
+        for (k, (path, audio)) in paths.iter().zip(sets).enumerate() {
+            total = self.write_wav(path, audio, p, (k, paths.len()))?;
+            if p.cancel.load(Ordering::Relaxed) {
+                break;
+            }
+        }
+        Ok(total)
+    }
+
+    /// One WAV file of `audio`'s mix (part `part.0` of `part.1`, for the progress).
+    fn write_wav(&self, path: &std::path::Path, mut audio: Vec<Source>, p: &ExportProgress, part: (usize, usize)) -> Result<u64, String> {
         use std::io::Write;
         let (a, b) = self.range;
         let a48 = (a * 48000.0).round() as i64;
@@ -245,7 +363,7 @@ impl ExportJob {
         if bytes > u32::MAX as u64 - 64 {
             return Err("too long for a WAV file (over 6 hours of stereo sound)".into());
         }
-        let f = std::fs::File::create(&self.path).map_err(|e| e.to_string())?;
+        let f = std::fs::File::create(path).map_err(|e| e.to_string())?;
         let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
         let mut head = Vec::with_capacity(44);
         head.extend_from_slice(b"RIFF");
@@ -261,7 +379,6 @@ impl ExportJob {
         head.extend_from_slice(b"data");
         head.extend_from_slice(&(bytes as u32).to_le_bytes());
         w.write_all(&head).map_err(|e| e.to_string())?;
-        let mut audio = self.audio.clone();
         let mut mix = Vec::new();
         let mut buf = Vec::with_capacity(4800 * 4);
         let mut pos = 0u64;
@@ -278,7 +395,7 @@ impl ExportJob {
             }
             w.write_all(&buf).map_err(|e| e.to_string())?;
             pos += len as u64;
-            p.done.store((pos * 1000 / total.max(1)) as u32, Ordering::Relaxed);
+            p.done.store(((part.0 as u64 * total.max(1) + pos) * 1000 / (total.max(1) * part.1.max(1) as u64)) as u32, Ordering::Relaxed);
         }
         w.flush().map_err(|e| e.to_string())?;
         Ok(total)
@@ -308,6 +425,9 @@ impl ExportJob {
                 let mut readers: HashMap<(u64, usize), Reader> = HashMap::new();
                 let mut incoming = vec![0u8; w * h * 3 / 2];
                 let mut layer = vec![0u8; w * h * 3 / 2];
+                // The drawn layer's own transparency, when it has one.
+                let alpha_buf = std::cell::RefCell::new(vec![255u8; w * h]);
+                let has_alpha = std::cell::Cell::new(false);
                 let (mut t_dec, mut t_draw) = (0f64, 0f64);
                 // The graphics card's shaders, made when the first frame with
                 // work on it comes (and not again if that fails).
@@ -325,7 +445,13 @@ impl ExportJob {
                     let mut err = None;
                     // The tracks that show, bottom first (moved / small / see-through
                     // clips let the ones below show).
-                    let layers = super::compose::layers_at(&self.clips, |c| self.tracks.get(c.track).is_some_and(|t| t.enabled), t, self.fps);
+                    let layers = super::compose::layers_at(&self.clips, |c| self.tracks.get(c.track).is_some_and(|t| t.enabled), |c| !self.alpha_media.contains(&c.media), t, self.fps);
+                    // A picture with its own transparency: drawn on the CPU (the card's path has no alpha yet).
+                    let any_alpha = layers.iter().any(|(sh, _)| match sh {
+                        Shot::One(c, _) | Shot::Fade { clip: (c, _), .. } => self.alpha_media.contains(&c.media),
+                        Shot::Mix { a, b, .. } => self.alpha_media.contains(&a.0.media) || self.alpha_media.contains(&b.0.media),
+                        Shot::None => false,
+                    });
                     use super::transitions::{blend_i420, fade_i420, Shot};
                     // A clip's look at `t`: its own effects with the track's placed ones.
                     let fx_of = |c: &Clip| {
@@ -336,7 +462,7 @@ impl ExportJob {
                         }
                     };
                     // Anything beyond one plain picture goes to the card.
-                    let busy = gpu_always || layers.len() > 1 || layers.iter().any(|(shot, xf)| !xf.is_identity() || match shot { Shot::One(c, _) => !fx_of(c).is_empty(), Shot::None => false, _ => true });
+                    let busy = !any_alpha && (gpu_always || layers.len() > 1 || layers.iter().any(|(shot, xf)| !xf.is_identity() || match shot { Shot::One(c, _) => !fx_of(c).is_empty(), Shot::None => false, _ => true }));
                     if busy && gpu.is_none() && !gpu_failed {
                         match super::gpu_fx::GpuFx::new(w, h) {
                             Ok(g) => {
@@ -429,10 +555,15 @@ impl ExportJob {
                         drawn = true;
                     } else {
                         // Draws clip `c` at source time `st` into `buf`: false if it has no frame there.
+                        // A picture with its own transparency leaves it in `alpha_buf`.
                         let mut draw = |c: &Clip, st: f64, buf: &mut [u8]| -> bool {
                             match self.frame_of(&mut readers, c, st) {
                                 Ok(Some(f)) => {
                                     draw_fit(f, buf, w, h, self.fill);
+                                    if f.planes.len() > 3 {
+                                        draw_fit_alpha(f, &mut alpha_buf.borrow_mut(), w, h, self.fill);
+                                        has_alpha.set(true);
+                                    }
                                     super::videofx::apply_i420(&fx_of(c), buf, w, h);
                                     true
                                 }
@@ -463,13 +594,22 @@ impl ExportJob {
                                         black(incoming, w, h);
                                     }
                                     blend_i420(kind, p, buf, incoming, w, h);
+                                    // (A transition shows both pictures whole.)
+                                    has_alpha.set(false);
                                     true
                                 }
                             }
                         };
                         for (i, (shot, xf)) in layers.iter().enumerate() {
+                            has_alpha.set(false);
                             if i == 0 && xf.is_identity() {
                                 drawn = render(shot, &mut out, &mut incoming);
+                                // Transparent at the bottom: over black.
+                                if drawn && has_alpha.get() {
+                                    layer.copy_from_slice(&out);
+                                    black(&mut out, w, h);
+                                    super::compose::composite_i420_alpha(&mut out, &layer, Some(&alpha_buf.borrow()), xf, w, h);
+                                }
                                 continue;
                             }
                             if !drawn {
@@ -477,7 +617,8 @@ impl ExportJob {
                                 drawn = true;
                             }
                             if render(shot, &mut layer, &mut incoming) {
-                                super::compose::composite_i420(&mut out, &layer, xf, w, h);
+                                let a = has_alpha.get().then(|| alpha_buf.borrow());
+                                super::compose::composite_i420_alpha(&mut out, &layer, a.as_deref().map(|v| v.as_slice()), xf, w, h);
                             }
                         }
                         for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
@@ -519,7 +660,7 @@ impl ExportJob {
                 (t_dec, t_draw)
             });
             let mut writer = writer;
-            let mut audio = self.audio.clone();
+            let mut sets = self.sound_sources();
             let mut audio_pos: u64 = 0;
             let mut mix = Vec::new();
             let (mut t_enc, mut t_audio) = (0f64, 0f64);
@@ -537,8 +678,10 @@ impl ExportJob {
                     while audio_pos < end {
                         let len = ((end - audio_pos) as usize).min(4800);
                         mix.resize(len * 2, 0);
-                        mix_block(&mut audio, &self.mixes, a48 + audio_pos as i64, &mut mix);
-                        writer.audio(&mix, audio_pos)?;
+                        for (k, audio) in sets.iter_mut().enumerate() {
+                            mix_block(audio, &self.mixes, a48 + audio_pos as i64, &mut mix);
+                            writer.audio_track(k, &mix, audio_pos)?;
+                        }
                         audio_pos += len as u64;
                     }
                 }
@@ -703,6 +846,33 @@ impl FrameReader {
 }
 
 /// `draw_fit` for proxies: the whole picture in w x h.
+/// The alpha plane of `f` (its fourth) placed as `draw_fit` places the
+/// picture: w x h, 0 (clear) .. 255 (solid), clear outside the picture.
+fn draw_fit_alpha(f: &Frame, out: &mut [u8], w: usize, h: usize, fill: bool) {
+    let Some(ap) = f.planes.get(3) else { return };
+    let (fw, fh) = (f.width.max(1), f.height.max(1));
+    let (cx, cy, cw, ch) = if !fill {
+        (0, 0, fw, fh)
+    } else if fw * h > fh * w {
+        let cw = (fh * w / h).clamp(2, fw) & !1;
+        (((fw - cw) / 2) & !1, 0, cw, fh)
+    } else {
+        let ch = (fw * h / w).clamp(2, fh) & !1;
+        (0, ((fh - ch) / 2) & !1, fw, ch)
+    };
+    let (dw, dh) = if fill { (w, h) } else if fw * h > fh * w { (w, (w * fh / fw) & !1) } else { ((h * fw / fh) & !1, h) };
+    let (ox, oy) = (((w - dw) / 2) & !1, ((h - dh) / 2) & !1);
+    let shift = f.bit_depth.saturating_sub(8) as u32;
+    out[..w * h].fill(0);
+    for y in 0..dh {
+        let sy = (cy + y * ch / dh.max(1)).min(ap.height.saturating_sub(1));
+        for x in 0..dw {
+            let sx = (cx + x * cw / dw.max(1)).min(ap.width.saturating_sub(1));
+            out[(oy + y) * w + ox + x] = (ap.data[sy * ap.stride + sx] >> shift).min(255) as u8;
+        }
+    }
+}
+
 pub fn draw_fit_pub(f: &Frame, out: &mut [u8], w: usize, h: usize) {
     draw_fit(f, out, w, h, false);
 }
@@ -770,7 +940,9 @@ impl Reader {
         // The GPU's decoder when there is one (fast), else Tiephoid's own.
         let info = media::probe(path).map_err(|e| e.to_string())?;
         let v = info.streams.get(stream).ok_or("no video stream")?;
-        let src: Box<dyn FrameSource> = match HwReader::open(path, v.width as usize, v.height as usize) {
+        // A VP9 picture with transparency: Tiephoid's own decoder (graphics cards drop the alpha).
+        let opened = if v.alpha && codec == Codec::Vp9 { Err("alpha".to_string()) } else { HwReader::open(path, v.width as usize, v.height as usize) };
+        let src: Box<dyn FrameSource> = match opened {
             Ok(r) => Box::new(r),
             Err(_) if codec == Codec::H264 => {
                 Box::new(H264Source::open(path, stream)?)
@@ -924,6 +1096,14 @@ impl FrameSource for H264Source {
             }
         }
     }
+}
+
+/// Where an export is written until it is complete: "name.part.ext" beside
+/// the target (the extension kept, so the file's type is still known).
+fn part_path(target: &std::path::Path) -> PathBuf {
+    let stem = target.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
+    let ext = target.extension().map(|e| e.to_string_lossy().into_owned()).unwrap_or_default();
+    target.with_file_name(if ext.is_empty() { format!("{stem}.part") } else { format!("{stem}.part.{ext}") })
 }
 
 #[cfg(test)]
@@ -1084,6 +1264,271 @@ mod tests {
         assert!((16000..=16500).contains(&peak), "peak {peak}");
     }
 
+    /// A tone: `amp` peak at `hz`, `secs` long, 48 kHz stereo.
+    fn tone(hz: f64, amp: f64, secs: f64) -> Arc<crate::media::audio::Pcm> {
+        let n = (48_000.0 * secs) as usize;
+        let d: Vec<i16> = (0..n).flat_map(|i| {
+            let v = ((2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin() * amp) as i16;
+            [v, v]
+        }).collect();
+        Arc::new(crate::media::audio::Pcm::from_samples(48_000, d))
+    }
+
+    /// Several sound tracks: each has the baseline channels and its own; as
+    /// WAV one file per track, named after it.
+    #[test]
+    fn exports_several_sound_tracks_as_wavs() {
+        use crate::app::editor::tests_support::add;
+        let mut ed = Editor::default();
+        let m = add(&mut ed, 2, 1.0);
+        ed.insert_media(m, 0.0, None);
+        ed.audio.insert_pcm(m, 1, tone(1000.0, 8000.0, 1.0));
+        ed.audio.insert_pcm(m, 2, tone(1000.0, 4000.0, 1.0));
+        let a: Vec<usize> = ed.tracks_of(TrackKind::Audio);
+        // A1 (music, the baseline) in both tracks; A2 (a voice) only in "Spanish".
+        ed.tracks[a[0]].out = 1 | 2 | 4;
+        ed.tracks[a[1]].out = 1 << 2;
+        ed.multi_sound = true;
+        ed.sound_tracks = vec!["English".into(), "Spanish".into()];
+        let dir = std::env::temp_dir().join(format!("tie-wavs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let job = ExportJob::from_editor(&ed, dir.join("ep.wav"), (0.0, 1.0), 1920, 1080, Quality::High).unwrap();
+        let paths = job.wav_paths();
+        assert_eq!(paths, vec![dir.join("ep - English.wav"), dir.join("ep - Spanish.wav")]);
+        job.run(&ExportProgress::default()).unwrap();
+        let peak = |p: &std::path::Path| {
+            let f = std::fs::read(p).unwrap();
+            f[44..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap()
+        };
+        let (en, es) = (peak(&paths[0]), peak(&paths[1]));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!((7800..=8200).contains(&en), "English: the music alone ({en})");
+        assert!((11700..=12300).contains(&es), "Spanish: music and its voice ({es})");
+    }
+
+    /// The committed codec fixtures (tests/fixtures/codecs, made with ffmpeg
+    /// from test patterns): every video decoder gives exactly the reference
+    /// decode's pictures (their hash, in expected.txt); every sound decoder
+    /// gives the reference's samples, FLAC exactly, the lossy ones within 40 dB
+    /// (after the codecs' own start-up delays line up).
+    #[test]
+    fn codec_fixtures_match_the_reference_decodes() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codecs");
+        let expected = std::fs::read_to_string(dir.join("expected.txt")).unwrap();
+        let mut failures = Vec::new();
+        for line in expected.lines() {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let (name, frames, hash) = (f[0], f[1].parse::<usize>().unwrap(), u64::from_str_radix(f[2], 16).unwrap());
+            let path = dir.join(name);
+            let info = media::probe(&path).unwrap();
+            let v = info.video().unwrap();
+            let mut src: Box<dyn FrameSource> = match v.codec {
+                Codec::H264 => Box::new(H264Source::open(&path, v.index).unwrap()),
+                Codec::Hevc => Box::new(media::hevc_source::HevcSource::open(&path, v.index).unwrap()),
+                Codec::Av1 => Box::new(media::av1_source::Av1Source::open(&path, v.index).unwrap()),
+                Codec::Vp9 => Box::new(media::vp9_source::Vp9Source::open(&path, v.index).unwrap()),
+                c => panic!("{name}: {c:?}"),
+            };
+            let (w, h) = (v.width as usize, v.height as usize);
+            let mut fnv = 0xcbf2_9ce4_8422_2325u64;
+            let mut n = 0;
+            while let Ok(Some((_, fr))) = src.next() {
+                for (k, (pw, ph)) in [(w, h), (w / 2, h / 2), (w / 2, h / 2)].into_iter().enumerate() {
+                    let pl = &fr.planes[k];
+                    for y in 0..ph {
+                        for x in 0..pw {
+                            fnv = (fnv ^ (pl.data[y * pl.stride + x] as u8) as u64).wrapping_mul(0x0100_0000_01b3);
+                        }
+                    }
+                }
+                n += 1;
+            }
+            if (n, fnv) != (frames, hash) {
+                failures.push(format!("{name}: {n} frames hash {fnv:016x}, the reference {frames} frames {hash:016x}"));
+            }
+        }
+        for name in ["flac.flac", "aac.m4a", "mp3.mp3", "opus.webm", "vorbis.webm", "ac3.mkv", "eac3.mkv"] {
+            let path = dir.join(name);
+            let refd: Vec<i16> = std::fs::read(dir.join(format!("{name}.ref.s16"))).unwrap().as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
+            let info = media::probe(&path).unwrap();
+            let a = info.streams.iter().find(|s| s.kind == media::StreamKind::Audio).unwrap();
+            let pcm = match media::audio::decode_stream(&path, a.index, 48000, &std::sync::atomic::AtomicU32::new(0), &AtomicBool::new(false)) {
+                Ok(p) => p,
+                Err(e) => {
+                    failures.push(format!("{name}: {e}"));
+                    continue;
+                }
+            };
+            let mut got = vec![0i16; pcm.frames() * 2];
+            pcm.read(0, &mut got);
+            // The two decodes lined up (codecs start with a delay that decoders
+            // may or may not take out), then compared.
+            let (rf, gf) = (refd.len() / 2, got.len() / 2);
+            let score = |d: i64| -> (f64, f64, usize) {
+                let (mut err, mut sig, mut m) = (0f64, 0f64, 0usize);
+                for i in 0..rf {
+                    let j = i as i64 + d;
+                    if j < 0 || j as usize >= gf {
+                        continue;
+                    }
+                    for c in 0..2 {
+                        let (r, g) = (refd[i * 2 + c] as f64, got[j as usize * 2 + c] as f64);
+                        err += (r - g) * (r - g);
+                        sig += r * r;
+                    }
+                    m += 1;
+                }
+                (err, sig, m)
+            };
+            let best = (-2048i64..=2048).map(|d| (d, score(d))).filter(|(_, (_, _, m))| *m * 2 > rf).min_by(|a, b| (a.1 .0 / a.1 .2 as f64).total_cmp(&(b.1 .0 / b.1 .2 as f64)));
+            let Some((d, (err, sig, _))) = best else {
+                failures.push(format!("{name}: too short ({gf} frames, the reference {rf})"));
+                continue;
+            };
+            let snr = 10.0 * (sig / err.max(1e-9)).log10();
+            // FLAC is lossless: the same samples from the first one on.
+            let exact = name.ends_with(".flac");
+            let same = exact && got.len() >= refd.len() && got[..refd.len()] == refd[..];
+            if (exact && !same) || (!exact && snr < 40.0) {
+                failures.push(format!("{name}: {snr:.1} dB from the reference (offset {d} frames)"));
+            }
+        }
+        assert!(failures.is_empty(), "{}", failures.join("
+"));
+    }
+
+    /// An export goes into a ".part" file and replaces the target only when
+    /// complete: a cancelled one leaves an earlier file of the same name as it
+    /// was; a finished one replaces it; one onto the project's own media is refused.
+    #[test]
+    fn exports_replace_the_target_only_when_complete() {
+        use crate::app::editor::tests_support::add;
+        let mut ed = Editor::default();
+        let m = add(&mut ed, 2, 1.0);
+        ed.insert_media(m, 0.0, None);
+        ed.audio.insert_pcm(m, 1, tone(1000.0, 8000.0, 1.0));
+        ed.audio.insert_pcm(m, 2, tone(1000.0, 4000.0, 1.0));
+        let dir = std::env::temp_dir().join(format!("tie-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("ep.wav");
+        std::fs::write(&target, b"the earlier export").unwrap();
+        let wait = |p: &Arc<ExportProgress>| loop {
+            if let Some(r) = p.result.lock().unwrap().clone() {
+                return r;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        // Cancelled: the earlier file stays, nothing else is left.
+        let job = ExportJob::from_editor(&ed, target.clone(), (0.0, 1.0), 1920, 1080, Quality::High).unwrap();
+        let p = Arc::new(ExportProgress::default());
+        p.cancel.store(true, Ordering::Relaxed);
+        let staged = part_path(&target);
+        let pr = job.start_with(p);
+        assert!(wait(&pr).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"the earlier export");
+        assert!(!staged.exists());
+        // Finished: it replaces the earlier file.
+        let job = ExportJob::from_editor(&ed, target.clone(), (0.0, 1.0), 1920, 1080, Quality::High).unwrap();
+        assert!(wait(&job.start()).is_ok());
+        assert_eq!(&std::fs::read(&target).unwrap()[..4], b"RIFF");
+        assert!(!staged.exists());
+        // Onto a file the project uses: refused, the file untouched.
+        let src = ed.media[0].info.path.clone();
+        let job = ExportJob::from_editor(&ed, src.clone(), (0.0, 1.0), 1920, 1080, Quality::High).unwrap();
+        assert!(job.overwrites_source());
+        assert!(wait(&job.start()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Several sound tracks in an MP4: named, the first one the default.
+    #[test]
+    fn mp4_carries_named_sound_tracks() {
+        use crate::platform::hwenc::{EncodeSettings, Mp4Writer, VideoCodec};
+        let dir = std::env::temp_dir().join(format!("tie-mp4s-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("two.mp4");
+        let s = EncodeSettings { width: 64, height: 64, fps_num: 30, fps_den: 1, video_bitrate: 300_000, audio_bitrate: 128_000, audio: true, codec: VideoCodec::H264, own_encoder: true, sound_names: vec!["English".into(), "Spanish".into()] };
+        let mut w = Mp4Writer::create(&out, &s).unwrap();
+        let frame = vec![128u8; 64 * 64 * 3 / 2];
+        let pcm = vec![0i16; 1600 * 2];
+        for n in 0..30u64 {
+            w.video(&frame, n).unwrap();
+            for k in 0..2 {
+                w.audio_track(k, &pcm, n * 1600).unwrap();
+            }
+        }
+        w.finish().unwrap();
+        let info = crate::media::probe(&out).unwrap();
+        // TIEPHOID_MP4_KEEP=<file>: keep it (to check it in other players / ffprobe).
+        if let Ok(k) = std::env::var("TIEPHOID_MP4_KEEP") {
+            let _ = std::fs::copy(&out, k);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let names: Vec<&str> = info.audio().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["English", "Spanish"]);
+        assert!((info.duration - 1.0).abs() < 0.1, "a second long: {}", info.duration);
+    }
+
+    /// A WebM with transparency over a video: where it is clear the video
+    /// shows, where it is solid it covers. TIEPHOID_ALPHA_OVER=<file.webm>
+    /// (the Cinestudy sample underneath).
+    #[test]
+    fn transparent_webm_over_video() {
+        let Ok(top) = std::env::var("TIEPHOID_ALPHA_OVER") else { return };
+        let under = std::path::Path::new("../samples/Cinestudy Project 1 Shot 01.mp4");
+        if !under.exists() {
+            return;
+        }
+        let out_of = |with_top: bool| -> Vec<u8> {
+            let mut ed = Editor::default();
+            let info = media::probe(under).unwrap();
+            let en = super::super::editor::default_enabled_with(&info, false);
+            let a = ed.add_media(info, en);
+            ed.insert_media(a, 0.0, None);
+            if with_top {
+                let info = media::probe(std::path::Path::new(&top)).unwrap();
+                assert!(info.video().unwrap().alpha);
+                let en = super::super::editor::default_enabled_with(&info, false);
+                let b = ed.add_media(info, en);
+                ed.place = crate::app::editor::Place { new_track: true, split_insert: false };
+                ed.insert_media(b, 0.0, None);
+            }
+            let dir = std::env::temp_dir().join(format!("tie-alpha-{}-{}", std::process::id(), with_top));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("a.mp4");
+            for t in ed.tracks.iter_mut().filter(|t| t.kind == TrackKind::Audio) {
+                t.enabled = false;
+            }
+            let mut job = ExportJob::from_editor(&ed, path.clone(), (2.0, 2.2), 640, 360, Quality::High).unwrap();
+            job.settings.audio = false;
+            job.settings.own_encoder = true;
+            job.gpu = false;
+            job.run(&ExportProgress::default()).unwrap();
+            let mut dmx = media::open(&path).unwrap();
+            let st = dmx.info().video().unwrap().clone();
+            let mut dec = crate::media::h264::H264Decoder::new(&st.extradata).unwrap();
+            let mut y = Vec::new();
+            while let Some(p) = dmx.next_packet().unwrap() {
+                if let Some((f, _)) = dec.decode(&p.data).unwrap() {
+                    let pl = &f.planes[0];
+                    y = (0..360).flat_map(|r| (0..640).map(move |c| (r, c))).map(|(r, c)| pl.data[r * pl.stride + c] as u8).collect();
+                    break;
+                }
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            y
+        };
+        let (plain, over) = (out_of(false), out_of(true));
+        // The top half: the lower third leaves it clear; somewhere low on the left it covers.
+        let diff = |a: usize, b: usize| (a..b).filter(|&i| (plain[i] as i32 - over[i] as i32).abs() > 12).count() as f64 / (b - a) as f64;
+        let top_part = diff(0, 640 * 120);
+        let low_part = diff(640 * 250, 640 * 330);
+        eprintln!("changed: top {:.1}%, low band {:.1}%", top_part * 100.0, low_part * 100.0);
+        assert!(top_part < 0.02, "the video shows through the clear part");
+        assert!(low_part > 0.05, "the lower third covers its part");
+    }
+
     #[test]
     fn exports_a_multi_clip_edit() {
         let Ok(out) = std::env::var("TIEPHOID_EXPORT_OUT") else { return };
@@ -1093,7 +1538,7 @@ mod tests {
             Ok("av1") => crate::platform::hwenc::VideoCodec::Av1,
             _ => crate::platform::hwenc::VideoCodec::H264,
         };
-        // TIEPHOID_HW_ENCODE=0: Windows' software encoder (what PCs without a hardware encoder get).
+        // TIEPHOID_HW_ENCODE=0: Tiephoid's own encoder (what PCs without a hardware encoder get).
         crate::platform::set_hw_encode(std::env::var("TIEPHOID_HW_ENCODE").map_or(true, |v| v != "0"));
         let h264 = std::path::Path::new("../samples/Cinestudy Project 1 Shot 01.mp4");
         let av1 = std::path::Path::new("C:/Users/Someone/Videos/recording.mkv");

@@ -109,7 +109,9 @@ pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, ask_again: &mut bool) -> Picker
     let slot_of = |i: usize| chosen_rows.iter().position(|r| *r == i).map(|k| slots[k]);
     // Column headers
     let cols = [b.x + 16 * s, b.x + 76 * s, b.x + 300 * s, b.x + 470 * s];
-    ui.text_left(Rect::new(cols[1], y, 200 * s, rh), "Name", th.text_faint);
+    let hr = Rect::new(cols[1], y, cols[2] - cols[1] - 12 * s, rh);
+    ui.text_left(hr, "Channel name", th.text_faint);
+    ui.tip(hr, "The name the channel (timeline track) gets, e.g. Exdocious, Game, Guests; captions use it for the speaker. The clips keep the file's own name.");
     ui.text_left(Rect::new(cols[2], y, 160 * s, rh), "Channel", th.text_faint);
     ui.text_left(Rect::new(cols[3], y, 160 * s, rh), "Flags", th.text_faint);
     // Every track in or out at once (files with many tracks).
@@ -165,7 +167,7 @@ pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, ask_again: &mut bool) -> Picker
             let tname = names.get(lands).filter(|n| !n.is_empty()).cloned().unwrap_or_else(|| ed.tracks[audio_tracks[lands]].name.clone());
             ui.c.fill_round_rect(nr, 3 * s, with_alpha(th.panel_alt, 120));
             ui.text_left(nr.shrink_xy(6 * s, 0), &tname, th.text_dim);
-            ui.tip(nr, "This track already has clips: it keeps its name and flags (change them on the track)");
+            ui.tip(nr, "This channel already has clips: it keeps its name and flags (change them on the channel)");
         } else if p.editing == Some(i) {
             p.field.focused = true;
             let ev = p.field.ui(ui, nr, &stream_label);
@@ -294,6 +296,151 @@ pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, ask_again: &mut bool) -> Picker
         }
     }
     res
+}
+
+/// The channel effects window for `ed.chan_fx`: the channel's level and pan,
+/// then its own effects (each a tick to turn it on and a slider), applied to
+/// everything on the channel. Changes are one undo step per showing.
+pub fn draw_channel_fx(ui: &mut Ui, ed: &mut Editor) {
+    use crate::app::audiofx::AudioFx;
+    let th = ui.th;
+    let s = ui.s();
+    let Some((ti, ax, ay)) = ed.chan_fx else { return };
+    if ti >= ed.tracks.len() || ed.tracks[ti].kind != TrackKind::Audio {
+        ed.chan_fx = None;
+        return;
+    }
+    let full = ui.c.bounds();
+    let rh = ui.m.row_h + 4 * s;
+    let w = 360 * s;
+    let h = 13 * rh + 30 * s;
+    let x = ax.min(full.right() - w - 4 * s).max(full.x);
+    let y = ay.min(full.bottom() - ui.m.status_h - h - 4 * s).max(full.y + ui.m.menu_h);
+    let b = Rect::new(x, y, w, h);
+    panel_box(ui, b);
+    ui.c.push_clip(b);
+    let inner = b.shrink_xy(12 * s, 10 * s);
+    let mut yy = inner.y;
+    let t = &ed.tracks[ti];
+    let title = if t.label.trim().is_empty() { format!("{}  channel effects", t.name) } else { format!("{} {}  channel effects", t.name, t.label.trim()) };
+    ui.text_left(Rect::new(inner.x, yy, inner.w - 30 * s, rh), &title, th.text);
+    let close = ui.icon_button(id("cfx-close"), Rect::new(inner.right() - 22 * s, yy + 2 * s, 20 * s, 20 * s), crate::ui::Icon::Close, false);
+    yy += rh;
+    ui.text_left(Rect::new(inner.x, yy, inner.w, rh), "On every clip of this channel. Alt+drop adds effects here.", th.text_faint);
+    yy += rh;
+    let (lw, cw) = (118 * s, 20 * s);
+    let vw = 62 * s;
+    let sx = inner.x + cw + lw;
+    let sw = inner.right() - vw - sx - 6 * s;
+    let mut vol = ed.tracks[ti].volume;
+    let mut pan = ed.tracks[ti].pan;
+    let mut fx: AudioFx = ed.tracks[ti].cfx.clone();
+    let before = (vol, pan, fx.clone());
+    // One row: an optional tick, the name, a slider over 0..1 and its value.
+    let row = |ui: &mut Ui, yy: &mut i32, key: &str, on: Option<&mut bool>, name: &str, f: &mut f32, value: String, tip: &str| {
+        let r = Rect::new(inner.x, *yy, inner.w, rh);
+        let lit = match on {
+            Some(o) => {
+                ui.checkbox(id(&format!("cfx-on-{key}")), Rect::new(r.x, r.y, cw, rh), "", o);
+                *o
+            }
+            None => true,
+        };
+        ui.text_left(Rect::new(r.x + cw, r.y, lw, rh), name, if lit { th.text } else { th.text_faint });
+        ui.tip(Rect::new(r.x + cw, r.y, lw, rh), tip);
+        let changed = lit && ui.slider(id(&format!("cfx-{key}")), Rect::new(sx, r.y + 4 * s, sw, rh - 8 * s), f);
+        if !lit {
+            ui.c.fill_rect(Rect::new(sx, r.cy() - s, sw, 2 * s), with_alpha(th.text_faint, 80));
+        }
+        ui.text_left(Rect::new(inner.right() - vw, r.y, vw, rh), &value, if lit { th.text_dim } else { th.text_faint });
+        *yy += rh;
+        changed
+    };
+    // Level (the fader) and pan.
+    let db_of = |v: f32| 20.0 * v.max(1e-4).log10();
+    let mut f = ((db_of(vol) + 40.0) / 52.0).clamp(0.0, 1.0);
+    if row(ui, &mut yy, "vol", None, "Level", &mut f, format!("{:+.1} dB", db_of(vol)), "The channel's fader") {
+        let db = (f * 52.0 - 40.0) * 2.0;
+        let db = db.round() / 2.0;
+        vol = if db <= -39.5 { 0.0 } else { 10f32.powf(db / 20.0) };
+    }
+    let mut f = (pan + 1.0) / 2.0;
+    let pan_txt = if pan.abs() < 0.01 { "centre".to_string() } else if pan < 0.0 { format!("L {:.0}", -pan * 100.0) } else { format!("R {:.0}", pan * 100.0) };
+    if row(ui, &mut yy, "pan", None, "Pan", &mut f, pan_txt, "Left / right") {
+        pan = ((f * 2.0 - 1.0) * 20.0).round() / 20.0;
+    }
+    // The effects: each on or off, with its main setting.
+    let lg = |v: f32, a: f32, b: f32| ((v / a).ln() / (b / a).ln()).clamp(0.0, 1.0);
+    let ex = |f: f32, a: f32, b: f32| a * (b / a).powf(f);
+    let lin = |v: f32, a: f32, b: f32| ((v - a) / (b - a)).clamp(0.0, 1.0);
+    let un = |f: f32, a: f32, b: f32| a + f * (b - a);
+    let mut on = fx.highpass.is_some();
+    let v = fx.highpass.unwrap_or(80.0);
+    let mut f = lg(v, 20.0, 400.0);
+    let ch = row(ui, &mut yy, "hp", Some(&mut on), "Low cut", &mut f, format!("{v:.0} Hz"), "Takes away rumble and hum below this");
+    fx.highpass = on.then(|| if ch { ex(f, 20.0, 400.0).round() } else { v });
+    let mut on = fx.lowpass.is_some();
+    let v = fx.lowpass.unwrap_or(10_000.0);
+    let mut f = lg(v, 2000.0, 20_000.0);
+    let ch = row(ui, &mut yy, "lp", Some(&mut on), "High cut", &mut f, format!("{:.1} kHz", v / 1000.0), "Takes away hiss above this");
+    fx.lowpass = on.then(|| if ch { (ex(f, 2000.0, 20_000.0) / 100.0).round() * 100.0 } else { v });
+    let mut on = fx.denoise.is_some();
+    let v = fx.denoise.unwrap_or(0.5);
+    let mut f = v;
+    let ch = row(ui, &mut yy, "nr", Some(&mut on), "Noise reduction", &mut f, format!("{:.0}%", v * 100.0), "Turns down steady background noise (fans, hiss, room hum), measured from each clip");
+    fx.denoise = on.then(|| if ch { (f * 20.0).round() / 20.0 } else { v });
+    let mut on = fx.gate.is_some();
+    let v = fx.gate.unwrap_or(-45.0);
+    let mut f = lin(v, -80.0, -20.0);
+    let ch = row(ui, &mut yy, "gate", Some(&mut on), "Noise gate", &mut f, format!("{v:.0} dB"), "Silences the channel below this level (between words)");
+    fx.gate = on.then(|| if ch { un(f, -80.0, -20.0).round() } else { v });
+    let mut on = fx.comp.is_some();
+    let (v, ratio) = fx.comp.unwrap_or((-20.0, 3.0));
+    let mut f = lin(v, -40.0, 0.0);
+    let ch = row(ui, &mut yy, "comp", Some(&mut on), "Compressor", &mut f, format!("{v:.0} dB"), "Evens out loud and quiet parts above this level (ratio 3:1)");
+    fx.comp = on.then(|| (if ch { un(f, -40.0, 0.0).round() } else { v }, ratio));
+    let mut on = fx.deess.is_some();
+    let v = fx.deess.unwrap_or(-30.0);
+    let mut f = lin(v, -50.0, -10.0);
+    let ch = row(ui, &mut yy, "deess", Some(&mut on), "De-esser", &mut f, format!("{v:.0} dB"), "Softens sharp \"s\" sounds above this level");
+    fx.deess = on.then(|| if ch { un(f, -50.0, -10.0).round() } else { v });
+    let mut on = fx.limiter.is_some();
+    let v = fx.limiter.unwrap_or(-1.0);
+    let mut f = lin(v, -12.0, 0.0);
+    let ch = row(ui, &mut yy, "lim", Some(&mut on), "Limiter", &mut f, format!("{v:.1} dB"), "Never louder than this");
+    fx.limiter = on.then(|| if ch { (un(f, -12.0, 0.0) * 2.0).round() / 2.0 } else { v });
+    // Others put on by Alt+drop (fades, gain, space effects): shown, with a way to take them off.
+    let extra = AudioFx { highpass: None, lowpass: None, denoise: None, gate: None, comp: None, deess: None, limiter: None, ..fx.clone() };
+    if !extra.is_empty() {
+        let txt = format!("Also: {}", extra.summary().join(", "));
+        let bw = ui.measure("Remove") + 16 * s;
+        ui.c.push_clip(Rect::new(inner.x, yy, inner.w - bw - 6 * s, rh));
+        ui.text_left(Rect::new(inner.x, yy, inner.w - bw - 6 * s, rh), &txt, th.text_dim);
+        ui.c.pop_clip();
+        if ui.button(id("cfx-extra"), Rect::new(inner.right() - bw, yy + 2 * s, bw, rh - 4 * s), "Remove") {
+            fx = AudioFx { gain_db: 0.0, fade_in: 0.0, fade_out: 0.0, fade_curve: 0, space: None, ..fx };
+        }
+    }
+    yy += rh;
+    let bw = ui.measure("Turn all off") + 20 * s;
+    if ui.button(id("cfx-reset"), Rect::new(inner.x, b.bottom() - 10 * s - rh, bw, rh - 2 * s), "Turn all off") {
+        fx = AudioFx::default();
+    }
+    let _ = yy;
+    if (vol, pan, fx.clone()) != before {
+        if !ed.chan_fx_rec {
+            ed.record_edit(&format!("Channel effects {}", ed.tracks[ti].name));
+            ed.chan_fx_rec = true;
+        }
+        let t = &mut ed.tracks[ti];
+        (t.volume, t.pan, t.cfx) = (vol, pan, fx);
+    }
+    ui.c.pop_clip();
+    // Closes with its button, Escape, or a click outside it.
+    let outside = ui.inp.pressed[0] && !b.contains(ui.inp.mx, ui.inp.my);
+    if close || outside || ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape) {
+        ed.chan_fx = None;
+    }
 }
 
 /// Track options popup for `ed.track_menu`. Returns true when it closes.
@@ -495,7 +642,10 @@ pub fn draw_markers_menu(ui: &mut Ui, ed: &mut Editor) -> Option<f64> {
     ui.text_left(addc.shrink_xy(8 * s, 0), "+ Chapter here", super::editor::MarkerKind::Chapter.color());
     ui.tip(addc, "A YouTube chapter at the playhead (the first one adds Intro at 0:00). Exports write the chapter list beside the video.");
     if cb.clicked {
-        ed.add_chapter(ed.program.position);
+        if let Some(i) = ed.add_chapter(ed.program.position) {
+            ed.name_marker(i, addc.x, addc.bottom() + 2 * s);
+            ed.markers_menu = None;
+        }
     }
     let list = Rect::new(inner.x, add.bottom() + 6 * s, inner.w, list_h);
     ui.c.fill_rect(list, with_alpha(th.panel_alt, 160));
@@ -617,7 +767,9 @@ pub fn draw_ruler_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Acti
                 }
                 1 => {
                     let t = ed.snap_frame(t);
-                    ed.add_chapter(t);
+                    if let Some(i) = ed.add_chapter(t) {
+                        ed.name_marker(i, ax, ay);
+                    }
                     act = Some(Action::Notify("Chapter added (the first one also adds Intro at the start)".into()));
                 }
                 2 => {
@@ -647,6 +799,68 @@ pub fn draw_ruler_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Acti
 
 /// A clip's right-click menu at `ed.clip_menu`: editing, transitions, audio
 /// effects, flagged areas and selection, for that clip (its linked group).
+/// A marker's right-click menu (on the ruler): rename, change its kind, delete.
+pub fn draw_marker_menu(ui: &mut Ui, ed: &mut Editor) {
+    use super::editor::MarkerKind;
+    let Some((ax, ay, i)) = ed.marker_menu else { return };
+    let Some(m) = ed.markers.get(i).cloned() else {
+        ed.marker_menu = None;
+        return;
+    };
+    let kinds = [MarkerKind::Editor, MarkerKind::Chapter, MarkerKind::Foul];
+    let mut items: Vec<(String, bool)> = vec![("Rename...".into(), true), (String::new(), false)];
+    for k in kinds {
+        let here = k == m.kind;
+        items.push((format!("{}{}", if here { "Is a " } else { "Make it a " }, k.label().to_lowercase()), !here));
+    }
+    items.push((String::new(), false));
+    items.push(("Delete".into(), true));
+    let (picked, close) = menu_list(ui, "marker-menu", ax, ay, &items);
+    if close {
+        ed.marker_menu = None;
+    }
+    match picked {
+        Some(0) => ed.name_marker(i, ax, ay),
+        Some(k @ 2..=4) => ed.set_marker_kind(i, kinds[k - 2]),
+        Some(6) => {
+            ed.remove_marker(i);
+        }
+        _ => {}
+    }
+}
+
+/// The small box naming a marker (a chapter just made, or Rename...): Enter
+/// or OK keeps the name; Escape or a click elsewhere leaves it as it was.
+pub fn draw_marker_naming(ui: &mut Ui, ed: &mut Editor) {
+    let s = ui.s();
+    let Some((ax, ay, i)) = ed.marker_naming else { return };
+    let Some(kind) = ed.markers.get(i).map(|m| m.kind) else {
+        ed.marker_naming = None;
+        return;
+    };
+    let full = ui.c.bounds();
+    let (w, rh) = (300 * s, ui.m.row_h + 4 * s);
+    let h = rh * 2 + 22 * s;
+    let b = Rect::new(ax.min(full.right() - w - 4 * s).max(full.x + 2 * s), ay.min(full.bottom() - ui.m.status_h - h - 4 * s).max(full.y + ui.m.menu_h), w, h);
+    panel_box(ui, b);
+    let inner = b.shrink_xy(10 * s, 8 * s);
+    let title = format!("Name this {}", kind.label().to_lowercase());
+    ui.text_left(Rect::new(inner.x, inner.y, inner.w, rh), &title, kind.color());
+    let fr = Rect::new(inner.x, inner.y + rh + 4 * s, inner.w - 64 * s, rh);
+    ed.naming_field.focused = true;
+    let ev = ed.naming_field.ui(ui, fr, "Its name");
+    let ok = ui.button(id("mk-name-ok"), Rect::new(fr.right() + 6 * s, fr.y, 58 * s, rh), "OK");
+    if ev.enter || ok {
+        let name = ed.naming_field.text.trim().to_string();
+        if !name.is_empty() {
+            ed.rename_marker(i, &name);
+        }
+        ed.marker_naming = None;
+    } else if ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape) || (ui.inp.pressed[0] && !b.contains(ui.inp.mx, ui.inp.my)) {
+        ed.marker_naming = None;
+    }
+}
+
 /// A title's right-click menu.
 pub fn draw_title_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Action> {
     use super::menu::Action;

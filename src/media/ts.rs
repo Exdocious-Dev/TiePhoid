@@ -490,14 +490,14 @@ impl Demuxer for TsDemuxer {
                         out.extend_from_slice(n);
                     }
                     if !out.is_empty() {
-                        self.pending.push_back(Packet { stream: i, pts: t, dur: 0.0, key, data: out });
+                        self.pending.push_back(Packet { alpha: None, stream: i, pts: t, dur: 0.0, key, data: out });
                     }
                 }
                 Codec::Aac => {
                     let sr = self.info.streams[i].sample_rate.max(1) as f64;
                     for (k, (o, hl, len)) in adts_frames(&data).into_iter().enumerate() {
                         let fd = 1024.0 / sr;
-                        self.pending.push_back(Packet { stream: i, pts: t + k as f64 * fd, dur: fd, key: true, data: data[o + hl..o + len].to_vec() });
+                        self.pending.push_back(Packet { alpha: None, stream: i, pts: t + k as f64 * fd, dur: fd, key: true, data: data[o + hl..o + len].to_vec() });
                     }
                 }
                 Codec::Pcm => {
@@ -506,10 +506,10 @@ impl Demuxer for TsDemuxer {
                         let pcm = lpcm_to_s16(&data[4..], ch as usize, bits);
                         let dur = (pcm.len() / 2 / ch as usize) as f64 / rate as f64;
                         self.es[i].next_t = t + dur;
-                        self.pending.push_back(Packet { stream: i, pts: t, dur, key: true, data: pcm });
+                        self.pending.push_back(Packet { alpha: None, stream: i, pts: t, dur, key: true, data: pcm });
                     }
                 }
-                _ => self.pending.push_back(Packet { stream: i, pts: t, dur: 0.0, key: true, data }),
+                _ => self.pending.push_back(Packet { alpha: None, stream: i, pts: t, dur: 0.0, key: true, data }),
             }
         }
     }

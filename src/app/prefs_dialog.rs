@@ -30,6 +30,10 @@ pub struct PrefsDialog {
     /// The offices folder being typed.
     offices_field: crate::ui::textfield::TextField,
     note: Option<String>,
+    /// Your name (General > Offices).
+    name_field: crate::ui::textfield::TextField,
+    /// The offices folder typed, whether it is on another computer, and who works there.
+    shared: Option<(String, bool, Vec<(String, u64)>)>,
     /// Drawn in its own popup window (filling it) instead of over the editor.
     pub detached: bool,
     /// Its own window stays in front of every window (pinned on top).
@@ -57,7 +61,7 @@ impl PrefsDialog {
     }
 
     pub fn new(p: &Prefs) -> Self {
-        PrefsDialog { draft: p.clone(), page: 0, scroll: 0, capture: None, replace: None, picked: None, search: Default::default(), word_fields: Default::default(), tracks_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.import_tracks); f }, offices_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.offices_dir); f }, note: None, content_h: 0, detached: false, on_top: false, proxies_cleared: false }
+        PrefsDialog { draft: p.clone(), page: 0, scroll: 0, capture: None, replace: None, picked: None, search: Default::default(), word_fields: Default::default(), tracks_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.import_tracks); f }, offices_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.offices_dir); f }, name_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.user_name); f }, shared: None, note: None, content_h: 0, detached: false, on_top: false, proxies_cleared: false }
     }
 
     pub fn draw(&mut self, ui: &mut Ui, saved: &Prefs) -> PrefsResult {
@@ -149,11 +153,15 @@ impl PrefsDialog {
         if ui.button(id("pref-cancel"), cancel_r, "Cancel") {
             result = PrefsResult::Cancel;
         }
-        if ui.button(id("pref-apply"), apply_r, "Apply") && dirty {
+        let apply = ui.button(id("pref-apply"), apply_r, "Apply") && dirty;
+        let ok = ui.accent_button(id("pref-ok"), ok_r, "OK");
+        if (apply || ok) && self.missing_name() {
+            self.page = 0;
+            self.note = Some("Type your name (General): the offices folder is shared".into());
+        } else if apply {
             self.note = Some("Saved".into());
             result = PrefsResult::Apply(self.draft.clone());
-        }
-        if ui.accent_button(id("pref-ok"), ok_r, "OK") {
+        } else if ok {
             result = PrefsResult::Ok(self.draft.clone());
         }
         if dirty {
@@ -191,6 +199,7 @@ impl PrefsDialog {
                 p.follow_default = d.follow_default;
                 p.filmstrips = d.filmstrips;
                 p.waveforms = d.waveforms;
+                p.wave_fx = d.wave_fx;
                 p.row_size = d.row_size;
                 p.track_ids = d.track_ids;
                 p.zone_db = d.zone_db;
@@ -286,6 +295,42 @@ impl PrefsDialog {
         );
         self.offices_field.ui(ui, cr, "Documents\\Tiephoid\\Offices");
         self.draft.offices_dir = self.offices_field.text.trim().to_string();
+        // Your name: needed when the folder is on another computer.
+        let dir = self.draft.offices_dir.clone();
+        if self.shared.as_ref().is_none_or(|(d, _, _)| *d != dir) {
+            let remote = !dir.is_empty() && crate::platform::is_remote(std::path::Path::new(&dir));
+            let people = if remote { super::office::users() } else { Vec::new() };
+            self.shared = Some((dir.clone(), remote, people));
+        }
+        let (remote, people) = self.shared.as_ref().map(|(_, r, p)| (*r, p.clone())).unwrap_or_default();
+        let nr = row_rects(
+            ui,
+            r,
+            y,
+            "Your name",
+            "Shown to the people you share offices with (who added or changed what). Needed when the offices folder is on another computer; on this PC alone it can stay empty.",
+            300 * s,
+        );
+        self.name_field.ui(ui, nr, if remote { "Needed: the folder is on another computer" } else { "Optional on this PC" });
+        self.draft.user_name = self.name_field.text.trim().to_string();
+        if remote {
+            let th = ui.th;
+            let rh = ui.m.row_h;
+            let line = if self.draft.user_name.is_empty() {
+                ("This offices folder is on another computer: type your name so the others see who did what.".to_string(), rgb(240, 170, 80))
+            } else if people.is_empty() {
+                ("A shared folder: you'll be the first one listed in it.".to_string(), th.text_faint)
+            } else {
+                (format!("Working here: {}", people.iter().map(|(n, _)| n.as_str()).take(8).collect::<Vec<_>>().join(", ")), th.text_faint)
+            };
+            ui.text_left(Rect::new(nr.x, *y, r.right() - nr.x, rh), &line.0, line.1);
+            *y += rh + 4 * s;
+        }
+    }
+
+    /// A shared offices folder needs your name (else OK / Apply say so and wait).
+    fn missing_name(&self) -> bool {
+        self.draft.user_name.trim().is_empty() && self.shared.as_ref().is_some_and(|(d, r, _)| *r && *d == self.draft.offices_dir)
     }
 
     fn page_timeline(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
@@ -310,6 +355,9 @@ impl PrefsDialog {
         heading(ui, r, y, "Look");
         toggle(ui, r, y, "Film strips on video clips", "Thumbnails from the clip's footage along video clips.", "p-strips", &mut p.filmstrips);
         toggle(ui, r, y, "Waveforms on audio clips", "The sound's shape drawn on audio clips.", "p-waves", &mut p.waveforms);
+        if p.waveforms {
+            toggle(ui, r, y, "Effects in waveforms", "Waveforms show each clip's effects: its volume, fades and keyframes, and the sound after filters, noise reduction, compressor and channel effects (worked out in the background after each change). On a slow PC, turning it off saves that work.", "p-wavefx", &mut p.wave_fx);
+        }
         choice(ui, r, y, "Track height", "Height of the track rows.", "p-rows", &["Compact", "Normal", "Large"], &mut p.row_size);
         toggle(ui, r, y, "Show track numbers", "\"A1\" / \"V1\" beside tracks you named (unnamed tracks always show them).", "p-trackids", &mut p.track_ids);
     }
@@ -404,7 +452,7 @@ impl PrefsDialog {
             r,
             y,
             "Hardware video encoding",
-            "Export through the graphics card's encoder (Intel Quick Sync, AMD, NVIDIA NVENC): much faster. Off = Windows' software H.264 encoder (slower; use it if a driver misbehaves).",
+            "Export through the graphics card's encoder (Intel Quick Sync, AMD, NVIDIA NVENC): much faster. Off = Tiephoid's own H.264 encoder (slower; use it if a driver misbehaves).",
             "p-hwenc",
             &mut p.hw_encode,
         );
@@ -459,7 +507,7 @@ impl PrefsDialog {
         heading(ui, r, y, "Found on this PC");
         let list = crate::platform::hardware_codecs();
         if list.is_empty() {
-            ui.text_wrap(Rect::new(r.x, *y, r.w, 2 * ui.m.row_h), "No hardware video codecs found: Tiephoid's own decoders and Windows' software encoder are used.", th.text_faint);
+            ui.text_wrap(Rect::new(r.x, *y, r.w, 2 * ui.m.row_h), "No hardware video codecs found: Tiephoid's own decoders and encoder are used.", th.text_faint);
             *y += 2 * ui.m.row_h;
         }
         for (what, name) in list {

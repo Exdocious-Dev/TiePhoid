@@ -916,7 +916,7 @@ pub fn save_preset(d: &Design, name: &str) -> std::io::Result<PathBuf> {
     let path = dir.join(format!("{}.tietitle", safe.trim()));
     let mut d = d.clone();
     d.name = name.to_string();
-    std::fs::write(&path, d.to_text())?;
+    crate::app::safe_write::write_atomic(&path, d.to_text())?;
     Ok(path)
 }
 

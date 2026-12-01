@@ -128,6 +128,13 @@ struct PlayerState {
     /// The last refill's aim (never twice the same: no endless refills at
     /// the start of the file).
     last_aim: f64,
+    /// Just jumped here (opened, or a seek): the frames decoded on the way
+    /// up to the target are partly kept until playing moves forward, so
+    /// going backwards from here needn't decode them again.
+    sought: bool,
+    /// How long decoding a picture takes (seconds; 0 = not measured): a
+    /// backwards refill starts early enough to be done in time.
+    dec_time: f64,
 }
 
 /// Frames kept behind the target when going backwards: about 48 at 1080p,
@@ -149,6 +156,8 @@ impl PlayerState {
         } else if t > self.target {
             self.back = false;
         }
+        // A jump (not a step of playing) keeps what its decoding passes.
+        self.sought = (t - self.target).abs() >= 1.0;
         self.target = t;
         true
     }
@@ -167,7 +176,9 @@ impl PlayerState {
                 self.frames.pop_front();
             }
         } else {
-            while self.frames.len() > 1 && self.frames[1].0 <= t + 1e-6 {
+            // After a jump: up to half the backwards store behind t.
+            let behind = if self.sought { keep / 2 } else { 0 };
+            while self.frames.len() > 1 + behind && self.frames[1 + behind].0 <= t + 1e-6 {
                 self.frames.pop_front();
             }
         }
@@ -177,6 +188,8 @@ impl PlayerState {
     fn wanted(&self, pts: f64, t: f64, keep: usize, step: f64) -> bool {
         if self.back {
             pts + keep as f64 * step >= t.min(self.back_aim)
+        } else if self.sought {
+            pts + 0.25f64.max((keep / 2) as f64 * step) >= t
         } else {
             pts + 0.25 >= t
         }
@@ -202,11 +215,16 @@ impl PlayerState {
         if !self.back || self.refilling() || self.frame_for(idx, t).is_none() {
             return None;
         }
-        if self.frames.iter().filter(|f| f.0 <= t + 1e-6).count() > keep / 3 {
-            return None;
-        }
+        let behind = self.frames.iter().filter(|f| f.0 <= t + 1e-6).count();
         let front = self.frames.front()?.0;
         let k = idx.key_at(front - step * 0.5)?;
+        // The refill decodes from its key frame up to the oldest frame kept:
+        // it starts while there are still frames enough to show meanwhile.
+        let run = ((front - idx.times[k]) / step).max(0.0);
+        let need = (run * self.dec_time / step * 1.25).ceil() as usize + 2;
+        if behind > (keep / 3).max(need) {
+            return None;
+        }
         (idx.times[k] < front - step * 0.5 && front != self.last_aim).then_some(front)
     }
 
@@ -259,6 +277,8 @@ impl Player {
                 back: false,
                 back_aim: f64::INFINITY,
                 last_aim: f64::NAN,
+                sought: true,
+                dec_time: 0.0,
             }),
             Condvar::new(),
         ));
@@ -544,7 +564,10 @@ fn log_player(path: &std::path::Path, what: &str) {
 }
 
 fn hw_worker(path: &std::path::Path, stream: usize, idx: &KeyIndex, sh: &(Mutex<PlayerState>, Condvar), cpu_rgb: bool) -> Result<(), String> {
-    let mut reader = match crate::platform::hwdec::HwReader::open(path, idx.width, idx.height) {
+    // A VP9 picture with transparency: Tiephoid's own decoder (graphics cards drop the alpha).
+    let own_alpha = idx.alpha && idx.codec == Codec::Vp9;
+    let opened = if own_alpha { Err("alpha".to_string()) } else { crate::platform::hwdec::HwReader::open(path, idx.width, idx.height) };
+    let mut reader = match opened {
         Ok(r) => Reader::Hw(r),
         Err(_) if idx.codec == Codec::Av1 => {
             Reader::Own(crate::media::av1_source::Av1Source::open(path, stream)?)
@@ -629,9 +652,14 @@ fn hw_worker(path: &std::path::Path, stream: usize, idx: &KeyIndex, sh: &(Mutex<
             sh.1.notify_all();
             continue;
         }
+        let t_read = Instant::now();
         let got = match reader.next() {
             Ok(g) => {
                 read_failures = 0;
+                let d = t_read.elapsed().as_secs_f64();
+                let mut s = lock();
+                s.dec_time = if s.dec_time == 0.0 { d } else { s.dec_time * 0.9 + d * 0.1 };
+                drop(s);
                 g
             }
             Err(e) => {
@@ -1154,6 +1182,31 @@ impl VideoCache {
             *n += 1;
             self.players.remove(&key);
         }
+        // At the end of a transition within one file, the incoming side was
+        // playing on the second player: carry on with it (the first is far
+        // away, at the outgoing side, and would have to seek and catch up).
+        let near = |p: &Player, max: f64| {
+            let s = p.lock();
+            s.error.is_none() && (s.target - t).abs() < max
+        };
+        if let Some(p2) = self.players2.get(&key) {
+            let second_here = near(p2, 0.5);
+            let first_far = self.players.get(&key).is_none_or(|p| !near(p, 1.0));
+            if second_here && first_far {
+                if let Some(p2) = self.players2.remove(&key) {
+                    if let Some(p1) = self.players.insert(key, p2) {
+                        self.players2.insert(key, p1);
+                    }
+                    let (a, b) = (self.last_exact.remove(&key), self.last_exact2.remove(&key));
+                    if let Some(b) = b {
+                        self.last_exact.insert(key, b);
+                    }
+                    if let Some(a) = a {
+                        self.last_exact2.insert(key, a);
+                    }
+                }
+            }
+        }
         let p = self.players.entry(key).or_insert_with(|| Player::spawn(path.to_path_buf(), key.1, idx.clone(), cpu, t));
         p.last_used = Instant::now();
         let mut s = p.lock();
@@ -1323,6 +1376,47 @@ mod tests {
 
     /// Playing backwards: every frame of two seconds comes, last first,
     /// quickly enough to play (hardware or our own decoder, both samples).
+    /// A transition between two parts of one file: the incoming part plays on
+    /// the second player; once the transition is over the picture carries on
+    /// from it, without the first player seeking there and catching up.
+    #[test]
+    fn a_transition_carries_on_with_its_second_player() {
+        for (file, from) in [("../samples/Cinestudy Project 1 Shot 01.mp4", 20.0), ("../samples/Sample_1.mkv", 30.0)] {
+        let path = PathBuf::from(file);
+        if !path.exists() {
+            continue;
+        }
+        let info = media::probe(&path).unwrap();
+        let st = info.video().unwrap().index;
+        let fps = info.video().unwrap().fps.max(1.0);
+        let mut v = VideoCache::default();
+        let m = 7u64;
+        // The outgoing part from 20 s, the incoming from 4 s, side by side for 1 s.
+        let ready = |v: &mut VideoCache, t: f64, second: bool| -> Duration {
+            let t0 = Instant::now();
+            loop {
+                v.poll();
+                let got = if second { v.frame_second(m, st, &path, t).is_some() && v.last_exact2.get(&(m, st)).is_some_and(|(p, _)| (p - t).abs() < 1.0 / fps) } else { matches!(v.frame_at(m, st, &path, t), FrameState::Ready(_)) };
+                if got {
+                    return t0.elapsed();
+                }
+                assert!(t0.elapsed() < Duration::from_secs(20), "no frame at {t}");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let n = fps as usize;
+        for i in 0..n {
+            let d = i as f64 / fps;
+            ready(&mut v, from + d, false);
+            ready(&mut v, 4.0 + d, true);
+        }
+        // The transition is over: only the incoming part, from where it was.
+        let first = ready(&mut v, 4.0 + n as f64 / fps, false);
+        eprintln!("{file}: first frame after the transition: {:.1} ms", first.as_secs_f64() * 1e3);
+        assert!(first < Duration::from_millis(20), "{file}: the picture waited {first:?} after the transition");
+        }
+    }
+
     #[test]
     fn player_recovers_after_jumping_back_while_playing() {
         // The user's steps: play to about 15 s, jump back to about 4 s while

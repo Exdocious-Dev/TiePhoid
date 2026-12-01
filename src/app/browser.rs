@@ -78,7 +78,11 @@ pub struct FileBrowser {
     places: Vec<(String, PathBuf)>,
     pub recent: Vec<PathBuf>,
     /// Save mode: the file type written ("tieproj" projects, "mp4" exports).
+    /// Open mode: the type picked ("png" pictures, "sound" sound files,
+    /// "srt" captions, "cube" colour tables; else projects).
     pub save_ext: &'static str,
+    /// Opened for the Title designer: shown in its window when it has one.
+    pub for_designer: bool,
 }
 
 fn human_size(b: u64) -> String {
@@ -137,6 +141,7 @@ impl FileBrowser {
             places,
             recent: Vec::new(),
             save_ext: EXTENSION,
+            for_designer: false,
         };
         b.load();
         b
@@ -158,6 +163,8 @@ impl FileBrowser {
         p.extension().is_some_and(|e| {
             e.eq_ignore_ascii_case(self.save_ext)
                 || (self.save_ext == "png" && (e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg")))
+                // "sound": any sound file Tiephoid plays.
+                || (self.save_ext == "sound" && super::sounds::EXTS.iter().any(|x| e.eq_ignore_ascii_case(x)))
                 // Caption import also takes WebVTT (saving stays .srt).
                 || (self.save_ext == "srt" && self.mode == BrowseMode::Open && e.eq_ignore_ascii_case("vtt"))
         })
@@ -413,6 +420,9 @@ impl FileBrowser {
         let title_txt = match self.mode {
             BrowseMode::Import => "Import Media",
             BrowseMode::Open if self.save_ext == "srt" => "Import Captions",
+            BrowseMode::Open if self.save_ext == "png" => "Add a Picture",
+            BrowseMode::Open if self.save_ext == "sound" => "Add a Sound",
+            BrowseMode::Open if self.save_ext == "cube" => "Open a Colour Table",
             BrowseMode::Open => "Open Project",
             BrowseMode::Save if self.save_ext == "srt" => "Export Captions",
             BrowseMode::Save if self.is_export() => "Export To",
@@ -488,7 +498,13 @@ impl FileBrowser {
                 if ui.accent_button(id("fb-import"), imp_r, "Open") && files.len() == 1 {
                     result = BrowserResult::Open(files[0].clone());
                 }
-                let hint = if self.save_ext == "srt" { "Captions (.srt, .vtt)  -  type to find" } else { "Tiephoid projects (.tieproj)  -  type to find" };
+                let hint = match self.save_ext {
+                    "srt" => "Captions (.srt, .vtt)  -  type to find",
+                    "png" => "Pictures (.png, .jpg)  -  double-click one to add it  -  type to find",
+                    "sound" => "Sounds (.wav, .mp3, .flac, .aiff, .m4a...)  -  double-click one to add it",
+                    "cube" => "Colour tables (.cube)  -  type to find",
+                    _ => "Tiephoid projects (.tieproj)  -  type to find",
+                };
                 ui.text_left(hint_r, hint, th.text_faint);
             }
             BrowseMode::Save => {
@@ -554,7 +570,15 @@ impl FileBrowser {
         if let Some(e) = &self.error {
             ui.text_center(list, e, th.text_dim);
         } else if self.entries.is_empty() {
-            let empty = if self.mode == BrowseMode::Import { "No folders or media files here" } else if self.is_export() { "No folders or MP4 files here" } else { "No folders or projects here" };
+            let empty = match (self.mode, self.save_ext) {
+                (BrowseMode::Import, _) => "No folders or media files here",
+                (BrowseMode::Open, "png") => "No folders or pictures here",
+                (BrowseMode::Open, "sound") => "No folders or sound files here",
+                (BrowseMode::Open, "srt") => "No folders or caption files here",
+                (BrowseMode::Open, "cube") => "No folders or colour tables here",
+                _ if self.is_export() => "No folders or MP4 files here",
+                _ => "No folders or projects here",
+            };
             ui.text_center(list, empty, th.text_faint);
         }
         let mut open = key_open;
@@ -637,6 +661,24 @@ mod tests {
         assert!(b.save_target().is_err());
         b.name.set("   ");
         assert!(b.save_target().is_err());
+    }
+
+    /// Picking a picture lists PNG and JPEG files, picking a sound lists sound
+    /// files: each says what it is for.
+    #[test]
+    fn picture_and_sound_modes_list_their_files() {
+        let d = std::env::temp_dir().join(format!("tiephoid-browse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        for f in ["a.png", "b.JPG", "c.jpeg", "d.wav", "e.mp3", "f.txt", "g.tieproj"] {
+            std::fs::write(d.join(f), "x").unwrap();
+        }
+        let names = |b: &FileBrowser| b.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>();
+        let pic = FileBrowser::open_with_ext(d.clone(), "png");
+        assert_eq!(names(&pic), vec!["sub", "a.png", "b.JPG", "c.jpeg"]);
+        let snd = FileBrowser::open_with_ext(d.clone(), "sound");
+        assert_eq!(names(&snd), vec!["sub", "d.wav", "e.mp3"]);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

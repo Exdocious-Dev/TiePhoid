@@ -249,26 +249,89 @@ mod imp {
         Ok(std::mem::transmute_copy(&p))
     }
 
-    /// ALSA's own "default" is the system's choice; listing named devices comes later.
+    fn lib() -> Option<*mut c_void> {
+        let name = CString::new("libasound.so.2").unwrap();
+        let lib = unsafe { dlopen(name.as_ptr(), 2 /* RTLD_NOW */) };
+        (!lib.is_null()).then_some(lib)
+    }
+
+    /// Playback devices from ALSA's hints, as "description [name]" (the
+    /// system's "default" is "", not listed; nor "null").
     pub fn devices() -> Vec<String> {
-        Vec::new()
+        type HintFn = unsafe extern "C" fn(c_int, *const c_char, *mut *mut *mut c_void) -> c_int;
+        type GetFn = unsafe extern "C" fn(*const c_void, *const c_char) -> *mut c_char;
+        type FreeHintFn = unsafe extern "C" fn(*mut *mut c_void) -> c_int;
+        #[link(name = "c")]
+        extern "C" {
+            fn free(p: *mut c_void);
+        }
+        let mut out = Vec::new();
+        unsafe {
+            let Some(lib) = lib() else { return out };
+            let (Ok(hint), Ok(get), Ok(free_hint)) = (sym::<HintFn>(lib, "snd_device_name_hint"), sym::<GetFn>(lib, "snd_device_name_get_hint"), sym::<FreeHintFn>(lib, "snd_device_name_free_hint")) else { return out };
+            let mut hints: *mut *mut c_void = std::ptr::null_mut();
+            let pcm = CString::new("pcm").unwrap();
+            if hint(-1, pcm.as_ptr(), &mut hints) < 0 || hints.is_null() {
+                return out;
+            }
+            let take = |h: *const c_void, what: &str| -> Option<String> {
+                let k = CString::new(what).ok()?;
+                let p = get(h, k.as_ptr());
+                if p.is_null() {
+                    return None;
+                }
+                let v = std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned();
+                free(p as *mut c_void);
+                Some(v)
+            };
+            let mut i = 0;
+            loop {
+                let h = *hints.add(i);
+                if h.is_null() {
+                    break;
+                }
+                i += 1;
+                let Some(name) = take(h, "NAME") else { continue };
+                // (IOID: none = both ways, "Output", or "Input" = capture only.)
+                if take(h, "IOID").is_some_and(|io| io == "Input") || name == "null" || name == "default" {
+                    continue;
+                }
+                let desc = take(h, "DESC").map(|d| d.lines().next().unwrap_or("").trim().to_string()).unwrap_or_default();
+                let shown = if desc.is_empty() { format!("[{name}]") } else { format!("{desc} [{name}]") };
+                if !out.contains(&shown) {
+                    out.push(shown);
+                }
+            }
+            free_hint(hints);
+        }
+        out
+    }
+
+    /// The ALSA name in a listed device ("description [name]" -> name).
+    pub(super) fn alsa_name(shown: &str) -> Option<&str> {
+        let (a, b) = (shown.rfind('[')?, shown.rfind(']')?);
+        (b > a + 1).then(|| &shown[a + 1..b])
     }
 
     impl Out {
         pub fn open(rate: u32) -> Result<Out, String> {
-            let _ = super::chosen_device(); // read for its side effect of loading the device choice
+            let chosen = super::chosen_device();
             unsafe {
-                let name = CString::new("libasound.so.2").unwrap();
-                let lib = dlopen(name.as_ptr(), 2 /* RTLD_NOW */);
-                if lib.is_null() {
-                    return Err("ALSA (libasound.so.2) not available".into());
-                }
+                let Some(lib) = lib() else { return Err("ALSA (libasound.so.2) not available".into()) };
                 let open: OpenFn = sym(lib, "snd_pcm_open")?;
                 let set: SetParamsFn = sym(lib, "snd_pcm_set_params")?;
                 let mut pcm = std::ptr::null_mut();
-                let dev = CString::new("default").unwrap();
-                if open(&mut pcm, dev.as_ptr(), 0 /* PLAYBACK */, 0) < 0 {
-                    return Err("snd_pcm_open failed".into());
+                // The chosen device, else (gone, busy) the system's default.
+                let want = alsa_name(&chosen).filter(|_| !chosen.is_empty());
+                let opened = want.is_some_and(|n| {
+                    let dev = CString::new(n).unwrap_or_default();
+                    open(&mut pcm, dev.as_ptr(), 0 /* PLAYBACK */, 0) >= 0
+                });
+                if !opened {
+                    let dev = CString::new("default").unwrap();
+                    if open(&mut pcm, dev.as_ptr(), 0 /* PLAYBACK */, 0) < 0 {
+                        return Err("snd_pcm_open failed".into());
+                    }
                 }
                 // S16_LE = 2, RW_INTERLEAVED = 3, 2 channels, soft resample, 80 ms
                 if set(pcm, 2, 3, 2, rate, 1, 80_000) < 0 {
@@ -302,6 +365,20 @@ mod imp {
     impl Drop for Out {
         fn drop(&mut self) {
             unsafe { (self.close)(self.pcm) };
+        }
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod alsa_tests {
+    #[test]
+    fn listed_devices_give_their_alsa_names() {
+        assert_eq!(super::imp::alsa_name("HDA Intel PCH, ALC295 Analog [sysdefault:CARD=PCH]"), Some("sysdefault:CARD=PCH"));
+        assert_eq!(super::imp::alsa_name("[pulse]"), Some("pulse"));
+        assert_eq!(super::imp::alsa_name("Speakers"), None);
+        // Whatever this machine has: each listed one names a device.
+        for d in super::devices() {
+            assert!(super::imp::alsa_name(&d).is_some(), "{d}");
         }
     }
 }

@@ -11,7 +11,9 @@ pub struct Png {
 }
 
 /// zlib data (RFC 1950): the deflate stream inside, decompressed.
-fn zlib(d: &[u8]) -> Result<Vec<u8>> {
+/// The zlib data inflated, at most `max` bytes (a picture never needs more
+/// than its rows; a damaged or hostile stream can't unpack into gigabytes).
+fn zlib(d: &[u8], max: usize) -> Result<Vec<u8>> {
     if d.len() < 2 || (d[0] & 0x0F) != 8 || !((d[0] as u16) << 8 | d[1] as u16).is_multiple_of(31) {
         return err("PNG: bad zlib header");
     }
@@ -21,8 +23,9 @@ fn zlib(d: &[u8]) -> Result<Vec<u8>> {
     g.extend_from_slice(&[0; 8]);
     let mut out = Vec::new();
     super::inflate::gunzip(&g[..], &mut |p| {
-        out.extend_from_slice(p);
-        true
+        let room = max.saturating_sub(out.len());
+        out.extend_from_slice(&p[..p.len().min(room)]);
+        out.len() < max
     })
     .map_err(|e| super::MediaError(format!("PNG: {e}")))?;
     Ok(out)
@@ -75,11 +78,14 @@ pub fn decode(d: &[u8]) -> Result<Png> {
         6 => 4,
         _ => return err("PNG: unknown colour type"),
     };
-    if w == 0 || h == 0 || w * h > 100_000_000 || ![1, 2, 4, 8, 16].contains(&depth) {
+    // (Checked multiplication: sides near 2^32 would wrap round to a small product.)
+    if w == 0 || h == 0 || w.checked_mul(h).is_none_or(|n| n > 100_000_000) || ![1, 2, 4, 8, 16].contains(&depth) {
         return err("PNG: bad size or bit depth");
     }
-    let raw = zlib(&idat)?;
     let bits_px = chans * depth as usize;
+    // Its rows (a filter byte each), plus room for the interlaced passes' own.
+    let need = h * ((w * bits_px).div_ceil(8) + 1) + 15 * h + 64;
+    let raw = zlib(&idat, need)?;
     let bpp = bits_px.div_ceil(8).max(1);
     let mut px = vec![0u32; w * h];
     let max = (1u32 << depth.min(8)) - 1;
@@ -166,6 +172,43 @@ pub fn decode(d: &[u8]) -> Result<Png> {
 
 #[cfg(test)]
 mod tests {
+    /// A PNG of w x h RGBA with `extra` more bytes in its (stored) image data.
+    fn png(w: u32, h: u32, extra: usize) -> Vec<u8> {
+        let mut raw = Vec::new();
+        for _ in 0..h.min(4) {
+            raw.push(0);
+            raw.extend(std::iter::repeat_n(200u8, w.min(4) as usize * 4));
+        }
+        raw.resize(raw.len() + extra, 0);
+        let mut z = vec![0x78, 0x01];
+        let n = raw.chunks(65535).count();
+        for (i, c) in raw.chunks(65535).enumerate() {
+            z.push((i + 1 == n) as u8);
+            z.extend_from_slice(&(c.len() as u16).to_le_bytes());
+            z.extend_from_slice(&(!(c.len() as u16)).to_le_bytes());
+            z.extend_from_slice(c);
+        }
+        z.extend_from_slice(&[0; 4]);
+        let chunk = |kind: &[u8], body: &[u8]| [&(body.len() as u32).to_be_bytes()[..], kind, body, &[0; 4]].concat();
+        let ihdr = [&w.to_be_bytes()[..], &h.to_be_bytes(), &[8, 6, 0, 0, 0]].concat();
+        [&[0x89u8, b'P', b'N', b'G', 13, 10, 26, 10][..], &chunk(b"IHDR", &ihdr), &chunk(b"IDAT", &z), &chunk(b"IEND", &[])].concat()
+    }
+
+    /// Damaged sizes: sides whose product wraps round, too many pixels, and
+    /// image data far larger than the picture (it is not all unpacked).
+    #[test]
+    fn damaged_sizes_and_oversized_data_are_bounded() {
+        let ok = super::decode(&png(2, 2, 0)).unwrap();
+        assert_eq!((ok.w, ok.h), (2, 2));
+        assert!(super::decode(&png(u32::MAX, u32::MAX, 0)).is_err());
+        assert!(super::decode(&png(1 << 31, 2, 0)).is_err());
+        assert!(super::decode(&png(20_000, 20_000, 0)).is_err());
+        let t = std::time::Instant::now();
+        let big = super::decode(&png(1, 1, 12 << 20)).unwrap();
+        assert_eq!((big.w, big.h), (1, 1));
+        assert!(t.elapsed().as_secs() < 3);
+    }
+
     /// Same pixels as ffmpeg when TIEPHOID_PNG_REF=<folder> holds <name>.png and <name>.rgba pairs.
     #[test]
     fn matches_reference_decoder() {

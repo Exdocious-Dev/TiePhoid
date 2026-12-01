@@ -138,6 +138,7 @@ impl Editor {
     /// seconds and, for clips of kind `kind`, by `dtrack` tracks. Returns
     /// false, changing nothing, if that would overlap other clips, leave the
     /// clips' kind of track or touch a locked track.
+    #[cfg_attr(not(test), allow(dead_code))] // (drags place through Editor::move_place now)
     pub fn apply_move(&mut self, orig: &[Clip], dt: f64, kind: TrackKind, dtrack: i64) -> bool {
         let moving: HashSet<u64> = orig.iter().map(|c| c.id).collect();
         let mut placed = Vec::with_capacity(orig.len());
@@ -583,7 +584,7 @@ impl Editor {
     }
 
     /// `split_all`, recording its own undo step or not (when part of a bigger edit).
-    fn split_all_inner(&mut self, t: f64, only: Option<&[u64]>, record: bool) -> bool {
+    pub(crate) fn split_all_inner(&mut self, t: f64, only: Option<&[u64]>, record: bool) -> bool {
         let t = self.snap_frame(t);
         // Nothing selected: every clip there, except tracks set not to be cut with the media.
         let targeted = |e: &Editor, c: &Clip| {
@@ -709,12 +710,22 @@ impl Editor {
     /// track allows. Locked clips stay.
     pub fn ripple_delete(&mut self, ids: &[u64]) -> usize {
         let ids: Vec<u64> = self.whole_groups(ids).into_iter().filter(|id| self.clip(*id).is_some_and(|c| !self.is_locked(c))).collect();
-        let mut spans: Vec<(f64, f64)> = self.clips.iter().filter(|c| ids.contains(&c.id)).map(|c| (c.start, c.end())).collect();
+        let spans: Vec<(f64, f64)> = self.clips.iter().filter(|c| ids.contains(&c.id)).map(|c| (c.start, c.end())).collect();
         if spans.is_empty() {
             return 0;
         }
         self.begin_edit(&format!("Ripple delete {} clip(s)", ids.len()));
         self.clips.retain(|c| !ids.contains(&c.id));
+        self.close_spans(spans);
+        self.selected.clear();
+        self.update_duration();
+        ids.len()
+    }
+
+    /// Closes the stretches `spans` (clips just taken out there): everything
+    /// after each moves back by its length, as far as what stays on each
+    /// track allows (marks and markers with it).
+    pub(crate) fn close_spans(&mut self, mut spans: Vec<(f64, f64)>) {
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut merged: Vec<(f64, f64)> = Vec::new();
         for (a, b) in spans {
@@ -732,9 +743,6 @@ impl Editor {
                 self.shift_marks_after(b, d);
             }
         }
-        self.selected.clear();
-        self.update_duration();
-        ids.len()
     }
 
     /// What closing the empty stretch [a, b) moves, and how far: every linked
@@ -988,7 +996,8 @@ impl Editor {
     }
 
     /// A chapter at `t` (undoable). The first chapter of a video is "Intro" at 0:00.
-    pub fn add_chapter(&mut self, t: f64) {
+    /// Its index in `markers` (also when one was there already).
+    pub fn add_chapter(&mut self, t: f64) -> Option<usize> {
         self.begin_edit("Add chapter");
         if !self.markers.iter().any(|m| m.kind == MarkerKind::Chapter) && t > 0.5 {
             self.push_marker(0.0, "Intro", MarkerKind::Chapter);
@@ -996,6 +1005,18 @@ impl Editor {
         let n = self.markers.iter().filter(|m| m.kind == MarkerKind::Chapter).count() + 1;
         let name = if t <= 0.5 { "Intro".to_string() } else { format!("Chapter {n}") };
         self.push_marker(t, &name, MarkerKind::Chapter);
+        let (t, half) = (self.snap_frame(t.max(0.0)), self.frame() / 2.0);
+        self.markers.iter().position(|m| m.kind == MarkerKind::Chapter && (m.t - t).abs() <= half)
+    }
+
+    /// Opens the small box that names marker `i` (at x, y on the screen),
+    /// its current name selected, ready to type over.
+    pub fn name_marker(&mut self, i: usize, x: i32, y: i32) {
+        let Some(name) = self.markers.get(i).map(|m| m.name.clone()) else { return };
+        self.naming_field.set(&name);
+        self.naming_field.select_all();
+        self.naming_field.focused = true;
+        self.marker_naming = Some((x, y, i));
     }
 
     /// Changes marker `i`'s kind (undoable).
@@ -1134,6 +1155,123 @@ mod tests {
         assert_eq!(spans, vec![(2.0, 3.0)]);
         let names: Vec<&str> = e.markers.iter().map(|m| m.name.as_str()).collect();
         assert_eq!(names, vec!["Intro", "Part 2"]);
+    }
+
+    /// Moving clips places them as dropping a file does: never onto the
+    /// Titles track (a new video track instead), in between clips (the rest
+    /// moves later), Ctrl onto a free track, Alt cutting at the drop point.
+    #[test]
+    fn moving_places_like_dropping() {
+        let setup = || {
+            let mut e = Editor::default();
+            let a = add(&mut e, 1, 10.0);
+            let b = add(&mut e, 1, 4.0);
+            assert!(e.insert_media(a, 0.0, None));
+            assert!(e.insert_media(b, 20.0, None));
+            (e, a, b)
+        };
+        let drag = |e: &mut Editor, b: u64, dt: f64, dtrack: i64, place: crate::app::editor::Place| {
+            let group: Vec<Clip> = e.clips.iter().filter(|c| c.media == b).cloned().collect();
+            let vt = group.iter().find(|c| c.kind == TrackKind::Video).unwrap().track;
+            e.begin_drag(crate::app::editor::DragKind::Move { kind: TrackKind::Video }, group, (0, 0), Some(vt), 0);
+            e.place = place;
+            e.update_drag(dt, dtrack, 0.0);
+            e.end_drag()
+        };
+        let span = |e: &Editor, m: u64| -> Vec<(usize, f64, f64)> { e.clips.iter().filter(|c| c.media == m && c.kind == TrackKind::Video).map(|c| (c.track, c.start, c.end())).collect() };
+        let plain = crate::app::editor::Place::default();
+        // Into a's first part: in before it, a moves 4 s later.
+        let (mut e, a, b) = setup();
+        let vt = span(&e, a)[0].0;
+        assert!(drag(&mut e, b, -17.0, 0, plain).is_some());
+        assert_eq!(span(&e, b), vec![(vt, 0.0, 4.0)]);
+        assert_eq!(span(&e, a), vec![(vt, 4.0, 14.0)]);
+        assert!(e.clips.iter().filter(|c| c.media == b).all(|c| (c.start - 0.0).abs() < 1e-9), "its sound went with it");
+        // Up onto Titles: a new video track (never the Titles track).
+        let (mut e, a, b) = setup();
+        let titles = e.tracks.iter().position(|t| t.titles).unwrap();
+        let vt = span(&e, b)[0].0;
+        let n = e.tracks.len();
+        drag(&mut e, b, 0.0, titles as i64 - vt as i64, plain);
+        assert_eq!(e.tracks.len(), n + 1, "a new track");
+        let (t, ..) = span(&e, b)[0];
+        assert!(!e.tracks[t].titles && e.tracks[t].kind == TrackKind::Video);
+        assert_ne!(t, span(&e, a)[0].0);
+        // Ctrl onto a: a free (here new) track, a stays.
+        let (mut e, a, b) = setup();
+        drag(&mut e, b, -17.0, 0, crate::app::editor::Place { new_track: true, split_insert: false });
+        assert_eq!(span(&e, a)[0].1, 0.0, "nothing moved out of the way");
+        let (t, s0, _) = span(&e, b)[0];
+        assert_ne!(t, span(&e, a)[0].0);
+        assert!((s0 - 3.0).abs() < 1e-9);
+        // Alt: a is cut at 3 s and its second part moves 4 s later.
+        let (mut e, a, b) = setup();
+        drag(&mut e, b, -17.0, 0, crate::app::editor::Place { new_track: false, split_insert: true });
+        let mut parts = span(&e, a);
+        parts.sort_by(|x, y| x.1.total_cmp(&y.1));
+        assert_eq!(parts.iter().map(|p| (p.1, p.2)).collect::<Vec<_>>(), vec![(0.0, 3.0), (7.0, 14.0)]);
+        assert_eq!(span(&e, b)[0].1, 3.0);
+        // One undo puts the Alt move back.
+        e.undo();
+        assert_eq!(span(&e, a).len(), 1);
+    }
+
+    /// A moved clip leaves no hole: what followed it closes up, so a small
+    /// drag changes nothing and the clips after it keep their order.
+    #[test]
+    fn moving_closes_up_behind() {
+        let mut e = Editor::default();
+        let ids: Vec<u64> = (0..3).map(|_| add(&mut e, 1, 4.0)).collect();
+        for (k, m) in ids.iter().enumerate() {
+            assert!(e.insert_media(*m, 4.0 * k as f64, None));
+        }
+        let start = |e: &Editor, m: u64| e.clips.iter().find(|c| c.media == m && c.kind == TrackKind::Video).unwrap().start;
+        let drag = |e: &mut Editor, m: u64, dt: f64| {
+            let group: Vec<Clip> = e.clips.iter().filter(|c| c.media == m).cloned().collect();
+            e.begin_drag(crate::app::editor::DragKind::Move { kind: TrackKind::Video }, group, (0, 0), None, 0);
+            e.update_drag(dt, 0, 0.0);
+            e.end_drag()
+        };
+        // A nudge of the middle clip: everything stays where it was.
+        drag(&mut e, ids[1], 0.3);
+        assert_eq!(ids.iter().map(|m| start(&e, *m)).collect::<Vec<_>>(), vec![0.0, 4.0, 8.0]);
+        // The middle clip to the end: the last one moves up into its place.
+        drag(&mut e, ids[1], 10.0);
+        assert_eq!(start(&e, ids[2]), 4.0);
+        assert_eq!(start(&e, ids[1]), 14.0);
+        assert!(e.clips.iter().filter(|c| c.media == ids[2]).all(|c| c.start == 4.0), "its sound came along");
+    }
+
+    /// Alt+drop of a sound effect: on the channel, heard on all its clips
+    /// (the mixer gets it as a whole-clip effect), saved with the project.
+    #[test]
+    fn channel_effects_cover_every_clip() {
+        let mut e = Editor::default();
+        let a = add(&mut e, 1, 4.0);
+        let b = add(&mut e, 1, 4.0);
+        assert!(e.insert_media(a, 0.0, None));
+        assert!(e.insert_media(b, 4.0, None));
+        for m in [a, b] {
+            e.audio.insert_pcm(m, 1, std::sync::Arc::new(crate::media::audio::Pcm::from_samples(48_000, vec![0i16; 48_000 * 8])));
+        }
+        let ca = e.clips.iter().find(|c| c.media == a && c.kind == TrackKind::Audio).unwrap().clone();
+        let r = e.channel_effect("a_highpass", ca.id);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(e.tracks[ca.track].cfx.highpass, Some(80.0));
+        assert!(e.clips.iter().all(|c| c.afx.highpass.is_none()), "not on the clips themselves");
+        // Every audio clip of the channel gets it (a later one too).
+        let clips = e.played_clips();
+        let srcs = e.sources_for(&clips);
+        let on: Vec<bool> = srcs.iter().filter(|s| s.track == ca.track).map(|s| s.regions.iter().any(|g| g.fx.highpass == Some(80.0) && g.r.fade_in == 0.0)).collect();
+        assert_eq!(on, vec![true, true]);
+        // Kept in the project file.
+        let text = e.project_text(None, false);
+        let mut f = Editor::default();
+        f.load_project_text(&text, None).unwrap();
+        assert_eq!(f.tracks[ca.track].cfx.highpass, Some(80.0));
+        // One undo takes it off.
+        e.undo();
+        assert!(e.tracks[ca.track].cfx.is_empty());
     }
 
     /// Measured quiet levels move with the voice: changing a setting after a

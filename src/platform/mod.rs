@@ -142,7 +142,7 @@ pub struct PopupSpec {
 /// Can the platform show popups as their own windows (else they are drawn
 /// inside the main window)?
 pub fn popup_windows() -> bool {
-    cfg!(windows) && std::env::var_os("TIEPHOID_INLINE_POPUPS").is_none()
+    (cfg!(windows) || cfg!(all(unix, not(target_os = "macos")))) && std::env::var_os("TIEPHOID_INLINE_POPUPS").is_none()
 }
 
 /// Window actions the app's own title bar asks for.
@@ -244,6 +244,87 @@ pub trait App {
 /// (label, path) for Home, Desktop, Documents, Downloads, Music, Pictures,
 /// Videos - the ones that exist. Windows asks the shell (so folders moved to
 /// OneDrive or another drive are found); Linux reads the XDG user dirs.
+/// The folder is on another computer (a network share or a mapped network
+/// drive; on Linux an NFS / SMB / SSHFS mount).
+pub fn is_remote(path: &std::path::Path) -> bool {
+    let t = path.to_string_lossy();
+    if t.starts_with("\\\\") || t.starts_with("//") {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        let Some(std::path::Component::Prefix(p)) = path.components().next() else { return false };
+        let root: Vec<u16> = std::path::Path::new(p.as_os_str()).join("\\").as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: a nul-terminated drive root.
+        unsafe { GetDriveTypeW(root.as_ptr()) == 4 } // DRIVE_REMOTE
+    }
+    #[cfg(unix)]
+    {
+        let full = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let Ok(mounts) = std::fs::read_to_string("/proc/self/mounts") else { return false };
+        // The mount the folder is in (the longest mount point holding it), and its type.
+        let best = mounts
+            .lines()
+            .filter_map(|l| {
+                let mut f = l.split_whitespace();
+                let (_, at, ty) = (f.next()?, f.next()?, f.next()?);
+                full.starts_with(at).then(|| (at.len(), ty.to_string()))
+            })
+            .max_by_key(|(n, _)| *n);
+        best.is_some_and(|(_, ty)| matches!(ty.as_str(), "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "fuse.sshfs" | "9p" | "afs" | "ceph" | "glusterfs" | "fuse.rclone"))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        false
+    }
+}
+
+/// Free space (bytes) on the drive holding `path` (a file there, or a
+/// folder); None when it can't be told.
+pub fn free_space(path: &std::path::Path) -> Option<u64> {
+    // The nearest folder that exists (the file itself may not yet).
+    let mut dir = if path.is_dir() { path.to_path_buf() } else { path.parent()?.to_path_buf() };
+    while !dir.is_dir() {
+        dir = dir.parent()?.to_path_buf();
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32;
+        }
+        let w: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+        let mut avail = 0u64;
+        // SAFETY: a nul-terminated path; the other outputs may be null.
+        let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, std::ptr::null_mut(), std::ptr::null_mut()) };
+        (ok != 0).then_some(avail)
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        extern "C" {
+            fn statvfs(path: *const std::ffi::c_char, buf: *mut u64) -> i32;
+        }
+        let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+        // struct statvfs (64-bit Linux): f_bsize, f_frsize, f_blocks, f_bfree, f_bavail, ...;
+        // a roomy buffer of u64s holds it.
+        let mut b = [0u64; 32];
+        // SAFETY: a nul-terminated path and a buffer larger than the struct.
+        let r = unsafe { statvfs(c.as_ptr(), b.as_mut_ptr()) };
+        (r == 0).then(|| b[4].saturating_mul(if b[1] > 0 { b[1] } else { b[0] }))
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        None
+    }
+}
+
 pub fn user_folders() -> Vec<(&'static str, std::path::PathBuf)> {
     let mut out: Vec<(&'static str, std::path::PathBuf)> = Vec::new();
     #[cfg(windows)]
@@ -334,7 +415,7 @@ pub fn hardware_codecs() -> Vec<(String, String)> {
 
 static HW_ENCODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// Exports use the hardware encoder (else Windows' software H.264 encoder).
+/// Exports use the hardware encoder (else Tiephoid's own H.264 encoder).
 pub fn set_hw_encode(on: bool) {
     HW_ENCODE.store(on, std::sync::atomic::Ordering::Relaxed);
 }

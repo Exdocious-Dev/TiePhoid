@@ -142,6 +142,65 @@ pub struct UiState {
     pub animating: bool,
     /// When the focused field was last typed in (the caret stays solid for 0.5 s).
     pub typed_at: Option<std::time::Instant>,
+    /// Tab / Shift+Tab between the text boxes of a popup or dialog.
+    pub ring: TabRing,
+}
+
+/// Tab between text boxes (one rule for every popup and dialog): each
+/// `popup_box` starts a group; the text boxes drawn inside it join it in the
+/// order they are drawn. Tab in one focuses the group's next box (Shift+Tab
+/// the one before), round the group, with its text selected. Boxes in the
+/// main window's panels are in no group (they use Tab themselves).
+#[derive(Debug, Default)]
+pub struct TabRing {
+    /// The current group (0: none) and its box.
+    group: u32,
+    rect: Rect,
+    /// This frame's text boxes: their group.
+    seen: Vec<u32>,
+    /// Tab was pressed this frame in box `.0` (`.1`: Shift, backwards).
+    from: Option<(usize, bool)>,
+    /// The box to focus this frame (and the group it is in).
+    to: Option<(usize, u32)>,
+}
+
+impl TabRing {
+    /// Start of a frame: where last frame's Tab goes.
+    pub fn new_frame(&mut self) {
+        self.to = self.from.take().and_then(|(k, back)| {
+            let g = *self.seen.get(k)?;
+            let mine: Vec<usize> = (0..self.seen.len()).filter(|&i| self.seen[i] == g).collect();
+            if g == 0 || mine.len() < 2 {
+                return None;
+            }
+            let at = mine.iter().position(|&i| i == k)?;
+            let n = mine.len();
+            Some((mine[if back { (at + n - 1) % n } else { (at + 1) % n }], g))
+        });
+        self.seen.clear();
+        self.group = 0;
+    }
+    /// A popup / dialog box: the text boxes inside it are a group.
+    pub fn begin_group(&mut self, r: Rect) {
+        self.group += 1;
+        self.rect = r;
+    }
+    /// A text box in `r` is drawn: its index this frame, and whether it is to
+    /// be focused (Some(true)) or left (Some(false)) because of a Tab.
+    pub fn field(&mut self, r: Rect) -> (usize, Option<bool>) {
+        let g = if self.group > 0 && self.rect.contains(r.x, r.y) && self.rect.contains(r.right() - 1, r.bottom() - 1) { self.group } else { 0 };
+        let k = self.seen.len();
+        self.seen.push(g);
+        let focus = match self.to {
+            Some((t, tg)) if tg == g => Some(t == k),
+            _ => None,
+        };
+        (k, focus)
+    }
+    /// Tab was pressed in box `k` (Shift: `back`).
+    pub fn tabbed(&mut self, k: usize, back: bool) {
+        self.from = Some((k, back));
+    }
 }
 
 /// FNV-1a hash used for widget ids.
@@ -202,6 +261,12 @@ pub enum Icon {
     /// Full screen (corner brackets out) / leave it (in).
     Fullscreen,
     FullscreenExit,
+    /// Channel flags: a voice (microphone), captions, cut with the video (a
+    /// chain) or not (a broken chain).
+    Mic,
+    Captions,
+    Link,
+    Unlink,
 }
 
 /// Seconds since Tiephoid started, for animations (small, so an f32 keeps
@@ -244,6 +309,11 @@ impl<'a> Ui<'a> {
     fn grow_extent(&mut self, bottom: i32) {
         if let Some((pc, e)) = self.st.extent.as_mut() {
             let clip = self.c.clip();
+            // Clipped to nothing (e.g. a row scrolled out of a box of its own):
+            // nothing shows, so the panel doesn't grow for it.
+            if clip != *pc && (clip.w <= 0 || clip.h <= 0) {
+                return;
+            }
             let b = if clip == *pc { bottom } else { bottom.min(clip.bottom()) };
             if b > *e {
                 *e = b;
@@ -583,6 +653,7 @@ impl<'a> Ui<'a> {
     /// `popup_box` with its own corner radius; `shadow` false for a window of
     /// its own (popped out: the system draws its edge, radius 0).
     pub fn popup_box_r(&mut self, r: Rect, rad: i32, shadow: bool) {
+        self.st.ring.begin_group(r);
         let th = self.th;
         let s = self.m.s;
         if shadow {
@@ -920,6 +991,29 @@ impl<'a> Ui<'a> {
                     p.line(x, y, x + sx * 5.0, y, 2.0);
                     p.line(x, y, x, y + sy * 5.0, 2.0);
                 }
+            }
+            Icon::Mic => {
+                p.rrect(9.0, 2.5, 6.0, 11.5, 3.0);
+                p.arc(12.0, 10.5, 6.0, 0.0, std::f32::consts::PI, 1.8);
+                p.line(12.0, 16.5, 12.0, 20.5, 1.8);
+                p.line(8.0, 20.5, 16.0, 20.5, 1.8);
+            }
+            Icon::Captions => {
+                p.frame(2.5, 5.5, 19.0, 13.0, 1.7);
+                p.line(5.5, 11.0, 13.0, 11.0, 1.8);
+                p.line(15.0, 11.0, 18.5, 11.0, 1.8);
+                p.line(5.5, 14.5, 9.0, 14.5, 1.8);
+                p.line(11.0, 14.5, 18.5, 14.5, 1.8);
+            }
+            Icon::Link => {
+                p.ring(8.5, 12.0, 4.6, 1.9);
+                p.ring(15.5, 12.0, 4.6, 1.9);
+            }
+            Icon::Unlink => {
+                p.ring(6.5, 12.0, 4.0, 1.9);
+                p.ring(17.5, 12.0, 4.0, 1.9);
+                p.line(11.0, 6.0, 12.0, 3.5, 1.6);
+                p.line(13.0, 18.0, 12.0, 20.5, 1.6);
             }
             Icon::Finish => {
                 p.line(5.0, 3.5, 5.0, 21.0, 1.8);

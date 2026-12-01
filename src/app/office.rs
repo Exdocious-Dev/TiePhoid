@@ -91,6 +91,55 @@ pub struct EpisodeInfo {
 static CHOSEN_ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 /// Sets the offices folder from Preferences > General (empty: Documents\Tiephoid\Offices).
+/// The offices folder is on another computer (a team shares it).
+pub fn root_is_shared() -> bool {
+    root().is_some_and(|r| crate::platform::is_remote(&r))
+}
+
+/// The people working in a shared offices folder: one file each in its
+/// Users folder (name, when last seen). Everyone reads them; each writes only
+/// their own.
+pub fn users_dir() -> Option<PathBuf> {
+    root().map(|r| r.join("Users"))
+}
+
+/// Writes (or refreshes) `name`'s own file in the Users folder.
+pub fn sign_in(name: &str) -> Result<(), String> {
+    let n = safe_name(name);
+    if n.is_empty() {
+        return Err("no name".into());
+    }
+    let d = users_dir().ok_or("no offices folder")?;
+    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    crate::app::safe_write::write_atomic(d.join(format!("{n}.tieuser")), format!("tiephoid-user\tversion=1\nname={}\nseen={secs}\n", esc(name.trim()))).map_err(|e| e.to_string())
+}
+
+/// Everyone who has worked in the offices folder: (name, last seen, unix seconds), newest first.
+pub fn users() -> Vec<(String, u64)> {
+    let Some(d) = users_dir() else { return Vec::new() };
+    let Ok(rd) = std::fs::read_dir(d) else { return Vec::new() };
+    let mut v: Vec<(String, u64)> = rd
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "tieuser"))
+        .filter_map(|e| {
+            let t = crate::app::safe_write::read_text_limited(e.path(), 64 * 1024).ok()?;
+            let mut name = None;
+            let mut seen = 0;
+            for l in t.lines() {
+                if let Some(v) = l.strip_prefix("name=") {
+                    name = Some(unesc(v));
+                } else if let Some(v) = l.strip_prefix("seen=") {
+                    seen = v.trim().parse().unwrap_or(0);
+                }
+            }
+            Some((name?, seen))
+        })
+        .collect();
+    v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    v
+}
+
 pub fn set_root(dir: &str) {
     let d = dir.trim();
     if let Ok(mut g) = CHOSEN_ROOT.write() {
@@ -231,7 +280,7 @@ pub fn from_text(s: &str) -> Option<Office> {
 }
 
 fn load_file(p: &Path) -> Option<Office> {
-    from_text(&std::fs::read_to_string(p).ok()?)
+    from_text(&crate::app::safe_write::read_text_limited(p, crate::app::safe_write::MAX_OFFICE_BYTES).ok()?)
 }
 
 /// Saves the office (making its folders the first time); returns its folder.
@@ -243,7 +292,7 @@ pub fn save(o: &Office) -> Result<PathBuf, String> {
     for sub in OFFICE_DIRS {
         std::fs::create_dir_all(d.join(sub)).map_err(|e| e.to_string())?;
     }
-    std::fs::write(d.join(FILE), to_text(o)).map_err(|e| e.to_string())?;
+    crate::app::safe_write::write_atomic(d.join(FILE), to_text(o)).map_err(|e| e.to_string())?;
     Ok(d)
 }
 
@@ -512,12 +561,32 @@ pub fn unique_dir(parent: &Path, stem: &str) -> PathBuf {
     p
 }
 
+/// Makes a new folder in `parent` under a name not used yet ("Name",
+/// "Name 2", ...) and returns it. The folder is claimed by making it (which
+/// fails when it already exists), so two people adding an episode to a shared
+/// office at the same moment never end up in the same folder.
+pub fn create_unique_dir(parent: &Path, stem: &str) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(parent)?;
+    let mut n = 1;
+    loop {
+        let p = if n == 1 { parent.join(stem) } else { parent.join(format!("{stem} {n}")) };
+        match std::fs::create_dir(&p) {
+            Ok(()) => return Ok(p),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+            Err(e) => return Err(e),
+        }
+        if n > 100_000 {
+            return Err(std::io::Error::other("no free folder name"));
+        }
+    }
+}
+
 /// Makes an episode's folders and returns its project file path
 /// (Projects\<name>\<name>.tieproj); the counter moves on and the office is saved.
 pub fn make_episode(o: &mut Office, ep: &EpisodeInfo) -> Result<PathBuf, String> {
     let d = dir_of(&o.name).ok_or("no Documents folder")?;
     let name = expand(&o.project_name, o, ep, true);
-    let ed = unique_dir(&d.join("Projects"), &name);
+    let ed = create_unique_dir(&d.join("Projects"), &name).map_err(|e| e.to_string())?;
     for sub in EPISODE_DIRS {
         std::fs::create_dir_all(ed.join(sub)).map_err(|e| e.to_string())?;
     }
@@ -744,7 +813,7 @@ pub fn rename_episode(o: &mut Office, e: &Entry, title: &str) -> Result<PathBuf,
     let name = expand(&o.project_name, o, &ep, true);
     let new_dir = if safe_name(&name) == e.folder { old_dir.clone() } else { unique_dir(&projects, &name) };
     let stem = new_dir.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
-    std::fs::write(&e.path, new_text).map_err(|e| e.to_string())?;
+    crate::app::safe_write::write_atomic(&e.path, new_text).map_err(|e| e.to_string())?;
     if new_dir != old_dir {
         std::fs::rename(&old_dir, &new_dir).map_err(|e| format!("couldn't rename its folder (is it open somewhere?): {e}"))?;
         // Its exports folder follows when there is one.
@@ -803,6 +872,49 @@ pub fn open_folder(d: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    /// Network folders are told from local ones; each user's own file lists
+    /// them (newest first), refreshed rather than duplicated.
+    #[test]
+    fn shared_folders_and_their_users() {
+        assert!(!crate::platform::is_remote(&std::env::temp_dir()));
+        assert!(crate::platform::is_remote(std::path::Path::new(r"\\server\Videos\Offices")));
+        assert!(crate::platform::is_remote(std::path::Path::new("//server/Videos")));
+        if let Some(d) = super::users_dir() {
+            let _ = std::fs::remove_dir_all(&d);
+        }
+        super::sign_in("Sam Editor").unwrap();
+        super::sign_in("Alex").unwrap();
+        super::sign_in("Sam Editor").unwrap();
+        let u = super::users();
+        assert_eq!(u.len(), 2, "{u:?}");
+        assert!(u.iter().any(|(n, _)| n == "Sam Editor") && u.iter().any(|(n, _)| n == "Alex"));
+        assert!(super::sign_in("   ").is_err());
+    }
+
+    /// Many threads asking for the same folder name at once each get a
+    /// folder of their own.
+    #[test]
+    fn unique_folders_are_claimed_once_each() {
+        let parent = std::env::temp_dir().join(format!("tiephoid-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&parent);
+        let got = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            for _ in 0..16 {
+                s.spawn(|| {
+                    let d = super::create_unique_dir(&parent, "S01E03 Pilot").unwrap();
+                    got.lock().unwrap().push(d);
+                });
+            }
+        });
+        let mut got = got.into_inner().unwrap();
+        got.sort();
+        got.dedup();
+        assert_eq!(got.len(), 16);
+        assert!(got.iter().all(|d| d.is_dir()));
+        assert!(got.contains(&parent.join("S01E03 Pilot")) && got.contains(&parent.join("S01E03 Pilot 16")));
+        let _ = std::fs::remove_dir_all(&parent);
+    }
+
     use super::*;
 
     #[test]

@@ -456,6 +456,46 @@ impl Editor {
         true
     }
 
+    /// The area selected for the Inspector (the one holding `area_sel`).
+    pub fn selected_area(&self) -> Option<usize> {
+        let t = self.area_sel?;
+        self.areas.iter().position(|q| q.start - EPS <= t && t <= q.end + EPS)
+    }
+
+    /// Selects area `i` for the Inspector (clips and transitions are deselected).
+    pub fn select_area(&mut self, i: usize) {
+        if let Some(q) = self.areas.get(i) {
+            self.area_sel = Some((q.start + q.end) / 2.0);
+            self.selected.clear();
+            self.tr_sel = None;
+            self.fx_sel = None;
+        }
+    }
+
+    /// Sets area `i`'s start and end (frame-snapped, at least MIN_SPAN long; one
+    /// undo step); it takes in areas of its colour it now touches. Its index
+    /// afterwards.
+    pub fn set_area_span(&mut self, i: usize, start: f64, end: f64) -> Option<usize> {
+        let q = self.areas.get(i)?;
+        let a = self.snap_frame(start.max(0.0));
+        let b = self.snap_frame(end).max(a + MIN_SPAN);
+        if (q.start - a).abs() < EPS && (q.end - b).abs() < EPS {
+            return Some(i);
+        }
+        self.begin_edit("Area time");
+        let q = &mut self.areas[i];
+        q.start = a;
+        q.end = b;
+        q.edited = true;
+        let mid = (a + b) / 2.0;
+        self.merge_areas(i);
+        self.areas.sort_by(|x, y| x.start.total_cmp(&y.start));
+        if self.area_sel.is_some() {
+            self.area_sel = Some(mid);
+        }
+        self.areas.iter().position(|q| q.start - EPS <= mid && mid <= q.end + EPS)
+    }
+
     /// Deletes an area for good: finding quiet times again won't bring it back.
     pub fn delete_area(&mut self, i: usize) {
         if i < self.areas.len() {

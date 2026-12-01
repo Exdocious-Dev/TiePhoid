@@ -432,7 +432,7 @@ mod win {
             let out = if qi(buf, &IID_IMF2DBUFFER, &mut b2d) >= 0 && !b2d.is_null() {
                 let lock: unsafe extern "system" fn(P, *mut *mut u8, *mut i32) -> HRESULT = method(b2d, BUF2D_LOCK2D);
                 let (mut p, mut pitch) = (null_mut(), 0i32);
-                let r = if lock(b2d, &mut p, &mut pitch) >= 0 && pitch > 0 {
+                let r = if lock(b2d, &mut p, &mut pitch) >= 0 && pitch > 0 && !p.is_null() {
                     let pitch = pitch as usize;
                     let data = std::slice::from_raw_parts(p, pitch * ch * 3 / 2);
                     let f = super::nv12_to_frame(data, pitch, ch, w.min(cw), h.min(ch));
@@ -447,7 +447,7 @@ mod win {
             } else {
                 let lock: unsafe extern "system" fn(P, *mut *mut u8, *mut u32, *mut u32) -> HRESULT = method(buf, BUF_LOCK);
                 let (mut p, mut max, mut cur) = (null_mut(), 0u32, 0u32);
-                let r = if lock(buf, &mut p, &mut max, &mut cur) >= 0 {
+                let r = if lock(buf, &mut p, &mut max, &mut cur) >= 0 && !p.is_null() {
                     let pitch = self.stride.unwrap_or(cw);
                     let rows = (cur as usize / pitch * 2 / 3).max(h);
                     let data = std::slice::from_raw_parts(p, cur as usize);

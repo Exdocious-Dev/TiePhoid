@@ -222,6 +222,11 @@ fn parse_sps(d: &[u8]) -> HResult<(u32, Sps)> {
         return Err("H.264 picture order count type 1 is not supported yet".into());
     }
     s.max_num_ref_frames = r.ue();
+    // The spec's ranges (7.4.2.1.1): more would overflow shifts or size the
+    // picture buffer from a damaged number.
+    if s.log2_max_frame_num > 16 || (s.poc_type == 0 && s.log2_max_poc_lsb > 16) || s.max_num_ref_frames > 16 || s.bit_depth > 14 {
+        return Err("H.264 sequence header out of range (damaged?)".into());
+    }
     r.flag(); // gaps_in_frame_num_allowed
     s.width_mbs = r.ue() as usize + 1;
     let height_map_units = r.ue() as usize + 1;
@@ -233,6 +238,9 @@ fn parse_sps(d: &[u8]) -> HResult<(u32, Sps)> {
         s.mbaff = r.flag();
     }
     s.height_mbs = height_map_units * if s.frame_mbs_only { 1 } else { 2 };
+    if !super::frame_size_ok(s.width_mbs.saturating_mul(16), s.height_mbs.saturating_mul(16)) {
+        return Err(format!("H.264 picture size {}x{} is out of range (damaged?)", s.width_mbs.saturating_mul(16), s.height_mbs.saturating_mul(16)));
+    }
     s.direct_8x8_inference = r.flag();
     if r.flag() {
         let (l, rr, t, b) = (r.ue() as usize, r.ue() as usize, r.ue() as usize, r.ue() as usize);
@@ -601,6 +609,9 @@ struct Pic {
     shared: Arc<RefPic>,
     /// Macroblocks finished in order so far.
     next_mb: usize,
+    /// Slices decoded side by side: rows aren't finished in order, so the
+    /// deblocking waits for the whole picture (see decode_picture).
+    par: bool,
 }
 
 impl Pic {
@@ -637,12 +648,13 @@ impl Pic {
             cqo: pps.chroma_qp_offset,
             shared,
             next_mb: 0,
+            par: false,
         }
     }
 
     /// Macroblock `addr` is rebuilt: tells the deblocking thread about whole rows.
     fn mb_done(&mut self, addr: usize) {
-        if addr == self.next_mb {
+        if !self.par && addr == self.next_mb {
             self.next_mb += 1;
             if self.next_mb.is_multiple_of(self.w_mbs) {
                 self.shared.decoded.set(self.next_mb / self.w_mbs);
@@ -1263,10 +1275,47 @@ fn decode_picture(mut pic: Pic, jobs: Vec<SliceJob>, sps: &Sps, light: bool) -> 
         }
         let decoded = Decoded(&shared);
         let mut r = Ok(());
-        for j in &jobs {
-            if let Err(e) = run_slice(&mut pic, j) {
-                r = Err(e);
-                break;
+        // Several slices in order (each ends where the next starts): decoded
+        // side by side, each on its own thread (nothing is predicted across
+        // a slice's edge; the deblocking then runs over the whole picture).
+        // (TIEPHOID_H264_SERIAL: one after another, for comparing.)
+        static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let side_by_side = jobs.len() > 1
+            && jobs.windows(2).all(|w| w[0].slice.first_mb < w[1].slice.first_mb)
+            && super::pool::threads() > 1
+            && !*SERIAL.get_or_init(|| std::env::var_os("TIEPHOID_H264_SERIAL").is_some());
+        if side_by_side {
+            pic.par = true;
+            let ends: Vec<usize> = jobs.iter().skip(1).map(|j| j.slice.first_mb).chain(std::iter::once(usize::MAX)).collect();
+            let pm = PicMut(&mut pic as *mut Pic);
+            let pm = &pm;
+            let errs: Vec<std::sync::Mutex<Option<String>>> = jobs.iter().map(|_| std::sync::Mutex::new(None)).collect();
+            std::thread::scope(|s2| {
+                for (k, j) in jobs.iter().enumerate() {
+                    let (end, errs) = (ends[k], &errs);
+                    let run = move || {
+                        // SAFETY: each slice writes only its own macroblocks
+                        // (it stops at the next slice's first one) and reads
+                        // others only to find them unavailable (another slice).
+                        let pic = unsafe { &mut *pm.0 };
+                        if let Err(e) = run_slice(pic, j, end) {
+                            *errs[k].lock().unwrap_or_else(|p| p.into_inner()) = Some(e.to_string());
+                        }
+                    };
+                    if k + 1 == jobs.len() || std::thread::Builder::new().name("tiephoid-h264-slice".into()).spawn_scoped(s2, run).is_err() {
+                        run();
+                    }
+                }
+            });
+            if let Some(e) = errs.into_iter().find_map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())) {
+                r = Err(e.into());
+            }
+        } else {
+            for j in &jobs {
+                if let Err(e) = run_slice(&mut pic, j, usize::MAX) {
+                    r = Err(e);
+                    break;
+                }
             }
         }
         drop(decoded);
@@ -1283,6 +1332,11 @@ fn decode_picture(mut pic: Pic, jobs: Vec<SliceJob>, sps: &Sps, light: bool) -> 
     Ok(output(&pic, sps))
 }
 
+/// The picture written by its slices side by side (see decode_picture).
+struct PicMut(*mut Pic);
+unsafe impl Send for PicMut {}
+unsafe impl Sync for PicMut {}
+
 /// The picture shared with its deblocking thread (see decode_picture).
 struct PicPtr(*const Pic);
 unsafe impl Send for PicPtr {}
@@ -1295,6 +1349,48 @@ fn deblock_behind(pic: &Pic, light: bool) {
     let (w, h) = (pic.w_mbs, pic.h_mbs);
     let sh = &pic.shared;
     let planes = DeblockPlanes { p: [0, 1, 2].map(|i| (sh.planes[i].p, sh.planes[i].n)) };
+    // Slices decoded side by side (all done before this goes on): the rows
+    // on several threads as a wavefront, each macroblock once the row above
+    // is two ahead (its left and top edges change the samples it reads).
+    // (TIEPHOID_H264_SERIAL=1: one row after another, for comparing.)
+    static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    sh.decoded.wait(1.min(h));
+    let n = super::pool::threads().min(h);
+    if pic.par && !light && n > 1 && !*SERIAL.get_or_init(|| std::env::var_os("TIEPHOID_H264_SERIAL").is_some()) {
+        sh.decoded.wait(usize::MAX);
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let done: Vec<AtomicUsize> = (0..h).map(|_| AtomicUsize::new(0)).collect();
+        let (planes, done) = (&planes, &done);
+        std::thread::scope(|s| {
+            for k in 0..n {
+                let run = move || {
+                    for r in (k..h).step_by(n) {
+                        for c in 0..w {
+                            if r > 0 {
+                                let need = (c + 2).min(w);
+                                let mut spins = 0u32;
+                                while done[r - 1].load(Ordering::Acquire) < need {
+                                    spins += 1;
+                                    if spins < 64 {
+                                        std::hint::spin_loop();
+                                    } else {
+                                        std::thread::yield_now();
+                                    }
+                                }
+                            }
+                            deblock_mb(pic, planes, r * w + c);
+                            done[r].store(c + 1, Ordering::Release);
+                        }
+                    }
+                };
+                if k + 1 == n || std::thread::Builder::new().name("tiephoid-h264-deblock-row".into()).spawn_scoped(s, run).is_err() {
+                    run();
+                }
+            }
+        });
+        sh.ready.set(usize::MAX);
+        return;
+    }
     for r in 0..h {
         sh.decoded.wait((r + 2).min(h));
         if !light {
@@ -1306,20 +1402,20 @@ fn deblock_behind(pic: &Pic, light: bool) {
     }
 }
 
-fn run_slice(pic: &mut Pic, job: &SliceJob) -> HResult<()> {
+fn run_slice(pic: &mut Pic, job: &SliceJob, end: usize) -> HResult<()> {
     let mut r = BitReader::new(&job.d);
     r.skip(job.bitpos);
     if !job.pps.cabac {
         let stop = rbsp_stop_bit(&job.d);
         let mut cv = Cavlc { r, stop };
-        return decode_slice_data_cavlc(&mut cv, pic, &job.pps, &job.slice);
+        return decode_slice_data_cavlc(&mut cv, pic, &job.pps, &job.slice, end);
     }
     // cabac_alignment_one_bit
     r.byte_align();
     let mut cab = Cabac { r, range: 0, offset: 0, ctx: [(0, 0); 460] };
     cab.init_contexts(job.slice.qp, job.model);
     cab.init_engine();
-    decode_slice_data(&mut cab, pic, &job.pps, &job.slice)
+    decode_slice_data(&mut cab, pic, &job.pps, &job.slice, end)
 }
 
 /// A picture handed back by [`H264Decoder::decode_parallel`].
@@ -1398,8 +1494,9 @@ fn output(pic: &Pic, sps: &Sps) -> Frame {
 // ---------------------------------------------------------------------------
 // Slice data (7.3.4 / 7.3.5), CABAC
 
-fn decode_slice_data(c: &mut Cabac, pic: &mut Pic, pps: &Pps, sl: &Slice) -> HResult<()> {
-    let total = pic.w_mbs * pic.h_mbs;
+fn decode_slice_data(c: &mut Cabac, pic: &mut Pic, pps: &Pps, sl: &Slice, end: usize) -> HResult<()> {
+    // (`end`: where the next slice starts when slices run side by side.)
+    let total = (pic.w_mbs * pic.h_mbs).min(end);
     let mut addr = sl.first_mb;
     let mut qp = sl.qp;
     let mut last_dqp = 0i32;
@@ -2935,8 +3032,8 @@ impl Entropy for Cavlc<'_> {
 }
 
 /// Slice data with CAVLC: skipped macroblocks come as runs (mb_skip_run).
-fn decode_slice_data_cavlc(c: &mut Cavlc, pic: &mut Pic, pps: &Pps, sl: &Slice) -> HResult<()> {
-    let total = pic.w_mbs * pic.h_mbs;
+fn decode_slice_data_cavlc(c: &mut Cavlc, pic: &mut Pic, pps: &Pps, sl: &Slice, end: usize) -> HResult<()> {
+    let total = (pic.w_mbs * pic.h_mbs).min(end);
     let mut addr = sl.first_mb;
     let mut qp = sl.qp;
     let mut last_dqp = 0i32;
@@ -4014,6 +4111,48 @@ fn filter_edge(
 
 #[cfg(test)]
 mod tests {
+    /// A Baseline sequence header: (width_mbs, height_mbs, log2_max_frame_num - 4, refs).
+    fn sps_bytes(wm: u32, hm: u32, fnum: u32, refs: u32) -> Vec<u8> {
+        let mut bits: Vec<bool> = Vec::new();
+        let u = |b: &mut Vec<bool>, n: u32, v: u32| (0..n).rev().for_each(|k| b.push(v >> k & 1 == 1));
+        let ue = |b: &mut Vec<bool>, v: u32| {
+            let x = v as u64 + 1;
+            let n = 64 - x.leading_zeros();
+            (0..n - 1).for_each(|_| b.push(false));
+            (0..n).rev().for_each(|k| b.push(x >> k & 1 == 1));
+        };
+        u(&mut bits, 8, 66);
+        u(&mut bits, 16, 0x001e);
+        ue(&mut bits, 0); // id
+        ue(&mut bits, fnum);
+        ue(&mut bits, 2); // poc type 2
+        ue(&mut bits, refs);
+        bits.push(false); // gaps
+        ue(&mut bits, wm - 1);
+        ue(&mut bits, hm - 1);
+        bits.push(true); // frame_mbs_only
+        bits.push(true); // direct_8x8
+        bits.push(false); // crop
+        bits.push(false); // vui
+        bits.push(true); // trailing
+        while bits.len() % 8 != 0 {
+            bits.push(false);
+        }
+        bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| a << 1 | b as u8)).collect()
+    }
+
+    /// Sizes and counts in a damaged sequence header are refused before they
+    /// can size anything (a huge picture, a shift past 31 bits).
+    #[test]
+    fn out_of_range_sequence_headers_are_refused() {
+        assert!(super::parse_sps(&sps_bytes(120, 68, 0, 1)).is_ok(), "1080p");
+        assert!(super::parse_sps(&sps_bytes(1024, 540, 0, 1)).is_ok(), "16384 x 8640");
+        assert!(super::parse_sps(&sps_bytes(100_000, 100_000, 0, 1)).is_err(), "1.6 million pixels a side");
+        assert!(super::parse_sps(&sps_bytes(1025, 68, 0, 1)).is_err(), "over 16384 wide");
+        assert!(super::parse_sps(&sps_bytes(120, 68, 40, 1)).is_err(), "frame_num of 44 bits");
+        assert!(super::parse_sps(&sps_bytes(120, 68, 0, 1000)).is_err(), "1000 references");
+    }
+
     use super::*;
 
     #[test]

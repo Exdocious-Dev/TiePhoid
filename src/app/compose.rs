@@ -33,6 +33,9 @@ pub struct Transform {
     pub key: Option<ChromaKey>,
     /// Turned clockwise this many degrees about its centre.
     pub rot: f32,
+    /// Rows shifted sideways by this share of the width per height below the
+    /// middle (stabilization's rolling-shutter correction; not saved).
+    pub shear: f32,
     /// A shape that limits where the picture shows (on the picture itself).
     pub mask: Option<Mask>,
 }
@@ -164,7 +167,7 @@ impl Mask {
 
 impl Default for Transform {
     fn default() -> Self {
-        Transform { x: 0.0, y: 0.0, scale: 1.0, crop: [0.0; 4], opacity: 1.0, blend: 0, anim_in: 0, anim_out: 0, anim_dur: 0.5, key: None, rot: 0.0, mask: None }
+        Transform { x: 0.0, y: 0.0, scale: 1.0, crop: [0.0; 4], opacity: 1.0, blend: 0, anim_in: 0, anim_out: 0, anim_dur: 0.5, key: None, rot: 0.0, shear: 0.0, mask: None }
     }
 }
 
@@ -246,7 +249,7 @@ impl Transform {
     /// Fills the frame, solid, normal blend (whatever its animation settings):
     /// nothing under it shows.
     pub fn covers(&self) -> bool {
-        self.x == 0.0 && self.y == 0.0 && self.scale == 1.0 && self.crop == [0.0; 4] && self.opacity >= 1.0 && self.blend == 0 && self.key.is_none() && self.rot == 0.0 && self.mask.is_none()
+        self.x == 0.0 && self.y == 0.0 && self.scale == 1.0 && self.crop == [0.0; 4] && self.opacity >= 1.0 && self.blend == 0 && self.key.is_none() && self.rot == 0.0 && self.shear == 0.0 && self.mask.is_none()
     }
 
     /// The placement `amount` (0 = in place .. 1 = fully away) through animation `kind`.
@@ -313,6 +316,13 @@ impl Transform {
     /// (a frame `aspect` = width / height wide).
     pub fn bounds(&self, aspect: f32) -> [f32; 4] {
         let r = self.rect();
+        // (Sheared: wider by the most a row moves.)
+        let r = if self.shear == 0.0 {
+            r
+        } else {
+            let e = self.shear.abs() * 0.5 * self.scale;
+            [r[0] - e, r[1], r[2] + e, r[3]]
+        };
         if self.rot == 0.0 {
             return r;
         }
@@ -343,6 +353,7 @@ impl Transform {
         };
         let su = (u - 0.5 - self.x) / self.scale + 0.5;
         let sv = (v - 0.5 - self.y) / self.scale + 0.5;
+        let su = if self.shear == 0.0 { su } else { su + self.shear * (sv - 0.5) };
         let [l, t, r, b] = self.crop;
         (su >= l && su < 1.0 - r && sv >= t && sv < 1.0 - b).then_some((su, sv))
     }
@@ -353,12 +364,15 @@ impl Transform {
 pub fn xf_at(c: &Clip, t: f64) -> Transform {
     let mut x = xf_anim(&keyed(c, t), t - c.start, c.dur);
     // Stabilization: the steadying shift (a share of the picture, so of its
-    // drawn size) and the zoom that hides the edges.
+    // drawn size), turn and zoom, the rolling-shutter shear, and the zoom
+    // that hides the edges.
     if let Some(st) = &c.stab {
-        let (dx, dy) = st.at(c.src_at(t));
-        x.scale *= st.zoom;
-        x.x += dx * x.scale;
-        x.y += dy * x.scale;
+        let k = st.at_all(c.src_at(t));
+        x.scale *= st.zoom * k.scl.exp();
+        x.x += k.dx * x.scale;
+        x.y += k.dy * x.scale;
+        x.rot += k.rot;
+        x.shear += k.shear;
     }
     x
 }
@@ -603,7 +617,7 @@ pub fn apply(id: &str, t: &mut Transform) -> bool {
 /// The shots to draw at `t`, bottom first: the top track's, and below it the
 /// ones that show through (while the one above is moved, small or see-through).
 /// Each comes with the transform it's drawn with.
-pub fn layers_at<'a>(clips: &'a [Clip], visible: impl Fn(&Clip) -> bool, t: f64, fps: f64) -> Vec<(Shot<'a>, Transform)> {
+pub fn layers_at<'a>(clips: &'a [Clip], visible: impl Fn(&Clip) -> bool, opaque: impl Fn(&Clip) -> bool, t: f64, fps: f64) -> Vec<(Shot<'a>, Transform)> {
     let mut tracks: Vec<usize> = clips.iter().filter(|c| c.kind == TrackKind::Video && visible(c)).map(|c| c.track).collect();
     tracks.sort_unstable();
     tracks.dedup();
@@ -622,9 +636,11 @@ pub fn layers_at<'a>(clips: &'a [Clip], visible: impl Fn(&Clip) -> bool, t: f64,
                 }
             }
         };
+        // (A picture with its own transparency never hides what is below.)
         let both_identity = match &shot {
-            Shot::Mix { a, b, .. } => xf_at(a.0, t).covers() && xf_at(b.0, t).covers(),
-            _ => xf.covers(),
+            Shot::Mix { a, b, .. } => xf_at(a.0, t).covers() && xf_at(b.0, t).covers() && opaque(a.0) && opaque(b.0),
+            Shot::One(c, _) | Shot::Fade { clip: (c, _), .. } => xf.covers() && opaque(c),
+            Shot::None => xf.covers(),
         };
         out.push((shot, xf));
         if both_identity {
@@ -636,7 +652,14 @@ pub fn layers_at<'a>(clips: &'a [Clip], visible: impl Fn(&Clip) -> bool, t: f64,
 }
 
 /// Layer `src` (a full frame, planar 4:2:0 w x h) drawn over `dst` with `xf`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn composite_i420(dst: &mut [u8], src: &[u8], xf: &Transform, w: usize, h: usize) {
+    composite_i420_alpha(dst, src, None, xf, w, h);
+}
+
+/// `composite_i420` for a layer with its own transparency: `alpha` (w x h,
+/// 0 clear .. 255 solid) beside its picture.
+pub fn composite_i420_alpha(dst: &mut [u8], src: &[u8], alpha: Option<&[u8]>, xf: &Transform, w: usize, h: usize) {
     if xf.opacity <= 0.0 {
         return;
     }
@@ -679,6 +702,14 @@ pub fn composite_i420(dst: &mut [u8], src: &[u8], xf: &Transform, w: usize, h: u
                 let (wx, wy) = (fx - ix as f32, fy - iy as f32);
                 let p = |xx: usize, yy: usize| src[base + yy * pw + xx] as f32;
                 let mut s = (p(ix, iy) * (1.0 - wx) + p(jx, iy) * wx) * (1.0 - wy) + (p(ix, jy) * (1.0 - wx) + p(jx, jy) * wx) * wy;
+                // Its own transparency (at the luma sample this lies in).
+                let a = match alpha {
+                    Some(m) => {
+                        let (ax, ay) = if base == 0 { (ix, iy) } else { ((ix * 2).min(w - 1), (iy * 2).min(h - 1)) };
+                        (a * (m[ay * w + ax] as u32 + 1)) >> 8
+                    }
+                    None => a,
+                };
                 // Keyed: as solid as its colour sample (luma reads the one it lies in).
                 let a = match solid {
                     Some(m) => {
@@ -782,6 +813,11 @@ pub fn composite_rgb(dst: &mut [u32], dw: usize, dh: usize, src: &crate::media::
             let sx = ((su * src.w as f32) as usize).min(src.w - 1);
             let sy = ((sv * src.h as f32) as usize).min(src.h - 1);
             let mut s = src.px[sy * src.w + sx];
+            // Its own transparency (the top byte).
+            let a = if s >> 24 == 255 { a } else { (a * ((s >> 24) + 1)) >> 8 };
+            if a == 0 {
+                continue;
+            }
             let a = match &xf.key {
                 Some(k) => {
                     let (c, solid) = key_rgb(k, s);
@@ -854,7 +890,7 @@ mod tests {
         apply("p_pip_tr", &mut pip);
         // Track 0 (top) is a picture in picture over track 1, over track 2.
         let clips = vec![clip(1, 0, pip), clip(2, 1, Transform::default()), clip(3, 2, Transform::default())];
-        let l = layers_at(&clips, |_| true, 1.0, 30.0);
+        let l = layers_at(&clips, |_| true, |_| true, 1.0, 30.0);
         let ids: Vec<u64> = l.iter().map(|(s, _)| if let Shot::One(c, _) = s { c.id } else { 0 }).collect();
         assert_eq!(ids, vec![2, 1], "bottom first; track 2 is hidden by track 1");
     }

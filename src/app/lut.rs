@@ -48,8 +48,12 @@ pub fn parse(text: &str) -> Result<Lut, String> {
             }
         }
     }
+    // (The size is checked before it is cubed: a huge one can't overflow.)
+    if !(2..=256).contains(&size) {
+        return Err(format!("unsupported LUT size {size} (2 to 256)"));
+    }
     let want = if three_d { size.pow(3) } else { size };
-    if !(2..=256).contains(&size) || data.len() != want {
+    if data.len() != want {
         return Err(format!("expected {want} colours, found {}", data.len()));
     }
     Ok(Lut { size, three_d, data, dmin, dmax })
@@ -100,6 +104,15 @@ pub fn get(path: &str) -> Option<Arc<Lut>> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn huge_or_tiny_sizes_are_refused() {
+        for size in ["10000000", "18446744073709551615", "1", "0", "257"] {
+            assert!(super::parse(&format!("LUT_3D_SIZE {size}
+0 0 0
+")).is_err(), "{size}");
+        }
+    }
+
     #[test]
     fn reads_and_applies_a_cube() {
         // A 2-point 3D table that swaps red and blue.

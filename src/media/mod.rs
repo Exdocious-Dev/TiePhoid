@@ -97,6 +97,17 @@ impl From<std::io::Error> for MediaError {
 }
 pub type Result<T> = std::result::Result<T, MediaError>;
 
+/// The largest picture any of Tiephoid's video decoders takes: 16384 a side
+/// and 16384 x 8640 in all (well past 8K). A damaged or hostile stream that
+/// declares more is refused before anything is allocated for it.
+pub const MAX_SIDE: usize = 16384;
+pub const MAX_PIXELS: usize = 16384 * 8640;
+
+/// A w x h picture is within those limits (and not empty).
+pub fn frame_size_ok(w: usize, h: usize) -> bool {
+    w > 0 && h > 0 && w <= MAX_SIDE && h <= MAX_SIDE && w * h <= MAX_PIXELS
+}
+
 pub fn err<T>(msg: impl Into<String>) -> Result<T> {
     Err(MediaError(msg.into()))
 }
@@ -201,6 +212,9 @@ pub struct StreamInfo {
     pub detail: String,
     pub av1: Option<av1::SequenceHeader>,
     pub aac: Option<AudioSpecificConfig>,
+    /// The picture has its own transparency (WebM AlphaMode 1: a second VP9
+    /// stream in the blocks' additions).
+    pub alpha: bool,
 }
 
 impl StreamInfo {
@@ -223,6 +237,7 @@ impl StreamInfo {
             detail: String::new(),
             av1: None,
             aac: None,
+            alpha: false,
         }
     }
 
@@ -393,6 +408,9 @@ pub fn fmt_fps(f: f64) -> String {
 #[derive(Clone, Debug)]
 pub struct Packet {
     pub stream: usize,
+    /// The picture's transparency, where the container carries it beside the
+    /// picture (Matroska BlockAdditions, ID 1: a second VP9 frame).
+    pub alpha: Option<Vec<u8>>,
     /// Presentation time in seconds.
     pub pts: f64,
     /// Duration in seconds (0 if unknown).

@@ -366,6 +366,7 @@ impl TextField {
     /// mouse selection as `ui`.
     pub fn area(&mut self, ui: &mut Ui, r: Rect, hint: &str) -> FieldEvent {
         self.multiline = true;
+        let ring_k = self.ring(ui, r);
         let th = ui.th;
         let s = ui.s();
         let hovered = ui.hover(r);
@@ -431,6 +432,9 @@ impl TextField {
             self.dragging = false;
         }
         let ev = if self.focused { self.edit(ui.inp, 2000) } else { FieldEvent::default() };
+        if let Some(back) = ev.tab {
+            ui.st.ring.tabbed(ring_k, back);
+        }
         // (Typing may have changed the text: lay it out again.)
         let chars: Vec<char> = self.text.chars().collect();
         let mut starts = vec![0usize];
@@ -479,8 +483,24 @@ impl TextField {
         ev
     }
 
+    /// Joins the popup's Tab group (ui::TabRing); focused / left when a Tab
+    /// moves here / elsewhere in the group. Its index this frame.
+    fn ring(&mut self, ui: &mut Ui, r: Rect) -> usize {
+        let (k, focus) = ui.st.ring.field(r);
+        match focus {
+            Some(true) => {
+                self.focused = true;
+                self.select_all();
+            }
+            Some(false) => self.focused = false,
+            None => {}
+        }
+        k
+    }
+
     /// Draw (and handle focus clicks / typing). `hint` shows while empty.
     pub fn ui(&mut self, ui: &mut Ui, r: Rect, hint: &str) -> FieldEvent {
+        let ring_k = self.ring(ui, r);
         let th = ui.th;
         let s = ui.s();
         let hovered = ui.hover(r);
@@ -495,6 +515,9 @@ impl TextField {
         }
         self.mouse(ui, r.shrink_xy(6 * s, 0));
         let ev = if self.focused { self.edit(ui.inp, 200) } else { FieldEvent::default() };
+        if let Some(back) = ev.tab {
+            ui.st.ring.tabbed(ring_k, back);
+        }
         // A well with the border fade; turned round while typing or hovered.
         ui.c.fill_round_rect(r, 4 * s, th.panel_alt);
         ui.outline(r, 4 * s, self.focused || hovered);
@@ -528,6 +551,42 @@ mod tests {
         assert_eq!(f.text, "ello ");
         keys(&mut f, &[(Key::End, N)], "!");
         assert_eq!(f.text, "ello !");
+    }
+
+    /// Tab / Shift+Tab move between the boxes of a popup (round it), with the
+    /// text selected; a box outside the popup is left alone.
+    #[test]
+    fn tab_moves_between_a_popups_boxes() {
+        use crate::gfx::Canvas;
+        use crate::ui::{theme::DARK, Metrics, UiState};
+        let mut c = Canvas::new(400, 200);
+        let mut st = UiState::default();
+        let mut f: Vec<TextField> = (0..3).map(|i| TextField { text: format!("box {i}"), ..Default::default() }).collect();
+        let mut outside = TextField::default();
+        f[0].focused = true;
+        let mut frame = |f: &mut Vec<TextField>, outside: &mut TextField, st: &mut UiState, key: Option<Mods>| {
+            st.ring.new_frame();
+            let inp = Input { keys: key.map(|m| vec![(Key::Tab, m)]).unwrap_or_default(), ..Default::default() };
+            let mut ui = Ui { c: &mut c, inp: &inp, st, th: &DARK, m: Metrics::new(1), blocked: false };
+            outside.ui(&mut ui, Rect::new(0, 170, 100, 24), "");
+            ui.popup_box(Rect::new(0, 0, 400, 160));
+            for (i, b) in f.iter_mut().enumerate() {
+                b.ui(&mut ui, Rect::new(10, 10 + 40 * i as i32, 300, 24), "");
+            }
+        };
+        let focus = |f: &Vec<TextField>| f.iter().position(|b| b.focused);
+        frame(&mut f, &mut outside, &mut st, Some(N));
+        frame(&mut f, &mut outside, &mut st, None);
+        assert_eq!(focus(&f), Some(1));
+        assert_eq!(f[1].selection(), Some((0, 5)));
+        frame(&mut f, &mut outside, &mut st, Some(N));
+        frame(&mut f, &mut outside, &mut st, Some(N));
+        frame(&mut f, &mut outside, &mut st, None);
+        assert_eq!(focus(&f), Some(0), "round the popup");
+        frame(&mut f, &mut outside, &mut st, Some(S));
+        frame(&mut f, &mut outside, &mut st, None);
+        assert_eq!(focus(&f), Some(2), "Shift+Tab goes back");
+        assert!(!outside.focused);
     }
 
     /// Click places the caret, drag selects, double-click selects a word.

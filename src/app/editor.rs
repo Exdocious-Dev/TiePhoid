@@ -120,9 +120,16 @@ pub struct Track {
     pub levels: Vec<(f64, f32)>,
     /// Ducks (audio), by start time: the Duck tool's dips with their own fades.
     pub ducks: Vec<super::audio::Duck>,
+    /// Audio: the channel's own effects, on everything on it (Fx button).
+    pub cfx: super::audiofx::AudioFx,
     /// Effects placed over part of the track (sound effects on audio tracks,
     /// picture effects and colour floaters on video tracks), by start time.
     pub fx: Vec<super::fxregion::FxRegion>,
+    /// Audio: the exported sound tracks this channel is in (Export > Several
+    /// sound tracks): bit k = the k-th (`Editor::sound_tracks[k - 1]`); bit 0
+    /// = the baseline (music, ambience, effects): ticked in every new track,
+    /// and ticking / unticking it there does so in every track.
+    pub out: u64,
 }
 
 /// How a drop places media (held keys while dropping).
@@ -222,6 +229,8 @@ pub struct ViewPrefs {
     pub snap_px: f64,
     pub filmstrips: bool,
     pub waveforms: bool,
+    /// Waveforms show the clips' effects (level changes, and the rest rendered in the background).
+    pub wave_fx: bool,
     /// Track row height multiplier.
     pub row_scale: f64,
     /// Show "A1" / "V1" beside named tracks.
@@ -230,7 +239,7 @@ pub struct ViewPrefs {
 
 impl Default for ViewPrefs {
     fn default() -> Self {
-        ViewPrefs { invert_h: false, invert_v: false, scroll_speed: 1.0, snap_px: 8.0, filmstrips: true, waveforms: true, row_scale: 1.0, track_ids: false }
+        ViewPrefs { invert_h: false, invert_v: false, scroll_speed: 1.0, snap_px: 8.0, filmstrips: true, waveforms: true, wave_fx: true, row_scale: 1.0, track_ids: false }
     }
 }
 
@@ -469,6 +478,22 @@ pub struct EditDrag {
     pub all: Vec<Clip>,
     pub moved: bool,
     before: Snapshot,
+    /// Moving: the last offset (seconds, tracks) that could be placed.
+    last_ok: Option<(f64, i64)>,
+    /// Moving: where the placement shown put a new video track (the rows
+    /// below it show one further down than at the press).
+    pub added_at: Option<usize>,
+}
+
+impl EditDrag {
+    /// Track `i`'s kind as the tracks were at the press.
+    pub fn kind_at(&self, i: usize) -> Option<TrackKind> {
+        self.before.tracks.get(i).map(|t| t.kind)
+    }
+    /// The Titles track's index at the press.
+    pub fn titles_at(&self) -> Option<usize> {
+        self.before.tracks.iter().position(|t| t.titles)
+    }
 }
 
 pub struct Editor {
@@ -542,6 +567,8 @@ pub struct Editor {
     pub muted: bool,
     /// Decoded audio per (media, stream).
     pub audio: super::audio::AudioCache,
+    /// Waveforms through the clips' effects (made in the background).
+    pub fx_waves: super::wavefx::FxWaves,
     /// When the media files were last checked for being missing.
     offline_checked: Option<std::time::Instant>,
     /// Decoded video key frames per (media, stream).
@@ -569,6 +596,10 @@ pub struct Editor {
     pub add_queue: std::collections::VecDeque<(u64, f64, Option<usize>, Place)>,
     /// Track options popup: (track, x, y).
     pub track_menu: Option<(usize, i32, i32)>,
+    /// The channel effects window: (track, x, y), and whether this showing of
+    /// it has made its undo step yet.
+    pub chan_fx: Option<(usize, i32, i32)>,
+    pub chan_fx_rec: bool,
     /// How the media being dropped is placed (keys held while dropping).
     pub place: Place,
     /// Markers list popup position, its scroll, and the marker being renamed.
@@ -576,6 +607,11 @@ pub struct Editor {
     pub markers_scroll: i32,
     pub marker_edit: Option<usize>,
     pub marker_field: crate::ui::textfield::TextField,
+    /// A marker's right-click menu (where, which marker).
+    pub marker_menu: Option<(i32, i32, usize)>,
+    /// The small box naming a marker (a new chapter, or Rename...): where, which.
+    pub marker_naming: Option<(i32, i32, usize)>,
+    pub naming_field: crate::ui::textfield::TextField,
     /// Flagged areas (quiet times, cuts by hand, reviewer's cuts), by start.
     pub areas: Vec<areas::Area>,
     /// Detected areas deleted as not valid (finding again won't bring them back).
@@ -623,6 +659,9 @@ pub struct Editor {
     pub grade_bypass: bool,
     /// The Colour tab's picture: 0 the sample scene, 1 waveform, 2 vectorscope, 3 histogram.
     pub colour_view: u8,
+    /// The Colour tab's settings: their scroll under the pinned picture, and how tall they were.
+    pub colour_scroll: i32,
+    pub colour_h: i32,
     /// Colour tab "Pick white": the next click on the preview samples a colour.
     pub pick_white: bool,
     /// The warmth / tint that make the picked colour neutral (the Colour tab takes it).
@@ -635,6 +674,13 @@ pub struct Editor {
     /// Make proxies with the graphics card's encoder when there is one (Preferences).
     pub proxy_hw: bool,
     pub cap_burn: bool,
+    /// The last press on a clip's volume line (clip, when): a second one soon
+    /// after puts it back to 0 dB.
+    pub vol_click: Option<(u64, std::time::Instant)>,
+    /// Export several sound tracks (named, e.g. one per language) instead of
+    /// one mix; their names (see Track::out for what goes in each).
+    pub multi_sound: bool,
+    pub sound_tracks: Vec<String>,
     /// The Captions lane on the timeline, between video and audio (Transcript panel switch).
     pub cap_timeline: bool,
     /// A caption being dragged in the Captions lane: (index, part 0 start /
@@ -662,6 +708,9 @@ pub struct Editor {
     pub tr_sub: Option<u8>,
     /// The selected transition (clip, at its start) and a handle being dragged (0 = left, 1 = right).
     pub tr_sel: Option<(u64, bool)>,
+    /// The area shown in the Inspector (Alt+click its banner): a time inside it,
+    /// so it stays the same area when areas are re-sorted or merged.
+    pub area_sel: Option<f64>,
     /// The selected placed effect (sound effect / picture effect / colour floater on a track).
     pub fx_sel: Option<u64>,
     /// A placed effect being dragged: (id, part 0 start / 1 end / 2 body / 3 fade in / 4 fade out, grab offset).
@@ -788,6 +837,7 @@ impl Default for Editor {
             volume: 0.8,
             muted: false,
             audio: Default::default(),
+            fx_waves: Default::default(),
             offline_checked: None,
             video: Default::default(),
             gpu: false,
@@ -802,11 +852,16 @@ impl Default for Editor {
             pending_add: None,
             add_queue: Default::default(),
             track_menu: None,
+            chan_fx: None,
+            chan_fx_rec: false,
             place: Place::default(),
             markers_menu: None,
             markers_scroll: 0,
             marker_edit: None,
             marker_field: Default::default(),
+            marker_menu: None,
+            marker_naming: None,
+            naming_field: Default::default(),
             areas: Vec::new(),
             invalid: Vec::new(),
             area_drag: None,
@@ -838,6 +893,8 @@ impl Default for Editor {
             grade_clipboard: None,
             grade_bypass: false,
             colour_view: 0,
+            colour_scroll: 0,
+            colour_h: 0,
             pick_white: false,
             picked_white: None,
             proxy_jobs: Vec::new(),
@@ -845,6 +902,9 @@ impl Default for Editor {
             preview_menu: false,
             proxy_hw: true,
             cap_burn: false,
+            vol_click: None,
+            multi_sound: false,
+            sound_tracks: Vec::new(),
             cap_timeline: true,
             cap_drag: None,
             cap_style: Default::default(),
@@ -856,6 +916,7 @@ impl Default for Editor {
             tr_menu: None,
             tr_sub: None,
             tr_sel: None,
+            area_sel: None,
             fx_sel: None,
             fx_rdrag: None,
             fx_menu: None,
@@ -907,6 +968,27 @@ impl Default for Editor {
 }
 
 impl Editor {
+    /// A right-click menu or dropdown of the timeline / library is open: it
+    /// takes every click and key first, nothing under it reacts (every such
+    /// menu belongs here).
+    pub fn menu_open(&self) -> bool {
+        self.track_menu.is_some()
+            || self.markers_menu.is_some()
+            || self.ruler_menu.is_some()
+            || self.clip_menu.is_some()
+            || self.lane_menu.is_some()
+            || self.title_menu.is_some()
+            || self.marker_menu.is_some()
+            || self.marker_naming.is_some()
+            || self.area_menu.is_some()
+            || self.tr_menu.is_some()
+            || self.fx_menu.is_some()
+            || self.zone_menu.is_some()
+            || self.cuts_dd.is_some()
+            || self.lib.menu.is_some()
+            || self.lib.hl_menu.is_some()
+    }
+
     /// The key shown for `tool`: as bound in Preferences, else its default.
     pub fn tool_key(&self, tool: Tool) -> String {
         match self.tool_keys.iter().find(|(t, _)| *t == tool) {
@@ -1221,6 +1303,9 @@ impl Editor {
         }
         for (i, t) in self.tracks.iter().enumerate() {
             mix(t.enabled as u64 | (t.solo as u64) << 1 | (self.follows_cuts(i) as u64) << 2);
+            for b in t.cfx.summary().concat().bytes() {
+                mix(b as u64);
+            }
             // Placed sound effects (where, how long, which effect).
             for g in t.fx.iter().filter(|g| g.is_audio()) {
                 for v in [g.start, g.end, g.fade_in, g.fade_out] {
@@ -1243,6 +1328,50 @@ impl Editor {
 
     /// Every track's fader, pan and level points, in played time (`played`:
     /// closed flags left out) or timeline time.
+    /// The sound tracks an export writes when several are asked for: per
+    /// track its name and, per timeline track, whether it is in it (the
+    /// baseline channels and its own). Empty: one mix of everything.
+    pub fn sound_sets(&self) -> Vec<(String, Vec<bool>)> {
+        let outs: Vec<u64> = self.tracks.iter().map(|t| t.out).collect();
+        self.sound_sets_with(self.multi_sound, &self.sound_tracks, &outs)
+    }
+
+    /// `sound_sets` for these choices: on, the tracks' names, and per
+    /// timeline track its `Track::out`.
+    pub fn sound_sets_with(&self, on: bool, names: &[String], outs: &[u64]) -> Vec<(String, Vec<bool>)> {
+        if !on || names.is_empty() {
+            return Vec::new();
+        }
+        names
+            .iter()
+            .enumerate()
+            .map(|(k, n)| {
+                let name = if n.trim().is_empty() { format!("Sound {}", k + 1) } else { n.trim().to_string() };
+                let ins = self.tracks.iter().enumerate().map(|(i, t)| {
+                    let out = outs.get(i).copied().unwrap_or(t.out);
+                    t.kind != TrackKind::Audio || (out >> (k + 1)) & 1 != 0
+                });
+                (name, ins.collect())
+            })
+            .collect()
+    }
+
+    /// Audio channels muted, and soloed (their names), e.g. to ask before an export.
+    pub fn muted_and_soloed(&self) -> (Vec<String>, Vec<String>) {
+        let name = |t: &Track| if t.label.trim().is_empty() { t.name.clone() } else { format!("{} {}", t.name, t.label.trim()) };
+        let audio = || self.tracks.iter().filter(|t| t.kind == TrackKind::Audio);
+        (audio().filter(|t| !t.enabled).map(name).collect(), audio().filter(|t| t.solo).map(name).collect())
+    }
+
+    /// Every audio channel heard again: mutes and solos off. Undoable.
+    pub fn unmute_all(&mut self) {
+        self.begin_edit("Unmute all channels");
+        for t in self.tracks.iter_mut().filter(|t| t.kind == TrackKind::Audio) {
+            t.enabled = true;
+            t.solo = false;
+        }
+    }
+
     pub fn track_mixes(&self, played: bool) -> Vec<super::audio::TrackMix> {
         let cuts = if played { self.cut_ranges() } else { Vec::new() };
         self.tracks
@@ -1382,7 +1511,16 @@ impl Editor {
                     reverse: c.reverse,
                     keep_pitch: c.keep_pitch,
                     grains: Vec::new(),
-                    regions: regions.get(c.track).map_or(Vec::new(), |rs| rs.iter().filter(|g| g.end > c.start && g.start < c.end()).filter_map(super::fxregion::AudioRegion::new).collect()),
+                    regions: {
+                        let mut v: Vec<super::fxregion::AudioRegion> = regions.get(c.track).map_or(Vec::new(), |rs| rs.iter().filter(|g| g.end > c.start && g.start < c.end()).filter_map(super::fxregion::AudioRegion::new).collect());
+                        // The channel's own effects: over the whole clip, no fades.
+                        let cfx = &self.tracks[c.track].cfx;
+                        if !cfx.is_empty() {
+                            let g = super::fxregion::FxRegion { id: 0, start: c.start, end: c.end(), fade_in: 0.0, fade_out: 0.0, label: "Channel".into(), fx: super::fxregion::RegionFx::Audio(cfx.clone()) };
+                            v.extend(super::fxregion::AudioRegion::new(&g));
+                        }
+                        v
+                    },
                     env: super::compose::sound_envelope(c),
                     noise: None,
                 })
@@ -1390,6 +1528,55 @@ impl Editor {
             .chain(super::sounds::sources(clips, self.fps))
             .chain(super::sounds::title_sources(&self.played_titles()))
             .collect()
+    }
+
+    /// For the waveform with effects: a fingerprint of what changes audio clip
+    /// `c`'s sound beyond its level (its own effects but gain and fades,
+    /// effects placed over it, the channel's), and None when there is nothing
+    /// (the file's waveform, scaled, is right then).
+    pub fn wave_fx_sig(&self, c: &Clip) -> Option<u64> {
+        let own = super::audiofx::AudioFx { gain_db: 0.0, fade_in: 0.0, fade_out: 0.0, fade_curve: 0, ..c.afx.clone() };
+        let tr = self.tracks.get(c.track)?;
+        let placed: Vec<&super::fxregion::FxRegion> = tr.fx.iter().filter(|g| g.is_audio() && g.end > c.start && g.start < c.end()).collect();
+        if own.is_empty() && placed.is_empty() && tr.cfx.is_empty() {
+            return None;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        format!("{own:?}|{:?}|{}|{}|{}|{}|{}|{}|{}", tr.cfx, c.media, c.stream, c.start, c.in_point, c.dur, c.speed, c.reverse as u8 | (c.keep_pitch as u8) << 1).hash(&mut h);
+        for g in placed {
+            format!("{}|{}|{}|{}|{:?}", g.start, g.end, g.fade_in, g.fade_out, g.fx).hash(&mut h);
+        }
+        Some(h.finish())
+    }
+
+    /// Audio clip `c`'s sound for the waveform with effects: as the mixer
+    /// plays it (timeline time), without its gain, fades and keyframes (those
+    /// are drawn onto the peaks, so dragging them redraws at once).
+    pub fn wave_source(&self, c: &Clip) -> Option<super::audio::Source> {
+        let r = super::audio::RATE as f64;
+        let tr = self.tracks.get(c.track)?;
+        let mut regions: Vec<super::fxregion::AudioRegion> = tr.fx.iter().filter(|g| g.end > c.start && g.start < c.end()).filter_map(super::fxregion::AudioRegion::new).collect();
+        if !tr.cfx.is_empty() {
+            let g = super::fxregion::FxRegion { id: 0, start: c.start, end: c.end(), fade_in: 0.0, fade_out: 0.0, label: "Channel".into(), fx: super::fxregion::RegionFx::Audio(tr.cfx.clone()) };
+            regions.extend(super::fxregion::AudioRegion::new(&g));
+        }
+        Some(super::audio::Source {
+            pcm: self.audio.pcm(c.media, c.stream)?,
+            start: (c.start * r).round() as i64,
+            src_in: (c.in_point * r).round() as i64,
+            len: (c.dur * r).round() as i64,
+            track: c.track,
+            fx: super::audiofx::AudioFx { gain_db: 0.0, fade_in: 0.0, fade_out: 0.0, fade_curve: 0, ..c.afx.clone() },
+            st: Default::default(),
+            speed: c.speed,
+            reverse: c.reverse,
+            keep_pitch: c.keep_pitch,
+            grains: Vec::new(),
+            regions,
+            env: Vec::new(),
+            noise: None,
+        })
     }
 
     /// Mixer sources for previewing a media item (its enabled audio streams).
@@ -1483,6 +1670,8 @@ impl Editor {
             levels: Vec::new(),
             ducks: Vec::new(),
             fx: Vec::new(),
+            out: 1,
+            cfx: Default::default(),
         };
         match kind {
             // New video tracks go on top of the media tracks (below Titles; V1
@@ -1636,8 +1825,9 @@ impl Editor {
             }
         } else {
             match target {
-                // Titles only take titles: media goes to the main video track.
                 Some(t) if self.tracks.get(t).is_some_and(|t| t.kind == TrackKind::Video && !t.titles) => t,
+                // Titles only take titles: media aimed there gets a video track of its own.
+                Some(t) if self.tracks.get(t).is_some_and(|t| t.titles) => self.add_track(TrackKind::Video, ""),
                 _ => media_tracks(self).last().copied().unwrap_or(0),
             }
         };
@@ -1645,9 +1835,20 @@ impl Editor {
             Some(t) => self.tracks_of(TrackKind::Audio).iter().position(|a| *a == t).unwrap_or(0),
             None => 0,
         };
-        // (stream, label, audio slot, plan row)
+        // (stream, channel name, audio slot, plan row): the name typed in the
+        // picker names the channel (track) the stream goes to; the clip keeps
+        // its source's own name (see clip_name).
         let mut audio: Vec<(usize, String, usize, Option<AddRow>)> = Vec::new();
         let streams: Vec<(usize, &crate::media::StreamInfo)> = info.streams.iter().filter(|s| s.kind == StreamKind::Audio).enumerate().collect();
+        // A clip's name: the file's, and the stream's own name when the file has
+        // several sound tracks (e.g. "2026-11-20 14-03.mkv - Microphone").
+        let clip_name = |stream: usize| -> String {
+            let file = info.file_name();
+            match streams.iter().find(|(_, st)| st.index == stream) {
+                Some((n, st)) if streams.len() > 1 => format!("{file} - {}", st.label(*n)),
+                _ => file,
+            }
+        };
         match plan {
             Some(p) => {
                 for row in p.audio.iter().filter(|r| r.chosen) {
@@ -1761,7 +1962,7 @@ impl Editor {
                 }
             }
             let id = self.new_id();
-            self.clips.push(Clip { id, stream, track, label, kind: TrackKind::Audio, ..base.clone() });
+            self.clips.push(Clip { id, stream, track, label: clip_name(stream), kind: TrackKind::Audio, ..base.clone() });
             new_ids.push(id);
         }
         self.selected = new_ids;
@@ -1999,7 +2200,7 @@ impl Editor {
         };
         let before = self.snapshot(label);
         let all = self.clips.clone();
-        self.drag = Some(EditDrag { kind, start, start_track, button, orig, all, moved: false, before });
+        self.drag = Some(EditDrag { kind, start, start_track, button, orig, all, moved: false, before, last_ok: None, added_at: None });
     }
 
     /// Apply the drag for a pointer `dt` seconds and `dtrack` tracks from
@@ -2009,12 +2210,26 @@ impl Editor {
         let dt = self.snap_frame(dt);
         let applied = match &d.kind {
             DragKind::Move { kind } => {
+                // Placed afresh each time from the timeline as it was at the
+                // press (snapping to it too), the way a dropped file is.
+                self.restore(d.before.clone());
                 let min_start = d.orig.iter().map(|c| c.start).fold(f64::MAX, f64::min);
                 let dt = self.snap_frame(self.snap_move(&d.orig, dt, snap_tol).max(-min_start));
-                if self.apply_move(&d.orig, dt, *kind, dtrack) {
+                if self.move_place(&d, dt, *kind, dtrack) {
+                    if let Some(dr) = self.drag.as_mut() {
+                        dr.last_ok = Some((dt, dtrack));
+                    }
                     dt
                 } else {
-                    0.0
+                    // Nowhere to go there: where it last could go.
+                    self.restore(d.before.clone());
+                    match d.last_ok {
+                        Some((ldt, ltr)) if self.move_place(&d, ldt, *kind, ltr) => ldt,
+                        _ => {
+                            self.restore(d.before.clone());
+                            0.0
+                        }
+                    }
                 }
             }
             DragKind::Trim(edge) => {
@@ -2039,9 +2254,147 @@ impl Editor {
         applied
     }
 
+    /// Moved clips put back into the timeline (as it was at the press, the
+    /// dragged clips taken out) `dt` later and, those of `kind`, `dtrack`
+    /// tracks over, the way a dropped file is placed (`self.place`, the keys
+    /// held): onto the Titles track they go to a new video track instead;
+    /// with Ctrl (`new_track`) a track that is busy there is swapped for a
+    /// free one of its kind, else a new one; with Alt (`split_insert`)
+    /// everything is cut at the drop point and room is made; otherwise, where
+    /// they would overlap, they go in at the nearer edge of the clip under
+    /// them and what follows moves later. Where they came from closes up
+    /// first (what followed moves back into the space). False (state left to the caller to
+    /// put back) where that can't be done (a locked track, still overlapping).
+    fn move_place(&mut self, d: &EditDrag, dt: f64, kind: TrackKind, dtrack: i64) -> bool {
+        if let Some(dr) = self.drag.as_mut() {
+            dr.added_at = None;
+        }
+        let moving: HashSet<u64> = d.orig.iter().map(|c| c.id).collect();
+        let order: std::collections::HashMap<u64, usize> = d.all.iter().enumerate().map(|(i, c)| (c.id, i)).collect();
+        let mut placed: Vec<Clip> = Vec::with_capacity(d.orig.len());
+        for c in &d.orig {
+            let mut n = c.clone();
+            n.start = c.start + dt;
+            if c.kind == kind && dtrack != 0 {
+                let t = c.track as i64 + dtrack;
+                if t < 0 || t >= self.tracks.len() as i64 || self.tracks[t as usize].kind != c.kind {
+                    return false;
+                }
+                n.track = t as usize;
+            }
+            if n.start < -1e-6 {
+                return false;
+            }
+            n.start = n.start.max(0.0);
+            placed.push(n);
+        }
+        self.clips.retain(|c| !moving.contains(&c.id));
+        // What followed the moved clips closes up behind them (as a ripple
+        // delete), so a small move doesn't push its neighbours along.
+        let spans: Vec<(f64, f64)> = d.orig.iter().map(|c| (c.start, c.end())).collect();
+        self.close_spans(spans);
+        // A new video track inserted at `at`: the placed clips' tracks follow.
+        let shift_for = |placed: &mut Vec<Clip>, at: usize| {
+            for n in placed.iter_mut() {
+                if n.track >= at {
+                    n.track += 1;
+                }
+            }
+        };
+        // The Titles track takes titles only: media aimed there gets a track of its own.
+        if placed.iter().any(|n| self.tracks[n.track].titles) {
+            let titled: Vec<bool> = placed.iter().map(|n| self.tracks[n.track].titles).collect();
+            let at = self.add_track(TrackKind::Video, "");
+            if let Some(dr) = self.drag.as_mut() {
+                dr.added_at = Some(at);
+            }
+            shift_for(&mut placed, at);
+            for (n, t) in placed.iter_mut().zip(titled) {
+                if t {
+                    n.track = at;
+                }
+            }
+        }
+        let none = HashSet::new();
+        let busy = |e: &Editor, placed: &[Clip], track: usize| placed.iter().filter(|n| n.track == track).any(|n| e.conflict(track, n.start, n.end(), &none).is_some());
+        let (a, b) = placed.iter().fold((f64::MAX, 0f64), |(a, b), n| (a.min(n.start), b.max(n.end())));
+        if self.place.new_track {
+            // Ctrl: each busy target track swapped for a free one, or a new one
+            // (clips that aim at one track stay together).
+            let grp: Vec<usize> = placed.iter().map(|n| n.track).collect();
+            let mut keys = grp.clone();
+            keys.sort_unstable();
+            keys.dedup();
+            let mut taken: Vec<usize> = Vec::new();
+            for key in keys {
+                let idx: Vec<usize> = (0..placed.len()).filter(|&i| grp[i] == key).collect();
+                let fits = |e: &Editor, placed: &[Clip], o: usize| idx.iter().all(|&i| e.conflict(o, placed[i].start, placed[i].end(), &none).is_none());
+                let t = placed[idx[0]].track;
+                if fits(self, &placed, t) && !self.tracks[t].locked {
+                    taken.push(t);
+                    continue;
+                }
+                let k = self.tracks[t].kind;
+                let free = self.tracks_of(k).into_iter().find(|&o| !self.tracks[o].titles && !self.tracks[o].locked && !taken.contains(&o) && fits(self, &placed, o));
+                let to = match free {
+                    Some(o) => o,
+                    None => {
+                        let at = self.add_track(k, "");
+                        if k == TrackKind::Video {
+                            if let Some(dr) = self.drag.as_mut() {
+                                dr.added_at = Some(at);
+                            }
+                            shift_for(&mut placed, at);
+                            for x in taken.iter_mut().filter(|x| **x >= at) {
+                                *x += 1;
+                            }
+                        }
+                        at
+                    }
+                };
+                for &i in &idx {
+                    placed[i].track = to;
+                }
+                taken.push(to);
+            }
+        } else if self.place.split_insert {
+            // Alt: cut at the drop point and make room there.
+            let at = self.snap_frame(a);
+            self.split_all_inner(at, None, false);
+            if placed.iter().any(|n| busy(self, std::slice::from_ref(n), n.track)) {
+                self.make_room(at, b - a);
+            }
+        } else if placed.iter().any(|n| busy(self, std::slice::from_ref(n), n.track)) {
+            // In between: at the nearer edge of the clip under the drop, the rest later.
+            let under = placed.iter().find_map(|n| self.clips.iter().find(|c| c.track == n.track && a > c.start + 1e-6 && a < c.end() - 1e-6)).map(|c| (c.start, c.end()));
+            let at = match under {
+                Some((s, e)) => {
+                    if a - s < e - a {
+                        s
+                    } else {
+                        e
+                    }
+                }
+                None => a,
+            };
+            for n in placed.iter_mut() {
+                n.start += at - a;
+            }
+            self.make_room(at, b - a);
+        }
+        if placed.iter().any(|n| self.tracks[n.track].locked || n.start < -1e-6 || self.conflict(n.track, n.start, n.end(), &none).is_some()) {
+            return false;
+        }
+        self.clips.extend(placed);
+        // (The clips' order as before: an undo step only for a real change.)
+        self.clips.sort_by_key(|c| order.get(&c.id).copied().unwrap_or(usize::MAX));
+        true
+    }
+
     /// Finish the drag; returns the history label if it changed anything.
     pub fn end_drag(&mut self) -> Option<String> {
         let d = self.drag.take()?;
+        self.place = Place::default();
         if matches!(d.kind, DragKind::Box { .. }) || !d.moved {
             return None;
         }
@@ -2179,6 +2532,26 @@ mod tests {
         assert_eq!(landed, vec![2, 3]);
     }
 
+    /// Names typed in the track picker name the channels; the clips keep
+    /// their source's names.
+    #[test]
+    fn picker_names_go_to_channels_not_clips() {
+        let mut e = Editor::default();
+        let a = super::tests_support::add(&mut e, 2, 10.0);
+        let mut plan = e.default_plan(a, None);
+        plan.audio.iter_mut().for_each(|r| r.chosen = true);
+        plan.audio[0].name = "Exdocious".into();
+        plan.audio[1].name = "Game".into();
+        assert!(e.insert_media_with(a, 0.0, None, Some(&plan)));
+        let file = e.media_item(a).unwrap().info.file_name();
+        let audio: Vec<&Clip> = e.clips.iter().filter(|c| c.kind == TrackKind::Audio).collect();
+        assert_eq!(audio.len(), 2);
+        for (c, want) in audio.iter().zip(["Exdocious", "Game"]) {
+            assert_eq!(e.tracks[c.track].label, want, "the channel takes the typed name");
+            assert!(c.label.starts_with(&file), "the clip keeps the file's name: {}", c.label);
+        }
+    }
+
     /// Alt = cut at the drop point and make room.
     #[test]
     fn drop_modes() {
@@ -2189,7 +2562,7 @@ mod tests {
         let b = super::tests_support::add(&mut e, 1, 4.0);
         assert!(e.insert_media(a, 0.0, Some(titles)));
         let ca = e.clips.iter().find(|c| c.media == a && c.kind == TrackKind::Video).unwrap().clone();
-        assert!(!e.tracks[ca.track].titles, "media dropped on Titles goes to Main");
+        assert!(!e.tracks[ca.track].titles, "media dropped on Titles gets a video track of its own");
         // Ctrl at 3 s: onto a free video track, the first clip untouched.
         e.place = Place { new_track: true, split_insert: false };
         assert!(e.insert_media(b, 3.0, None));

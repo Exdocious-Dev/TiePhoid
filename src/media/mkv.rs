@@ -34,6 +34,11 @@ const ID_DEFAULTDURATION: u32 = 0x23E383;
 const ID_VIDEO: u32 = 0xE0;
 const ID_PIXELWIDTH: u32 = 0xB0;
 const ID_PIXELHEIGHT: u32 = 0xBA;
+const ID_ALPHAMODE: u32 = 0x53C0;
+const ID_BLOCKADDITIONS: u32 = 0x75A1;
+const ID_BLOCKMORE: u32 = 0xA6;
+const ID_BLOCKADDID: u32 = 0xEE;
+const ID_BLOCKADDITIONAL: u32 = 0xA5;
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLINGFREQ: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
@@ -441,6 +446,7 @@ impl MkvDemuxer {
                             match vid {
                                 ID_PIXELWIDTH => s.width = self.rd.uint(vsz)? as u32,
                                 ID_PIXELHEIGHT => s.height = self.rd.uint(vsz)? as u32,
+                                ID_ALPHAMODE => s.alpha = self.rd.uint(vsz)? == 1,
                                 _ => self.rd.skip(vsz)?,
                             }
                         }
@@ -568,6 +574,7 @@ impl MkvDemuxer {
             };
             self.queue.push_back(Packet {
                 stream,
+                alpha: None,
                 pts: base + i as f64 * dur,
                 dur,
                 key: key && i == 0,
@@ -659,10 +666,35 @@ impl Demuxer for MkvDemuxer {
                     }
                     let end = self.rd.pos + sz;
                     let (mut block, mut dur, mut has_ref) = (None, None, false);
+                    let mut alpha = None;
                     while self.rd.pos < end {
                         let Some((cid, csz)) = self.rd.header()? else { break };
                         match cid {
                             ID_BLOCK => block = Some(self.rd.bytes(csz)?),
+                            // BlockAdditions > BlockMore: BlockAddID (default 1), BlockAdditional.
+                            ID_BLOCKADDITIONS => {
+                                let ae = self.rd.pos + csz;
+                                while self.rd.pos < ae {
+                                    let Some((mid, msz)) = self.rd.header()? else { break };
+                                    if mid != ID_BLOCKMORE {
+                                        self.rd.skip(msz)?;
+                                        continue;
+                                    }
+                                    let me = self.rd.pos + msz;
+                                    let (mut add_id, mut data) = (1u64, None);
+                                    while self.rd.pos < me {
+                                        let Some((fid, fsz)) = self.rd.header()? else { break };
+                                        match fid {
+                                            ID_BLOCKADDID => add_id = self.rd.uint(fsz)?,
+                                            ID_BLOCKADDITIONAL => data = Some(self.rd.bytes(fsz)?),
+                                            _ => self.rd.skip(fsz)?,
+                                        }
+                                    }
+                                    if add_id == 1 && data.is_some() {
+                                        alpha = data;
+                                    }
+                                }
+                            }
                             ID_BLOCKDURATION => dur = Some(self.rd.uint(csz)?),
                             ID_REFERENCEBLOCK => {
                                 has_ref = true;
@@ -672,7 +704,14 @@ impl Demuxer for MkvDemuxer {
                         }
                     }
                     if let Some(b) = block {
+                        let before = self.queue.len();
                         self.parse_block(b, false, !has_ref, dur);
+                        // (The addition belongs to the block's frame; laced blocks carry none.)
+                        if self.queue.len() == before + 1 {
+                            if let Some(p) = self.queue.back_mut() {
+                                p.alpha = alpha;
+                            }
+                        }
                     }
                 }
                 _ => {

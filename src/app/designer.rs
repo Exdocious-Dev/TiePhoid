@@ -60,6 +60,17 @@ pub struct Designer {
     key_clone: Option<(usize, usize, i32, Option<usize>)>,
     /// The "+ Sound here" list is open at (x, y).
     sound_dd: Option<(i32, i32)>,
+    /// That list replaces this sound's file instead of adding one.
+    sound_replace: Option<usize>,
+    /// A sound mark's right-click menu at (x, y).
+    sound_menu: Option<(i32, i32, usize)>,
+    /// A sound mark being dragged along the time bar.
+    sound_drag: Option<usize>,
+    /// Whether the designer was blocked by what is over it (its own menus
+    /// are drawn with this, everything else blocked while one is open).
+    outer_blocked: bool,
+    /// "From a file..." was picked in the sound list (draw passes it on).
+    want_sound_file: bool,
     /// The timeline's zoom buttons stay open (clicked), as on the editor's timeline.
     zoom_pinned: bool,
     /// The zoom buttons are showing (the pointer went to the magnifier).
@@ -149,6 +160,9 @@ pub enum DesignerUi {
     Apply,
     /// Open the file browser for a PNG picture layer.
     PickPicture,
+    /// Open the file browser for a sound file (copied into the sounds folder,
+    /// then placed at the playhead).
+    PickSound,
     /// Put the timeline title back as it was (undo the live changes) and close.
     Revert,
     Notify(String),
@@ -189,7 +203,7 @@ impl Designer {
             tl_scroll: 0.0,
             tl_vscroll: 0,
             key_drag: None,
-            sound_dd: None, key_clone: None, zoom_pinned: false, on_top: false, follows: None, zoom_open: false, bar_anchor: None, detached: false, pos: None, move_drag: None,
+            sound_dd: None, sound_replace: None, sound_menu: None, sound_drag: None, outer_blocked: false, want_sound_file: false, key_clone: None, zoom_pinned: false, on_top: false, follows: None, zoom_open: false, bar_anchor: None, detached: false, pos: None, move_drag: None,
         };
         d.name.set(&d.design.name);
         d.load_text();
@@ -221,6 +235,12 @@ impl Designer {
         if let Some(Content::Text { text, .. }) = self.design.layers.get(self.sel).map(|l| &l.content) {
             self.text.set(text);
         }
+    }
+
+    /// Adds a sound (a file name in the sounds folder) at the playhead.
+    pub fn add_sound(&mut self, name: &str) {
+        self.design.sounds.push(design::TitleSound { t: self.t, name: name.to_string(), db: -6.0 });
+        self.design.sounds.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
 
     /// Adds a PNG picture layer (from the file browser).
@@ -273,7 +293,12 @@ impl Designer {
         let mut res = DesignerUi::None;
         // The colour wheel is on top: under it, nothing else takes the mouse.
         let was_blocked = ui.blocked;
+        self.outer_blocked = was_blocked;
         if self.wheel.is_some() && (self.wheel_rect.contains(ui.inp.mx, ui.inp.my) || self.wheel_grab != 0) {
+            ui.blocked = true;
+        }
+        // One of its own menus open: it takes every click, nothing under it reacts.
+        if self.sound_dd.is_some() || self.sound_menu.is_some() {
             ui.blocked = true;
         }
         let m = 24 * s;
@@ -576,6 +601,9 @@ impl Designer {
 
         // ---- keyframe strip
         self.draw_strip(ui, strip);
+        if std::mem::take(&mut self.want_sound_file) {
+            res = DesignerUi::PickSound;
+        }
 
         // ---- apply / close
         let ab = Rect::new(right.x, body.bottom() - rh, right.w / 2 - 3 * s, rh);
@@ -1040,7 +1068,7 @@ impl Designer {
         if sr.right() <= inner.right() && ui.button(id("ds-sound"), sr, sl) {
             self.sound_dd = if self.sound_dd.is_some() { None } else { Some((sr.x, sr.bottom())) };
         }
-        ui.tip(sr, "A sound at the playhead (from the sounds folder: whooshes, hits, risers...). It plays with the title in the preview and exports; right-click its mark on the ruler to remove it.");
+        ui.tip(sr, "A sound at the playhead (from the sounds folder: whooshes, hits, risers..., or a file of your own). It plays with the title in the preview and exports. Drag its mark on the time bar to move it; right-click it to change its volume, swap it or remove it.");
         // ---- the timeline: ruler, then one lane per layer
         let names_w = 110 * s;
         // The ease choices: beside their label, or under it when the strip is narrow.
@@ -1107,23 +1135,38 @@ impl Designer {
         let ex = t2x(len);
         ui.c.fill_rect(Rect::new(ex, ruler.y, (ruler.right() - ex).max(0), lanes.bottom() - ruler.y), with_alpha(0, 90));
         ui.c.pop_clip();
-        let rb = ui.behave(id("ds-ruler"), ruler);
-        let mut remove_sound = None;
-        for (i, snd) in self.design.sounds.iter().enumerate() {
-            let sx = t2x(snd.t);
-            if sx < ruler.x || sx > ruler.right() {
+        // The sounds' marks first (they take a press before the time bar does):
+        // drag one to move it, right-click for its menu.
+        if !ui.inp.down[0] && self.sound_drag.take().is_some() {
+            self.design.sounds.sort_by(|a, b| a.t.total_cmp(&b.t));
+        }
+        for i in 0..self.design.sounds.len() {
+            let (st, name, db) = (self.design.sounds[i].t, self.design.sounds[i].name.clone(), self.design.sounds[i].db);
+            let sx = t2x(st);
+            if sx < ruler.x - 6 * s || sx > ruler.right() + 6 * s {
                 continue;
             }
-            let m = Rect::new(sx - 5 * s, ruler.bottom() - 10 * s, 10 * s, 10 * s);
-            ui.c.fill_triangle([(sx, m.bottom()), (m.x, m.y), (m.right(), m.y)], rgb(255, 150, 40));
-            ui.tip(m, &format!("Sound: {} at {:.2} s ({:+.0} dB) - right-click removes it", snd.name, snd.t, snd.db));
-            if ui.hover(m) && ui.inp.pressed[1] {
-                remove_sound = Some(i);
+            let m = Rect::new(sx - 6 * s, ruler.bottom() - 12 * s, 12 * s, 12 * s);
+            let bh = ui.behave(id_n("ds-snd", i), m);
+            let lit = bh.hovered || bh.held || self.sound_drag == Some(i) || self.sound_menu.is_some_and(|x| x.2 == i);
+            ui.c.fill_triangle([(sx, m.bottom()), (m.x, m.y), (m.right(), m.y)], if lit { rgb(255, 200, 110) } else { rgb(255, 150, 40) });
+            if lit {
+                ui.st.cursor = crate::platform::Cursor::ResizeH;
+            }
+            let short = name.rsplit_once('.').map_or(name.as_str(), |(a, _)| a).to_string();
+            ui.tip(m, &format!("Sound: {short} at {st:.2} s ({db:+.0} dB). Drag to move it; right-click to change its volume, swap or remove it"));
+            if bh.held && ui.inp.pressed[0] {
+                self.sound_drag = Some(i);
+            }
+            if self.sound_drag == Some(i) && bh.held {
+                self.design.sounds[i].t = (x2t(ui.inp.mx).max(0.0) * 100.0).round() / 100.0;
+                self.design.sounds[i].t = self.design.sounds[i].t.min(len);
+            }
+            if ui.hover(m) && ui.inp.pressed[1] && !ui.blocked {
+                self.sound_menu = Some((ui.inp.mx, ui.inp.my, i));
             }
         }
-        if let Some(i) = remove_sound {
-            self.design.sounds.remove(i);
-        }
+        let rb = ui.behave(id("ds-ruler"), ruler);
         if rb.held {
             self.playing = None;
             let t = x2t(ui.inp.mx).clamp(0.0, len);
@@ -1257,18 +1300,77 @@ impl Designer {
                 }
             }
         }
+        // Its menus, over everything (drawn with what was over the designer only).
+        let inner_blocked = ui.blocked;
+        ui.blocked = self.outer_blocked;
         if let Some((ax, ay)) = self.sound_dd {
             let names = super::sounds::list();
-            let rows: Vec<(String, bool)> = if names.is_empty() { vec![("No sounds in the sounds folder yet".into(), false)] } else { names.iter().map(|n| (n.rsplit_once('.').map_or(n.as_str(), |(a, _)| a).to_string(), true)).collect() };
+            // First a file of your own (copied into the sounds folder), then the folder's sounds.
+            let mut rows: Vec<(String, bool)> = vec![("From a file...".into(), true), (String::new(), false)];
+            if names.is_empty() {
+                rows.push(("No sounds in the sounds folder yet".into(), false));
+            } else {
+                rows.extend(names.iter().map(|n| (n.rsplit_once('.').map_or(n.as_str(), |(a, _)| a).to_string(), true)));
+            }
             let (picked, close) = super::timeline_popups::menu_list(ui, "ds-sound-list", ax, ay, &rows);
-            if let Some(i) = picked.filter(|i| *i < names.len()) {
-                self.design.sounds.push(design::TitleSound { t: self.t, name: names[i].clone(), db: -6.0 });
-                self.design.sounds.sort_by(|a, b| a.t.total_cmp(&b.t));
-                self.sound_dd = None;
-            } else if close {
-                self.sound_dd = None;
+            match picked {
+                Some(0) => {
+                    self.want_sound_file = true;
+                    self.sound_dd = None;
+                }
+                Some(k) if k >= 2 && k - 2 < names.len() => {
+                    let name = names[k - 2].clone();
+                    match self.sound_replace.take() {
+                        Some(si) if si < self.design.sounds.len() => self.design.sounds[si].name = name,
+                        _ => self.add_sound(&name),
+                    }
+                    self.sound_dd = None;
+                }
+                _ if close => {
+                    self.sound_dd = None;
+                    self.sound_replace = None;
+                }
+                _ => {}
             }
         }
+        if let Some((ax, ay, si)) = self.sound_menu {
+            match self.design.sounds.get(si).map(|x| x.db) {
+                None => self.sound_menu = None,
+                Some(db) => {
+                    let rows: Vec<(String, bool)> = vec![
+                        (format!("Volume {db:+.0} dB"), false),
+                        ("Louder".into(), db < 12.0),
+                        ("Quieter".into(), db > -40.0),
+                        (String::new(), false),
+                        ("Swap for another sound...".into(), true),
+                        ("Move it to the playhead".into(), true),
+                        (String::new(), false),
+                        ("Remove".into(), true),
+                    ];
+                    let (picked, close) = super::timeline_popups::menu_list(ui, "ds-sound-menu", ax, ay, &rows);
+                    match picked {
+                        Some(1) => self.design.sounds[si].db = (db + 3.0).min(12.0),
+                        Some(2) => self.design.sounds[si].db = (db - 3.0).max(-40.0),
+                        Some(4) => {
+                            self.sound_replace = Some(si);
+                            self.sound_dd = Some((ax, ay));
+                        }
+                        Some(5) => {
+                            self.design.sounds[si].t = self.t.clamp(0.0, len);
+                            self.design.sounds.sort_by(|a, b| a.t.total_cmp(&b.t));
+                        }
+                        Some(7) => {
+                            self.design.sounds.remove(si);
+                        }
+                        _ => {}
+                    }
+                    if close {
+                        self.sound_menu = None;
+                    }
+                }
+            }
+        }
+        ui.blocked = inner_blocked;
         ui.blocked = lanes_blocked;
         // The scroll bar under the lanes (short of the zoom corner), then the corner on top.
         let track = Rect::new(foot.x, foot.y + 3 * s, (foot.w - zc - 12 * s).max(20 * s), foot.h - 6 * s);

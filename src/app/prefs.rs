@@ -393,6 +393,9 @@ pub struct Prefs {
     /// Where offices live (empty: Documents\Tiephoid\Offices); a shared drive
     /// lets a team work in the same offices.
     pub offices_dir: String,
+    /// Your name: needed when the offices folder is on another computer, so
+    /// the people sharing it see who added or changed what.
+    pub user_name: String,
     /// Interface scale: 0 = automatic (DPI), else 1..=4.
     pub ui_scale: u8,
     /// Smooth interface text (the system font, anti-aliased) or the pixel font.
@@ -424,6 +427,8 @@ pub struct Prefs {
     pub fade_out: f64,
     pub fade_curve: u8,
     pub waveforms: bool,
+    /// Waveforms show the clips' effects (off: the file's sound as it is; lighter on slow PCs).
+    pub wave_fx: bool,
     /// Track rows: 0 compact, 1 normal, 2 large.
     pub row_size: u8,
     /// Show "A1" / "V1" beside named tracks.
@@ -454,7 +459,7 @@ pub struct Prefs {
     pub export_dir: PathBuf,
     // Performance
     pub hw_decode: bool,
-    /// Exports through the graphics card's encoder (else Windows' software encoder).
+    /// Exports through the graphics card's encoder (else Tiephoid's own).
     pub hw_encode: bool,
     /// Older PCs: previews skip the decoders' smoothing filters (exports never do).
     pub light_preview: bool,
@@ -503,6 +508,7 @@ impl Default for Prefs {
         Prefs {
             theme: "neon_dark".into(),
             offices_dir: String::new(),
+            user_name: String::new(),
             ui_scale: 0,
             smooth_text: true,
             status_bar: true,
@@ -523,6 +529,7 @@ impl Default for Prefs {
             fade_out: 0.5,
             fade_curve: 0,
             waveforms: true,
+            wave_fx: true,
             row_size: 1,
             track_ids: false,
             volume: 80,
@@ -640,7 +647,7 @@ impl Prefs {
         if let Some(d) = p.parent() {
             std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
         }
-        std::fs::write(&p, self.to_text()).map_err(|e| e.to_string())?;
+        crate::app::safe_write::write_atomic(&p, self.to_text()).map_err(|e| e.to_string())?;
         Ok(p)
     }
 
@@ -658,6 +665,7 @@ impl Prefs {
             match k {
                 "general.theme" => p.theme = v.to_string(),
                 "general.offices_dir" => p.offices_dir = v.to_string(),
+                "general.user_name" => p.user_name = v.to_string(),
                 "general.ui_scale" => p.ui_scale = num(4).map(|n| n as u8).unwrap_or(p.ui_scale),
                 "general.status_bar" => p.status_bar = b(v),
                 "general.smooth_text" => p.smooth_text = b(v),
@@ -686,6 +694,7 @@ impl Prefs {
                 "audio.fade_out" => p.fade_out = v.parse::<f64>().map(|x| x.clamp(0.0, 30.0)).unwrap_or(p.fade_out),
                 "audio.fade_curve" => p.fade_curve = v.parse::<u8>().map(|x| x.min(3)).unwrap_or(p.fade_curve),
                 "timeline.waveforms" => p.waveforms = b(v),
+                "timeline.wave_fx" => p.wave_fx = b(v),
                 "timeline.row_size" => p.row_size = num(2).map(|n| n as u8).unwrap_or(p.row_size),
                 "timeline.track_ids" => p.track_ids = b(v),
                 "playback.volume" => p.volume = num(100).map(|n| n as u8).unwrap_or(p.volume),
@@ -749,6 +758,7 @@ impl Prefs {
         };
         kv("general.theme", self.theme.clone());
         kv("general.offices_dir", self.offices_dir.clone());
+        kv("general.user_name", self.user_name.clone());
         kv("general.ui_scale", self.ui_scale.to_string());
         kv("general.status_bar", self.status_bar.to_string());
         kv("general.smooth_text", self.smooth_text.to_string());
@@ -773,6 +783,7 @@ impl Prefs {
         kv("audio.fade_out", self.fade_out.to_string());
         kv("audio.fade_curve", self.fade_curve.to_string());
         kv("timeline.waveforms", self.waveforms.to_string());
+        kv("timeline.wave_fx", self.wave_fx.to_string());
         kv("timeline.row_size", self.row_size.to_string());
         kv("timeline.track_ids", self.track_ids.to_string());
         kv("playback.volume", self.volume.to_string());

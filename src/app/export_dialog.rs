@@ -5,6 +5,7 @@
 use super::editor::{timecode, Editor};
 use super::export::{ExportJob, ExportProgress, Quality};
 use crate::gfx::{font, rgb, with_alpha, Rect};
+use crate::ui::textfield::TextField;
 use crate::ui::{id, id_n, Ui};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,8 @@ const SIZES: [(&str, usize, usize); 6] = [("Sequence", 0, 0), ("1080p", 0, 1080)
 
 pub struct ExportDialog {
     pub path: PathBuf,
+    /// Free space where it goes: (for which path, looked at when, bytes).
+    free: Option<(PathBuf, std::time::Instant, Option<u64>)>,
     size: usize,
     quality: Quality,
     codec: crate::platform::hwenc::VideoCodec,
@@ -38,11 +41,112 @@ pub struct ExportDialog {
     pub on_top: bool,
     /// Exports added with "Add to queue", each a snapshot of the timeline then.
     queue: Vec<ExportJob>,
+    /// Several sound tracks: the choices (written into the project by the
+    /// app each frame, see `apply_sound`).
+    sound: SoundDraft,
+    /// What the settings view shows: the settings, the sound tracks, or the
+    /// question about muted / soloed channels.
+    page: Page,
+    /// Asked and answered: do this now (after "Unmute all" took effect).
+    pending: Option<Go>,
     /// Running exports.
     running: Option<Batch>,
     /// Final message when done.
     done: Option<Result<String, String>>,
     error: Option<String>,
+}
+
+/// The export dialog's sound track choices (see Editor::multi_sound).
+struct SoundDraft {
+    on: bool,
+    names: Vec<TextField>,
+    /// Per timeline track: Track::out.
+    outs: Vec<u64>,
+    /// The sound tracks page: which sections are open (the baseline's, then
+    /// one per track), how far it is scrolled, the track being dragged
+    /// (its index, and where the pointer took it).
+    base_open: bool,
+    open: Vec<bool>,
+    scroll: i32,
+    drag: Option<(usize, i32)>,
+}
+
+impl SoundDraft {
+    fn names(&self) -> Vec<String> {
+        self.names.iter().map(|f| f.text.trim().to_string()).collect()
+    }
+
+    /// A new sound track, with the baseline channels ticked; its index.
+    fn add_track(&mut self) -> usize {
+        for f in &mut self.names {
+            f.focused = false;
+        }
+        self.names.push(TextField { focused: true, ..Default::default() });
+        self.open.push(true);
+        let k = self.names.len();
+        for o in &mut self.outs {
+            if *o & 1 != 0 {
+                *o |= 1 << k;
+            }
+        }
+        k - 1
+    }
+
+    /// Track `from` moved to `to` (its ticks with it).
+    fn move_track(&mut self, from: usize, to: usize) {
+        let n = self.names.len();
+        if from >= n || to >= n || from == to {
+            return;
+        }
+        let f = self.names.remove(from);
+        self.names.insert(to, f);
+        let o = self.open.remove(from);
+        self.open.insert(to, o);
+        for out in &mut self.outs {
+            let mut bits: Vec<bool> = (0..n).map(|k| (*out >> (k + 1)) & 1 != 0).collect();
+            let b = bits.remove(from);
+            bits.insert(to, b);
+            let mut v = *out & 1;
+            for (k, on) in bits.into_iter().enumerate() {
+                if on {
+                    v |= 1 << (k + 1);
+                }
+            }
+            *out = v | (*out & !((1u64 << (n + 1)) - 1));
+        }
+    }
+
+    /// Track `k` taken away (the later ones move up, their ticks with them).
+    fn remove_track(&mut self, k: usize) {
+        if k >= self.names.len() {
+            return;
+        }
+        self.names.remove(k);
+        self.open.remove(k);
+        let k = k + 1;
+        for out in &mut self.outs {
+            let low = *out & ((1u64 << k) - 1);
+            let high = if k + 1 < 64 { *out >> (k + 1) } else { 0 };
+            *out = low | (high << k);
+        }
+        if self.names.is_empty() {
+            self.on = false;
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Go {
+    Export,
+    Queue,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Settings,
+    Tracks,
+    /// Some channels are muted or soloed: ask before `Go`.
+    Ask(Go),
 }
 
 /// Exports run one after another: the one being written and those waiting.
@@ -152,6 +256,8 @@ pub enum ExportUi {
     Hide(Batch),
     /// Choose the output file in the file browser.
     Browse,
+    /// Unmute (and un-solo) every channel, then the export goes on.
+    UnmuteAll,
 }
 
 /// The user's Videos folder (Windows / Linux), if it exists.
@@ -191,6 +297,7 @@ fn default_path(ed: &Editor, folder: u8, last: &std::path::Path) -> PathBuf {
 impl ExportDialog {
     pub fn new(ed: &Editor, p: &super::prefs::Prefs) -> Self {
         ExportDialog {
+            free: None,
             path: default_path(ed, p.export_folder, &p.export_dir),
             size: (p.export_size as usize).min(SIZES.len() - 1),
             quality: Quality::ALL[(p.export_quality as usize).min(2)],
@@ -203,9 +310,35 @@ impl ExportDialog {
             detached: false,
             on_top: false,
             queue: Vec::new(),
+            sound: SoundDraft {
+                on: ed.multi_sound,
+                names: ed.sound_tracks.iter().map(|n| {
+                    let mut f = TextField::default();
+                    f.set(n);
+                    f
+                }).collect(),
+                outs: ed.tracks.iter().map(|t| t.out).collect(),
+                base_open: true,
+                open: vec![false; ed.sound_tracks.len()],
+                scroll: 0,
+                drag: None,
+            },
+            page: Page::Settings,
+            pending: None,
             running: None,
             done: None,
             error: None,
+        }
+    }
+
+    /// The sound track choices into the project (kept with it).
+    pub fn apply_sound(&self, ed: &mut Editor) {
+        ed.multi_sound = self.sound.on;
+        ed.sound_tracks = self.sound.names();
+        if self.sound.outs.len() == ed.tracks.len() {
+            for (t, o) in ed.tracks.iter_mut().zip(&self.sound.outs) {
+                t.out = *o;
+            }
         }
     }
 
@@ -229,11 +362,50 @@ impl ExportDialog {
         }
     }
 
+    /// Screenshots: two sound tracks set up, on their page (or a channel
+    /// muted and the question about it).
+    #[cfg(test)]
+    pub fn shot_sound(&mut self, ed: &mut Editor, ask: bool) {
+        use crate::app::editor::TrackKind;
+        let a = ed.tracks_of(TrackKind::Audio);
+        while ed.tracks_of(TrackKind::Audio).len() < 3 {
+            ed.add_track(TrackKind::Audio, "");
+        }
+        let a2 = ed.tracks_of(TrackKind::Audio);
+        for (t, (label, out)) in a2.iter().zip([("Music", 0b11111u64), ("Voice EN", 0b100), ("Voice ZH", 0b10)]) {
+            ed.tracks[*t].label = label.into();
+            ed.tracks[*t].out = out;
+        }
+        let _ = a;
+        self.sound.on = true;
+        self.sound.names = ["Chinese", "English", "German", "Afrikaans"].iter().map(|n| {
+            let mut f = TextField::default();
+            f.set(n);
+            f
+        }).collect();
+        self.sound.outs = ed.tracks.iter().map(|t| t.out).collect();
+        self.sound.open = vec![false, true, false, false];
+        self.sound.base_open = false;
+        if ask {
+            ed.tracks[a2[2]].enabled = false;
+            ed.tracks[a2[0]].solo = true;
+            self.page = Page::Ask(Go::Export);
+        } else {
+            self.page = Page::Tracks;
+        }
+    }
+
+    #[cfg(test)]
+    pub fn shot_settings(&mut self) {
+        self.page = Page::Settings;
+    }
+
     /// The export the settings describe, for `range`.
     fn job(&self, ed: &Editor, range: (f64, f64), ow: usize, oh: usize) -> Result<ExportJob, String> {
         // The file type follows the format (a browsed name may have come back as .mp4).
         let path = self.path.with_extension(if self.wav { "wav" } else { "mp4" });
         ExportJob::from_editor(ed, path, range, ow, oh, self.quality).map(|mut j| {
+            j.set_sound_sets(ed.sound_sets_with(self.sound.on, &self.sound.names(), &self.sound.outs));
             j.settings.codec = self.codec;
             j.settings.own_encoder |= self.own_encoder && self.codec == crate::platform::hwenc::VideoCodec::H264;
             j.settings.video_bitrate = self.codec.bitrate_for(j.settings.video_bitrate);
@@ -245,7 +417,7 @@ impl ExportDialog {
 
     /// Its size as a popup window at UI scale `s`, and the strip that drags it (the title).
     pub fn popup_size(s: i32) -> (i32, i32, (i32, i32, i32, i32)) {
-        let (w, h) = (600 * s, 424 * s);
+        let (w, h) = (600 * s, 456 * s);
         (w, h, (0, 0, w - 160 * s, 14 * s + crate::gfx::font::line_height(2 * s) + 10 * s))
     }
 
@@ -284,7 +456,7 @@ impl ExportDialog {
         } else {
             ui.c.fill_rect(full, with_alpha(0, 140));
             let w = (600 * s).min(full.w - 40 * s);
-            let h = (424 * s).min(full.h - 40 * s);
+            let h = (456 * s).min(full.h - 40 * s);
             let b = full.center_sized(w, h);
             b
         };
@@ -352,6 +524,24 @@ impl ExportDialog {
                 if let Some(b) = self.running.take() {
                     result = ExportUi::Hide(b);
                 }
+            }
+        } else if self.page == Page::Tracks {
+            if self.tracks_page(ui, ed, body, footer) {
+                self.page = Page::Settings;
+            }
+        } else if let Page::Ask(go) = self.page {
+            match self.ask_page(ui, ed, body, footer, go) {
+                Some(Answer::Back) => self.page = Page::Settings,
+                Some(Answer::AsItIs) => {
+                    self.page = Page::Settings;
+                    self.pending = Some(go);
+                }
+                Some(Answer::Unmute) => {
+                    self.page = Page::Settings;
+                    self.pending = Some(go);
+                    result = ExportUi::UnmuteAll;
+                }
+                None => {}
             }
         } else {
             // Settings view.
@@ -496,7 +686,7 @@ impl ExportDialog {
                     if chip(ui, id("exp-own"), orr, ol, self.own_encoder) {
                         self.own_encoder = !self.own_encoder;
                     }
-                    ui.tip(orr, "Make the H.264 with Tiephoid's own encoder instead of the graphics card's or Windows' (it's used anyway where those aren't there). Slower than a graphics card, the same everywhere.");
+                    ui.tip(orr, "Make the H.264 with Tiephoid's own encoder instead of the graphics card's (it is used anyway where there is none). Slower than a graphics card, the same everywhere.");
                 }
             }
             y += rh + 6 * s;
@@ -535,6 +725,43 @@ impl ExportDialog {
                 }
             }
             y += rh + 6 * s;
+            // Sound: one mix, or several named tracks (e.g. one per language).
+            let (l, r) = row(y);
+            ui.text_left(l, "Sound", th.text_dim);
+            let mut x = r.x;
+            for (k, label) in [(false, "One mix"), (true, "Several tracks")] {
+                let cw = ui.measure(label) + 16 * s;
+                let cr = Rect::new(x, r.y, cw, rh);
+                if chip(ui, id_n("exp-sound", k as usize), cr, label, self.sound.on == k) {
+                    self.sound.on = k;
+                    if k && self.sound.names.is_empty() {
+                        if self.sound.outs.len() != ed.tracks.len() {
+                            self.sound.outs = ed.tracks.iter().map(|t| t.out).collect();
+                        }
+                        self.sound.add_track();
+                        self.page = Page::Tracks;
+                    }
+                }
+                ui.tip(cr, if k { "Several sound tracks in one file, each with its own name (e.g. English, Spanish): every one has the baseline channels (music, ambience, effects) and its own (its language's voice). Players offer them by name. As WAV: one file per track." } else { "Everything heard on the timeline, mixed into one sound track" });
+                x += cw + 6 * s;
+            }
+            if self.sound.on {
+                let su = "Set up...";
+                let sw = ui.measure(su) + 16 * s;
+                let sr = Rect::new(r.right() - sw, r.y, sw, rh);
+                if ui.button(id("exp-sound-setup"), sr, su) {
+                    self.page = Page::Tracks;
+                }
+                ui.tip(sr, "Name the sound tracks and choose the channels in each");
+                let names = self.sound.names();
+                let shown: Vec<String> = names.iter().enumerate().map(|(k, n)| if n.is_empty() { format!("Sound {}", k + 1) } else { n.clone() }).collect();
+                let lr = Rect::new(x + 4 * s, r.y, (sr.x - x - 12 * s).max(0), rh);
+                ui.c.push_clip(lr);
+                ui.text_left(lr, &format!("{}: {}", shown.len(), shown.join(", ")), th.text);
+                ui.c.pop_clip();
+                ui.tip(lr, &shown.join("\n"));
+            }
+            y += rh + 6 * s;
             // Queued exports.
             if !self.queue.is_empty() {
                 let (l, r) = row(y);
@@ -562,21 +789,58 @@ impl ExportDialog {
             let (a, bb) = self.range(ed);
             let dummy = self.job(ed, (a, bb.max(a + 0.001)), ow, oh);
             let info = match &dummy {
-                Ok(j) if self.wav => format!("Sound only: 48 kHz stereo, about {:.0} MB", (j.range.1 - j.range.0) * 48000.0 * 4.0 / 1e6),
+                Ok(j) if self.wav => format!("Sound only: 48 kHz stereo, about {:.0} MB", (j.range.1 - j.range.0) * 48000.0 * 4.0 * j.sound_count() as f64 / 1e6),
                 Ok(j) => {
-                    let mb = (j.settings.video_bitrate as f64 + j.settings.audio_bitrate as f64) * (j.range.1 - j.range.0) / 8.0 / 1e6;
+                    let mb = (j.settings.video_bitrate as f64 + j.settings.audio_bitrate as f64 * j.sound_count() as f64) * (j.range.1 - j.range.0) / 8.0 / 1e6;
                     format!("{}x{}, {:.1} Mbit/s - about {:.0} MB", ow, oh, j.settings.video_bitrate as f64 / 1e6, mb)
                 }
                 Err(e) => e.clone(),
             };
             ui.text_left(Rect::new(body.x, y, body.w, rh), &info, th.text_faint);
+            // Will it fit? (Looked at again every few seconds, not every frame.)
+            let need_mb = match &dummy {
+                Ok(j) if self.wav => (j.range.1 - j.range.0) * 48000.0 * 4.0 * j.sound_count() as f64 / 1e6,
+                Ok(j) => (j.settings.video_bitrate as f64 + j.settings.audio_bitrate as f64 * j.sound_count() as f64) * (j.range.1 - j.range.0) / 8.0 / 1e6,
+                Err(_) => 0.0,
+            };
+            let stale = self.free.as_ref().is_none_or(|(p, t, _)| *p != self.path || t.elapsed().as_secs() >= 3);
+            if stale {
+                self.free = Some((self.path.clone(), std::time::Instant::now(), crate::platform::free_space(&self.path)));
+            }
+            if let Some((_, _, Some(free))) = &self.free {
+                let free_mb = *free as f64 / 1e6;
+                if need_mb > free_mb {
+                    y += rh;
+                    let msg = format!("The drive has only {:.1} GB free; this export may need about {:.1} GB", free_mb / 1000.0, need_mb / 1000.0);
+                    ui.text_left(Rect::new(body.x, y, body.w, rh), &msg, rgb(240, 170, 80));
+                }
+            }
             if let Some(e) = &self.error {
                 ui.text_left(Rect::new(body.x, y + rh, body.w, rh), e, rgb(240, 110, 110));
             }
             if ui.button(id("exp-cancel0"), far_left, "Cancel") {
                 result = ExportUi::Close;
             }
+            // Export / Add to queue: first a word about muted or soloed channels.
+            let mut go = self.pending.take();
             if ui.button(id("exp-qadd"), left, "Add to queue") {
+                go = self.ask_first(ed, Go::Queue);
+            }
+            ui.tip(left, "Keep this export (file, settings and the timeline as it is now) in a queue; change the settings and add more, then export them all in a row");
+            if self.queue.is_empty() {
+                if ui.accent_button(id("exp-go"), right, "Export") {
+                    go = self.ask_first(ed, Go::Export);
+                }
+            } else {
+                let go_l = format!("Export queue ({})", self.queue.len());
+                let gw = (ui.measure(&go_l) + 24 * s).max(bw);
+                let wide = Rect::new(right.right() - gw, right.y, gw, rh);
+                if ui.accent_button(id("exp-go"), wide, &go_l) {
+                    self.running = Batch::start(std::mem::take(&mut self.queue).into());
+                }
+                ui.tip(wide, "Export the queued files one after another (the settings above aren't in the queue unless added)");
+            }
+            if go == Some(Go::Queue) {
                 match self.job(ed, (a, bb), ow, oh) {
                     Ok(job) => {
                         self.error = None;
@@ -587,28 +851,257 @@ impl ExportDialog {
                     }
                     Err(e) => self.error = Some(e),
                 }
-            }
-            ui.tip(left, "Keep this export (file, settings and the timeline as it is now) in a queue; change the settings and add more, then export them all in a row");
-            if self.queue.is_empty() {
-                if ui.accent_button(id("exp-go"), right, "Export") {
-                    self.path.set_extension(if self.wav { "wav" } else { "mp4" });
-                    match self.job(ed, (a, bb), ow, oh) {
-                        Ok(job) => self.running = Batch::start(VecDeque::from([job])),
-                        Err(e) => self.error = Some(e),
-                    }
+            } else if go == Some(Go::Export) {
+                self.path.set_extension(if self.wav { "wav" } else { "mp4" });
+                match self.job(ed, (a, bb), ow, oh) {
+                    Ok(job) => self.running = Batch::start(VecDeque::from([job])),
+                    Err(e) => self.error = Some(e),
                 }
-            } else {
-                let go = format!("Export queue ({})", self.queue.len());
-                let gw = (ui.measure(&go) + 24 * s).max(bw);
-                let wide = Rect::new(right.right() - gw, right.y, gw, rh);
-                if ui.accent_button(id("exp-go"), wide, &go) {
-                    self.running = Batch::start(std::mem::take(&mut self.queue).into());
-                }
-                ui.tip(wide, "Export the queued files one after another (the settings above aren't in the queue unless added)");
             }
         }
         ui.c.pop_clip();
         result
+    }
+}
+
+/// The answer to "some channels are muted or soloed".
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Back,
+    AsItIs,
+    Unmute,
+}
+
+impl ExportDialog {
+    /// `go` now, or first the question when channels are muted or soloed.
+    fn ask_first(&mut self, ed: &Editor, go: Go) -> Option<Go> {
+        let (muted, soloed) = ed.muted_and_soloed();
+        if muted.is_empty() && soloed.is_empty() {
+            Some(go)
+        } else {
+            self.page = Page::Ask(go);
+            None
+        }
+    }
+
+    /// The question about muted / soloed channels.
+    fn ask_page(&mut self, ui: &mut Ui, ed: &Editor, body: Rect, footer: Rect, go: Go) -> Option<Answer> {
+        let th = ui.th;
+        let s = ui.s();
+        let rh = 24 * s;
+        let (muted, soloed) = ed.muted_and_soloed();
+        let mut text = String::from("Some channels won't be heard in the export as things are:\n");
+        if !muted.is_empty() {
+            text += &format!("Muted: {}\n", muted.join(", "));
+        }
+        if !soloed.is_empty() {
+            text += &format!("Soloed (only these are heard): {}\n", soloed.join(", "));
+        }
+        text += "\nExport as it is, or turn every channel on first (mutes and solos off; Ctrl+Z brings them back)?";
+        wrap_text(ui, Rect::new(body.x, body.y + 6 * s, body.w, body.h - 6 * s), &text, th.text);
+        let labels = ["Cancel", "Continue as it is", "Unmute all"];
+        let ws: Vec<i32> = labels.iter().map(|l| ui.measure(l) + 28 * s).collect();
+        let mut x = footer.right();
+        let mut rects = [Rect::default(); 3];
+        for i in (0..3).rev() {
+            x -= ws[i];
+            rects[i] = Rect::new(x, footer.bottom() - rh, ws[i], rh);
+            x -= 8 * s;
+        }
+        let mut out = None;
+        if ui.button(id("exp-ask-back"), rects[0], labels[0]) || ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape) {
+            out = Some(Answer::Back);
+        }
+        if ui.button(id("exp-ask-asis"), rects[1], labels[1]) {
+            out = Some(Answer::AsItIs);
+        }
+        ui.tip(rects[1], if go == Go::Queue { "Queue it with those channels left out" } else { "Export with those channels left out" });
+        if ui.accent_button(id("exp-ask-unmute"), rects[2], labels[2]) {
+            out = Some(Answer::Unmute);
+        }
+        ui.tip(rects[2], "Every channel heard (mutes and solos off), then the export goes on");
+        out
+    }
+
+    /// The sound tracks page: the baseline (the channels every new track
+    /// starts with), then a section per track (open it to tick its channels),
+    /// each dragged by its handle to put the tracks in order (the first plays
+    /// first). True: done.
+    fn tracks_page(&mut self, ui: &mut Ui, ed: &Editor, body: Rect, footer: Rect) -> bool {
+        let th = ui.th;
+        let s = ui.s();
+        let rh = 24 * s;
+        if self.sound.outs.len() != ed.tracks.len() {
+            self.sound.outs = ed.tracks.iter().map(|t| t.out).collect();
+        }
+        if self.sound.open.len() != self.sound.names.len() {
+            self.sound.open.resize(self.sound.names.len(), true);
+        }
+        let audio: Vec<usize> = (0..ed.tracks.len()).filter(|&t| ed.tracks[t].kind == crate::app::editor::TrackKind::Audio).collect();
+        let name_of = |t: usize| {
+            let tr = &ed.tracks[t];
+            if tr.label.trim().is_empty() { tr.name.clone() } else { format!("{}  {}", tr.name, tr.label.trim()) }
+        };
+        let view = Rect::new(body.x, body.y, body.w, (footer.y - 4 * s - body.y).max(0));
+        // How tall it all is (to scroll), at this size.
+        let n = self.sound.names.len();
+        let sec_h = |open: bool| rh + 6 * s + if open { audio.len() as i32 * (rh - 2 * s) + 4 * s } else { 0 };
+        let content = 2 * rh + sec_h(self.sound.base_open) + 8 * s + (0..n).map(|k| sec_h(self.sound.open[k]) + 6 * s).sum::<i32>();
+        let max_scroll = (content - view.h).max(0);
+        if ui.hover(view) && ui.inp.wheel != 0.0 {
+            self.sound.scroll -= (ui.inp.wheel * 40.0 * s as f32) as i32;
+        }
+        self.sound.scroll = self.sound.scroll.clamp(0, max_scroll);
+        ui.c.push_clip(view);
+        let mut y = view.y - self.sound.scroll;
+        y = wrap_para(ui, Rect::new(view.x, y, view.w, 3 * rh), "Baseline: the channels every sound track starts with (ticking one here ticks it in every track). Then open a track to choose its channels. Drag a track by its handle to put them in order: the first plays first.", th.text_faint);
+        y += 6 * s;
+        let x0 = view.x;
+        let w = view.w - if max_scroll > 0 { 8 * s } else { 0 };
+        // A section's box and header; returns the header rect.
+        let section = |ui: &mut Ui, y: i32, open: bool| -> Rect {
+            let r = Rect::new(x0, y, w, sec_h(open));
+            ui.c.fill_round_rect(r, 6 * s, th.panel_alt);
+            ui.outline(r, 6 * s, false);
+            Rect::new(r.x + 6 * s, r.y + 3 * s, r.w - 12 * s, rh)
+        };
+        // One channel's tick in a section.
+        let row = |ui: &mut Ui, wid: u64, y: i32, t: usize, on: &mut bool| -> bool {
+            let r = Rect::new(x0 + 34 * s, y, w - 44 * s, rh - 2 * s);
+            ui.checkbox(wid, r, &name_of(t), on)
+        };
+        // -- the baseline
+        let hr = section(ui, y, self.sound.base_open);
+        let count = audio.iter().filter(|&&t| self.sound.outs[t] & 1 != 0).count();
+        let cr = Rect::new(hr.x, hr.y, hr.w, rh);
+        let hb = ui.behave(id("exp-snd-base-hdr"), cr);
+        ui.icon(Rect::new(hr.x + 2 * s, hr.y + 4 * s, rh - 8 * s, rh - 8 * s), if self.sound.base_open { crate::ui::Icon::ChevronDown } else { crate::ui::Icon::ChevronRight }, th.text_dim);
+        ui.text_left(Rect::new(hr.x + rh, hr.y, 160 * s, rh), "Baseline", th.text);
+        ui.text_left(Rect::new(hr.right() - 150 * s, hr.y, 150 * s, rh), &format!("{count} of {} channels", audio.len()), th.text_faint);
+        ui.tip(cr, "The channels every sound track starts with (music, ambience, effects): ticking or unticking one here does it in every track");
+        if hb.clicked {
+            self.sound.base_open = !self.sound.base_open;
+        }
+        let mut yy = hr.bottom() + 4 * s;
+        if self.sound.base_open {
+            for &t in &audio {
+                let mut on = self.sound.outs[t] & 1 != 0;
+                if row(ui, id_n("exp-snd-base", t), yy, t, &mut on) {
+                    // Into (or out of) every track too.
+                    let all = ((1u64 << (n + 1)) - 1) & !1;
+                    let o = &mut self.sound.outs[t];
+                    *o = if on { *o | 1 | all } else { *o & !1 & !all };
+                }
+                yy += rh - 2 * s;
+            }
+        }
+        y += sec_h(self.sound.base_open) + 8 * s;
+        // -- the tracks, in order
+        let mut tops = Vec::with_capacity(n);
+        let mut remove = None;
+        let mut toggle = None;
+        let mut start_drag = None;
+        for k in 0..n {
+            let open = self.sound.open[k];
+            tops.push(y);
+            let dragged = self.sound.drag.is_some_and(|d| d.0 == k);
+            let hr = section(ui, y, open);
+            if dragged {
+                ui.c.stroke_rect(Rect::new(x0, y, w, sec_h(open)), 2 * s, th.accent_hover);
+            }
+            // The handle: three bars.
+            let hd = Rect::new(hr.x, hr.y, 16 * s, rh);
+            let hb = ui.behave(id_n("exp-snd-hdl", k), hd);
+            for i in 0..3 {
+                ui.c.fill_rect(Rect::new(hd.x + 3 * s, hd.y + 7 * s + i * 4 * s, 10 * s, (s + s / 2).max(1)), if hb.hovered || dragged { th.text } else { th.text_dim });
+            }
+            ui.tip(hd, "Drag up or down to change the order (the first plays first)");
+            if hb.hovered || dragged {
+                ui.st.cursor = crate::platform::Cursor::Move;
+            }
+            if hb.hovered && ui.inp.pressed[0] {
+                start_drag = Some((k, ui.inp.my - y));
+            }
+            let ch = Rect::new(hd.right() + 2 * s, hr.y, rh - 4 * s, rh);
+            if ui.icon_button(id_n("exp-snd-open", k), ch.shrink_xy(0, 4 * s), if open { crate::ui::Icon::ChevronDown } else { crate::ui::Icon::ChevronRight }, false) {
+                toggle = Some(k);
+            }
+            ui.tip(ch, if open { "Close: hide its channels" } else { "Open: choose its channels" });
+            ui.text_left(Rect::new(ch.right() + 2 * s, hr.y, 22 * s, rh), &format!("{}.", k + 1), th.text_dim);
+            let fr = Rect::new(ch.right() + 24 * s, hr.y + 2 * s, (hr.w - 300 * s).max(80 * s), rh - 4 * s);
+            self.sound.names[k].ui(ui, fr, &format!("Sound {} (e.g. English)", k + 1));
+            ui.tip(fr, "The track's name, shown in players");
+            let count = audio.iter().filter(|&&t| (self.sound.outs[t] >> (k + 1)) & 1 != 0).count();
+            ui.text_left(Rect::new(fr.right() + 10 * s, hr.y, 120 * s, rh), &format!("{count} channel{}", if count == 1 { "" } else { "s" }), th.text_faint);
+            let xr = Rect::new(hr.right() - 20 * s, hr.y + 3 * s, 18 * s, rh - 6 * s);
+            if ui.button(id_n("exp-snd-x", k), xr, "x") {
+                remove = Some(k);
+            }
+            ui.tip(xr, "Remove this sound track");
+            let mut yy = hr.bottom() + 4 * s;
+            if open {
+                for &t in &audio {
+                    let bit = 1u64 << (k + 1);
+                    let mut on = self.sound.outs[t] & bit != 0;
+                    if row(ui, id_n("exp-snd-in", t * 64 + k), yy, t, &mut on) {
+                        let o = &mut self.sound.outs[t];
+                        *o = if on { *o | bit } else { *o & !bit };
+                    }
+                    yy += rh - 2 * s;
+                }
+            }
+            y += sec_h(open) + 6 * s;
+        }
+        // Dragging a track: where it would go (a line), moved when let go.
+        if let Some((k, _)) = start_drag {
+            self.sound.drag = Some((k, 0));
+        }
+        if let Some((from, _)) = self.sound.drag {
+            let my = ui.inp.my;
+            let to = tops.iter().rposition(|&t| my >= t).unwrap_or(0).min(n.saturating_sub(1));
+            if to != from {
+                let ly = if to > from { tops.get(to + 1).copied().unwrap_or(y) - 3 * s } else { tops[to] - 3 * s };
+                ui.c.fill_rect(Rect::new(x0, ly - s, w, 2 * s), th.accent);
+            }
+            // Near the edges: it scrolls.
+            if my < view.y + rh {
+                self.sound.scroll -= 6 * s;
+            } else if my > view.bottom() - rh {
+                self.sound.scroll += 6 * s;
+            }
+            if !ui.inp.down[0] {
+                self.sound.drag = None;
+                self.sound.move_track(from, to);
+            }
+        }
+        ui.c.pop_clip();
+        if max_scroll > 0 {
+            let tr = Rect::new(view.right() - 5 * s, view.y, 4 * s, view.h);
+            ui.c.fill_round_rect(tr, 2 * s, with_alpha(th.text_faint, 60));
+            let th_h = (view.h * view.h / content.max(1)).max(20 * s);
+            let ty = view.y + ((view.h - th_h) as i64 * self.sound.scroll as i64 / max_scroll.max(1) as i64) as i32;
+            ui.c.fill_round_rect(Rect::new(tr.x, ty, tr.w, th_h), 2 * s, th.text_dim);
+        }
+        if let Some(k) = toggle {
+            self.sound.open[k] = !self.sound.open[k];
+        }
+        if let Some(k) = remove {
+            self.sound.remove_track(k);
+        }
+        // Footer: add a track, done.
+        let al = "+ Add sound track";
+        let aw = ui.measure(al) + 24 * s;
+        let ar = Rect::new(footer.x, footer.bottom() - rh, aw, rh);
+        if ui.button(id("exp-snd-add"), ar, al) && self.sound.names.len() < 63 {
+            self.sound.add_track();
+            // Into view: the new one is last.
+            self.sound.scroll = i32::MAX;
+        }
+        ui.tip(ar, "Another sound track (e.g. another language), the baseline channels ticked");
+        let dw = 110 * s;
+        let dr = Rect::new(footer.right() - dw, footer.bottom() - rh, dw, rh);
+        let enter = self.sound.names.iter().any(|f| f.focused) && ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Enter);
+        ui.accent_button(id("exp-snd-done"), dr, "Done") || enter
     }
 }
 
@@ -624,6 +1117,10 @@ fn chip(ui: &mut Ui, wid: u64, r: Rect, label: &str, on: bool) -> bool {
 fn wrap_text(ui: &mut Ui, r: Rect, text: &str, col: u32) {
     let mut y = r.y;
     for para in text.split('\n') {
+        if para.is_empty() {
+            y += ui.m.row_h / 2; // a blank line: a gap
+            continue;
+        }
         y = wrap_para(ui, Rect::new(r.x, y, r.w, (r.bottom() - y).max(0)), para, col);
     }
 }
@@ -654,6 +1151,56 @@ fn wrap_para(ui: &mut Ui, r: Rect, text: &str, col: u32) -> i32 {
 mod tests {
     use super::*;
     use crate::app::export::Quality;
+
+    /// Sound tracks: a new one starts with the baseline channels; moving a
+    /// track takes its ticks along; removing one closes up.
+    #[test]
+    fn sound_tracks_start_from_the_baseline_and_keep_their_ticks_when_moved() {
+        // Channels: 0 music (baseline), 1 voice A, 2 voice B.
+        let mut d = SoundDraft { on: true, names: Vec::new(), outs: vec![1, 0, 0], base_open: true, open: Vec::new(), scroll: 0, drag: None };
+        for name in ["Chinese", "English", "German", "Afrikaans"] {
+            let k = d.add_track();
+            d.names[k].set(name);
+        }
+        assert!((1..=4).all(|k| d.outs[0] >> k & 1 == 1), "the baseline in every new track");
+        d.outs[1] |= 1 << 2; // voice A in English
+        d.outs[2] |= 1 << 3; // voice B in German
+        // English to the top, then Afrikaans, German, Chinese.
+        d.move_track(1, 0);
+        d.move_track(3, 1);
+        d.move_track(3, 2);
+        assert_eq!(d.names(), vec!["English", "Afrikaans", "German", "Chinese"]);
+        assert_eq!(d.outs[1], 1 << 1, "voice A went with English");
+        assert_eq!(d.outs[2], 1 << 3, "voice B went with German");
+        assert_eq!(d.outs[0] & 0b11110, 0b11110);
+        // Remove Afrikaans: German and Chinese move up, their ticks too.
+        d.remove_track(1);
+        assert_eq!(d.names(), vec!["English", "German", "Chinese"]);
+        assert_eq!(d.outs[2], 1 << 2);
+    }
+
+    /// A project saved before each track had its own ticks: the baseline
+    /// channels go into every track when it is opened.
+    #[test]
+    fn old_sound_track_projects_tick_the_baseline_in_every_track() {
+        let mut e = Editor::default();
+        e.add_track(crate::app::editor::TrackKind::Audio, "Music");
+        let t = e.tracks.len() - 1;
+        e.tracks[t].out = 1;
+        e.multi_sound = true;
+        e.sound_tracks = vec!["English".into(), "Spanish".into()];
+        let new = e.project_text(None, false);
+        assert!(new.contains("\tv=2"));
+        // (An old file: no version on its "sound" line.)
+        let text = new.replace("\tv=2", "");
+        let mut f = Editor::default();
+        f.load_project_text(&text, None).unwrap();
+        assert_eq!(f.tracks[t].out, 0b111, "the baseline ticked in both tracks");
+        // Saved by this version: as it was.
+        let mut g = Editor::default();
+        g.load_project_text(&new, None).unwrap();
+        assert_eq!(g.tracks[t].out, 1);
+    }
 
     /// An editor with 1 s of tone on an audio clip (sound-only exports are quick).
     fn tone_editor() -> Editor {

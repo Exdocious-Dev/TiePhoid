@@ -412,6 +412,7 @@ void main() {
     }
     precise float su = fdiv((u - 0.5) - X, sc) + 0.5;
     precise float sv = fdiv((v - 0.5) - Y, sc) + 0.5;
+    if (P[11] != 0.0) su = su + P[11] * (sv - 0.5);
     precise float rr = 1.0 - P[5];
     precise float rb = 1.0 - P[6];
     if (!(su >= P[3] && su < rr && sv >= P[4] && sv < rb)) return;
@@ -1105,6 +1106,7 @@ impl GpuFx {
             prm[9] = cs;
         }
         prm[10] = aspect;
+        prm[11] = xf.shear;
         if let Some(m) = &xf.mask {
             prm[16..46].copy_from_slice(&mask_params(m));
         }

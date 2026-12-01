@@ -166,7 +166,34 @@ impl Source {
                 self.read_raw(lo - pad as i64, &mut tmp2, &mut ext);
                 super::denoise::reduce(&ext, self.noise.as_deref().unwrap_or(&[]), strength, out);
             }
-            None => self.read_raw(lo, tmp, out),
+            None => {
+                // Noise reduction placed over part of the clip's track: the
+                // cleaned sound blended in by the placement's weight (its own
+                // fade in / out); the other placed effects run below as usual.
+                let n = out.len() / 2;
+                let rf = RATE as f64;
+                let placed = self.regions.iter().find(|g| g.fx.denoise.is_some() && lo < (g.r.end * rf).round() as i64 && lo + n as i64 > (g.r.start * rf).round() as i64).map(|g| (g.fx.denoise.unwrap_or(0.5), g.r.clone()));
+                match placed {
+                    Some((strength, reg)) => {
+                        let pad = super::denoise::PAD;
+                        if self.noise.is_none() {
+                            self.noise = Some(self.measure_noise());
+                        }
+                        let mut ext = vec![0f32; (n + 2 * pad) * 2];
+                        let mut tmp2 = vec![0i16; (n + 2 * pad) * 2];
+                        self.read_raw(lo - pad as i64, &mut tmp2, &mut ext);
+                        super::denoise::reduce(&ext, self.noise.as_deref().unwrap_or(&[]), strength, out);
+                        for i in 0..n {
+                            let w = reg.weight((lo + i as i64) as f64 / rf);
+                            for c in 0..2 {
+                                let dry = ext[(pad + i) * 2 + c];
+                                out[i * 2 + c] = dry + (out[i * 2 + c] - dry) * w;
+                            }
+                        }
+                    }
+                    None => self.read_raw(lo, tmp, out),
+                }
+            }
         }
         super::audiofx::process(&self.fx, &mut self.st, out, lo - self.start, self.len, RATE);
         for g in &mut self.regions {
@@ -503,7 +530,7 @@ impl Engine {
             let mut out = match AudioOut::open(RATE) {
                 Ok(o) => o,
                 Err(e) => {
-                    *sh.failed.lock().unwrap() = Some(e);
+                    *sh.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                     return;
                 }
             };
@@ -526,7 +553,7 @@ impl Engine {
                 if pos >= until {
                     pcm.iter_mut().for_each(|v| *v = 0);
                     if let Err(e) = out.write(&pcm) {
-                        *sh.failed.lock().unwrap() = Some(e);
+                        *sh.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                         return;
                     }
                     continue;
@@ -596,7 +623,7 @@ impl Engine {
                 sh.peak_l.fetch_max(pl.to_bits(), Ordering::Relaxed);
                 sh.peak_r.fetch_max(pr.to_bits(), Ordering::Relaxed);
                 if let Err(e) = out.write(&pcm) {
-                    *sh.failed.lock().unwrap() = Some(e);
+                    *sh.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
                     return;
                 }
                 pos += BLOCK as i64;
@@ -623,7 +650,7 @@ impl Engine {
 
     /// Current audible position in seconds (None if the device failed).
     pub fn position(&self) -> Option<f64> {
-        if self.shared.failed.lock().unwrap().is_some() {
+        if self.shared.failed.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
             return None;
         }
         let w = self.shared.written.load(Ordering::Relaxed) as i64;
@@ -632,7 +659,7 @@ impl Engine {
     }
 
     pub fn error(&self) -> Option<String> {
-        self.shared.failed.lock().unwrap().clone()
+        self.shared.failed.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Per-track [left, right] gains (index = track), applied from the next block.
@@ -720,6 +747,30 @@ mod tests {
             env: Vec::new(),
             noise: None,
         }
+    }
+
+    /// Noise reduction placed over part of a clip works there (and only
+    /// there): a steady hiss drops inside the placement, stays outside it.
+    #[test]
+    fn placed_noise_reduction_works() {
+        use crate::app::fxregion::{AudioRegion, FxRegion, RegionFx};
+        let n = 4 * RATE as usize;
+        let mut seed = 0x9E37_79B9u64;
+        let d: Vec<i16> = (0..n * 2).map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            ((seed % 2001) as i32 - 1000) as i16
+        }).collect();
+        let mut src = source(d, n as i64, 1.0, false, false);
+        let reg = FxRegion::new("nr", 2.0, 2.0, RegionFx::Audio(crate::app::audiofx::AudioFx { denoise: Some(1.0), ..Default::default() }));
+        src.regions.push(AudioRegion::new(&reg).unwrap());
+        let out = read(&mut src, n, 4800);
+        let rms = |a: usize, b: usize| (out[a * 2..b * 2].iter().map(|v| v * v).sum::<f32>() / ((b - a) * 2) as f32).sqrt();
+        let r = RATE as usize;
+        let (outside, inside) = (rms(r / 2, r + r / 2), rms(r * 5 / 2, r * 7 / 2));
+        assert!(inside < outside * 0.4, "hiss inside the placement {inside} vs outside {outside}");
+        assert!((outside - 0.0176).abs() < 0.002, "untouched outside: {outside}");
     }
 
     fn read(src: &mut Source, n: usize, block: usize) -> Vec<f32> {

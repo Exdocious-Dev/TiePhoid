@@ -842,6 +842,11 @@ fn export_test(args: &[String]) -> i32 {
         return 2;
     };
     let secs: f64 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(10.0);
+    // TIEPHOID_HW_ENCODE=0: Tiephoid's own H.264 encoder (what PCs without a hardware
+    // encoder get); TIEPHOID_OWN_ENCODER: Tiephoid's own.
+    if std::env::var("TIEPHOID_HW_ENCODE").is_ok_and(|v| v == "0") {
+        platform::set_hw_encode(false);
+    }
     // TIEPHOID_NO_HW: no GPU decoding (tests Tiephoid's own decoders as on a PC without them).
     if std::env::var_os("TIEPHOID_NO_HW").is_some() {
         platform::hwdec::set_enabled(false);
@@ -1160,11 +1165,24 @@ fn install_crash_log() {
             let path = dir.join("crash.log");
             let mut old = std::fs::read_to_string(&path).unwrap_or_default();
             if old.len() > 20_000 {
-                old = old[old.len() - 10_000..].to_string();
+                // (Cut on a character boundary: a panic in here would abort.)
+                let mut at = old.len() - 10_000;
+                while !old.is_char_boundary(at) {
+                    at += 1;
+                }
+                old = old[at..].to_string();
             }
             let bt = std::backtrace::Backtrace::force_capture();
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let entry = format!("--- Tiephoid {} crashed (unix time {secs})
+            // A background job's failure is caught and reported by the editor,
+            // which carries on; only the main thread's is a crash.
+            let thread = std::thread::current();
+            let what = match thread.name() {
+                Some("main") => "crashed".to_string(),
+                Some(n) => format!("background job '{n}' failed (the editor carried on)"),
+                None => "background job failed (the editor carried on)".to_string(),
+            };
+            let entry = format!("--- Tiephoid {} {what} (unix time {secs})
 {info}
 {bt}
 ", env!("CARGO_PKG_VERSION"));

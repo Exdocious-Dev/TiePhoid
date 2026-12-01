@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
-const EXTS: [&str; 8] = ["wav", "mp3", "flac", "aif", "aiff", "m4a", "aac", "wma"];
+pub const EXTS: [&str; 8] = ["wav", "mp3", "flac", "aif", "aiff", "m4a", "aac", "wma"];
 
 /// The sounds folder (made when first opened).
 pub fn dir() -> Option<PathBuf> {
@@ -53,6 +53,33 @@ pub fn list() -> Vec<String> {
         .unwrap_or_default();
     v.sort_by_key(|n| n.to_lowercase());
     v
+}
+
+/// Brings a sound file into the sounds folder (a copy; the same file already
+/// there is used as it is) and returns its name there.
+pub fn import_file(src: &std::path::Path) -> Result<String, String> {
+    let d = dir().ok_or("no settings folder")?;
+    std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    let name = src.file_name().ok_or("no file name")?.to_string_lossy().into_owned();
+    let size = std::fs::metadata(src).map_err(|e| format!("{}: {e}", src.display()))?.len();
+    let (stem, ext) = name.rsplit_once('.').map_or((name.clone(), String::new()), |(a, b)| (a.to_string(), format!(".{b}")));
+    let mut n = 1;
+    loop {
+        let cand = if n == 1 { name.clone() } else { format!("{stem} ({n}){ext}") };
+        let dest = d.join(&cand);
+        match std::fs::metadata(&dest) {
+            // Already there (the same size, the same file in all likelihood).
+            Ok(m) if m.len() == size => return Ok(cand),
+            Ok(_) => n += 1,
+            Err(_) => {
+                std::fs::copy(src, &dest).map_err(|e| format!("couldn't copy it into the sounds folder: {e}"))?;
+                return Ok(cand);
+            }
+        }
+        if n > 1000 {
+            return Err("too many sounds with that name".into());
+        }
+    }
 }
 
 /// Opens the sounds folder in the file manager (making it if needed).
@@ -476,6 +503,30 @@ pub fn pick(chosen: &str, favs: &[String], seed: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A sound file brought in is copied into the sounds folder once; another
+    /// file of the same name gets a name of its own.
+    #[test]
+    fn imported_sounds_are_copied_once() {
+        let src = std::env::temp_dir().join(format!("tiephoid-snd-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&src);
+        std::fs::create_dir_all(src.join("other")).unwrap();
+        let a = src.join("Theme tune.wav");
+        std::fs::write(&a, vec![1u8; 100]).unwrap();
+        let b = src.join("other").join("Theme tune.wav");
+        std::fs::write(&b, vec![2u8; 200]).unwrap();
+        let n1 = super::import_file(&a).unwrap();
+        let n2 = super::import_file(&a).unwrap();
+        let n3 = super::import_file(&b).unwrap();
+        assert_eq!(n1, n2, "the same file isn't copied twice");
+        assert_ne!(n1, n3);
+        let dir = super::dir().unwrap();
+        assert_eq!(std::fs::read(dir.join(&n1)).unwrap(), vec![1u8; 100]);
+        assert_eq!(std::fs::read(dir.join(&n3)).unwrap(), vec![2u8; 200]);
+        let _ = std::fs::remove_file(dir.join(&n1));
+        let _ = std::fs::remove_file(dir.join(&n3));
+        let _ = std::fs::remove_dir_all(&src);
+    }
+
     use super::*;
 
     #[test]

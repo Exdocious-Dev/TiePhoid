@@ -1,0 +1,25 @@
+# Codec test files
+
+Tiny files made with ffmpeg (used only as a test tool) from its built-in test pattern and a sine tone; the test
+`codec_fixtures_match_the_reference_decodes` (src/app/export.rs) decodes each with Tiephoid's own decoders.
+
+- Video, 128x72, 10 frames: `testsrc2` as H.264 (High, B-frames), HEVC, AV1 and VP9. `expected.txt` holds the
+  frame count and an FNV-1a 64 hash of ffmpeg's own decode (yuv420p); Tiephoid's must be identical.
+- Sound, 0.2 s 440 Hz stereo 48 kHz: AAC, MP3, FLAC, Opus, Vorbis, AC-3, E-AC-3; `<file>.ref.s16` is ffmpeg's
+  decode (16-bit stereo). FLAC must match exactly, the lossy ones within 40 dB.
+
+Remake (in this folder):
+
+```sh
+V="-f lavfi -i testsrc2=s=128x72:r=25:d=0.4"
+ffmpeg $V -c:v libx264 -profile:v high -bf 2 -pix_fmt yuv420p h264.mp4
+ffmpeg $V -c:v libx265 -pix_fmt yuv420p hevc.mp4
+ffmpeg $V -c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p av1.mkv
+ffmpeg $V -c:v libvpx-vp9 -deadline realtime -pix_fmt yuv420p vp9.webm
+A="-f lavfi -i sine=f=440:r=48000:d=0.2,aformat=channel_layouts=stereo"
+ffmpeg $A -c:a aac -b:a 128k aac.m4a;  ffmpeg $A -c:a libmp3lame -b:a 128k mp3.mp3;  ffmpeg $A -c:a flac flac.flac
+ffmpeg $A -c:a libopus -b:a 96k opus.webm;  ffmpeg $A -c:a libvorbis vorbis.webm
+ffmpeg $A -c:a ac3 ac3.mkv;  ffmpeg $A -c:a eac3 eac3.mkv
+# references: ffmpeg -i <file> -f s16le -ac 2 -ar 48000 <file>.ref.s16
+# video hashes: FNV-1a 64 over ffmpeg -i <file> -f rawvideo -pix_fmt yuv420p -
+```

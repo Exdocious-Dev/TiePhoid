@@ -351,7 +351,10 @@ struct MbInfo {
     intra: bool,
     /// Intra_4x4 prediction modes (raster 4x4 blocks); None: not an Intra_4x4 macroblock.
     modes: Option<[u8; 16]>,
-    mv: (i32, i32),
+    /// The vector of each 4x4 block (raster: by * 4 + bx).
+    mv: [(i32, i32); 16],
+    /// Its reference index (P pictures: 0 the last reference, 1 the one before).
+    r: [u8; 16],
     /// Coefficients per 4x4 block (luma raster 16, then Cb 4, Cr 4), for nC.
     nz: [u8; 24],
 }
@@ -388,8 +391,116 @@ pub struct Coded {
 /// index (-1: list not used) and vector per list.
 #[derive(Clone, Copy, Default)]
 struct BInfo {
-    r: [i8; 2],
-    mv: [(i32, i32); 2],
+    /// Per list, each 8x8 quadrant's reference (-1: the list isn't used there).
+    r: [[i8; 4]; 2],
+    /// Per list, the vector of each 8x8 quadrant (spatial direct can differ by quadrant).
+    mv: [[(i32, i32); 4]; 2],
+}
+
+impl BInfo {
+    /// One vector per list for the whole macroblock.
+    fn one(r: [i8; 2], mv: [(i32, i32); 2]) -> BInfo {
+        BInfo { r: [[r[0]; 4], [r[1]; 4]], mv: [[mv[0]; 4], [mv[1]; 4]] }
+    }
+}
+
+/// A P macroblock's motion: one vector (16x16) and its predictor, or two
+/// partitions (0: 16x8, 1: 8x16) with their vectors and predictors.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum PMot {
+    One((i32, i32), (i32, i32)),
+    Two(u8, [(i32, i32); 2], [(i32, i32); 2], [u8; 2]),
+    /// P_8x8: the four 8x8 blocks' vectors and predictors (raster).
+    Four([(i32, i32); 4], [(i32, i32); 4]),
+    /// 16x16 from the reference before the last (ref_idx 1): vector, predictor.
+    Ref1((i32, i32), (i32, i32)),
+    /// P_8x8 with sub-partitions: each 8x8 block's sub_mb_type, then per 4x4
+    /// block its vector and vector difference (its sub-partition's).
+    Sub([u8; 4], [(i32, i32); 16], [(i32, i32); 16]),
+}
+
+/// (TIEPHOID_PROF: a B picture's time, printed when it is done.)
+struct BTime(std::time::Instant);
+impl Drop for BTime {
+    fn drop(&mut self) {
+        if std::env::var_os("TIEPHOID_PROF").is_some() {
+            eprintln!("h264 enc: B picture {:.1} ms", self.0.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+}
+
+/// A B macroblock's prediction: kind, luma, chroma, references and vectors,
+/// and for two partitions their predictions and vector differences.
+type BPred = (u8, [u8; 256], [[u8; 64]; 2], BInfo, Option<BPart>);
+
+/// B partitions: each one's prediction (0 list 0, 1 list 1, 2 both) and its
+/// vector differences per list.
+#[derive(Clone, Copy)]
+struct BPart {
+    /// Per part (two for 16x8 / 8x16, four for 8x8): 0 list 0, 1 list 1, 2 both, 3 direct.
+    modes: [u8; 4],
+    /// Per list, per part: the vector difference.
+    mvd: [[(i32, i32); 4]; 2],
+}
+
+/// An 8x8 block's vector predictor in a B_8x8 macroblock for one list
+/// (8.4.1.3, median), from `get(dx, dy, quadrant)` of the neighbouring
+/// macroblocks and `own` (this macroblock's blocks before it).
+fn q_pred(get: &dyn Fn(isize, isize, usize) -> (bool, i32, (i32, i32)), own: &[(bool, i32, (i32, i32)); 4], q: usize) -> (i32, i32) {
+    let none = (false, -1, (0, 0));
+    let (a, b, c, d) = match q {
+        0 => (get(-1, 0, 1), get(0, -1, 2), get(0, -1, 3), get(-1, -1, 3)),
+        1 => (own[0], get(0, -1, 3), get(1, -1, 2), get(0, -1, 2)),
+        2 => (get(-1, 0, 3), own[0], own[1], get(-1, 0, 1)),
+        _ => (own[2], own[1], none, own[0]),
+    };
+    let c = if c.0 { c } else { d };
+    if !b.0 && !c.0 && a.0 {
+        return a.2;
+    }
+    let same = [a, b, c].iter().filter(|n| n.1 == 0).count();
+    if same == 1 {
+        return [a, b, c].iter().find(|n| n.1 == 0).map(|n| n.2).unwrap_or((0, 0));
+    }
+    let med = |p: i32, q: i32, r: i32| p.max(q).min(p.min(q).max(r));
+    (med(a.2 .0, b.2 .0, c.2 .0), med(a.2 .1, b.2 .1, c.2 .1))
+}
+
+/// A partition's vector predictor (8.4.1.3 with the 16x8 / 8x16 directional
+/// rules) from `get(dx, dy, quadrant)` = (available, reference, vector) of the
+/// macroblock at that offset; `own`: partition 0 (for partition 1).
+fn part_pred(get: &dyn Fn(isize, isize, usize) -> (bool, i32, (i32, i32)), shape: u8, part: usize, own: (bool, i32, (i32, i32))) -> (i32, i32) {
+    let (a, b, c) = match (shape, part) {
+        (0, 0) => {
+            let c = get(1, -1, 2);
+            (get(-1, 0, 1), get(0, -1, 2), if c.0 { c } else { get(-1, -1, 3) })
+        }
+        (0, _) => (get(-1, 0, 3), own, get(-1, 0, 1)),
+        (_, 0) => {
+            let c = get(0, -1, 3);
+            (get(-1, 0, 1), get(0, -1, 2), if c.0 { c } else { get(-1, -1, 3) })
+        }
+        _ => {
+            let c = get(1, -1, 2);
+            (own, get(0, -1, 3), if c.0 { c } else { get(0, -1, 2) })
+        }
+    };
+    match (shape, part) {
+        (0, 0) if b.1 == 0 => return b.2,
+        (0, 1) if a.1 == 0 => return a.2,
+        (1, 0) if a.1 == 0 => return a.2,
+        (1, 1) if c.1 == 0 => return c.2,
+        _ => {}
+    }
+    if !b.0 && !c.0 && a.0 {
+        return a.2;
+    }
+    let same = [a, b, c].iter().filter(|n| n.1 == 0).count();
+    if same == 1 {
+        return [a, b, c].iter().find(|n| n.1 == 0).map(|n| n.2).unwrap_or((0, 0));
+    }
+    let med = |p: i32, q: i32, r: i32| p.max(q).min(p.min(q).max(r));
+    (med(a.2 .0, b.2 .0, c.2 .0), med(a.2 .1, b.2 .1, c.2 .1))
 }
 
 pub struct Encoder {
@@ -439,6 +550,15 @@ pub struct Encoder {
     /// Lambda for motion costs (SAD units per bit): sqrt of the mode lambda
     /// 0.85 * 2^((qp - 12) / 3), for the picture being coded.
     lm: u32,
+    /// References made since the last IDR (counting it), and whether the P
+    /// picture being coded uses two (the last and the one before).
+    anchors: u32,
+    two_refs: bool,
+    /// Rate control: the bits of the last second's pictures (all kinds), newest last.
+    rc_win: std::collections::VecDeque<f64>,
+    /// A key picture's bits are spread over its group of pictures (they buy
+    /// all of them): what is left to spread, and over how many pictures.
+    rc_key: (f64, u32),
 }
 
 // ---------------------------------------------------------------------------
@@ -453,6 +573,14 @@ const SYN_BDIR: u8 = 6;
 const SYN_BL0: u8 = 7;
 const SYN_BL1: u8 = 8;
 const SYN_BBI: u8 = 9;
+const SYN_P16X8: u8 = 10;
+const SYN_P8X16: u8 = 11;
+const SYN_P8X8: u8 = 12;
+/// B macroblocks in two partitions (each from list 0, list 1 or both: Syn::bpart).
+const SYN_B16X8: u8 = 13;
+const SYN_B8X16: u8 = 14;
+/// B_8x8: four 8x8 blocks, each direct, list 0, list 1 or both (Syn::bpart, 3 = direct).
+const SYN_B8X8: u8 = 15;
 
 /// A macroblock's syntax as decided (raster 4x4 blocks, raster coefficients).
 #[derive(Clone, Copy)]
@@ -466,6 +594,19 @@ struct Syn {
     mvd: (i32, i32),
     /// B pictures: the list 1 vector difference.
     mvd1: (i32, i32),
+    /// P_L0_L0_16x8 / 8x16 (first two) and P_8x8 (four, raster): each
+    /// partition's vector difference.
+    mvdp: [(i32, i32); 4],
+    /// P pictures: each quadrant's reference index.
+    refs: [u8; 4],
+    /// P_8x8: each 8x8 block's sub_mb_type (0 8x8, 1 8x4, 2 4x8, 3 4x4) and
+    /// each 4x4 block's vector difference (its sub-partition's).
+    psub: [u8; 4],
+    mvd4: [(i32, i32); 16],
+    /// B partitions: each one's prediction (0 list 0, 1 list 1, 2 both) and
+    /// its list 1 vector difference (list 0's in `mvdp`).
+    bpart: [u8; 4],
+    mvdp1: [(i32, i32); 4],
     cbp_l: u8,
     cbp_c: u8,
     /// Intra_16x16 luma DC levels (raster).
@@ -481,7 +622,7 @@ struct Syn {
 
 impl Default for Syn {
     fn default() -> Syn {
-        Syn { kind: 0, i16_pred: 0, cmode: 0, rem: [0; 16], mvd: (0, 0), mvd1: (0, 0), cbp_l: 0, cbp_c: 0, dc: [0; 16], luma: [[0; 16]; 16], cdc: [[0; 4]; 2], cac: [[[0; 16]; 4]; 2], t8: false, luma8: [[0; 64]; 4] }
+        Syn { kind: 0, i16_pred: 0, cmode: 0, rem: [0; 16], mvd: (0, 0), mvd1: (0, 0), mvdp: [(0, 0); 4], refs: [0; 4], psub: [0; 4], mvd4: [(0, 0); 16], bpart: [0; 4], mvdp1: [(0, 0); 4], cbp_l: 0, cbp_c: 0, dc: [0; 16], luma: [[0; 16]; 16], cdc: [[0; 4]; 2], cac: [[[0; 16]; 4]; 2], t8: false, luma8: [[0; 64]; 4] }
     }
 }
 
@@ -501,13 +642,35 @@ impl Syn {
         };
         if comp == 0 { d.0 } else { d.1 }.unsigned_abs()
     }
+    /// |mvd| of list l's component at 4x4 block (bx, by) (its partition's).
+    fn abs_mvd_at(&self, l: usize, comp: usize, bx: usize, by: usize) -> u32 {
+        let d = match (self.kind, l) {
+            (SYN_P16X8, 0) => self.mvdp[by / 2],
+            (SYN_P8X16, 0) => self.mvdp[bx / 2],
+            (SYN_P8X8, 0) => self.mvd4[by * 4 + bx],
+            (SYN_B16X8 | SYN_B8X16 | SYN_B8X8, _) => {
+                let part = match self.kind {
+                    SYN_B16X8 => by / 2,
+                    SYN_B8X16 => bx / 2,
+                    _ => (by / 2) * 2 + bx / 2,
+                };
+                let m = self.bpart[part] as usize;
+                if m != l && m != 2 {
+                    return 0;
+                }
+                if l == 0 { self.mvdp[part] } else { self.mvdp1[part] }
+            }
+            _ => return self.abs_mvd(l, comp),
+        };
+        if comp == 0 { d.0 } else { d.1 }.unsigned_abs()
+    }
     /// coded_block_flag of luma 4x4 block (bx, by).
     fn cbf_luma(&self, bx: usize, by: usize) -> bool {
         let b = &self.luma[by * 4 + bx];
         match self.kind {
             SYN_I16 => self.cbp_l == 15 && ZZ4[1..].iter().any(|&i| b[i] != 0),
             // (A block of an 8x8 transform counts as coded when its 8x8 is.)
-            SYN_I4 | SYN_P16 | SYN_BDIR | SYN_BL0 | SYN_BL1 | SYN_BBI => (self.cbp_l >> ((by / 2) * 2 + bx / 2)) & 1 == 1 && (self.t8 || b.iter().any(|v| *v != 0)),
+            SYN_I4 | SYN_P16 | SYN_P16X8 | SYN_P8X16 | SYN_P8X8 | SYN_BDIR | SYN_BL0 | SYN_BL1 | SYN_BBI | SYN_B16X8 | SYN_B8X16 | SYN_B8X8 => (self.cbp_l >> ((by / 2) * 2 + bx / 2)) & 1 == 1 && (self.t8 || b.iter().any(|v| *v != 0)),
             _ => false,
         }
     }
@@ -767,6 +930,11 @@ fn basis8() -> &'static ([[f64; 8]; 8], [f64; 8]) {
 /// An 8x8 residual's levels: projected onto the decoder's basis and scaled so
 /// the decoder's dequantisation (flat weights) gives them back; inter dead zone.
 fn quant8(res: &[i32; 64], qp: i32) -> [i32; 64] {
+    quant8_dz(res, qp, 1.0 / 6.0)
+}
+
+/// `quant8` with dead zone `dz` (1/3 intra, 1/6 inter).
+fn quant8_dz(res: &[i32; 64], qp: i32, dz: f64) -> [i32; 64] {
     use super::h264_spec::NORM_ADJUST_8X8;
     let (cols, n) = basis8();
     // Rows (horizontal frequencies j), then columns (vertical i).
@@ -782,7 +950,7 @@ fn quant8(res: &[i32; 64], qp: i32) -> [i32; 64] {
         let (i, j) = (idx / 8, idx % 8);
         let x: f64 = (0..8).map(|y| cols[i][y] * t[y][j]).sum();
         let l = 256.0 * x / (n[i] * n[j] * NORM_ADJUST_8X8[m][i][j] as f64 * scale);
-        let a = (l.abs() + 1.0 / 6.0).floor() as i32;
+        let a = (l.abs() + dz).floor() as i32;
         if l < 0.0 {
             -a.min(2047)
         } else {
@@ -893,16 +1061,30 @@ impl Encoder {
                 return;
             }
         }
-        let is_b_inter = matches!(s.kind, SYN_BDIR | SYN_BL0 | SYN_BL1 | SYN_BBI);
+        let is_b_inter = matches!(s.kind, SYN_BDIR | SYN_BL0 | SYN_BL1 | SYN_BBI | SYN_B16X8 | SYN_B8X16 | SYN_B8X8);
         if slice == 2 {
             // B mb_type prefix (ctx 27..35): Direct "0", L0 "100", L1 "101", Bi "110000", intra "111101".
             let inc = a.is_some_and(|m| !matches!(m.kind, SYN_BSKIP | SYN_BDIR)) as usize + b.is_some_and(|m| !matches!(m.kind, SYN_BSKIP | SYN_BDIR)) as usize;
-            let bins: &[u32] = match s.kind {
-                SYN_BDIR => &[0],
-                SYN_BL0 => &[1, 0, 0],
-                SYN_BL1 => &[1, 0, 1],
-                SYN_BBI => &[1, 1, 0, 0, 0, 0],
-                _ => &[1, 1, 1, 1, 0, 1],
+            let bins: Vec<u32> = match s.kind {
+                SYN_BDIR => vec![0],
+                SYN_BL0 => vec![1, 0, 0],
+                SYN_BL1 => vec![1, 0, 1],
+                SYN_BBI => vec![1, 1, 0, 0, 0, 0],
+                SYN_B16X8 | SYN_B8X16 => {
+                    // mb_type 4..21 (Table 7-14: the pairs L0 L0, L1 L1, L0 L1,
+                    // L1 L0, L0 Bi, L1 Bi, Bi L0, Bi L1, Bi Bi; 16x8 then 8x16):
+                    // "11" then 4 bits (types 3..10), "1110" (11) or 5 bits (12..21).
+                    const PAIRS: [[u8; 2]; 9] = [[0, 0], [1, 1], [0, 1], [1, 0], [0, 2], [1, 2], [2, 0], [2, 1], [2, 2]];
+                    let pair = PAIRS.iter().position(|p| *p == [s.bpart[0], s.bpart[1]]).unwrap_or(0) as u32;
+                    let t = 4 + 2 * pair + (s.kind == SYN_B8X16) as u32;
+                    let (v, n) = if t <= 10 { (t - 3, 4) } else if t == 11 { (14, 4) } else { (t + 4, 5) };
+                    let mut b = vec![1, 1];
+                    b.extend((0..n).rev().map(|k| (v >> k) & 1));
+                    b
+                }
+                // B_8x8: "11" then 1111.
+                SYN_B8X8 => vec![1, 1, 1, 1, 1, 1],
+                _ => vec![1, 1, 1, 1, 0, 1],
             };
             for (k, &bn) in bins.iter().enumerate() {
                 let ci = match k {
@@ -913,14 +1095,59 @@ impl Encoder {
                 };
                 c.bin(ci, bn);
             }
+            if s.kind == SYN_B8X8 {
+                // sub_mb_type: B_Direct_8x8 "0", B_L0_8x8 "100", B_L1_8x8
+                // "101", B_Bi_8x8 "11000" (contexts 36, 37, then 38 / 39).
+                for &m in &s.bpart {
+                    match m {
+                        3 => c.bin(36, 0),
+                        0 | 1 => {
+                            c.bin(36, 1);
+                            c.bin(37, 0);
+                            c.bin(39, m as u32);
+                        }
+                        _ => {
+                            c.bin(36, 1);
+                            c.bin(37, 1);
+                            c.bin(38, 0);
+                            c.bin(39, 0);
+                            c.bin(39, 0);
+                        }
+                    }
+                }
+            }
         }
         // mb_type (P_L0_16x16 "000"; intra in a P slice: prefix 1, then the I suffix at ctx 17; in B at 32).
         let sb = if slice == 2 { 32 } else { 17 };
         if is_b_inter {
-        } else if s.kind == SYN_P16 {
+        } else if matches!(s.kind, SYN_P16 | SYN_P16X8 | SYN_P8X16 | SYN_P8X8) {
+            // P_L0_16x16 "000", P_8x8 "001", P_L0_L0_16x8 "011", P_L0_L0_8x16
+            // "010" (bin 2: ctx 16 after a 0, 17 after a 1).
             c.bin(14, 0);
-            c.bin(15, 0);
-            c.bin(16, 0);
+            c.bin(15, matches!(s.kind, SYN_P16X8 | SYN_P8X16) as u32);
+            match s.kind {
+                SYN_P16 => c.bin(16, 0),
+                SYN_P8X8 => c.bin(16, 1),
+                SYN_P16X8 => c.bin(17, 1),
+                _ => c.bin(17, 0),
+            }
+            if s.kind == SYN_P8X8 {
+                // sub_mb_type: 8x8 "1", 8x4 "00", 4x8 "011", 4x4 "010" (contexts 21, 22, 23).
+                for &t in &s.psub {
+                    match t {
+                        0 => c.bin(21, 1),
+                        1 => {
+                            c.bin(21, 0);
+                            c.bin(22, 0);
+                        }
+                        _ => {
+                            c.bin(21, 0);
+                            c.bin(22, 1);
+                            c.bin(23, (t == 2) as u32);
+                        }
+                    }
+                }
+            }
         } else {
             if slice == 1 {
                 c.bin(14, 1);
@@ -949,10 +1176,10 @@ impl Encoder {
             }
         }
         if s.kind == SYN_I4 {
-            // transform_size_8x8_flag: 0 (the PPS allows 8x8; these use 4x4).
+            // transform_size_8x8_flag: Intra_8x8 (four modes) or Intra_4x4 (sixteen).
             let t = |m: Option<&Syn>| m.is_some_and(|m| m.t8) as usize;
-            c.bin(399 + t(a) + t(b), 0);
-            for &r in &s.rem {
+            c.bin(399 + t(a) + t(b), s.t8 as u32);
+            for &r in &s.rem[..if s.t8 { 4 } else { 16 }] {
                 if r < 0 {
                     c.bin(68, 1);
                 } else {
@@ -975,19 +1202,79 @@ impl Encoder {
                 }
             }
         }
-        // mvd_l0 then mvd_l1 (the lists used), x then y: UEG3, signed, uCoff 9.
+        // mvd_l0 then mvd_l1 (the lists used), each partition, x then y:
+        // UEG3, signed, uCoff 9; contexts from the partitions left and above.
         let lists: &[usize] = match s.kind {
-            SYN_P16 | SYN_BL0 => &[0],
+            SYN_P16 | SYN_P16X8 | SYN_P8X16 | SYN_P8X8 | SYN_BL0 => &[0],
             SYN_BL1 => &[1],
-            SYN_BBI => &[0, 1],
+            SYN_BBI | SYN_B16X8 | SYN_B8X16 | SYN_B8X8 => &[0, 1],
             _ => &[],
         };
+        // (Each partition's top-left 4x4 block and its difference.)
+        let parts: Vec<((usize, usize), usize)> = match s.kind {
+            SYN_P16X8 => vec![((0, 0), 0), ((0, 2), 1)],
+            SYN_P8X16 => vec![((0, 0), 0), ((2, 0), 1)],
+            SYN_P8X8 => {
+                // Each 8x8 block's sub-partitions, in order (top-left 4x4 block of each).
+                let mut v = Vec::new();
+                for q in 0..4usize {
+                    let (qx, qy) = ((q % 2) * 2, (q / 2) * 2);
+                    let subs: &[(usize, usize)] = match s.psub[q] {
+                        0 => &[(0, 0)],
+                        1 => &[(0, 0), (0, 1)],
+                        2 => &[(0, 0), (1, 0)],
+                        _ => &[(0, 0), (1, 0), (0, 1), (1, 1)],
+                    };
+                    for &(dx, dy) in subs {
+                        v.push(((qx + dx, qy + dy), (qy + dy) * 4 + qx + dx));
+                    }
+                }
+                v
+            }
+            SYN_B16X8 => vec![((0, 0), 0), ((0, 2), 1)],
+            SYN_B8X16 => vec![((0, 0), 0), ((2, 0), 1)],
+            SYN_B8X8 => vec![((0, 0), 0), ((2, 0), 1), ((0, 2), 2), ((2, 2), 3)],
+            _ => vec![((0, 0), 0)],
+        };
+        // ref_idx_l0 (P pictures with two references): unary, bin 0 from the
+        // partitions left and above (one with reference > 0 counts).
+        if self.two_refs && matches!(s.kind, SYN_P16 | SYN_P16X8 | SYN_P8X16 | SYN_P8X8) {
+            let q = |bx: usize, by: usize| (by / 2) * 2 + bx / 2;
+            let cond = |m: Option<&Syn>, bx: usize, by: usize| m.is_some_and(|m| !m.skip() && !m.intra() && m.refs[q(bx, by)] > 0) as usize;
+            // (One per 8x8 block in P_8x8, whatever its sub-partitions.)
+            let rparts: Vec<((usize, usize), usize)> = if s.kind == SYN_P8X8 { vec![((0, 0), 0), ((2, 0), 1), ((0, 2), 2), ((2, 2), 3)] } else { parts.clone() };
+            for &((bx, by), _) in &rparts {
+                let ca = if bx > 0 { (s.refs[q(bx - 1, by)] > 0) as usize } else { cond(a, 3, by) };
+                let cb = if by > 0 { (s.refs[q(bx, by - 1)] > 0) as usize } else { cond(b, bx, 3) };
+                let v = s.refs[q(bx, by)];
+                c.bin(54 + ca + 2 * cb, (v > 0) as u32);
+                if v > 0 {
+                    c.bin(58, 0);
+                }
+            }
+        }
         for &l in lists {
+            for &((bx, by), part) in &parts {
+            // (B partitions: only those predicting from this list.)
+            if matches!(s.kind, SYN_B16X8 | SYN_B8X16 | SYN_B8X8) && s.bpart[part] as usize != l && s.bpart[part] != 2 {
+                continue;
+            }
             for (comp, base) in [(0usize, 40usize), (1, 47)] {
-                let absn = |m: Option<&Syn>| m.map_or(0, |m| m.abs_mvd(l, comp));
-                let sum = absn(a) + absn(b);
+                let abs_a = if bx > 0 { s.abs_mvd_at(l, comp, bx - 1, by) } else { a.map_or(0, |m| m.abs_mvd_at(l, comp, 3, by)) };
+                let abs_b = if by > 0 { s.abs_mvd_at(l, comp, bx, by - 1) } else { b.map_or(0, |m| m.abs_mvd_at(l, comp, bx, 3)) };
+                let sum = abs_a + abs_b;
                 let inc0 = if sum < 3 { 0 } else if sum <= 32 { 1 } else { 2 };
-                let d = if l == 0 { s.mvd } else { s.mvd1 };
+                let d = if s.kind == SYN_P8X8 {
+                    s.mvd4[part]
+                } else if matches!(s.kind, SYN_P16X8 | SYN_P8X16) || (matches!(s.kind, SYN_B16X8 | SYN_B8X16 | SYN_B8X8) && l == 0) {
+                    s.mvdp[part]
+                } else if matches!(s.kind, SYN_B16X8 | SYN_B8X16 | SYN_B8X8) {
+                    s.mvdp1[part]
+                } else if l == 0 {
+                    s.mvd
+                } else {
+                    s.mvd1
+                };
                 let v = if comp == 0 { d.0 } else { d.1 };
                 let av = v.unsigned_abs();
                 let ci = |k: u32| base + if k == 0 { inc0 } else { MVD_INC[(k as usize - 1).min(7)] };
@@ -1002,6 +1289,7 @@ impl Encoder {
                 if av != 0 {
                     c.bypass((v < 0) as u32);
                 }
+            }
             }
         }
         if s.kind != SYN_I16 {
@@ -1024,7 +1312,8 @@ impl Encoder {
         if s.kind != SYN_I16 && s.cbp_l == 0 && s.cbp_c == 0 {
             return;
         }
-        if (s.kind == SYN_P16 || is_b_inter) && s.cbp_l != 0 {
+        // (Not with sub-partitions below 8x8.)
+        if (matches!(s.kind, SYN_P16 | SYN_P16X8 | SYN_P8X16 | SYN_P8X8) || is_b_inter) && s.cbp_l != 0 && !(s.kind == SYN_P8X8 && s.psub.iter().any(|t| *t != 0)) {
             // transform_size_8x8_flag
             let t = |m: Option<&Syn>| m.is_some_and(|m| m.t8) as usize;
             c.bin(399 + t(a) + t(b), s.t8 as u32);
@@ -1175,12 +1464,40 @@ impl Encoder {
             poc_lsb: 0,
             keep: false,
             lm: 1,
+            rc_win: Default::default(),
+            rc_key: (0.0, 0),
+            anchors: 0,
+            two_refs: false,
         };
         e.s.bframes &= e.s.cabac;
+        // With a bit rate: the first quantiser from the bits per pixel (about
+        // 24 at 0.12 bits a pixel, 6 more per halving).
+        if e.s.bitrate > 0 {
+            let bpp = e.s.bitrate as f64 / ((e.s.width * e.s.height) as f64 * e.s.fps.max(1.0));
+            e.qp = (24.0 + 6.0 * (0.12 / bpp.max(1e-4)).log2()).round().clamp(16.0, 40.0) as i32;
+        }
         e.sps = e.make_sps();
         e.pps = e.make_pps();
         e.dec = super::h264::H264Decoder::new(&e.avcc()).ok();
         e
+    }
+
+    /// Rate control: a coded picture of `bytes` (the window keeps a second's worth).
+    fn rc_note(&mut self, bytes: usize, key: bool) {
+        let mut bits = (bytes * 8) as f64;
+        let gop = self.s.gop.max(1);
+        if key {
+            self.rc_key = (bits, gop);
+            bits = 0.0;
+        }
+        if self.rc_key.1 > 0 {
+            bits += self.rc_key.0 / gop as f64;
+            self.rc_key.1 -= 1;
+        }
+        self.rc_win.push_back(bits);
+        while self.rc_win.len() > self.s.fps.round().max(1.0) as usize {
+            self.rc_win.pop_front();
+        }
     }
 
     fn level_idc(&self) -> u8 {
@@ -1332,6 +1649,8 @@ impl Encoder {
     fn code_b(&mut self, y: &[u8], u: &[u8], v: &[u8], display: u64) -> Coded {
         self.load(y, u, v);
         self.take_ref();
+        let tb = std::time::Instant::now();
+        let _tb = BTime(tb);
         self.bpic = true;
         self.poc_lsb = (2 * (display - self.idr_display)) as u32 & 0xFFFF;
         let qp = (self.qp + 2).min(51);
@@ -1343,6 +1662,7 @@ impl Encoder {
             sample.extend_from_slice(&n);
         }
         self.bpic = false;
+        self.rc_note(sample.len(), false);
         // (Not a reference: frame_num stays for the next reference picture.)
         let rebuilt = if self.keep {
             let (w, h) = (self.s.width, self.s.height);
@@ -1368,6 +1688,11 @@ impl Encoder {
             self.idr_display = display;
         }
         self.poc_lsb = (2 * (display - self.idr_display)) as u32 & 0xFFFF;
+        // A P picture with two references in the decoder (B pictures on: the
+        // one before the last is kept for them anyway).
+        // (TIEPHOID_ENC_ONEREF: one reference, for comparing.)
+        static ONEREF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        self.two_refs = !key && self.s.bframes && self.anchors >= 2 && !*ONEREF.get_or_init(|| std::env::var_os("TIEPHOID_ENC_ONEREF").is_some());
         // Rate control: the quantiser of this picture from how the last ones did;
         // key pictures finer (everything after predicts from them).
         let ioff: i32 = std::env::var("TIEPHOID_ENC_IOFF").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
@@ -1380,21 +1705,20 @@ impl Encoder {
             sample.extend_from_slice(&(n.len() as u32).to_be_bytes());
             sample.extend_from_slice(&n);
         }
+        self.rc_note(sample.len(), key);
         if self.s.bitrate > 0 {
-            let target = self.s.bitrate as f64 / self.s.fps.max(1.0) * if key { 4.0 } else { 0.9 };
-            let got = (sample.len() * 8) as f64;
-            let r = got / target.max(1.0);
-            let step = if r > 2.0 {
-                3
-            } else if r > 1.3 {
-                1
-            } else if r < 0.5 {
-                -2
-            } else if r < 0.8 {
-                -1
-            } else {
-                0
+            // Bits against the rate (key pictures spread over their group):
+            // the last few pictures (how this quantiser does now) and the last
+            // second (the average), about 6 steps of quantiser per doubling,
+            // half of it each time (no overshooting), 3 steps at most.
+            let per = self.s.bitrate as f64 / self.s.fps.max(1.0);
+            let ratio = |n: usize| {
+                let k = self.rc_win.len().min(n).max(1);
+                self.rc_win.iter().rev().take(k).sum::<f64>() / (per * k as f64)
             };
+            let (short, long) = (ratio(8).max(1e-3), ratio(usize::MAX).max(1e-3));
+            let r = short.powf(0.6) * long.powf(0.4);
+            let step = (3.0 * r.log2()).round().clamp(-3.0, 3.0) as i32;
             self.qp = (self.qp + step).clamp(12, 48);
         }
         // B pictures: this one's macroblocks (co-located motion), and the last
@@ -1428,6 +1752,8 @@ impl Encoder {
             eprintln!("h264 enc: slices {:.1} ms (reference on its own thread)", (t1 - t0).as_secs_f64() * 1e3);
         }
         self.frame += 1;
+        self.anchors = if key { 1 } else { self.anchors + 1 };
+        self.two_refs = false;
         self.frame_num = (self.frame_num + 1) % (1 << LOG2_MAX_FRAME_NUM);
         if key {
             self.idr_id = (self.idr_id + 1) % 2;
@@ -1502,7 +1828,11 @@ impl Encoder {
         if self.bpic {
             w.flag(true); // direct_spatial_mv_pred_flag
         }
-        if !key {
+        if !key && !self.bpic && self.two_refs {
+            w.flag(true); // num_ref_idx_active_override_flag
+            w.ue(1); // num_ref_idx_l0_active_minus1: two
+            w.flag(false); // ref_pic_list_modification_flag_l0
+        } else if !key {
             w.flag(false); // num_ref_idx_active_override_flag
             w.flag(false); // ref_pic_list_modification_flag_l0
             if self.bpic {
@@ -1536,9 +1866,9 @@ impl Encoder {
                 for mbx in 0..self.mbw {
                     let mut scratch = BitWriter::new();
                     if key {
-                        self.intra_mb(&mut scratch, mbx, mby, qp, &mut last_qp, false);
+                        self.intra_mb(&mut scratch, mbx, mby, qp, &mut last_qp, false, Some(&cab), 0);
                     } else if self.bpic {
-                        self.b_mb(&mut scratch, mbx, mby, qp, &mut last_qp);
+                        self.b_mb(&mut scratch, mbx, mby, qp, &mut last_qp, Some(&cab));
                     } else {
                         self.p_mb(&mut scratch, mbx, mby, qp, &mut last_qp, &mut skip_run, Some(&cab));
                     }
@@ -1552,7 +1882,7 @@ impl Encoder {
         for mby in first..last {
             for mbx in 0..self.mbw {
                 if key {
-                    self.intra_mb(&mut w, mbx, mby, qp, &mut last_qp, false);
+                    self.intra_mb(&mut w, mbx, mby, qp, &mut last_qp, false, None, 0);
                 } else {
                     self.p_mb(&mut w, mbx, mby, qp, &mut last_qp, &mut skip_run, None);
                 }
@@ -1817,8 +2147,39 @@ impl Encoder {
 
     /// An intra macroblock: Intra_4x4 or Intra_16x16, whichever costs less
     /// (squared error + lambda x bits, each tried for real).
-    fn intra_mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, in_p: bool) -> bool {
+    #[allow(clippy::too_many_arguments)]
+    fn intra_mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, in_p: bool, cab: Option<&CabacW>, slice: u8) -> bool {
         let lambda = 0.85 * 2f64.powf((qp - 12) as f64 / 3.0);
+        // With CABAC: Intra_16x16, Intra_4x4 and Intra_8x8 each coded and
+        // costed by squared error + lambda x CABAC bits; the best coded again.
+        // (TIEPHOID_ENC_NOI8: without Intra_8x8, for comparing.)
+        static NOI8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if let Some(cab) = cab {
+            let i8_on = !*NOI8.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOI8").is_some());
+            let kinds: &[u8] = if i8_on { &[0, 1, 2] } else { &[0, 1] };
+            let mut best = (f64::INFINITY, 0u8);
+            let mut last = 0u8;
+            for &k in kinds {
+                let mut tw = BitWriter::new();
+                let mut tq = *last_qp;
+                self.intra_kind(&mut tw, mbx, mby, qp, &mut tq, in_p, k);
+                last = k;
+                let mut e = cab.estimator();
+                self.cabac_mb(&mut e, mbx, mby, slice);
+                let j = self.ssd_mb(mbx, mby) as f64 + lambda * e.est.unwrap_or(0.0);
+                if j < best.0 {
+                    best = (j, k);
+                }
+            }
+            if best.1 != last {
+                let mut tq = *last_qp;
+                let mut tw = BitWriter::new();
+                self.intra_kind(&mut tw, mbx, mby, qp, &mut tq, in_p, best.1);
+            }
+            // (CABAC writes it from its record; the CAVLC form isn't used.)
+            *last_qp = qp;
+            return true;
+        }
         let mut q16 = *last_qp;
         let mut w16 = BitWriter::new();
         self.intra16_mb(&mut w16, mbx, mby, qp, &mut q16, in_p);
@@ -1841,6 +2202,253 @@ impl Encoder {
             *last_qp = q;
         }
         true
+    }
+
+    /// One intra kind coded: 0 Intra_16x16, 1 Intra_4x4, 2 Intra_8x8.
+    #[allow(clippy::too_many_arguments)]
+    fn intra_kind(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, in_p: bool, k: u8) {
+        match k {
+            0 => {
+                self.intra16_mb(w, mbx, mby, qp, last_qp, in_p);
+            }
+            1 => self.intra4_mb(w, mbx, mby, qp, last_qp, in_p),
+            _ => self.intra8_mb(mbx, mby, qp),
+        }
+    }
+
+    /// The Intra_8x8 prediction (8.3.2.2) of the 8x8 block at (px, py): the
+    /// reference samples filtered (8.3.2.2.1), then `mode`; `avail` = (left,
+    /// top, top-left, top-right).
+    fn pred8(&self, px: usize, py: usize, mode: u8, avail: (bool, bool, bool, bool)) -> [u8; 64] {
+        let (has_l, has_t, has_tl, has_tr) = avail;
+        let r = &self.rec[0];
+        let at = |x: usize, y: usize| r.d[y * r.w + x] as i32;
+        let mut top = [0i32; 16];
+        let mut left = [0i32; 8];
+        let mut tl = 0;
+        if has_t {
+            for (i, v) in top.iter_mut().enumerate().take(8) {
+                *v = at(px + i, py - 1);
+            }
+            for i in 8..16 {
+                top[i] = if has_tr { at(px + i, py - 1) } else { top[7] };
+            }
+        }
+        if has_l {
+            for (j, v) in left.iter_mut().enumerate() {
+                *v = at(px - 1, py + j);
+            }
+        }
+        if has_tl {
+            tl = at(px - 1, py - 1);
+        }
+        // Filtered reference samples.
+        let mut ft = [0i32; 16];
+        let mut fl = [0i32; 8];
+        let mut ftl = tl;
+        if has_t {
+            ft[0] = if has_tl { (tl + 2 * top[0] + top[1] + 2) >> 2 } else { (3 * top[0] + top[1] + 2) >> 2 };
+            for x in 1..15 {
+                ft[x] = (top[x - 1] + 2 * top[x] + top[x + 1] + 2) >> 2;
+            }
+            ft[15] = (top[14] + 3 * top[15] + 2) >> 2;
+        }
+        if has_tl {
+            ftl = match (has_t, has_l) {
+                (true, true) => (top[0] + 2 * tl + left[0] + 2) >> 2,
+                (true, false) => (3 * tl + top[0] + 2) >> 2,
+                (false, true) => (3 * tl + left[0] + 2) >> 2,
+                (false, false) => tl,
+            };
+        }
+        if has_l {
+            fl[0] = if has_tl { (tl + 2 * left[0] + left[1] + 2) >> 2 } else { (3 * left[0] + left[1] + 2) >> 2 };
+            for y in 1..7 {
+                fl[y] = (left[y - 1] + 2 * left[y] + left[y + 1] + 2) >> 2;
+            }
+            fl[7] = (left[6] + 3 * left[7] + 2) >> 2;
+        }
+        // p[i, -1] (i >= -1) and p[-1, j] (j >= -1), filtered.
+        let t = |i: i32| if i < 0 { ftl } else { ft[i as usize] };
+        let l = |j: i32| if j < 0 { ftl } else { fl[j as usize] };
+        let mut out = [0u8; 64];
+        for y in 0..8i32 {
+            for x in 0..8i32 {
+                let v = match mode {
+                    0 => t(x),
+                    1 => l(y),
+                    2 => match (has_t, has_l) {
+                        (true, true) => ((0..8).map(t).sum::<i32>() + (0..8).map(l).sum::<i32>() + 8) >> 4,
+                        (false, true) => ((0..8).map(l).sum::<i32>() + 4) >> 3,
+                        (true, false) => ((0..8).map(t).sum::<i32>() + 4) >> 3,
+                        _ => 128,
+                    },
+                    3 => {
+                        if x == 7 && y == 7 {
+                            (t(14) + 3 * t(15) + 2) >> 2
+                        } else {
+                            (t(x + y) + 2 * t(x + y + 1) + t(x + y + 2) + 2) >> 2
+                        }
+                    }
+                    4 => {
+                        if x > y {
+                            (t(x - y - 2) + 2 * t(x - y - 1) + t(x - y) + 2) >> 2
+                        } else if x < y {
+                            (l(y - x - 2) + 2 * l(y - x - 1) + l(y - x) + 2) >> 2
+                        } else {
+                            (t(0) + 2 * t(-1) + l(0) + 2) >> 2
+                        }
+                    }
+                    5 => {
+                        let z = 2 * x - y;
+                        if z >= 0 && z % 2 == 0 {
+                            (t(x - (y >> 1) - 1) + t(x - (y >> 1)) + 1) >> 1
+                        } else if z >= 0 {
+                            (t(x - (y >> 1) - 2) + 2 * t(x - (y >> 1) - 1) + t(x - (y >> 1)) + 2) >> 2
+                        } else if z == -1 {
+                            (l(0) + 2 * l(-1) + t(0) + 2) >> 2
+                        } else {
+                            (l(y - 2 * x - 1) + 2 * l(y - 2 * x - 2) + l(y - 2 * x - 3) + 2) >> 2
+                        }
+                    }
+                    6 => {
+                        let z = 2 * y - x;
+                        if z >= 0 && z % 2 == 0 {
+                            (l(y - (x >> 1) - 1) + l(y - (x >> 1)) + 1) >> 1
+                        } else if z >= 0 {
+                            (l(y - (x >> 1) - 2) + 2 * l(y - (x >> 1) - 1) + l(y - (x >> 1)) + 2) >> 2
+                        } else if z == -1 {
+                            (l(0) + 2 * l(-1) + t(0) + 2) >> 2
+                        } else {
+                            (t(x - 2 * y - 1) + 2 * t(x - 2 * y - 2) + t(x - 2 * y - 3) + 2) >> 2
+                        }
+                    }
+                    7 => {
+                        if y % 2 == 0 {
+                            (t(x + (y >> 1)) + t(x + (y >> 1) + 1) + 1) >> 1
+                        } else {
+                            (t(x + (y >> 1)) + 2 * t(x + (y >> 1) + 1) + t(x + (y >> 1) + 2) + 2) >> 2
+                        }
+                    }
+                    _ => {
+                        let z = x + 2 * y;
+                        if z < 13 && z % 2 == 0 {
+                            (l(y + (x >> 1)) + l(y + (x >> 1) + 1) + 1) >> 1
+                        } else if z < 13 {
+                            (l(y + (x >> 1)) + 2 * l(y + (x >> 1) + 1) + l(y + (x >> 1) + 2) + 2) >> 2
+                        } else if z == 13 {
+                            (l(6) + 3 * l(7) + 2) >> 2
+                        } else {
+                            l(7)
+                        }
+                    }
+                };
+                out[(y * 8 + x) as usize] = v.clamp(0, 255) as u8;
+            }
+        }
+        out
+    }
+
+    /// An Intra_8x8 macroblock (CABAC only: High profile): each 8x8 block's
+    /// mode by SATD and its bits, coded and rebuilt in order.
+    fn intra8_mb(&mut self, mbx: usize, mby: usize, qp: i32) {
+        let (x0, y0) = (mbx * 16, mby * 16);
+        let top_row = SLICE_TOP.with(|t| t.get());
+        let mut modes = [2u8; 16];
+        let mut l8 = [[0i32; 64]; 4];
+        let mut rem = [0i8; 16];
+        for b8 in 0..4 {
+            let (bx8, by8) = (b8 % 2, b8 / 2);
+            let (px, py) = (x0 + bx8 * 8, y0 + by8 * 8);
+            let has_l = bx8 > 0 || mbx > 0;
+            let has_t = by8 > 0 || mby > top_row;
+            let has_tl = has_l && has_t;
+            // Above-right: the macroblock above (block 0), above-right (block
+            // 1), block 1 (block 2), not yet decoded (block 3).
+            let has_tr = match b8 {
+                0 => mby > top_row,
+                1 => mby > top_row && mbx + 1 < self.mbw,
+                2 => true,
+                _ => false,
+            };
+            let avail = (has_l, has_t, has_tl, has_tr);
+            let pm = self.pred_mode4(mbx, mby, &modes, bx8 * 2, by8 * 2);
+            let mut best = (2u8, u32::MAX, [0u8; 64]);
+            for mode in 0u8..9 {
+                let ok = match mode {
+                    0 | 3 | 7 => has_t,
+                    1 | 8 => has_l,
+                    2 => true,
+                    _ => has_l && has_t && has_tl,
+                };
+                if !ok {
+                    continue;
+                }
+                let p = self.pred8(px, py, mode, avail);
+                let mut cost = self.lm * if mode == pm { 1 } else { 4 };
+                for q in 0..4 {
+                    let (qx, qy) = ((q % 2) * 4, (q / 2) * 4);
+                    let mut d = [0i32; 16];
+                    for yy in 0..4 {
+                        for xx in 0..4 {
+                            d[yy * 4 + xx] = self.cur[0].d[(py + qy + yy) * self.cur[0].w + px + qx + xx] as i32 - p[(qy + yy) * 8 + qx + xx] as i32;
+                        }
+                    }
+                    cost += satd4(&d);
+                }
+                if cost < best.1 {
+                    best = (mode, cost, p);
+                }
+            }
+            let (mode, _, pred) = best;
+            rem[b8] = if mode == pm { -1 } else if mode < pm { mode as i8 } else { mode as i8 - 1 };
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    modes[(by8 * 2 + dy) * 4 + bx8 * 2 + dx] = mode;
+                }
+            }
+            let mut res = [0i32; 64];
+            for yy in 0..8 {
+                for xx in 0..8 {
+                    res[yy * 8 + xx] = self.cur[0].d[(py + yy) * self.cur[0].w + px + xx] as i32 - pred[yy * 8 + xx] as i32;
+                }
+            }
+            let l = quant8_dz(&res, qp, 1.0 / 3.0);
+            l8[b8] = l;
+            let mut d = l;
+            let rres = if d.iter().any(|v| *v != 0) {
+                dequant8(&mut d, qp);
+                idct8(&mut d);
+                d
+            } else {
+                [0; 64]
+            };
+            let r = &mut self.rec[0];
+            for yy in 0..8 {
+                for xx in 0..8 {
+                    r.d[(py + yy) * r.w + px + xx] = (pred[yy * 8 + xx] as i32 + rres[yy * 8 + xx]).clamp(0, 255) as u8;
+                }
+            }
+        }
+        let mut cbp_luma = 0u8;
+        let mut nz = [0u8; 24];
+        for b8 in 0..4 {
+            if l8[b8].iter().any(|v| *v != 0) {
+                cbp_luma |= 1 << b8;
+                let (bx8, by8) = (b8 % 2, b8 / 2);
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        nz[(by8 * 2 + dy) * 4 + bx8 * 2 + dx] = 1;
+                    }
+                }
+            }
+        }
+        let cmode = self.best_chroma(mbx, mby);
+        let (cdc, cac, crec) = self.chroma_residual_mode(mbx, mby, qp, true, None, cmode);
+        let cbp_chroma = Self::cbp_chroma(&cdc, &cac);
+        self.put_chroma(mbx, mby, &crec);
+        self.info[mby * self.mbw + mbx] = MbInfo { intra: true, modes: Some(modes), mv: [(0, 0); 16], r: [0; 16], nz };
+        self.syn[mby * self.mbw + mbx] = Syn { kind: SYN_I4, cmode, rem, cbp_l: cbp_luma, cbp_c: cbp_chroma, cdc, cac, t8: true, luma8: l8, ..Default::default() };
     }
 
     /// Squared chroma error (both planes) of the rebuilt macroblock.
@@ -2104,7 +2712,7 @@ impl Encoder {
             self.write_chroma(w, mbx, mby, &cdc, &cac, cbp_chroma, &mut nz);
         }
         self.put_chroma(mbx, mby, &crec);
-        self.info[mby * self.mbw + mbx] = MbInfo { intra: true, modes: Some(modes), mv: (0, 0), nz };
+        self.info[mby * self.mbw + mbx] = MbInfo { intra: true, modes: Some(modes), mv: [(0, 0); 16], r: [0; 16], nz };
         let mut sy = Syn { kind: SYN_I4, cmode, cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, ..Default::default() };
         sy.rem.copy_from_slice(&rem[..16]);
         self.syn[mby * self.mbw + mbx] = sy;
@@ -2193,7 +2801,7 @@ impl Encoder {
             }
         }
         self.put_chroma(mbx, mby, &crec);
-        self.info[mby * self.mbw + mbx] = MbInfo { intra: true, modes: None, mv: (0, 0), nz };
+        self.info[mby * self.mbw + mbx] = MbInfo { intra: true, modes: None, mv: [(0, 0); 16], r: [0; 16], nz };
         self.syn[mby * self.mbw + mbx] = Syn { kind: SYN_I16, i16_pred: mode, cmode, cbp_l: cbp_luma, cbp_c: cbp_chroma, dc: dc_lv, luma: ac, cdc, cac, ..Default::default() };
         true
     }
@@ -2311,26 +2919,34 @@ impl Encoder {
     /// The motion vector predictor of a 16x16 partition (8.4.1.3), and the
     /// P_Skip vector (8.4.1.1), in quarter samples.
     fn mv_pred(&self, mbx: usize, mby: usize) -> ((i32, i32), (i32, i32)) {
+        self.mv_pred_ref(mbx, mby, 0)
+    }
+
+    /// `mv_pred` for reference index `r` (the skip vector is for reference 0).
+    fn mv_pred_ref(&self, mbx: usize, mby: usize, r: i32) -> ((i32, i32), (i32, i32)) {
         let (x, y) = (mbx as isize, mby as isize);
-        let get = |m: Option<&MbInfo>| -> (bool, i32, (i32, i32)) {
+        // (The neighbours' blocks next to this one: left's top-right quadrant,
+        // above's and above-right's bottom-left, above-left's bottom-right.)
+        let get = |m: Option<&MbInfo>, q: usize| -> (bool, i32, (i32, i32)) {
             match m {
                 None => (false, -1, (0, 0)),
                 Some(i) if i.intra => (true, -1, (0, 0)),
-                Some(i) => (true, 0, i.mv),
+                Some(i) => (true, i.r[q] as i32, i.mv[q]),
             }
         };
-        let a = get(self.mb(x - 1, y));
-        let b = get(self.mb(x, y - 1));
-        let mut c = get(self.mb(x + 1, y - 1));
+        // (4x4 blocks: left's (3, 0), above's (0, 3), above-right's (0, 3), above-left's (3, 3).)
+        let a = get(self.mb(x - 1, y), 3);
+        let b = get(self.mb(x, y - 1), 12);
+        let mut c = get(self.mb(x + 1, y - 1), 12);
         if !c.0 {
-            c = get(self.mb(x - 1, y - 1));
+            c = get(self.mb(x - 1, y - 1), 15);
         }
         let pred = if !b.0 && !c.0 && a.0 {
             a.2
         } else {
-            let zero_refs = [a, b, c].iter().filter(|n| n.1 == 0).count();
-            if zero_refs == 1 {
-                [a, b, c].iter().find(|n| n.1 == 0).map(|n| n.2).unwrap_or((0, 0))
+            let same = [a, b, c].iter().filter(|n| n.1 == r).count();
+            if same == 1 {
+                [a, b, c].iter().find(|n| n.1 == r).map(|n| n.2).unwrap_or((0, 0))
             } else {
                 let med = |p: i32, q: i32, r: i32| p.max(q).min(p.min(q).max(r));
                 (med(a.2 .0, b.2 .0, c.2 .0), med(a.2 .1, b.2 .1, c.2 .1))
@@ -2338,6 +2954,205 @@ impl Encoder {
         };
         let skip = if !a.0 || !b.0 || (a.1 == 0 && a.2 == (0, 0)) || (b.1 == 0 && b.2 == (0, 0)) { (0, 0) } else { pred };
         (pred, skip)
+    }
+
+    /// The vector predictor of partition `part` of a 16x8 (`shape` 0) or 8x16
+    /// (1) macroblock (8.4.1.3, with its directional rules); `first`: partition
+    /// 0's vector (for partition 1).
+    #[allow(clippy::too_many_arguments)]
+    fn mv_pred_part(&self, mbx: usize, mby: usize, shape: u8, part: usize, first: (i32, i32), first_ref: u8, r: u8) -> (i32, i32) {
+        let r = r as i32;
+        let (x, y) = (mbx as isize, mby as isize);
+        let get = |m: Option<&MbInfo>, q: usize| -> (bool, i32, (i32, i32)) {
+            match m {
+                None => (false, -1, (0, 0)),
+                Some(i) if i.intra => (true, -1, (0, 0)),
+                Some(i) => (true, i.r[q] as i32, i.mv[q]),
+            }
+        };
+        let own = (true, first_ref as i32, first);
+        let left = |q| get(self.mb(x - 1, y), q);
+        let above = |q| get(self.mb(x, y - 1), q);
+        let above_r = |q| get(self.mb(x + 1, y - 1), q);
+        let above_l = |q| get(self.mb(x - 1, y - 1), q);
+        // (A, B, C with C replaced by D where it isn't there.)
+        // (The neighbours' 4x4 blocks, raster by * 4 + bx.)
+        let (a, b, c) = match (shape, part) {
+            (0, 0) => {
+                let c = above_r(12);
+                (left(3), above(12), if c.0 { c } else { above_l(15) })
+            }
+            (0, _) => (left(11), own, left(7)),
+            (_, 0) => {
+                let c = above(14);
+                (left(3), above(12), if c.0 { c } else { above_l(15) })
+            }
+            _ => {
+                let c = above_r(12);
+                (own, above(14), if c.0 { c } else { above(13) })
+            }
+        };
+        match (shape, part) {
+            (0, 0) if b.1 == r => return b.2,
+            (0, 1) if a.1 == r => return a.2,
+            (1, 0) if a.1 == r => return a.2,
+            (1, 1) if c.1 == r => return c.2,
+            _ => {}
+        }
+        if !b.0 && !c.0 && a.0 {
+            return a.2;
+        }
+        let same = [a, b, c].iter().filter(|n| n.1 == r).count();
+        if same == 1 {
+            return [a, b, c].iter().find(|n| n.1 == r).map(|n| n.2).unwrap_or((0, 0));
+        }
+        let med = |p: i32, q: i32, r: i32| p.max(q).min(p.min(q).max(r));
+        (med(a.2 .0, b.2 .0, c.2 .0), med(a.2 .1, b.2 .1, c.2 .1))
+    }
+
+    /// The vector predictor of 8x8 block `q` (raster) of a P_8x8 macroblock
+    /// (8.4.1.3, median); `cur`: the vectors of the blocks before it.
+    fn mv_pred_8x8(&self, mbx: usize, mby: usize, q: usize, cur: &[(i32, i32); 4]) -> (i32, i32) {
+        let (x, y) = (mbx as isize, mby as isize);
+        let get = |m: Option<&MbInfo>, k: usize| -> (bool, i32, (i32, i32)) {
+            match m {
+                None => (false, -1, (0, 0)),
+                Some(i) if i.intra => (true, -1, (0, 0)),
+                Some(i) => (true, i.r[k] as i32, i.mv[k]),
+            }
+        };
+        let own = |k: usize| (true, 0, cur[k]);
+        let none = (false, -1, (0, 0));
+        let left = |k| get(self.mb(x - 1, y), k);
+        let above = |k| get(self.mb(x, y - 1), k);
+        // A (left), B (above), C (above-right; D above-left where it isn't there).
+        // (The neighbours' 4x4 blocks, raster by * 4 + bx.)
+        let (a, b, c, d) = match q {
+            0 => (left(3), above(12), above(14), get(self.mb(x - 1, y - 1), 15)),
+            1 => (own(0), above(14), get(self.mb(x + 1, y - 1), 12), above(13)),
+            2 => (left(11), own(0), own(1), left(7)),
+            _ => (own(2), own(1), none, own(0)),
+        };
+        let c = if c.0 { c } else { d };
+        if !b.0 && !c.0 && a.0 {
+            return a.2;
+        }
+        let zero_refs = [a, b, c].iter().filter(|n| n.1 == 0).count();
+        if zero_refs == 1 {
+            return [a, b, c].iter().find(|n| n.1 == 0).map(|n| n.2).unwrap_or((0, 0));
+        }
+        let med = |p: i32, q: i32, r: i32| p.max(q).min(p.min(q).max(r));
+        (med(a.2 .0, b.2 .0, c.2 .0), med(a.2 .1, b.2 .1, c.2 .1))
+    }
+
+    /// The vector predictor (reference 0, 8.4.1.3 median) of the w x h
+    /// partition at (px, py) in this macroblock (luma samples), from the
+    /// neighbouring macroblocks' 4x4 blocks and this one's already decoded
+    /// ones (`cur`, per 4x4 block; None: not yet).
+    #[allow(clippy::too_many_arguments)]
+    fn sub_pred(&self, mbx: usize, mby: usize, cur: &[Option<(i32, i32)>; 16], px: isize, py: isize, w: isize) -> (i32, i32) {
+        let nb = |x: isize, y: isize| -> (bool, i32, (i32, i32)) {
+            if (0..16).contains(&x) && (0..16).contains(&y) {
+                return match cur[(y / 4 * 4 + x / 4) as usize] {
+                    Some(m) => (true, 0, m),
+                    None => (false, -1, (0, 0)),
+                };
+            }
+            let dx = if x < 0 { -1 } else if x >= 16 { 1 } else { 0 };
+            let dy = if y < 0 { -1 } else if y >= 16 { 1 } else { 0 };
+            if dy > 0 || (dy == 0 && dx > 0) {
+                return (false, -1, (0, 0)); // (right / below: not decoded yet)
+            }
+            match self.mb(mbx as isize + dx, mby as isize + dy) {
+                None => (false, -1, (0, 0)),
+                Some(i) if i.intra => (true, -1, (0, 0)),
+                Some(i) => {
+                    let k = (y.rem_euclid(16) / 4 * 4 + x.rem_euclid(16) / 4) as usize;
+                    (true, i.r[k] as i32, i.mv[k])
+                }
+            }
+        };
+        let (a, b) = (nb(px - 1, py), nb(px, py - 1));
+        let c = nb(px + w, py - 1);
+        let c = if c.0 { c } else { nb(px - 1, py - 1) };
+        if !b.0 && !c.0 && a.0 {
+            return a.2;
+        }
+        let same = [a, b, c].iter().filter(|n| n.1 == 0).count();
+        if same == 1 {
+            return [a, b, c].iter().find(|n| n.1 == 0).map(|n| n.2).unwrap_or((0, 0));
+        }
+        let med = |p: i32, q: i32, r: i32| p.max(q).min(p.min(q).max(r));
+        (med(a.2 .0, b.2 .0, c.2 .0), med(a.2 .1, b.2 .1, c.2 .1))
+    }
+
+    /// SAD of the `w` x `h` block at (x0, y0) predicted with `mv` (quarter samples).
+    #[allow(clippy::too_many_arguments)]
+    fn sad_part(&self, rs: &RefSet, x0: usize, y0: usize, w: usize, h: usize, mv: (i32, i32), best: u32) -> u32 {
+        let c = &self.cur[0];
+        let mut row = [0u8; 16];
+        let mut s = 0u32;
+        for y in 0..h {
+            self.pred_row(rs, x0, y0, mv, y, &mut row);
+            let src = &c.d[(y0 + y) * c.w + x0..(y0 + y) * c.w + x0 + w];
+            for (a, b) in src.iter().zip(&row[..w]) {
+                s += (*a as i32 - *b as i32).unsigned_abs();
+            }
+            if s >= best {
+                return s;
+            }
+        }
+        s
+    }
+
+    /// A partition's vector: from `start` (the 16x16 vector) and the
+    /// predictor, a small whole-sample walk, then half and quarter samples.
+    /// Returns (vector, SAD + its bits).
+    #[allow(clippy::too_many_arguments)]
+    fn search_part(&self, rs: &RefSet, x0: usize, y0: usize, w: usize, h: usize, start: (i32, i32), pred: (i32, i32)) -> ((i32, i32), u32) {
+        let lm = self.lm;
+        let bits = |d: i32| lm * mvd_bits(d);
+        let lim = RANGE * 4;
+        let cost = |mv: (i32, i32), best: u32| -> u32 {
+            if mv.0.abs() > lim || mv.1.abs() > lim {
+                return u32::MAX;
+            }
+            self.sad_part(rs, x0, y0, w, h, mv, best).saturating_add(bits(mv.0 - pred.0) + bits(mv.1 - pred.1))
+        };
+        let mut best = (start, cost(start, u32::MAX));
+        for cand in [pred, (start.0 & !3, start.1 & !3)] {
+            let c = cost(cand, best.1);
+            if c < best.1 {
+                best = (cand, c);
+            }
+        }
+        for step in [8, 4] {
+            loop {
+                let before = best.1;
+                let (cx, cy) = best.0;
+                for (dx, dy) in [(step, 0), (-step, 0), (0, step), (0, -step)] {
+                    let mv = (cx + dx, cy + dy);
+                    let c = cost(mv, best.1);
+                    if c < best.1 {
+                        best = (mv, c);
+                    }
+                }
+                if best.1 >= before {
+                    break;
+                }
+            }
+        }
+        for step in [2, 1] {
+            let (cx, cy) = best.0;
+            for (dx, dy) in [(step, 0), (-step, 0), (0, step), (0, -step), (step, step), (step, -step), (-step, step), (-step, -step)] {
+                let mv = (cx + dx, cy + dy);
+                let c = cost(mv, best.1);
+                if c < best.1 {
+                    best = (mv, c);
+                }
+            }
+        }
+        best
     }
 
     /// The prediction for motion vector `mv` (quarter samples; whole samples
@@ -2373,15 +3188,20 @@ impl Encoder {
 
     /// A B picture's macroblock: spatial direct (B_Skip without coefficients),
     /// list 0, list 1 or both (averaged), or intra; by SAD and vector bits.
-    fn b_mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32) {
+    fn b_mb(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, cab: Option<&CabacW>) {
         let idx = mby * self.mbw + mbx;
         let (x, y) = (mbx as isize, mby as isize);
         let nb = |dx: isize, dy: isize| -> Option<BInfo> { self.mb(x + dx, y + dy).map(|_| self.binfo[(y + dy) as usize * self.mbw + (x + dx) as usize]) };
-        let (a, b) = (nb(-1, 0), nb(0, -1));
-        let c = nb(1, -1).or_else(|| nb(-1, -1));
+        // (Neighbours with the quadrant next to this macroblock: left's
+        // top-right, above's and above-right's bottom-left, above-left's bottom-right.)
+        let (a, b) = ((nb(-1, 0), 1usize), (nb(0, -1), 2usize));
+        let c = match nb(1, -1) {
+            Some(n) => (Some(n), 2usize),
+            None => (nb(-1, -1), 3),
+        };
         // Vector prediction for list l, reference r (8.4.1.3, 16x16).
         let pred = |l: usize, r: i8| -> (i32, i32) {
-            let get = |n: Option<BInfo>| n.map_or((false, -1i8, (0, 0)), |n| (true, n.r[l], if n.r[l] >= 0 { n.mv[l] } else { (0, 0) }));
+            let get = |(n, q): (Option<BInfo>, usize)| n.map_or((false, -1i8, (0, 0)), |n| (true, n.r[l][q], if n.r[l][q] >= 0 { n.mv[l][q] } else { (0, 0) }));
             let (a, b, c) = (get(a), get(b), get(c));
             if !b.0 && !c.0 && a.0 {
                 return a.2;
@@ -2396,17 +3216,23 @@ impl Encoder {
         // Spatial direct (8.4.1.2.2): the neighbours' smallest references,
         // vectors predicted; zero where the co-located block barely moves.
         let minpos = |p: i8, q: i8| if p >= 0 && q >= 0 { p.min(q) } else { p.max(q) };
-        let rf = |n: Option<BInfo>, l: usize| n.map_or(-1, |n| n.r[l]);
+        let rf = |n: (Option<BInfo>, usize), l: usize| n.0.map_or(-1, |m| m.r[l][n.1]);
         let mut dref = [minpos(rf(a, 0), minpos(rf(b, 0), rf(c, 0))), minpos(rf(a, 1), minpos(rf(b, 1), rf(c, 1)))];
-        let mut dmv = [(0, 0); 2];
+        // Per list, per 8x8 quadrant (the co-located block's motion decides
+        // each quadrant: direct_8x8_inference).
+        let mut dmv = [[(0, 0); 4]; 2];
         if dref[0] < 0 && dref[1] < 0 {
             dref = [0, 0];
         } else {
             let col = self.anchor_info[idx];
-            let col_zero = !col.intra && col.mv.0.abs() <= 1 && col.mv.1.abs() <= 1;
             for l in 0..2 {
                 if dref[l] >= 0 {
-                    dmv[l] = if dref[l] == 0 && col_zero { (0, 0) } else { pred(l, dref[l]) };
+                    let pv = pred(l, dref[l]);
+                    for q in 0..4 {
+                        let k = [0, 3, 12, 15][q]; // (the quadrant's corner block)
+                        let col_zero = !col.intra && col.r[k] == 0 && col.mv[k].0.abs() <= 1 && col.mv[k].1.abs() <= 1;
+                        dmv[l][q] = if dref[l] == 0 && col_zero { (0, 0) } else { pv };
+                    }
                 }
             }
         }
@@ -2425,12 +3251,44 @@ impl Encoder {
             avg(&c0[1], &c1[1], &mut cc[1]);
             (l, cc)
         };
-        let direct = match (dref[0] >= 0, dref[1] >= 0) {
-            (true, true) => both(dmv[0], dmv[1]),
-            (true, false) => self.mc(&rs0, mbx, mby, dmv[0]),
-            _ => self.mc(&rs1, mbx, mby, dmv[1]),
+        let direct_with = |m0: (i32, i32), m1: (i32, i32)| match (dref[0] >= 0, dref[1] >= 0) {
+            (true, true) => both(m0, m1),
+            (true, false) => self.mc(&rs0, mbx, mby, m0),
+            _ => self.mc(&rs1, mbx, mby, m1),
+        };
+        let direct = if (0..4).all(|q| dmv[0][q] == dmv[0][0] && dmv[1][q] == dmv[1][0]) {
+            direct_with(dmv[0][0], dmv[1][0])
+        } else {
+            // Quadrants with their own vectors: each from its own prediction.
+            let mut out = ([0u8; 256], [[0u8; 64]; 2]);
+            for q in 0..4 {
+                let (l, cc) = direct_with(dmv[0][q], dmv[1][q]);
+                let (ox, oy) = ((q % 2) * 8, (q / 2) * 8);
+                for yy in 0..8 {
+                    out.0[(oy + yy) * 16 + ox..(oy + yy) * 16 + ox + 8].copy_from_slice(&l[(oy + yy) * 16 + ox..(oy + yy) * 16 + ox + 8]);
+                }
+                let (cx, cy) = (ox / 2, oy / 2);
+                for k in 0..2 {
+                    for yy in 0..4 {
+                        out.1[k][(cy + yy) * 8 + cx..(cy + yy) * 8 + cx + 4].copy_from_slice(&cc[k][(cy + yy) * 8 + cx..(cy + yy) * 8 + cx + 4]);
+                    }
+                }
+            }
+            out
         };
         let (p0, p1) = (pred(0, 0), pred(1, 0));
+        // Direct already near perfect (still picture, steady motion): taken
+        // as it is, without searching or trying the rest.
+        // (TIEPHOID_ENC_NOEARLY: always the full choice, for comparing.)
+        static NOEARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*NOEARLY.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOEARLY").is_some()) {
+            let early = ((4.0 * 0.85 * 2f64.powf((qp - 12) as f64 / 6.0)) as u32).max(256);
+            if self.sad16(&direct.0, mbx, mby) < early {
+                let pr: BPred = (SYN_BDIR, direct.0, direct.1, BInfo { r: [[dref[0]; 4], [dref[1]; 4]], mv: dmv }, None);
+                self.b_code(w, mbx, mby, qp, last_qp, Some(&pr), (p0, p1), cab);
+                return;
+            }
+        }
         let (mv0, sad0) = self.search(&rs0, mbx, mby, p0);
         let (mv1, sad1) = self.search(&rs1, mbx, mby, p1);
         let bi = both(mv0, mv1);
@@ -2443,26 +3301,259 @@ impl Encoder {
         // Sending a type and vectors costs bits: direct (none) wins unless
         // another is clearly better (about 20 bits' worth, lambda for SAD).
         let bias = (20.0 * 0.85 * 2f64.powf((qp - 12) as f64 / 6.0)) as u32;
-        let cands = [(SYN_BDIR, sad_d), (SYN_BL0, sad0 + bias), (SYN_BL1, sad1 + bias), (SYN_BBI, sad_bi + bias)];
-        let (kind, best) = cands.iter().copied().min_by_key(|c| c.1).unwrap_or((SYN_BDIR, sad_d));
+        let mut cands = [(SYN_BDIR, sad_d), (SYN_BL0, sad0 + bias), (SYN_BL1, sad1 + bias), (SYN_BBI, sad_bi + bias)];
+        cands.sort_by_key(|c| c.1);
+        let best = cands[0].1;
         let (_, isad) = self.best_intra(mbx, mby);
-        if isad + 300 < best {
-            self.intra_mb(w, mbx, mby, qp, last_qp, true);
-            self.binfo[idx] = BInfo { r: [-1, -1], mv: [(0, 0); 2] };
-            return;
-        }
-        let (lp, cp, info) = match kind {
-            SYN_BDIR => (direct.0, direct.1, BInfo { r: dref, mv: dmv }),
-            SYN_BL0 => {
-                let (l, c) = self.mc(&rs0, mbx, mby, mv0);
-                (l, c, BInfo { r: [0, -1], mv: [mv0, (0, 0)] })
+        // A kind's prediction: (kind, luma, chroma, references and vectors).
+        let prepared = |k: u8| -> BPred {
+            match k {
+                SYN_BDIR => (k, direct.0, direct.1, BInfo { r: [[dref[0]; 4], [dref[1]; 4]], mv: dmv }, None),
+                SYN_BL0 => {
+                    let (l, c) = self.mc(&rs0, mbx, mby, mv0);
+                    (k, l, c, BInfo::one([0, -1], [mv0, (0, 0)]), None)
+                }
+                SYN_BL1 => {
+                    let (l, c) = self.mc(&rs1, mbx, mby, mv1);
+                    (k, l, c, BInfo::one([-1, 0], [(0, 0), mv1]), None)
+                }
+                _ => (k, bi.0, bi.1, BInfo::one([0, 0], [mv0, mv1]), None),
             }
-            SYN_BL1 => {
-                let (l, c) = self.mc(&rs1, mbx, mby, mv1);
-                (l, c, BInfo { r: [-1, 0], mv: [(0, 0), mv1] })
-            }
-            _ => (bi.0, bi.1, BInfo { r: [0, 0], mv: [mv0, mv1] }),
         };
+        // Rate-distortion choice (as in P pictures): the kinds whose SAD cost
+        // is near the best, and intra when its prediction is near, each coded
+        // for real and costed by squared error + lambda x CABAC bits.
+        // (TIEPHOID_ENC_BSAD: the SAD choice alone, for comparing.)
+        static BSAD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let rd = cab.is_some() && !*BSAD.get_or_init(|| std::env::var_os("TIEPHOID_ENC_BSAD").is_some());
+        let mut picks: Vec<Option<u8>> = Vec::new();
+        if rd {
+            for c in cands.iter().filter(|c| c.1 <= best + best / 2 + bias).take(3) {
+                picks.push(Some(c.0));
+            }
+            if isad < best + best / 2 {
+                picks.push(None);
+            }
+        } else {
+            picks.push(if isad + 300 < best { None } else { Some(cands[0].0) });
+        }
+        let mut preds: Vec<Option<BPred>> = picks.iter().map(|k| k.map(prepared)).collect();
+        // Two partitions (16x8, 8x16), each from list 0, list 1 or both,
+        // searched from the 16x16 vectors, where they predict better.
+        // (TIEPHOID_ENC_NOBPART: whole macroblocks only, for comparing.)
+        static NOBPART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if rd && best > 512 && !*NOBPART.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOBPART").is_some()) {
+            let (x0, y0) = (mbx * 16, mby * 16);
+            let nbq = |l: usize| {
+                move |dx: isize, dy: isize, q: usize| -> (bool, i32, (i32, i32)) {
+                    nb(dx, dy).map_or((false, -1, (0, 0)), |n| (true, n.r[l][q] as i32, if n.r[l][q] >= 0 { n.mv[l][q] } else { (0, 0) }))
+                }
+            };
+            let (g0, g1) = (nbq(0), nbq(1));
+            let rss = [&rs0, &rs1];
+            let starts = [mv0, mv1];
+            for shape in 0u8..2 {
+                let (w, h) = if shape == 0 { (16, 8) } else { (8, 16) };
+                let mut modes = [0u8; 2];
+                let mut mvs = [[(0, 0); 2]; 2];
+                let mut pr = [[(0, 0); 2]; 2];
+                let mut total = 6 * lm;
+                for part in 0..2 {
+                    let (px, py) = if part == 0 { (x0, y0) } else if shape == 0 { (x0, y0 + 8) } else { (x0 + 8, y0) };
+                    for l in 0..2 {
+                        let own = if part == 0 { (false, -1, (0, 0)) } else if modes[0] as usize == l || modes[0] == 2 { (true, 0, mvs[0][l]) } else { (true, -1, (0, 0)) };
+                        pr[part][l] = part_pred(if l == 0 { &g0 } else { &g1 }, shape, part, own);
+                    }
+                    let (m0, c0) = self.search_part(rss[0], px, py, w, h, starts[0], pr[part][0]);
+                    let (m1, c1) = self.search_part(rss[1], px, py, w, h, starts[1], pr[part][1]);
+                    // Both: the average of the two.
+                    let mut cb = vb(m0, pr[part][0]) + vb(m1, pr[part][1]);
+                    let (mut ra, mut rb) = ([0u8; 16], [0u8; 16]);
+                    for yy in 0..h {
+                        self.pred_row(&rs0, px, py, m0, yy, &mut ra);
+                        self.pred_row(&rs1, px, py, m1, yy, &mut rb);
+                        let src = &self.cur[0].d[(py + yy) * self.cur[0].w + px..(py + yy) * self.cur[0].w + px + w];
+                        for x in 0..w {
+                            let p = (ra[x] as i32 + rb[x] as i32 + 1) >> 1;
+                            cb += (src[x] as i32 - p).unsigned_abs();
+                        }
+                    }
+                    let (mode, cost) = [(0u8, c0), (1, c1), (2, cb)].into_iter().min_by_key(|c| c.1).unwrap_or((0, c0));
+                    modes[part] = mode;
+                    mvs[part] = [m0, m1];
+                    total = total.saturating_add(cost);
+                }
+                if total >= best {
+                    continue;
+                }
+                // The prediction, each partition's half from its own.
+                let half = |part: usize| -> ([u8; 256], [[u8; 64]; 2]) {
+                    match modes[part] {
+                        0 => self.mc(&rs0, mbx, mby, mvs[part][0]),
+                        1 => self.mc(&rs1, mbx, mby, mvs[part][1]),
+                        _ => both(mvs[part][0], mvs[part][1]),
+                    }
+                };
+                let (mut l, mut c) = half(0);
+                let (l1, c1) = half(1);
+                for yy in 0..16 {
+                    for xx in 0..16 {
+                        if (shape == 0 && yy >= 8) || (shape == 1 && xx >= 8) {
+                            l[yy * 16 + xx] = l1[yy * 16 + xx];
+                        }
+                    }
+                }
+                for k in 0..2 {
+                    for yy in 0..8 {
+                        for xx in 0..8 {
+                            if (shape == 0 && yy >= 4) || (shape == 1 && xx >= 4) {
+                                c[k][yy * 8 + xx] = c1[k][yy * 8 + xx];
+                            }
+                        }
+                    }
+                }
+                let mut info = BInfo::default();
+                for q in 0..4 {
+                    let part = if shape == 0 { q / 2 } else { q % 2 };
+                    for li in 0..2 {
+                        let used = modes[part] as usize == li || modes[part] == 2;
+                        info.r[li][q] = if used { 0 } else { -1 };
+                        info.mv[li][q] = if used { mvs[part][li] } else { (0, 0) };
+                    }
+                }
+                let d = |part: usize, li: usize| (mvs[part][li].0 - pr[part][li].0, mvs[part][li].1 - pr[part][li].1);
+                let bp = BPart { modes: [modes[0], modes[1], 0, 0], mvd: [[d(0, 0), d(1, 0), (0, 0), (0, 0)], [d(0, 1), d(1, 1), (0, 0), (0, 0)]] };
+                preds.push(Some((if shape == 0 { SYN_B16X8 } else { SYN_B8X16 }, l, c, info, Some(bp))));
+            }
+            // B_8x8: each 8x8 block direct (its own derived vectors), from
+            // list 0, list 1 or both, in order (each predicts from those before).
+            // (TIEPHOID_ENC_NOB8X8: not tried, for comparing.)
+            static NOB8X8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*NOB8X8.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOB8X8").is_some()) {
+                let none = (false, -1i32, (0, 0));
+                let mut own = [[none; 4]; 2];
+                let mut modes = [3u8; 4];
+                let mut mvs = [[(0, 0); 2]; 4];
+                let mut pr = [[(0, 0); 2]; 4];
+                let mut total = 8 * lm;
+                // A block's prediction from (list 0 vector, list 1 vector, which lists).
+                let pred_px = |m0: (i32, i32), m1: (i32, i32), use0: bool, use1: bool, px: usize, py: usize, yy: usize, ra: &mut [u8; 16], rb: &mut [u8; 16]| {
+                    if use0 {
+                        self.pred_row(&rs0, px, py, m0, yy, ra);
+                    }
+                    if use1 {
+                        self.pred_row(&rs1, px, py, m1, yy, rb);
+                    }
+                };
+                for q in 0..4 {
+                    let (px, py) = (x0 + (q % 2) * 8, y0 + (q / 2) * 8);
+                    for l in 0..2 {
+                        pr[q][l] = q_pred(if l == 0 { &g0 } else { &g1 }, &own[l], q);
+                    }
+                    let sad_of = |m0: (i32, i32), m1: (i32, i32), use0: bool, use1: bool| -> u32 {
+                        let (mut ra, mut rb) = ([0u8; 16], [0u8; 16]);
+                        let mut c = 0u32;
+                        for yy in 0..8 {
+                            pred_px(m0, m1, use0, use1, px, py, yy, &mut ra, &mut rb);
+                            let src = &self.cur[0].d[(py + yy) * self.cur[0].w + px..(py + yy) * self.cur[0].w + px + 8];
+                            for x in 0..8 {
+                                let p = match (use0, use1) {
+                                    (true, true) => (ra[x] as i32 + rb[x] as i32 + 1) >> 1,
+                                    (true, false) => ra[x] as i32,
+                                    _ => rb[x] as i32,
+                                };
+                                c += (src[x] as i32 - p).unsigned_abs();
+                            }
+                        }
+                        c
+                    };
+                    // Direct: the derived vectors of this quadrant.
+                    let cd = sad_of(dmv[0][q], dmv[1][q], dref[0] >= 0, dref[1] >= 0);
+                    let (m0, c0) = self.search_part(&rs0, px, py, 8, 8, mv0, pr[q][0]);
+                    let (m1, c1) = self.search_part(&rs1, px, py, 8, 8, mv1, pr[q][1]);
+                    let cb = sad_of(m0, m1, true, true) + vb(m0, pr[q][0]) + vb(m1, pr[q][1]);
+                    let (mode, cost) = [(3u8, cd), (0, c0 + 2 * lm), (1, c1 + 2 * lm), (2, cb + 4 * lm)].into_iter().min_by_key(|c| c.1).unwrap_or((3, cd));
+                    modes[q] = mode;
+                    mvs[q] = match mode {
+                        3 => [dmv[0][q], dmv[1][q]],
+                        _ => [m0, m1],
+                    };
+                    for l in 0..2 {
+                        let used = match mode {
+                            3 => dref[l] >= 0,
+                            2 => true,
+                            m => m as usize == l,
+                        };
+                        own[l][q] = (true, if used { 0 } else { -1 }, if used { mvs[q][l] } else { (0, 0) });
+                    }
+                    total = total.saturating_add(cost);
+                }
+                if total < best && modes.iter().any(|m| *m != 3) {
+                    // The prediction, block by block.
+                    let mut l = [0u8; 256];
+                    let mut c = [[0u8; 64]; 2];
+                    let mut info = BInfo::default();
+                    for q in 0..4 {
+                        let (use0, use1) = (own[0][q].1 >= 0, own[1][q].1 >= 0);
+                        let (lq, cq) = match (use0, use1) {
+                            (true, true) => both(mvs[q][0], mvs[q][1]),
+                            (true, false) => self.mc(&rs0, mbx, mby, mvs[q][0]),
+                            _ => self.mc(&rs1, mbx, mby, mvs[q][1]),
+                        };
+                        let (ox, oy) = ((q % 2) * 8, (q / 2) * 8);
+                        for yy in 0..8 {
+                            l[(oy + yy) * 16 + ox..(oy + yy) * 16 + ox + 8].copy_from_slice(&lq[(oy + yy) * 16 + ox..(oy + yy) * 16 + ox + 8]);
+                        }
+                        for k in 0..2 {
+                            for yy in 0..4 {
+                                let o = (oy / 2 + yy) * 8 + ox / 2;
+                                c[k][o..o + 4].copy_from_slice(&cq[k][o..o + 4]);
+                            }
+                        }
+                        for li in 0..2 {
+                            info.r[li][q] = own[li][q].1 as i8;
+                            info.mv[li][q] = own[li][q].2;
+                        }
+                    }
+                    let d = |q: usize, li: usize| if modes[q] == 3 || !(modes[q] as usize == li || modes[q] == 2) { (0, 0) } else { (mvs[q][li].0 - pr[q][li].0, mvs[q][li].1 - pr[q][li].1) };
+                    let bp = BPart { modes, mvd: [[d(0, 0), d(1, 0), d(2, 0), d(3, 0)], [d(0, 1), d(1, 1), d(2, 1), d(3, 1)]] };
+                    preds.push(Some((SYN_B8X8, l, c, info, Some(bp))));
+                }
+            }
+        }
+        let mut choice = 0;
+        if preds.len() > 1 {
+            let lambda = 0.85 * 2f64.powf((qp - 12) as f64 / 3.0);
+            let mut best_j = f64::INFINITY;
+            for (i, pr) in preds.iter().enumerate() {
+                let mut tw = BitWriter::new();
+                let mut tq = *last_qp;
+                self.b_code(&mut tw, mbx, mby, qp, &mut tq, pr.as_ref(), (p0, p1), cab);
+                let bits = cab.map_or(0.0, |cab| {
+                    let mut e = cab.estimator();
+                    self.cabac_mb(&mut e, mbx, mby, 2);
+                    e.est.unwrap_or(0.0)
+                });
+                let j = self.ssd_mb(mbx, mby) as f64 + self.ssd_chroma(mbx, mby) as f64 + lambda * bits;
+                if j < best_j {
+                    (best_j, choice) = (j, i);
+                }
+            }
+        }
+        self.b_code(w, mbx, mby, qp, last_qp, preds[choice].as_ref(), (p0, p1), cab);
+    }
+
+    /// A B macroblock coded with prediction `pr` (its kind, luma, chroma and
+    /// vectors), or as intra (None); `p`: the vector predictors of lists 0 and 1.
+    #[allow(clippy::too_many_arguments)]
+    fn b_code(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, pr: Option<&BPred>, p: ((i32, i32), (i32, i32)), cab: Option<&CabacW>) {
+        let idx = mby * self.mbw + mbx;
+        let Some(&(kind, lp, cp, info, part)) = pr else {
+            self.intra_mb(w, mbx, mby, qp, last_qp, true, cab, 2);
+            self.binfo[idx] = BInfo::one([-1, -1], [(0, 0); 2]);
+            return;
+        };
+        let (p0, p1) = p;
         // Residual (4x4), with stray small 8x8 blocks dropped as in P pictures.
         let (x0, y0) = (mbx * 16, mby * 16);
         let mut lv = [[0i32; 16]; 16];
@@ -2492,10 +3583,18 @@ impl Encoder {
         let (cdc, cac, crec) = self.chroma_residual(mbx, mby, qp, false, Some(&cp));
         let cbp_chroma = Self::cbp_chroma(&cdc, &cac);
         let kind = if kind == SYN_BDIR && cbp_luma == 0 && cbp_chroma == 0 { SYN_BSKIP } else { kind };
-        let mvd = if info.r[0] >= 0 { (info.mv[0].0 - p0.0, info.mv[0].1 - p0.1) } else { (0, 0) };
-        let mvd1 = if info.r[1] >= 0 { (info.mv[1].0 - p1.0, info.mv[1].1 - p1.1) } else { (0, 0) };
+        let mvd = if info.r[0][0] >= 0 { (info.mv[0][0].0 - p0.0, info.mv[0][0].1 - p0.1) } else { (0, 0) };
+        let mvd1 = if info.r[1][0] >= 0 { (info.mv[1][0].0 - p1.0, info.mv[1][0].1 - p1.1) } else { (0, 0) };
         let is_direct = kind == SYN_BDIR || kind == SYN_BSKIP;
-        self.syn[idx] = Syn { kind, mvd: if is_direct { (0, 0) } else { mvd }, mvd1: if is_direct { (0, 0) } else { mvd1 }, cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, ..Default::default() };
+        let mut sy = Syn { kind, mvd: if is_direct { (0, 0) } else { mvd }, mvd1: if is_direct { (0, 0) } else { mvd1 }, cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, ..Default::default() };
+        if let Some(bp) = part {
+            sy.mvd = (0, 0);
+            sy.mvd1 = (0, 0);
+            sy.bpart = bp.modes;
+            sy.mvdp = bp.mvd[0];
+            sy.mvdp1 = bp.mvd[1];
+        }
+        self.syn[idx] = sy;
         self.binfo[idx] = info;
         // Rebuild (intra neighbours predict from it).
         for bk in 0..16 {
@@ -2518,13 +3617,19 @@ impl Encoder {
         }
         let crec = if cbp_chroma == 0 { cp } else { crec };
         self.put_chroma(mbx, mby, &crec);
-        self.info[idx] = MbInfo { intra: false, modes: None, mv: (0, 0), nz: [0; 24] };
+        self.info[idx] = MbInfo { intra: false, modes: None, mv: [(0, 0); 16], r: [0; 16], nz: [0; 24] };
     }
 
     /// Waits for the reference being made for this picture (if any) and puts it in place.
     fn take_ref(&mut self) {
         if let Some(h) = self.next_ref.take() {
-            if let Ok(Some(w)) = h.join() {
+            let t0 = std::time::Instant::now();
+            let done = h.is_finished();
+            let r = h.join();
+            if std::env::var_os("TIEPHOID_PROF").is_some() {
+                eprintln!("h264 enc: waited {:.1} ms for the reference{}", t0.elapsed().as_secs_f64() * 1e3, if done { " (ready)" } else { "" });
+            }
+            if let Ok(Some(w)) = r {
                 self.dec = w.dec;
                 self.refp = w.planes;
                 self.ext = w.ext;
@@ -2532,6 +3637,7 @@ impl Encoder {
             }
         }
     }
+
 }
 
 /// Making the next reference: the coded picture through our decoder (its
@@ -2548,7 +3654,12 @@ struct RefWork {
 impl RefWork {
     fn run(mut self) -> RefWork {
         self.planes = self.rec.clone();
-        if let Some(Ok(Some((f, _)))) = self.dec.as_mut().map(|d| d.decode(&self.sample)) {
+        let td = std::time::Instant::now();
+        let dec = self.dec.as_mut().map(|d| d.decode(&self.sample));
+        if std::env::var_os("TIEPHOID_PROF").is_some() {
+            eprintln!("h264 enc: reference decode {:.1} ms", td.elapsed().as_secs_f64() * 1e3);
+        }
+        if let Some(Ok(Some((f, _)))) = dec {
             for (k, p) in f.planes.iter().enumerate().take(3) {
                 let r = &mut self.planes[k];
                 for y in 0..r.h.min(p.height) {
@@ -2558,7 +3669,11 @@ impl RefWork {
                 }
             }
         }
+        let t0 = std::time::Instant::now();
         let (ext, w) = build_ext(&self.planes[0]);
+        if std::env::var_os("TIEPHOID_PROF").is_some() {
+            eprintln!("h264 enc: half samples {:.1} ms", t0.elapsed().as_secs_f64() * 1e3);
+        }
         self.ext = ext;
         self.ext_w = w;
         self
@@ -2816,6 +3931,15 @@ impl Encoder {
                 (mv, sad) = (m2, s2);
             }
         }
+        // The skip vector already near perfect: coded as it is (most likely
+        // skipped), without trying the rest. (TIEPHOID_ENC_NOEARLY: never.)
+        static NOEARLY_P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if mv == skip_mv && !*NOEARLY_P.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOEARLY").is_some()) {
+            let early = ((4.0 * 0.85 * 2f64.powf((qp - 12) as f64 / 6.0)) as u32).max(256);
+            if sad < early {
+                return self.p_inter(w, mbx, mby, qp, last_qp, skip_run, PMot::One(mv, pred), skip_mv);
+            }
+        }
         // Rate-distortion choice (squared error + lambda x bits, each candidate
         // coded for real): the searched vector, the skip vector, and intra
         // where its prediction is anywhere near.
@@ -2823,12 +3947,131 @@ impl Encoder {
         let (_, isad) = self.best_intra(mbx, mby);
         #[derive(Clone, Copy, PartialEq)]
         enum Pick {
-            Inter((i32, i32)),
+            Inter(PMot),
             Intra,
         }
-        let mut cands = vec![Pick::Inter(mv)];
+        let mut cands = vec![Pick::Inter(PMot::One(mv, pred))];
         if mv != skip_mv {
-            cands.push(Pick::Inter(skip_mv));
+            cands.push(Pick::Inter(PMot::One(skip_mv, pred)));
+        }
+        // Two partitions (16x8, 8x16; CABAC streams), each searched from the
+        // 16x16 vector, where they predict better than it.
+        // (TIEPHOID_ENC_NOPART: 16x16 only, for comparing.)
+        static NOPART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if cab.is_some() && !*NOPART.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOPART").is_some()) && sad > 512 {
+            let rs = self.rs_last();
+            let (x0, y0) = (mbx * 16, mby * 16);
+            // 16x16 from the reference before the last.
+            let mut start1 = mv;
+            if self.two_refs {
+                let (p1, _) = self.mv_pred_ref(mbx, mby, 1);
+                let (m1, c1) = self.search(&self.rs_prev(), mbx, mby, p1);
+                start1 = m1;
+                if c1.saturating_add(self.lm) < sad {
+                    cands.push(Pick::Inter(PMot::Ref1(m1, p1)));
+                }
+            }
+            // Each half from the last reference or (two of them) the one before.
+            let rs1 = self.rs_prev();
+            for shape in 0u8..2 {
+                let (w, h, d) = if shape == 0 { (16, 8, (0, 8)) } else { (8, 16, (8, 0)) };
+                let half = |part: usize, first: (i32, i32), first_ref: u8| -> ((i32, i32), (i32, i32), u32, u8) {
+                    let (px, py) = if part == 0 { (x0, y0) } else { (x0 + d.0, y0 + d.1) };
+                    let p = self.mv_pred_part(mbx, mby, shape, part, first, first_ref, 0);
+                    let (m, c) = self.search_part(&rs, px, py, w, h, mv, p);
+                    let mut best = (m, p, c, 0u8);
+                    if self.two_refs {
+                        let p = self.mv_pred_part(mbx, mby, shape, part, first, first_ref, 1);
+                        let (m, c) = self.search_part(&rs1, px, py, w, h, start1, p);
+                        if c.saturating_add(self.lm) < best.2 {
+                            best = (m, p, c.saturating_add(self.lm), 1);
+                        }
+                    }
+                    best
+                };
+                let (m0, p0, c0, r0) = half(0, (0, 0), 0);
+                let (m1, p1, c1, r1) = half(1, m0, r0);
+                if (m0 != m1 || r0 != r1) && c0.saturating_add(c1).saturating_add(2 * self.lm) < sad {
+                    cands.push(Pick::Inter(PMot::Two(shape, [m0, m1], [p0, p1], [r0, r1])));
+                }
+            }
+            // Four 8x8 blocks, in order (each predicts from those before).
+            static NO8X8P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*NO8X8P.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOP8X8").is_some()) {
+                let mut mvs = [(0, 0); 4];
+                let mut preds = [(0, 0); 4];
+                let mut total = 6 * self.lm;
+                for q in 0..4 {
+                    preds[q] = self.mv_pred_8x8(mbx, mby, q, &mvs);
+                    let (m, c) = self.search_part(&rs, x0 + (q % 2) * 8, y0 + (q / 2) * 8, 8, 8, mv, preds[q]);
+                    mvs[q] = m;
+                    total = total.saturating_add(c);
+                }
+                if mvs.iter().any(|m| *m != mvs[0]) && total < sad {
+                    cands.push(Pick::Inter(PMot::Four(mvs, preds)));
+                }
+                // Sub-partitions (8x4, 4x8, 4x4) where an 8x8 block predicts
+                // poorly: each 8x8 block the cheapest of its four splits, in order.
+                // (TIEPHOID_ENC_NOSUB8: not tried, for comparing.)
+                static NOSUB8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if !*NOSUB8.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOSUB8").is_some()) && total < sad + sad / 4 {
+                    let lm = self.lm;
+                    let mut cur: [Option<(i32, i32)>; 16] = [None; 16];
+                    let mut mv16 = [(0, 0); 16];
+                    let mut mvd16 = [(0, 0); 16];
+                    let mut subs = [0u8; 4];
+                    let mut sum = 8 * lm;
+                    for q in 0..4 {
+                        let (qx, qy) = ((q % 2) * 8, (q / 2) * 8);
+                        let mut best_q: Option<(u32, u8, Vec<((usize, usize, usize, usize), (i32, i32), (i32, i32))>)> = None;
+                        for t in 0u8..4 {
+                            let parts: &[(usize, usize, usize, usize)] = match t {
+                                0 => &[(0, 0, 8, 8)],
+                                1 => &[(0, 0, 8, 4), (0, 4, 8, 4)],
+                                2 => &[(0, 0, 4, 8), (4, 0, 4, 8)],
+                                _ => &[(0, 0, 4, 4), (4, 0, 4, 4), (0, 4, 4, 4), (4, 4, 4, 4)],
+                            };
+                            let mut c2 = cur;
+                            let mut cost = lm * [1, 2, 3, 3][t as usize];
+                            let mut got = Vec::new();
+                            for &(dx, dy, w, h) in parts {
+                                let (px, py) = (qx + dx, qy + dy);
+                                let pr = self.sub_pred(mbx, mby, &c2, px as isize, py as isize, w as isize);
+                                let (m, c) = self.search_part(&rs, x0 + px, y0 + py, w, h, mvs[q], pr);
+                                cost = cost.saturating_add(c);
+                                for by in py / 4..(py + h) / 4 {
+                                    for bx in px / 4..(px + w) / 4 {
+                                        c2[by * 4 + bx] = Some(m);
+                                    }
+                                }
+                                got.push(((px, py, w, h), m, pr));
+                            }
+                            if best_q.as_ref().is_none_or(|b| cost < b.0) {
+                                best_q = Some((cost, t, got));
+                            }
+                            // Small blocks only where the 8x8 one predicts poorly.
+                            if t == 0 && cost < 8 * 8 * 3 {
+                                break;
+                            }
+                        }
+                        let Some((cost, t, got)) = best_q else { continue };
+                        subs[q] = t;
+                        sum = sum.saturating_add(cost);
+                        for ((px, py, w, h), m, pr) in got {
+                            for by in py / 4..(py + h) / 4 {
+                                for bx in px / 4..(px + w) / 4 {
+                                    cur[by * 4 + bx] = Some(m);
+                                    mv16[by * 4 + bx] = m;
+                                    mvd16[by * 4 + bx] = (m.0 - pr.0, m.1 - pr.1);
+                                }
+                            }
+                        }
+                    }
+                    if subs.iter().any(|t| *t != 0) && sum < sad {
+                        cands.push(Pick::Inter(PMot::Sub(subs, mv16, mvd16)));
+                    }
+                }
+            }
         }
         if isad < sad + sad / 2 {
             cands.push(Pick::Intra);
@@ -2840,11 +4083,11 @@ impl Encoder {
                 let (mut tq, mut tsr) = (*last_qp, *skip_run);
                 match c {
                     Pick::Inter(m) => {
-                        self.p_inter(&mut tw, mbx, mby, qp, &mut tq, &mut tsr, m, pred, skip_mv);
+                        self.p_inter(&mut tw, mbx, mby, qp, &mut tq, &mut tsr, m, skip_mv);
                     }
                     Pick::Intra => {
                         tw.ue(tsr);
-                        self.intra_mb(&mut tw, mbx, mby, qp, &mut tq, true);
+                        self.intra_mb(&mut tw, mbx, mby, qp, &mut tq, true, cab, 1);
                     }
                 }
                 // Bits: CABAC's own estimate where it codes the stream, else CAVLC's count.
@@ -2873,17 +4116,93 @@ impl Encoder {
             Pick::Intra => {
                 w.ue(*skip_run);
                 *skip_run = 0;
-                self.intra_mb(w, mbx, mby, qp, last_qp, true)
+                self.intra_mb(w, mbx, mby, qp, last_qp, true, cab, 1)
             }
-            Pick::Inter(m) => self.p_inter(w, mbx, mby, qp, last_qp, skip_run, m, pred, skip_mv),
+            Pick::Inter(m) => self.p_inter(w, mbx, mby, qp, last_qp, skip_run, m, skip_mv),
         }
     }
 
-    /// A P macroblock coded with vector `mv`: P_Skip when it is the skip
-    /// vector and no coefficients are left, else P_L0_16x16.
+    /// A P macroblock coded with motion `mot`: P_Skip when it is the skip
+    /// vector and no coefficients are left, else P_L0_16x16 or two partitions.
     #[allow(clippy::too_many_arguments)]
-    fn p_inter(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, skip_run: &mut u32, mv: (i32, i32), pred: (i32, i32), skip_mv: (i32, i32)) -> bool {
-        let (lp, cp) = self.mc(&self.rs_last(), mbx, mby, mv);
+    fn p_inter(&mut self, w: &mut BitWriter, mbx: usize, mby: usize, qp: i32, last_qp: &mut i32, skip_run: &mut u32, mot: PMot, skip_mv: (i32, i32)) -> bool {
+        let (lp, cp) = match mot {
+            PMot::One(mv, _) => self.mc(&self.rs_last(), mbx, mby, mv),
+            PMot::Ref1(mv, _) => self.mc(&self.rs_prev(), mbx, mby, mv),
+            PMot::Two(shape, mvs, _, refs) => {
+                // Each partition's half from its own prediction.
+                let rs = |r: u8| if r == 0 { self.rs_last() } else { self.rs_prev() };
+                let (mut l, mut c) = self.mc(&rs(refs[0]), mbx, mby, mvs[0]);
+                let (l1, c1) = self.mc(&rs(refs[1]), mbx, mby, mvs[1]);
+                for y in 0..16 {
+                    for x in 0..16 {
+                        if (shape == 0 && y >= 8) || (shape == 1 && x >= 8) {
+                            l[y * 16 + x] = l1[y * 16 + x];
+                        }
+                    }
+                }
+                for k in 0..2 {
+                    for y in 0..8 {
+                        for x in 0..8 {
+                            if (shape == 0 && y >= 4) || (shape == 1 && x >= 4) {
+                                c[k][y * 8 + x] = c1[k][y * 8 + x];
+                            }
+                        }
+                    }
+                }
+                (l, c)
+            }
+            PMot::Sub(_, mv16, _) => {
+                // Each 4x4 block from its vector's prediction (one per distinct vector).
+                let mut cache: Vec<((i32, i32), ([u8; 256], [[u8; 64]; 2]))> = Vec::new();
+                let mut l = [0u8; 256];
+                let mut c = [[0u8; 64]; 2];
+                for k in 0..16 {
+                    let m = mv16[k];
+                    if !cache.iter().any(|e| e.0 == m) {
+                        cache.push((m, self.mc(&self.rs_last(), mbx, mby, m)));
+                    }
+                    let (lq, cq) = &cache.iter().find(|e| e.0 == m).map(|e| e.1).unwrap_or(([0; 256], [[0; 64]; 2]));
+                    let (ox, oy) = ((k % 4) * 4, (k / 4) * 4);
+                    for yy in 0..4 {
+                        l[(oy + yy) * 16 + ox..(oy + yy) * 16 + ox + 4].copy_from_slice(&lq[(oy + yy) * 16 + ox..(oy + yy) * 16 + ox + 4]);
+                    }
+                    for ch in 0..2 {
+                        for yy in 0..2 {
+                            let o = (oy / 2 + yy) * 8 + ox / 2;
+                            c[ch][o..o + 2].copy_from_slice(&cq[ch][o..o + 2]);
+                        }
+                    }
+                }
+                (l, c)
+            }
+            PMot::Four(mvs, _) => {
+                // Each 8x8 block from its own prediction.
+                let (mut l, mut c) = self.mc(&self.rs_last(), mbx, mby, mvs[0]);
+                for q in 1..4 {
+                    let (lq, cq) = if mvs[q] == mvs[0] { (l, c) } else { self.mc(&self.rs_last(), mbx, mby, mvs[q]) };
+                    let (ox, oy) = ((q % 2) * 8, (q / 2) * 8);
+                    for y in 0..8 {
+                        l[(oy + y) * 16 + ox..(oy + y) * 16 + ox + 8].copy_from_slice(&lq[(oy + y) * 16 + ox..(oy + y) * 16 + ox + 8]);
+                    }
+                    for k in 0..2 {
+                        for y in 0..4 {
+                            let o = (oy / 2 + y) * 8 + ox / 2;
+                            c[k][o..o + 4].copy_from_slice(&cq[k][o..o + 4]);
+                        }
+                    }
+                }
+                (l, c)
+            }
+        };
+        let (mv, pred) = match mot {
+            PMot::One(mv, pred) => (mv, pred),
+            PMot::Two(_, mvs, preds, _) => (mvs[0], preds[0]),
+            PMot::Four(mvs, preds) => (mvs[0], preds[0]),
+            PMot::Ref1(mv, pred) => (mv, pred),
+            PMot::Sub(_, m, d) => (m[0], (m[0].0 - d[0].0, m[0].1 - d[0].1)),
+        };
+        let one = matches!(mot, PMot::One(..));
         let (x0, y0) = (mbx * 16, mby * 16);
         let mut lv = [[0i32; 16]; 16]; // raster blocks
         for b in 0..16 {
@@ -2917,7 +4236,8 @@ impl Encoder {
         let mut t8: Option<[[i32; 64]; 4]> = None;
         // (TIEPHOID_NO_8X8: 4x4 only, for comparing.)
         static NO_8X8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if self.s.cabac && !*NO_8X8.get_or_init(|| std::env::var_os("TIEPHOID_NO_8X8").is_some()) {
+        // (Not with sub-partitions below 8x8: the 4x4 transform only.)
+        if self.s.cabac && !matches!(mot, PMot::Sub(..)) && !*NO_8X8.get_or_init(|| std::env::var_os("TIEPHOID_NO_8X8").is_some()) {
             let lambda = 0.85 * 2f64.powf((qp - 12) as f64 / 3.0);
             let src = |x: usize, y: usize| self.cur[0].d[(y0 + y) * self.cur[0].w + x0 + x] as i32;
             let (mut ssd4, mut ssd8, mut bits4, mut bits8) = (0f64, 0f64, 0f64, 0f64);
@@ -2978,19 +4298,94 @@ impl Encoder {
         let (cdc, cac, crec) = self.chroma_residual(mbx, mby, qp, false, Some(&cp));
         let cbp_chroma = Self::cbp_chroma(&cdc, &cac);
         let cbp = cbp_luma | (cbp_chroma << 4);
-        self.syn[mby * self.mbw + mbx] = if cbp == 0 && mv == skip_mv {
+        let skipped = one && cbp == 0 && mv == skip_mv;
+        self.syn[mby * self.mbw + mbx] = if skipped {
             Syn { kind: SYN_SKIP, ..Default::default() }
         } else {
-            Syn { kind: SYN_P16, mvd: (mv.0 - pred.0, mv.1 - pred.1), cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, t8: t8.is_some(), luma8: t8.unwrap_or([[0; 64]; 4]), ..Default::default() }
+            let base = Syn { cbp_l: cbp_luma, cbp_c: cbp_chroma, luma: lv, cdc, cac, t8: t8.is_some(), luma8: t8.unwrap_or([[0; 64]; 4]), ..Default::default() };
+            match mot {
+                PMot::One(..) => Syn { kind: SYN_P16, mvd: (mv.0 - pred.0, mv.1 - pred.1), ..base },
+                PMot::Two(shape, mvs, preds, refs) => Syn {
+                    refs: if shape == 0 { [refs[0], refs[0], refs[1], refs[1]] } else { [refs[0], refs[1], refs[0], refs[1]] },
+                    kind: if shape == 0 { SYN_P16X8 } else { SYN_P8X16 },
+                    mvdp: [(mvs[0].0 - preds[0].0, mvs[0].1 - preds[0].1), (mvs[1].0 - preds[1].0, mvs[1].1 - preds[1].1), (0, 0), (0, 0)],
+                    ..base
+                },
+                PMot::Four(mvs, preds) => {
+                    let mvdp: [(i32, i32); 4] = std::array::from_fn(|q| (mvs[q].0 - preds[q].0, mvs[q].1 - preds[q].1));
+                    Syn { kind: SYN_P8X8, mvdp, mvd4: std::array::from_fn(|k| mvdp[(k / 8) * 2 + (k % 4) / 2]), ..base }
+                }
+                PMot::Sub(subs, _, mvd16) => Syn { kind: SYN_P8X8, psub: subs, mvd4: mvd16, ..base },
+                PMot::Ref1(..) => Syn { kind: SYN_P16, mvd: (mv.0 - pred.0, mv.1 - pred.1), refs: [1; 4], ..base },
+            }
         };
-        if cbp == 0 && mv == skip_mv {
+        if skipped {
             *skip_run += 1;
         } else {
             w.ue(*skip_run);
             *skip_run = 0;
-            w.ue(0); // mb_type P_L0_16x16
-            w.se(mv.0 - pred.0);
-            w.se(mv.1 - pred.1);
+            let two = self.two_refs;
+            match mot {
+                PMot::One(..) | PMot::Ref1(..) => {
+                    w.ue(0); // mb_type P_L0_16x16
+                    if two {
+                        w.flag(!matches!(mot, PMot::Ref1(..))); // ref_idx_l0 te(v)
+                    }
+                    w.se(mv.0 - pred.0);
+                    w.se(mv.1 - pred.1);
+                }
+                PMot::Two(shape, mvs, preds, refs) => {
+                    w.ue(1 + shape as u32); // P_L0_L0_16x8 / 8x16
+                    if two {
+                        w.flag(refs[0] == 0);
+                        w.flag(refs[1] == 0);
+                    }
+                    for k in 0..2 {
+                        w.se(mvs[k].0 - preds[k].0);
+                        w.se(mvs[k].1 - preds[k].1);
+                    }
+                }
+                PMot::Sub(subs, _, mvd16) => {
+                    w.ue(3); // P_8x8
+                    for &t in &subs {
+                        w.ue(t as u32); // sub_mb_type
+                    }
+                    if two {
+                        for _ in 0..4 {
+                            w.flag(true);
+                        }
+                    }
+                    for (q, &t) in subs.iter().enumerate() {
+                        let (qx, qy) = ((q % 2) * 2, (q / 2) * 2);
+                        let subs4: &[(usize, usize)] = match t {
+                            0 => &[(0, 0)],
+                            1 => &[(0, 0), (0, 1)],
+                            2 => &[(0, 0), (1, 0)],
+                            _ => &[(0, 0), (1, 0), (0, 1), (1, 1)],
+                        };
+                        for &(dx, dy) in subs4 {
+                            let d = mvd16[(qy + dy) * 4 + qx + dx];
+                            w.se(d.0);
+                            w.se(d.1);
+                        }
+                    }
+                }
+                PMot::Four(mvs, preds) => {
+                    w.ue(3); // P_8x8
+                    for _ in 0..4 {
+                        w.ue(0); // sub_mb_type P_L0_8x8
+                    }
+                    if two {
+                        for _ in 0..4 {
+                            w.flag(true);
+                        }
+                    }
+                    for k in 0..4 {
+                        w.se(mvs[k].0 - preds[k].0);
+                        w.se(mvs[k].1 - preds[k].1);
+                    }
+                }
+            }
             w.ue(cbp_code_inter(cbp));
         }
         let mut nz = [0u8; 24];
@@ -3055,7 +4450,27 @@ impl Encoder {
         // Chroma without coded coefficients is the prediction itself.
         let crec = if cbp_chroma == 0 { cp } else { crec };
         self.put_chroma(mbx, mby, &crec);
-        self.info[mby * self.mbw + mbx] = MbInfo { intra: false, modes: None, mv, nz };
+        let mvq = match mot {
+            PMot::One(mv, _) => [mv; 4],
+            PMot::Two(0, m, _, _) => [m[0], m[0], m[1], m[1]],
+            PMot::Two(_, m, _, _) => [m[0], m[1], m[0], m[1]],
+            PMot::Four(m, _) => m,
+            PMot::Ref1(mv, _) => [mv; 4],
+            PMot::Sub(_, m, _) => [m[0], m[2], m[8], m[10]],
+        };
+        let r = match mot {
+            PMot::Ref1(..) => [1; 4],
+            PMot::Two(0, _, _, rf) => [rf[0], rf[0], rf[1], rf[1]],
+            PMot::Two(_, _, _, rf) => [rf[0], rf[1], rf[0], rf[1]],
+            _ => [0; 4],
+        };
+        let (mv16, r16) = (std::array::from_fn(|k| mvq[(k / 8) * 2 + (k % 4) / 2]), std::array::from_fn(|k| r[(k / 8) * 2 + (k % 4) / 2]));
+        // (Sub-partitions: every 4x4 block's own vector.)
+        let mv16: [(i32, i32); 16] = match mot {
+            PMot::Sub(_, m, _) => m,
+            _ => mv16,
+        };
+        self.info[mby * self.mbw + mbx] = MbInfo { intra: false, modes: None, mv: mv16, r: r16, nz };
         true
     }
 

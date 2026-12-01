@@ -33,6 +33,8 @@ pub struct KeyIndex {
     /// Proxy files: where each frame's data is in the file (read when needed,
     /// not kept in `data`).
     pub offsets: Vec<(u64, u32)>,
+    /// The picture has its own transparency (decoded by Tiephoid, which reads it).
+    pub alpha: bool,
 }
 
 impl KeyIndex {
@@ -120,6 +122,7 @@ fn empty_index(info: &super::MediaInfo, stream: usize) -> Result<KeyIndex> {
         data: Vec::new(),
         path: info.path.clone(),
         offsets: Vec::new(),
+        alpha: st.alpha,
     };
     Ok(idx)
 }
@@ -139,6 +142,7 @@ fn proxy_index(path: &Path) -> Result<KeyIndex> {
         data: Vec::new(),
         path: path.to_path_buf(),
         offsets: i.frames.iter().map(|f| (f.0, f.1)).collect(),
+        alpha: false,
     })
 }
 
@@ -373,7 +377,11 @@ pub fn to_rgb(f: &Frame, cp: &ColorParams) -> Image {
                         let r = ((yv + cr_r * v) >> 16).clamp(0, 255) as u32;
                         let g = ((yv + cb_g * u + cr_g * v) >> 16).clamp(0, 255) as u32;
                         let b = ((yv + cb_b * u) >> 16).clamp(0, 255) as u32;
-                        *out = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                        let a = match f.planes.get(3) {
+                            Some(ap) => ((ap.at(x, y) as u32) >> f.bit_depth.saturating_sub(8)).min(255),
+                            None => 255,
+                        };
+                        *out = (a << 24) | (r << 16) | (g << 8) | b;
                     }
                 }
             });

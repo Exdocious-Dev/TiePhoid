@@ -614,7 +614,7 @@ fn write_all(v: &[(String, String)]) -> Result<(), String> {
         std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
     }
     let text: String = v.iter().map(|(n, t)| format!("[{n}]\n{t}")).collect();
-    std::fs::write(f, text).map_err(|e| e.to_string())
+    crate::app::safe_write::write_atomic(f, text).map_err(|e| e.to_string())
 }
 
 /// Your saved workstations' names.

@@ -1,7 +1,11 @@
-//! Stabilization: a clip's camera shake measured (the whole picture's shift
-//! from one frame to the next, on a small luma copy), the path smoothed, and
-//! the difference applied as a small shift per frame with just enough zoom to
+//! Stabilization: a clip's camera shake measured (how the picture moves from
+//! one frame to the next, on a small luma copy: its shift from 3 x 3 regions,
+//! and from how they differ, its turn and zoom), the path smoothed, and the
+//! difference applied per frame (shift, turn, zoom) with just enough zoom to
 //! hide the edges (compose::xf_at), in the preview and the export alike.
+//! Rolling shutter (the picture skewed while the camera pans, its rows taken
+//! one after another): the readout time is found from how the skew changes
+//! with the panning speed, and each frame's skew taken back out.
 
 use super::editor::{Editor, TrackKind};
 use crate::media::av1_decode::Frame;
@@ -25,32 +29,71 @@ pub struct Stab {
     pub dx: Vec<f32>,
     pub dy: Vec<f32>,
     pub zoom: f32,
+    /// Per sample: the turn (degrees, clockwise), the zoom (its log) and the
+    /// rolling-shutter shear (share of the width per height); empty in older projects.
+    pub rot: Vec<f32>,
+    pub scl: Vec<f32>,
+    pub shear: Vec<f32>,
+}
+
+/// The correction at one moment (see Stab).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Corr {
+    pub dx: f32,
+    pub dy: f32,
+    pub rot: f32,
+    pub scl: f32,
+    pub shear: f32,
+}
+
+/// How the picture moved from one frame to the next: shift (W x H pixels),
+/// turn (radians, clockwise), zoom (relative growth) and skew (the change of
+/// the rows' sideways shift per height; both in true proportions).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Motion {
+    pub dx: f32,
+    pub dy: f32,
+    pub rot: f32,
+    pub scl: f32,
+    pub skew: f32,
 }
 
 impl Stab {
     /// The shift at source time `s` (between samples: in between).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn at(&self, s: f64) -> (f32, f32) {
+        let k = self.at_all(s);
+        (k.dx, k.dy)
+    }
+
+    /// The whole correction at source time `s` (between samples: in between).
+    pub fn at_all(&self, s: f64) -> Corr {
         let n = self.dx.len();
         if n == 0 {
-            return (0.0, 0.0);
+            return Corr::default();
         }
         let p = ((s - self.start) / self.step.max(1e-6)).clamp(0.0, (n - 1) as f64);
         let (i, f) = (p.floor() as usize, (p - p.floor()) as f32);
         let j = (i + 1).min(n - 1);
-        (self.dx[i] + (self.dx[j] - self.dx[i]) * f, self.dy[i] + (self.dy[j] - self.dy[i]) * f)
+        let lerp = |v: &[f32]| if v.len() == n { v[i] + (v[j] - v[i]) * f } else { 0.0 };
+        Corr { dx: lerp(&self.dx), dy: lerp(&self.dy), rot: lerp(&self.rot), scl: lerp(&self.scl), shear: lerp(&self.shear) }
     }
 
-    /// For the project file: "start;step;zoom;dx,dx,..;dy,dy,..".
+    /// For the project file: "start;step;zoom;dx,..;dy,..;rot,..;scl,..;shear,.."
+    /// (the last three since 2026-11-28).
     pub fn to_text(&self) -> String {
         let list = |v: &[f32]| v.iter().map(|x| format!("{x:.5}")).collect::<Vec<_>>().join(",");
-        format!("{};{};{:.4};{};{}", self.start, self.step, self.zoom, list(&self.dx), list(&self.dy))
+        format!("{};{};{:.4};{};{};{};{};{}", self.start, self.step, self.zoom, list(&self.dx), list(&self.dy), list(&self.rot), list(&self.scl), list(&self.shear))
     }
 
     pub fn from_text(s: &str) -> Option<Stab> {
         let p: Vec<&str> = s.split(';').collect();
         let list = |t: &str| -> Option<Vec<f32>> { t.split(',').filter(|x| !x.is_empty()).map(|x| x.parse().ok()).collect() };
-        let st = Stab { start: p.first()?.parse().ok()?, step: p.get(1)?.parse().ok()?, zoom: p.get(2)?.parse().ok()?, dx: list(p.get(3)?)?, dy: list(p.get(4)?)? };
-        (st.dx.len() == st.dy.len() && st.step > 0.0 && st.zoom >= 1.0).then_some(st)
+        let opt = |k: usize| p.get(k).and_then(|t| list(t)).unwrap_or_default();
+        let st = Stab { start: p.first()?.parse().ok()?, step: p.get(1)?.parse().ok()?, zoom: p.get(2)?.parse().ok()?, dx: list(p.get(3)?)?, dy: list(p.get(4)?)?, rot: opt(5), scl: opt(6), shear: opt(7) };
+        let n = st.dx.len();
+        let fits = |v: &Vec<f32>| v.is_empty() || v.len() == n;
+        (st.dy.len() == n && fits(&st.rot) && fits(&st.scl) && fits(&st.shear) && st.step > 0.0 && st.zoom >= 1.0).then_some(st)
     }
 }
 
@@ -96,7 +139,17 @@ fn sad(a: &[u8], b: &[u8], w: usize, h: usize, dx: i32, dy: i32, margin: usize, 
 /// How far the picture moved from `a` to `b` (b(x) ~ a(x - d)), in W x H pixels:
 /// a coarse search at quarter size, then each of 3 x 3 regions at full size
 /// (their median: moving people don't drag it), refined below a pixel.
+#[cfg_attr(not(test), allow(dead_code))]
 fn shift(a: &[u8], b: &[u8]) -> (f32, f32) {
+    let m = motion(a, b, W as f32 / H as f32);
+    (m.dx, m.dy)
+}
+
+/// How the picture moved from `a` to `b` (`aspect`: the frame's width /
+/// height): the regions' shifts below a pixel, their median for the shift,
+/// and an affine fit of how they differ (regions that disagree, like someone
+/// walking, left out) for the turn, zoom and skew.
+pub fn motion(a: &[u8], b: &[u8], aspect: f32) -> Motion {
     let quarter = |v: &[u8]| -> Vec<u8> {
         let (qw, qh) = (W / 4, H / 4);
         (0..qw * qh).map(|i| {
@@ -123,8 +176,21 @@ fn shift(a: &[u8], b: &[u8]) -> (f32, f32) {
     let (cx, cy) = (best.1 * 4, best.2 * 4);
     // Full size, per region, around the coarse answer. (b(x + d) ~ a(x).)
     let margin = 40;
+    // Below a pixel: a parabola through the costs either side.
+    let sub = |m: i32, f: &dyn Fn(i32) -> u32| -> f32 {
+        let (l, c, r) = (f(m - 1) as f32, f(m) as f32, f(m + 1) as f32);
+        let d = l - 2.0 * c + r;
+        if d > 0.0 {
+            ((l - r) / (2.0 * d)).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        }
+    };
     let mut vx = Vec::with_capacity(9);
     let mut vy = Vec::with_capacity(9);
+    // (Each region's shift below a pixel, and its centre from the picture's.)
+    let mut regions: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(9);
+    let (cw, ch) = ((W - 2 * margin) / 3, (H - 2 * margin) / 3);
     for ry in 0..3 {
         for rx in 0..3 {
             let mut b2 = (u32::MAX, cx, cy);
@@ -138,24 +204,52 @@ fn shift(a: &[u8], b: &[u8]) -> (f32, f32) {
             }
             vx.push(b2.1);
             vy.push(b2.2);
+            let within = |d: i32| (1 - margin as i32..margin as i32).contains(&d);
+            let (fx, fy) = if within(b2.1 - 1) && within(b2.1 + 1) && within(b2.2 - 1) && within(b2.2 + 1) {
+                (sub(b2.1, &|x| sad(a, b, W, H, x, b2.2, margin, Some((rx, ry)))), sub(b2.2, &|y| sad(a, b, W, H, b2.1, y, margin, Some((rx, ry)))))
+            } else {
+                (0.0, 0.0)
+            };
+            let (px, py) = ((margin + rx * cw + cw / 2) as f32 - W as f32 / 2.0, (margin + ry * ch + ch / 2) as f32 - H as f32 / 2.0);
+            regions.push((px, py, b2.1 as f32 + fx, b2.2 as f32 + fy));
         }
     }
     vx.sort_unstable();
     vy.sort_unstable();
     let (mx, my) = (vx[4], vy[4]);
-    // Below a pixel: a parabola through the whole picture's costs either side.
-    let sub = |m: i32, f: &dyn Fn(i32) -> u32| -> f32 {
-        let (l, c, r) = (f(m - 1) as f32, f(m) as f32, f(m + 1) as f32);
-        let d = l - 2.0 * c + r;
-        if d > 0.0 {
-            ((l - r) / (2.0 * d)).clamp(-0.5, 0.5)
-        } else {
-            0.0
-        }
-    };
     let fx = sub(mx, &|x| sad(a, b, W, H, x, my, margin, None));
     let fy = sub(my, &|y| sad(a, b, W, H, mx, y, margin, None));
-    (mx as f32 + fx, my as f32 + fy)
+    let (tx, ty) = (mx as f32 + fx, my as f32 + fy);
+    // In true proportions (units of the frame's height): x scaled by the aspect.
+    let (kx, ky) = (aspect / W as f32, 1.0 / H as f32);
+    let pts: Vec<(f32, f32, f32, f32)> = regions.iter().map(|&(px, py, dx, dy)| (px * kx, py * ky, (dx - tx) * kx, (dy - ty) * ky)).collect();
+    // dx = a1 x + a2 y, dy = a3 x + a4 y about the shift; twice, the second
+    // time without the regions far off the first fit.
+    let fit = |use_: &[bool]| -> (f32, f32, f32, f32) {
+        let (mut sxx, mut syy, mut s1, mut s2, mut s3, mut s4) = (0f32, 0f32, 0f32, 0f32, 0f32, 0f32);
+        for (k, &(x, y, dx, dy)) in pts.iter().enumerate() {
+            if !use_[k] {
+                continue;
+            }
+            sxx += x * x;
+            syy += y * y;
+            s1 += x * dx;
+            s2 += y * dx;
+            s3 += x * dy;
+            s4 += y * dy;
+        }
+        let d = |n: f32, q: f32| if q > 1e-9 { n / q } else { 0.0 };
+        (d(s1, sxx), d(s2, syy), d(s3, sxx), d(s4, syy))
+    };
+    let all = [true; 9];
+    let first = fit(&all);
+    let off = |&(x, y, dx, dy): &(f32, f32, f32, f32)| ((dx - first.0 * x - first.1 * y).powi(2) + (dy - first.2 * x - first.3 * y).powi(2)).sqrt();
+    let tol = 1.5 * ky;
+    let keep: Vec<bool> = pts.iter().map(|p| off(p) < tol).collect();
+    let (a1, a2, a3, _a4) = if keep.iter().filter(|k| **k).count() >= 6 { fit(&keep) } else { first };
+    // A turn moves the right side down (a3) and the top right (-a2); a skew
+    // moves only the rows sideways (a2): turn from a3, skew what is left of a2.
+    Motion { dx: tx, dy: ty, rot: a3, scl: a1, skew: a2 + a3 }
 }
 
 /// The corrections from the measured frame-to-frame shifts (W x H pixels):
@@ -193,6 +287,103 @@ pub fn corrections(moves: &[(f32, f32)], smooth: f32) -> (Vec<f32>, Vec<f32>, f3
     (clamp(cx), clamp(cy), zoom)
 }
 
+/// The zoom needed so the picture still covers the frame at every corner
+/// with correction `c` (and a picture of width / height `aspect`).
+fn zoom_needed(c: &Corr, aspect: f32) -> f32 {
+    let covers = |z: f32| -> bool {
+        let xf = super::compose::Transform { scale: z * c.scl.exp(), rot: c.rot, shear: c.shear, ..Default::default() };
+        let xf = super::compose::Transform { x: c.dx * xf.scale, y: c.dy * xf.scale, ..xf };
+        [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].iter().all(|&(u, v)| xf.source(u.clamp(0.001, 0.999), v.clamp(0.001, 0.999), aspect).is_some())
+    };
+    let (mut lo, mut hi) = (1.0f32, 2.0f32);
+    if covers(lo) {
+        return lo;
+    }
+    for _ in 0..24 {
+        let m = (lo + hi) / 2.0;
+        if covers(m) {
+            hi = m;
+        } else {
+            lo = m;
+        }
+    }
+    hi
+}
+
+/// The whole correction from the frame-to-frame motions (`aspect`: the
+/// picture's width / height): shift (as before), turn and zoom smoothed the
+/// same way, the rolling-shutter shear from the readout time found over the
+/// clip; then scaled back where it would need more zoom than MAX_ZOOM.
+pub fn corrections_all(moves: &[Motion], smooth: f32, aspect: f32) -> (Vec<Corr>, f32) {
+    let shifts: Vec<(f32, f32)> = moves.iter().map(|m| (m.dx, m.dy)).collect();
+    let (cx, cy, _) = corrections(&shifts, smooth);
+    let n = moves.len() + 1;
+    // Turn and zoom paths, smoothed (as the shift).
+    let path = |f: &dyn Fn(&Motion) -> f32| {
+        let mut p = vec![0f32; n];
+        for (i, m) in moves.iter().enumerate() {
+            p[i + 1] = p[i] + f(m);
+        }
+        p
+    };
+    let (pr, ps) = (path(&|m| m.rot), path(&|m| m.scl));
+    let sigma = (smooth / 2.0).max(1.0);
+    let reach = (3.0 * sigma) as isize;
+    let gauss = |p: &[f32], i: usize| -> f32 {
+        let (mut s, mut wsum) = (0f32, 0f32);
+        for k in -reach..=reach {
+            let j = i as isize + k;
+            if j < 0 || j >= n as isize {
+                continue;
+            }
+            let wt = (-(k * k) as f32 / (2.0 * sigma * sigma)).exp();
+            s += wt * p[j as usize];
+            wsum += wt;
+        }
+        s / wsum
+    };
+    // Rolling shutter: the skew changes by readout x (change of speed); speed
+    // in heights per frame. A readout found only with enough change of speed.
+    let speed: Vec<f32> = moves.iter().map(|m| m.dx * aspect / W as f32).collect();
+    let (mut num, mut den) = (0f32, 0f32);
+    for i in 1..moves.len() {
+        let dv = speed[i] - speed[i - 1];
+        num += moves[i].skew * dv;
+        den += dv * dv;
+    }
+    let readout = if den > 1e-4 * moves.len() as f32 { (num / den).clamp(0.0, 1.0) } else { 0.0 };
+    let mut out: Vec<Corr> = (0..n)
+        .map(|i| {
+            // The frame's own skew: readout x its speed (the moves either side).
+            let v = match (i.checked_sub(1).map(|k| speed[k]), speed.get(i)) {
+                (Some(a), Some(b)) => (a + b) / 2.0,
+                (Some(a), None) => a,
+                (None, Some(b)) => *b,
+                _ => 0.0,
+            };
+            Corr { dx: cx[i], dy: cy[i], rot: (gauss(&pr, i) - pr[i]).to_degrees(), scl: gauss(&ps, i) - ps[i], shear: -readout * v / aspect }
+        })
+        .collect();
+    // The zoom: enough at every sample; more than MAX_ZOOM scales the correction back.
+    let need = |c: &[Corr]| c.iter().map(|k| zoom_needed(k, aspect)).fold(1.0f32, f32::max);
+    let mut zoom = need(&out);
+    if zoom > MAX_ZOOM {
+        let (mut lo, mut hi) = (0f32, 1f32);
+        for _ in 0..16 {
+            let m = (lo + hi) / 2.0;
+            let scaled: Vec<Corr> = out.iter().map(|k| Corr { dx: k.dx * m, dy: k.dy * m, rot: k.rot * m, scl: k.scl * m, shear: k.shear * m }).collect();
+            if need(&scaled) <= MAX_ZOOM {
+                lo = m;
+            } else {
+                hi = m;
+            }
+        }
+        out.iter_mut().for_each(|k| *k = Corr { dx: k.dx * lo, dy: k.dy * lo, rot: k.rot * lo, scl: k.scl * lo, shear: k.shear * lo });
+        zoom = need(&out).min(MAX_ZOOM);
+    }
+    (out, zoom)
+}
+
 /// Measures the shake of `path`'s video between source times `from` and `to`.
 fn analyse(path: &std::path::Path, stream: usize, codec: crate::media::Codec, from: f64, to: f64, step: f64, cancel: &AtomicBool, done: &AtomicU32) -> Result<Stab, String> {
     let mut r = super::export::FrameReader::open(path, stream, codec)?;
@@ -200,14 +391,16 @@ fn analyse(path: &std::path::Path, stream: usize, codec: crate::media::Codec, fr
     let mut prev: Option<Vec<u8>> = None;
     let mut t = from;
     let span = (to - from).max(1e-6);
+    let mut aspect = 16.0 / 9.0;
     while t < to {
         if cancel.load(Ordering::Relaxed) {
             return Err("stopped".into());
         }
         let Some(f) = r.frame_at(t)? else { break };
+        aspect = f.width.max(1) as f32 / f.height.max(1) as f32;
         let cur = small(f);
         if let Some(p) = &prev {
-            moves.push(shift(p, &cur));
+            moves.push(motion(p, &cur, aspect));
         }
         prev = Some(cur);
         t += step;
@@ -216,8 +409,8 @@ fn analyse(path: &std::path::Path, stream: usize, codec: crate::media::Codec, fr
     if moves.is_empty() {
         return Err("the clip is too short to steady".into());
     }
-    let (dx, dy, zoom) = corrections(&moves, (0.5 / step) as f32);
-    Ok(Stab { start: from, step, dx, dy, zoom })
+    let (cs, zoom) = corrections_all(&moves, (0.5 / step) as f32, aspect);
+    Ok(Stab { start: from, step, dx: cs.iter().map(|c| c.dx).collect(), dy: cs.iter().map(|c| c.dy).collect(), zoom, rot: cs.iter().map(|c| c.rot).collect(), scl: cs.iter().map(|c| c.scl).collect(), shear: cs.iter().map(|c| c.shear).collect() })
 }
 
 /// A clip being analysed on a thread.
@@ -330,10 +523,84 @@ mod tests {
         let mid = &steps[15..45];
         assert!(mid.iter().all(|s| (s - 1.0).abs() < 0.3), "{mid:?}");
         // The project text keeps it.
-        let st = Stab { start: 1.5, step: 1.0 / 30.0, dx: cx.clone(), dy: cy, zoom };
+        let st = Stab { start: 1.5, step: 1.0 / 30.0, dx: cx.clone(), dy: cy, zoom, rot: Vec::new(), scl: Vec::new(), shear: Vec::new() };
         let back = Stab::from_text(&st.to_text()).unwrap();
         assert!((back.zoom - zoom).abs() < 1e-3 && back.dx.len() == cx.len());
         assert!((back.at(1.5 + 0.5 / 30.0).0 - (cx[0] + cx[1]) / 2.0).abs() < 1e-4);
+    }
+
+    /// A textured picture: point (x, y) of the frame shows the texture at
+    /// `map(x, y)` (the camera's motion, in W x H pixels).
+    fn picture_with(map: &dyn Fn(f32, f32) -> (f32, f32)) -> Vec<u8> {
+        (0..W * H)
+            .map(|i| {
+                let (x, y) = map((i % W) as f32, (i / W) as f32);
+                (128.0 + 50.0 * (x * 0.21).sin() * (y * 0.17).cos() + 40.0 * ((x * 0.05 + y * 0.07).sin())) as u8
+            })
+            .collect()
+    }
+
+    /// A turn and a zoom between two frames are measured (as well as the shift).
+    #[test]
+    fn measures_turn_and_zoom() {
+        let aspect = W as f32 / H as f32;
+        let (cx, cy) = (W as f32 / 2.0, H as f32 / 2.0);
+        for &(deg, zoom, sx) in &[(1.5f32, 1.0f32, 0.0f32), (-2.0, 1.0, 3.0), (0.0, 1.03, 0.0), (1.0, 0.98, -2.0)] {
+            let th = deg.to_radians();
+            let a = picture_with(&|x, y| (x, y));
+            // The content turned clockwise by th and grown by zoom about the centre, then shifted.
+            let b = picture_with(&|x, y| {
+                let (dx, dy) = ((x - sx - cx) / zoom, (y - cy) / zoom);
+                let (s, c) = th.sin_cos();
+                (cx + dx * c + dy * s, cy - dx * s + dy * c)
+            });
+            let m = motion(&a, &b, aspect);
+            assert!((m.rot - th).abs() < 0.004, "turn {deg}: measured {:.2} degrees", m.rot.to_degrees());
+            assert!((m.scl - (zoom - 1.0)).abs() < 0.006, "zoom {zoom}: measured {:.3}", 1.0 + m.scl);
+            assert!((m.dx - sx).abs() < 0.5, "shift {sx}: measured {:.2}", m.dx);
+        }
+    }
+
+    /// Rolling shutter: a pan whose speed changes, each frame's rows skewed by
+    /// readout x speed. The readout is found and the skew taken out.
+    #[test]
+    fn finds_the_rolling_shutter_readout() {
+        let aspect = W as f32 / H as f32;
+        let readout = 0.6f32;
+        // Speeds (pixels a frame) that change: 0, 6, -4, 8 ... and the positions.
+        let speeds: Vec<f32> = (0..24).map(|i| [0.0, 6.0, -4.0, 8.0, 2.0, -6.0][i % 6]).collect();
+        let mut pos = 0f32;
+        let mut frames = Vec::new();
+        for &v in &speeds {
+            pos += v;
+            let p = pos;
+            // Row y is taken readout x (its share of the height) later: moved that much further.
+            frames.push(picture_with(&|x, y| (x - p - v * readout * (y - H as f32 / 2.0) / H as f32, y)));
+        }
+        let moves: Vec<Motion> = frames.windows(2).map(|w| motion(&w[0], &w[1], aspect)).collect();
+        let (cs, zoom) = corrections_all(&moves, 6.0, aspect);
+        assert!(zoom <= MAX_ZOOM);
+        // Each frame's shear undoes its skew: the skew there is readout x speed (heights).
+        let k = 8; // (a frame inside, with moves either side)
+        let v = (moves[k - 1].dx + moves[k].dx) / 2.0 / H as f32;
+        let want = -readout * v / aspect;
+        assert!((cs[k].shear - want).abs() < 0.25 * want.abs().max(0.002), "shear {} want {}", cs[k].shear, want);
+        // A steady pan alone: nothing to tell the readout by, no shear.
+        let steady: Vec<Motion> = (0..20).map(|_| Motion { dx: 5.0, ..Default::default() }).collect();
+        let (cs2, _) = corrections_all(&steady, 6.0, aspect);
+        assert!(cs2.iter().all(|c| c.shear == 0.0));
+    }
+
+    /// The correction's turn, zoom and shear go into the project text and back.
+    #[test]
+    fn keeps_turn_zoom_and_shear() {
+        let st = Stab { start: 0.0, step: 0.5, dx: vec![0.01, 0.0], dy: vec![0.0, 0.02], zoom: 1.05, rot: vec![0.5, -0.25], scl: vec![0.01, 0.0], shear: vec![0.0, 0.003] };
+        let back = Stab::from_text(&st.to_text()).unwrap();
+        assert_eq!(back.rot, st.rot);
+        assert!((back.at_all(0.25).rot - 0.125).abs() < 1e-5);
+        // An older project (shift only) still reads.
+        let old = Stab::from_text("0;0.5;1.05;0.01,0;0,0.02").unwrap();
+        assert!(old.rot.is_empty() && old.at_all(0.0).rot == 0.0);
     }
 
     /// TIEPHOID_STAB_FILE=<shaky video>: the measured shake, and how much the

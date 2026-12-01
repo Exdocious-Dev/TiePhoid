@@ -582,7 +582,11 @@ impl Vp9Decoder {
     }
 
     /// compute_image_size (7.2.6).
-    fn compute_image_size(&mut self, h: &mut Hdr) {
+    fn compute_image_size(&mut self, h: &mut Hdr) -> Result<(), String> {
+        // (Checked before anything is sized from it: up to 65536 a side can be coded.)
+        if !super::frame_size_ok(h.width, h.height) {
+            return Err(format!("VP9 picture size {}x{} is out of range (damaged?)", h.width, h.height));
+        }
         let same = self.sized && h.width == self.last_w && h.height == self.last_h;
         let mi = ((h.width + 63) / 64 * 8) * ((h.height + 63) / 64 * 8);
         if !same {
@@ -595,12 +599,13 @@ impl Vp9Decoder {
         self.last_w = h.width;
         self.last_h = h.height;
         self.last_show = h.show_frame;
+        Ok(())
     }
 
-    fn frame_size(&mut self, br: &mut Bits, h: &mut Hdr) {
+    fn frame_size(&mut self, br: &mut Bits, h: &mut Hdr) -> Result<(), String> {
         h.width = br.f(16) as usize + 1;
         h.height = br.f(16) as usize + 1;
-        self.compute_image_size(h);
+        self.compute_image_size(h)
     }
 
     fn render_size(br: &mut Bits) {
@@ -644,7 +649,7 @@ impl Vp9Decoder {
             self.color_config(&mut br, profile)?;
             h.frame_is_intra = true;
             h.refresh_flags = 0xFF;
-            self.frame_size(&mut br, &mut h);
+            self.frame_size(&mut br, &mut h)?;
             Self::render_size(&mut br);
         } else {
             let intra_only = if !h.show_frame { br.b() } else { false };
@@ -660,7 +665,7 @@ impl Vp9Decoder {
                     self.ssy = 1;
                 }
                 h.refresh_flags = br.f(8) as u8;
-                self.frame_size(&mut br, &mut h);
+                self.frame_size(&mut br, &mut h)?;
                 Self::render_size(&mut br);
             } else {
                 h.refresh_flags = br.f(8) as u8;
@@ -680,9 +685,9 @@ impl Vp9Decoder {
                     }
                 }
                 if found {
-                    self.compute_image_size(&mut h);
+                    self.compute_image_size(&mut h)?;
                 } else {
-                    self.frame_size(&mut br, &mut h);
+                    self.frame_size(&mut br, &mut h)?;
                 }
                 Self::render_size(&mut br);
                 h.allow_hp = br.b();

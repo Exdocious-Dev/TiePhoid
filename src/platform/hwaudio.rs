@@ -228,7 +228,7 @@ mod win {
                     if conv(sample, &mut buf) >= 0 {
                         let lock: unsafe extern "system" fn(P, *mut *mut u8, *mut u32, *mut u32) -> HRESULT = method(buf, BUF_LOCK);
                         let (mut p, mut max, mut cur) = (null_mut(), 0u32, 0u32);
-                        if lock(buf, &mut p, &mut max, &mut cur) >= 0 {
+                        if lock(buf, &mut p, &mut max, &mut cur) >= 0 && !p.is_null() {
                             let s = std::slice::from_raw_parts(p as *const i16, cur as usize / 2);
                             // Audio before time zero (pre-roll, e.g. WMA) is dropped.
                             let skip = if ts < 0 { ((-ts) as f64 / 1e7 * r.rate as f64).round() as usize * ch } else { 0 };

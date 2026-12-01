@@ -820,7 +820,7 @@ pub fn encode_file(input: &std::path::Path, output: &std::path::Path, bitrate: u
     let stream = info.as_ref().and_then(|i| i.streams.iter().find(|s| s.kind == super::StreamKind::Audio)).map_or(0, |s| s.index);
     let pcm = super::audio::decode_stream(input, stream, 48000, &AtomicU32::new(0), &AtomicBool::new(false)).map_err(|e| e.to_string())?;
     let mut enc = AacEncoder::new(48000, 2, bitrate)?;
-    let spec = super::mp4_write::TrackSpec::Aac { rate: 48000, channels: 2, asc: enc.asc(), bitrate };
+    let spec = super::mp4_write::TrackSpec::Aac { rate: 48000, channels: 2, asc: enc.asc(), bitrate, name: String::new() };
     let mut mux = super::mp4_write::Mp4Mux::create(output, &[spec]).map_err(|e| e.to_string())?;
     let frames = pcm.frames();
     let mut buf = vec![0i16; 2 * FRAME * 16];

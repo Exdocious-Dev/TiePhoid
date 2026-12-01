@@ -37,8 +37,9 @@ pub enum TrackSpec {
     /// Video: format, picture size and its configuration record (avcC /
     /// hvcC / av1C contents, as the demuxer gives them in `extradata`).
     Video { kind: VideoKind, width: u16, height: u16, config: Vec<u8>, timescale: u32 },
-    /// AAC: sample rate, channels and the AudioSpecificConfig.
-    Aac { rate: u32, channels: u16, asc: Vec<u8>, bitrate: u32 },
+    /// AAC: sample rate, channels and the AudioSpecificConfig; `name` is
+    /// the track's title players show ("" = none), e.g. "English".
+    Aac { rate: u32, channels: u16, asc: Vec<u8>, bitrate: u32, name: String },
 }
 
 impl TrackSpec {
@@ -50,6 +51,12 @@ impl TrackSpec {
     }
     fn is_video(&self) -> bool {
         matches!(self, TrackSpec::Video { .. })
+    }
+    fn name(&self) -> &str {
+        match self {
+            TrackSpec::Aac { name, .. } => name,
+            _ => "",
+        }
     }
 }
 
@@ -271,7 +278,12 @@ impl Mp4Mux {
         let (spec, t) = (&self.specs[i], &self.tracks[i]);
         let trak = open(v, b"trak");
         // tkhd: enabled, in the movie.
-        let b = full(v, b"tkhd", 0, 3);
+        // tkhd flags: in the movie (2), enabled (1). Of several sound tracks
+        // only the first is enabled: it plays until the viewer picks another.
+        let sounds = (0..self.specs.len()).filter(|&k| !self.specs[k].is_video()).count();
+        let first_sound = (0..self.specs.len()).find(|&k| !self.specs[k].is_video());
+        let alternate = !spec.is_video() && sounds > 1 && first_sound != Some(i);
+        let b = full(v, b"tkhd", 0, if alternate { 2 } else { 3 });
         put32(v, 0);
         put32(v, 0);
         put32(v, self.first_id + i as u32);
@@ -279,7 +291,8 @@ impl Mp4Mux {
         put32(v, self.movie_dur(i) as u32);
         v.extend_from_slice(&[0; 8]);
         put16(v, 0); // layer
-        put16(v, 0); // alternate group
+        // Several sound tracks are alternatives (group 1: one plays at a time).
+        put16(v, if !spec.is_video() && sounds > 1 { 1 } else { 0 });
         put16(v, if spec.is_video() { 0 } else { 0x0100 });
         put16(v, 0);
         matrix(v);
@@ -316,7 +329,15 @@ impl Mp4Mux {
         put32(v, 0);
         v.extend_from_slice(if spec.is_video() { b"vide" } else { b"soun" });
         v.extend_from_slice(&[0; 12]);
-        v.extend_from_slice(if spec.is_video() { b"VideoHandler\0" } else { b"SoundHandler\0" });
+        // The handler name: the track's title where it has one (players show it).
+        match (spec.is_video(), spec.name()) {
+            (true, _) => v.extend_from_slice(b"VideoHandler\0"),
+            (false, "") => v.extend_from_slice(b"SoundHandler\0"),
+            (false, n) => {
+                v.extend_from_slice(n.as_bytes());
+                v.push(0);
+            }
+        }
         close(v, b);
         let minf = open(v, b"minf");
         if spec.is_video() {
@@ -406,6 +427,14 @@ impl Mp4Mux {
         close(v, stbl);
         close(v, minf);
         close(v, mdia);
+        // The title also as udta/name (the track name other players read).
+        if !spec.name().is_empty() {
+            let u = open(v, b"udta");
+            let n = open(v, b"name");
+            v.extend_from_slice(spec.name().as_bytes());
+            close(v, n);
+            close(v, u);
+        }
         close(v, trak);
     }
 
@@ -433,7 +462,7 @@ impl Mp4Mux {
                 close(v, c);
                 close(v, e);
             }
-            TrackSpec::Aac { rate, channels, asc, bitrate } => {
+            TrackSpec::Aac { rate, channels, asc, bitrate, .. } => {
                 let e = open(v, b"mp4a");
                 v.extend_from_slice(&[0; 6]);
                 put16(v, 1);
@@ -534,7 +563,7 @@ pub fn remux(input: &Path, output: &Path) -> Result<(usize, usize), String> {
                 };
                 TrackSpec::Video { kind, width: s.width as u16, height: s.height as u16, config: s.extradata.clone(), timescale: 90000 }
             }
-            super::Codec::Aac => TrackSpec::Aac { rate: s.sample_rate, channels: s.channels, asc: s.extradata.clone(), bitrate: 128_000 },
+            super::Codec::Aac => TrackSpec::Aac { rate: s.sample_rate, channels: s.channels, asc: s.extradata.clone(), bitrate: 128_000, name: s.name.clone() },
             _ => continue,
         };
         map[s.index] = Some(specs.len());
@@ -617,7 +646,7 @@ mod tests {
         avcc.extend_from_slice(&pps);
         let specs = [
             TrackSpec::Video { kind: VideoKind::H264, width: 64, height: 64, config: avcc, timescale: 30 },
-            TrackSpec::Aac { rate: 48000, channels: 2, asc: vec![0x11, 0x90], bitrate: 128_000 },
+            TrackSpec::Aac { rate: 48000, channels: 2, asc: vec![0x11, 0x90], bitrate: 128_000, name: String::new() },
         ];
         let mut m = Mp4Mux::create(&p, &specs).unwrap();
         m.write(0, &[0, 0, 0, 2, 0x65, 0x88], 1, 0, true).unwrap();
@@ -660,7 +689,7 @@ mod tests {
             m.write(0, &[0, 0, 0, 2, 0x65, k], 1, 0, k % 10 == 0).unwrap();
         }
         m.finish().unwrap();
-        let mut a = Mp4Mux::append_to(&p, &[TrackSpec::Aac { rate: 48000, channels: 2, asc: vec![0x11, 0x90], bitrate: 128_000 }]).unwrap();
+        let mut a = Mp4Mux::append_to(&p, &[TrackSpec::Aac { rate: 48000, channels: 2, asc: vec![0x11, 0x90], bitrate: 128_000, name: String::new() }]).unwrap();
         for k in 0..47u8 {
             a.write(0, &[0x21, k, k, k], 1024, 0, true).unwrap();
         }

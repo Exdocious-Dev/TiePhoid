@@ -198,6 +198,7 @@ fn parse_xf(s: &str) -> crate::app::compose::Transform {
         anim_dur: g(11, 0.5, 0.05, 10.0),
         key: None,
         rot: g(12, 0.0, -3600.0, 3600.0),
+        shear: 0.0,
         mask: None,
     }
 }
@@ -484,6 +485,8 @@ impl Editor {
                 .s("levels", &t.levels.iter().map(|(a, g)| format!("{a}:{g}")).collect::<Vec<_>>().join(";"))
                 .s("ducks", &t.ducks.iter().map(|d| format!("{}:{}:{}:{}:{}", d.start, d.end, d.db, d.fade_in, d.fade_out)).collect::<Vec<_>>().join(";"))
                 .s("fx", &t.fx.iter().map(|g| g.to_text(afx_text, vfx_text)).collect::<Vec<_>>().join(";"))
+                .f("out", t.out)
+                .s("cfx", &afx_text(&t.cfx))
                 .s(
                     "follow",
                     &match &t.follow {
@@ -586,6 +589,10 @@ impl Editor {
             }
             r.end();
         }
+        Rec::new(&mut o, "sound").f("several", self.multi_sound as u8).f("v", 2).end();
+        for n in &self.sound_tracks {
+            Rec::new(&mut o, "soundtrack").s("name", n).end();
+        }
         Rec::new(&mut o, "captions").f("show", self.cap_show as u8).f("burn", self.cap_burn as u8).f("timeline", self.cap_timeline as u8).s("style", &self.cap_style.to_text()).end();
         for t in &self.titles {
             Rec::new(&mut o, "title").f("start", t.start).f("end", t.end).s("design", &t.design.to_text()).end();
@@ -631,22 +638,17 @@ impl Editor {
         o
     }
 
-    /// Write the project to `path` (through a temporary file, so a failed
-    /// write never destroys the previous save).
+    /// Write the project to `path` (through a temporary file forced to the
+    /// disk, so a failed write or a crash never destroys the previous save).
     pub fn save_project(&self, path: &Path) -> Result<(), String> {
         let text = self.project_text(Some(path), true);
-        let tmp = path.with_extension(format!("{EXTENSION}.tmp"));
-        std::fs::write(&tmp, text.as_bytes()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })
+        crate::app::safe_write::write_atomic(path, text.as_bytes()).map_err(|e| e.to_string())
     }
 
     /// Read a project file. `self` keeps its preferences-driven settings
     /// (view prefs, undo limit, volume); everything in the file replaces the rest.
     pub fn open_project(&mut self, path: &Path) -> Result<LoadReport, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let text = crate::app::safe_write::read_text_limited(path, crate::app::safe_write::MAX_PROJECT_BYTES).map_err(|e| e.to_string())?;
         self.load_project_text(&text, Some(path))
     }
 
@@ -689,6 +691,8 @@ impl Editor {
             folder: Option<String>,
         }
         let mut pending: Vec<PendingMedia> = Vec::new();
+        // (Projects before 2026-11-27: the baseline was in every track without its own ticks.)
+        let mut sound_v = 2u64;
         let mut max_id = 1u64;
         for line in lines {
             let mut it = line.split('\t');
@@ -777,6 +781,8 @@ impl Editor {
                                 },
                             }
                         },
+                        out: f.u64("out", 1),
+                        cfx: f.get("cfx").map(|v| parse_afx(&unesc(v))).unwrap_or_default(),
                     });
                 }
                 "highlight" => {
@@ -853,6 +859,11 @@ impl Editor {
                         fresh.titles.push(crate::app::titles::Title { start: a, end: b, design });
                     }
                 }
+                "sound" => {
+                    fresh.multi_sound = f.b("several", false);
+                    sound_v = f.u64("v", 1);
+                }
+                "soundtrack" => fresh.sound_tracks.push(f.s("name")),
                 "captions" => {
                     fresh.cap_show = f.b("show", true);
                     fresh.cap_burn = f.b("burn", false);
@@ -942,6 +953,15 @@ impl Editor {
         let ids: Vec<u64> = fresh.media.iter().map(|m| m.id).collect();
         for id in ids {
             fresh.request_audio(id);
+        }
+        if sound_v < 2 {
+            // Baseline channels were in every sound track: now ticked in each.
+            let n = fresh.sound_tracks.len().min(63);
+            for t in fresh.tracks.iter_mut().filter(|t| t.out & 1 != 0) {
+                for k in 1..=n {
+                    t.out |= 1 << k;
+                }
+            }
         }
         fresh.update_duration();
         *self = fresh;

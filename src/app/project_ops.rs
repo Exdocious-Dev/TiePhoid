@@ -124,7 +124,7 @@ impl AutoSave {
     fn write_info(&self) -> std::io::Result<()> {
         let owner = self.owner.as_deref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
         let text = format!("owner={owner}\nsession={}\nsaved={}\nactivity={}\n", self.session, self.saved, self.activity);
-        std::fs::write(Self::info_path(&self.file), text)
+        crate::app::safe_write::write_atomic(Self::info_path(&self.file), text)
     }
 
     fn delete(&self) {
@@ -382,7 +382,7 @@ impl Tiephoid {
             self.status = "That autosave is gone".into();
             return;
         };
-        let res = std::fs::read_to_string(&a.file).map_err(|e| e.to_string()).and_then(|t| self.editor.load_project_text(&t, a.owner.as_deref()));
+        let res = crate::app::safe_write::read_text_limited(&a.file, crate::app::safe_write::MAX_PROJECT_BYTES).map_err(|e| e.to_string()).and_then(|t| self.editor.load_project_text(&t, a.owner.as_deref()));
         match res {
             Ok(_) => {
                 self.engine = None;
@@ -491,7 +491,7 @@ impl Tiephoid {
         });
         let base = self.project_path.clone().unwrap_or_else(|| file.clone());
         let a = AutoSave { file: file.clone(), owner: self.project_path.clone(), session: self.session_id.clone(), saved: now_secs(), activity: self.prefs.project_activity };
-        match std::fs::write(&file, self.editor.project_text(Some(&base), true)).and_then(|_| a.write_info()) {
+        match crate::app::safe_write::write_atomic(&file, self.editor.project_text(Some(&base), true)).and_then(|_| a.write_info()) {
             Ok(_) => {
                 self.autosaved_text = content;
                 self.autosave_file = Some(file);

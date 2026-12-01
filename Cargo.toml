@@ -1,9 +1,11 @@
 [package]
 name = "tiephoid"
-version = "0.1.2"
+version = "0.1.4"
+# The oldest Rust proven to build it (the one it is built with); older ones untried.
+rust-version = "1.99"
 edition = "2021"
 description = "Tiephoid - a dependency-free video editor written in Rust"
-license = "Proprietary"
+license = "GPL-3.0-or-later"
 
 # Intentionally empty: Tiephoid uses no third-party crates.
 # Only the Rust standard library and the operating system's own
@@ -14,7 +16,11 @@ license = "Proprietary"
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# Panics unwind (not abort): a failure in a background job (a decoder on a
+# damaged file, a thumbnail, an index) ends only that job, which reports it
+# ("video decoder crashed") while the editor carries on. With abort the whole
+# program would close.
+panic = "unwind"
 strip = true
 
 # Fast enough to test and measure, quick to build (incremental, parallel, no

@@ -5,7 +5,7 @@
 **A video editor for creators, written from scratch.**<br>
 One download, nothing to install, every format read by its own code.
 
-`v0.1.0` · `pre-release` · `Windows` · `Linux (in progress)` · `0 dependencies`
+`v0.1.2` · `pre-release` · `Windows` · `Linux (in progress)` · `0 dependencies`
 
 <br>
 
@@ -41,6 +41,7 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 - **Offices**, one per series: numbered episodes named for you (`S1E003 - Getting happy`), with their own Media,
   Sounds, Backups and Exports folders
 - **Supervised offices:** the office's creator sets a pass phrase; renaming or deleting episodes asks for it on any PC
+  (a guard against mistakes, not a lock: anyone who can edit the office's files can remove it)
   (only a fingerprint of it is stored). Deleted files go to the Recycle Bin; missing episodes are marked, and Sync tidies the list
 - Offices can live on a shared drive (Preferences > General > Offices folder) so a team works in them together
 - Autosave, crash recovery, and undo for every edit
@@ -143,7 +144,7 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 ## 🧩 Formats
 
 Every format below is read by Tiephoid's own code, written from the published specification and checked against
-reference decodes, sample for sample. Hardware decoding and encoding are used when the PC offers them, always with
+reference decodes of our test files. Hardware decoding and encoding are used when the PC offers them, always with
 Tiephoid's own code behind them.
 
 | | Format | Status |
@@ -151,13 +152,14 @@ Tiephoid's own code behind them.
 | 🎞️ | **AV1** | Every coding tool, 8 and 10-bit; 1080p60 OBS recordings at ~99 fps on the CPU |
 | 🎞️ | **HEVC / H.265** | Main and Main 10; 4K60 on the CPU |
 | 🎞️ | **H.264** | Baseline, Main, High; CABAC and CAVLC; frame-exact playback |
+| 🎞️ | **VP9** | Profiles 0-3, 8 to 12-bit; transparent WebM |
 | 📦 | **MKV / WebM, MP4 / MOV** | Including fragmented MP4 (OBS, phones) |
 | 📼 | **MPEG-TS (.ts, .m2ts, .mts)** | Camcorder and broadcast files, with LPCM sound |
-| 🔊 | **AAC, MP3, FLAC, WAV, AIFF** | Bit-exact or within hearing limits of the reference |
+| 🔊 | **AAC, MP3, FLAC, WAV, AIFF, Opus, Vorbis, AC-3, E-AC-3** | Bit-exact or within hearing limits of the reference |
 | 🖼️ | **PNG, JPEG** | For titles and stills |
 | 🗣️ | **Speech to text** | Tiephoid's own model and trainer (CPU and GPU) |
 
-<sub>VP9, Opus, Vorbis, AC-3 and WMA still go through Windows for now (see the roadmap).</sub>
+<sub>WMA and MP2 sound still go through Windows for now (see the roadmap).</sub>
 
 ## ⌨️ Timeline at a glance
 
@@ -269,12 +271,20 @@ src/media/             containers (mkv, mp4, ts), decoders (av1, hevc, h264, aac
 
 ## 📜 License and support
 
-Tiephoid is **free for everyone**: use it, change it and share it, for any purpose, including making and
-selling videos. **Established organisations and brands buy a license.** Changed versions use their own name
-and keep the original **Help > About > Support Tiephoid** button and link. Details: [LICENSE](LICENSE)
-(draft) and [SUPPORT.md](SUPPORT.md).
+Tiephoid is **free and open source** under the **GNU General Public License, version 3 or later**
+([LICENSE](LICENSE)), with a few additional terms ([NOTICE.md](NOTICE.md)): use it, study it, change it and
+share it, for any purpose, including making and selling videos. No purchases, ever.
 
-If Tiephoid helps you, please consider supporting it.
+### ❤️ Please support Tiephoid
+
+Tiephoid is written from scratch by one author: every decoder, effect and tool is its own code. **If it helps
+you make your videos, please support it** so it keeps growing: **Help > About > Support Tiephoid**, or the
+*support Tiephoid* reminder at the bottom right of the window ([SUPPORT.md](SUPPORT.md)). Every copy and
+changed version keeps those ways to support the project.
+
+<sub>Tiephoid uses your processor, graphics card and disks fully, at times for long stretches. It comes with
+no warranty: the authors are not responsible for hardware failures or lost data (see [NOTICE.md](NOTICE.md));
+reported problems are fixed as and when they can be.</sub>
 
 <br>
 

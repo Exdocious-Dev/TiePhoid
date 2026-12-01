@@ -317,7 +317,7 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
             let bypass = ed.grade_bypass;
             let grade = |c: &Clip| if bypass { crate::app::videofx::VideoFx::default() } else { crate::app::fxregion::grade_at(&crate::app::compose::keyed_fx(c, tp), regs.get(c.track).map_or(&[][..], |v| v), tp).into_owned() };
             let shot = super::transitions::shot_at(clips, |c| ed.tracks.get(c.track).is_some_and(|t| t.enabled), tp, fps);
-            let ls = crate::app::compose::layers_at(clips, |c| ed.tracks.get(c.track).is_some_and(|t| t.enabled), tp, fps);
+            let ls = crate::app::compose::layers_at(clips, |c| ed.tracks.get(c.track).is_some_and(|t| t.enabled), |c| !ed.media_item(c.media).is_some_and(|m| m.info.streams.get(c.stream).is_some_and(|s| s.alpha)), tp, fps);
             if ls.len() > 1 || ls.first().is_some_and(|(_, xf)| !xf.is_identity()) {
                 for (sh, xf) in &ls {
                     let pick = match sh {
@@ -1240,7 +1240,13 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     highlight_strips(ui, ed, ruler, lanes, &t2x, &x2t, out);
     let rb = ui.behave(id("tl-ruler"), ruler);
     if ui.hover(ruler) && ui.inp.pressed[1] {
-        ed.ruler_menu = Some((ui.inp.mx, ui.inp.my, x2t(ui.inp.mx).max(0.0)));
+        // On a marker's flag: that marker's menu; elsewhere the ruler's.
+        let grab = 7 * s;
+        let near = ed.markers.iter().enumerate().map(|(i, m)| (i, (t2x(m.t) - ui.inp.mx).abs())).filter(|&(_, d)| d <= grab).min_by_key(|&(_, d)| d).map(|(i, _)| i);
+        match near {
+            Some(i) => ed.marker_menu = Some((ui.inp.mx, ui.inp.my, i)),
+            None => ed.ruler_menu = Some((ui.inp.mx, ui.inp.my, x2t(ui.inp.mx).max(0.0))),
+        }
     }
     if rb.held {
         ed.program.playing = false;
@@ -1279,8 +1285,15 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         crate::ui::audit::vscroll(sec);
     }
     // ---- clips
+    if ed.fx_waves.poll() || ed.fx_waves.busy() {
+        ui.st.animating = true; // (a render came in, or is coming: draw again)
+    }
+    let mixes = std::sync::Arc::new(ed.track_mixes(false));
     let sel = ed.selected.clone();
     let paths: std::collections::HashMap<u64, std::path::PathBuf> = ed.media.iter().map(|m| (m.id, m.info.path.clone())).collect();
+    // What lies over clips (transition blocks spanning a cut, keyframes, tags)
+    // is drawn after every clip, so a neighbour drawn later never covers it.
+    let mut over: Vec<(Clip, Rect, Rect)> = Vec::new();
     for ci in 0..ed.clips.len() {
         let c = ed.clips[ci].clone();
         let Some((lr, sec)) = geo.row(c.track) else { continue };
@@ -1308,23 +1321,45 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                 }
             }
         }
+        // Effects in the waveform: the rendered sound (when something changes it
+        // beyond its level), and its level at each moment.
+        let wave = if c.kind == TrackKind::Audio && ed.view.waveforms && ed.view.wave_fx {
+            let rendered = match ed.wave_fx_sig(&c) {
+                Some(sig) => {
+                    let src = || ed.wave_source(&c);
+                    let src = src();
+                    ed.fx_waves.get(c.id, sig, move || src)
+                }
+                None => None,
+            };
+            Some(WaveFx { rendered, mixes: mixes.clone() })
+        } else {
+            None
+        };
         let audio = if c.kind == TrackKind::Audio && ed.view.waveforms { ed.audio.get(c.media, c.stream) } else { None };
         let tr = &ed.tracks[c.track];
         ui.c.push_clip(sec);
         let offline = ed.is_offline(c.media);
-        draw_clip(ui, &c, cr, sel.contains(&c.id), tr.enabled, tr.color, audio, pxps, &strip, offline);
+        draw_clip(ui, &c, cr, sel.contains(&c.id), tr.enabled, tr.color, audio, pxps, &strip, offline, wave.as_ref());
         if offline {
             let p = paths.get(&c.media).map(|p| p.display().to_string()).unwrap_or_default();
             ui.tip(cr.intersect(&sec), &format!("Media offline: the file is missing, so this clip doesn't play.
 {p}
 Put the file back, or use Replace media."));
         }
-        clip_marks(ui, ed, &c, cr, pxps);
+        clip_volume(ui, ed, ci, cr, sec.intersect(&lanes));
+        ui.c.pop_clip();
+        over.push((c, cr, sec));
+    }
+    for (c, cr, sec) in &over {
+        ui.c.push_clip(*sec);
+        clip_marks(ui, ed, c, *cr, pxps);
         ui.c.pop_clip();
     }
 
     // ---- headers (drawn after clips so they stay on top)
     let mut pick = None;
+    let mut open_fx: Option<(usize, i32, i32)> = None;
     for (i, lr, k) in geo.rows.iter().copied() {
         let sec = geo.sec[k];
         if lr.bottom() < sec.y || lr.y > sec.bottom() {
@@ -1365,39 +1400,52 @@ Put the file back, or use Replace media."));
                 ui.text_left(Rect::new(hr.x + 10 * s + nw + 6 * s, hr.y + 3 * s, id_w, ib), &tn, th.text_faint);
             }
         }
-        // Flags at a glance (second line): Voice, CC, linked / independent.
+        // Flags at a glance (second line), as icons with tips: voice, captions,
+        // linked / independent; then the channel effects button (audio).
         {
             let fy = hr.y + ib + 6 * s;
             let fh = (ui.m.text_h() + 2 * s).min(hr.bottom() - fy - 2 * s);
             if fh > 6 * s {
                 let mut fx = hr.x + 10 * s;
-                let mut tag = |ui: &mut Ui, text: &str, col: u32| {
-                    let w = ui.measure(text) + 12 * s;
-                    if fx + w > hr.right() - 4 * s {
+                let fx_w = if trk.kind == TrackKind::Audio { ui.measure("Fx") + 12 * s } else { 0 };
+                let room = hr.right() - 4 * s - fx_w - 3 * s;
+                let mut tag = |ui: &mut Ui, icon: Icon, tip: &str, col: u32| {
+                    let w = fh + 6 * s;
+                    if fx + w > room {
                         return;
                     }
                     let r = Rect::new(fx, fy, w, fh);
-                    ui.tip(r, match text {
-                        "Mic" => "Voice track: someone speaks here (Quiet times listens to it)",
-                        "CC" => "Captions will be made from this track's speech",
-                        "Linked" => "Linked: cut with the video (stays in sync). Right-click the header to change.",
-                        _ => "Independent: keeps running when the video is cut (music, ambience). Right-click the header to change.",
-                    });
-                    // A small pill in the tag's colour.
+                    ui.tip(r, tip);
+                    // A small pill in the flag's colour, its icon inside.
                     ui.c.fill_round_rect(r, r.h / 2, with_alpha(col, if th.dark { 60 } else { 70 }));
                     ui.c.outline_fade(r, (r.h / 2) as f32, s as f32, col, col, 200);
-                    ui.text_center(r, text, th.text);
+                    ui.icon(r.shrink_xy(3 * s, s), icon, th.text);
                     fx += w + 3 * s;
                 };
                 if trk.kind == TrackKind::Audio {
                     if trk.voice {
-                        tag(ui, "Mic", rgb(90, 200, 120));
+                        tag(ui, Icon::Mic, "Voice: someone speaks on this channel (Quiet times listens to it)", rgb(90, 200, 120));
                     }
                     if trk.cc {
-                        tag(ui, "CC", rgb(110, 160, 240));
+                        tag(ui, Icon::Captions, "Captions are made from this channel's speech", rgb(110, 160, 240));
                     }
                 }
-                tag(ui, if linked { "Linked" } else { "Indep." }, if linked { rgb(150, 150, 160) } else { rgb(230, 170, 60) });
+                if linked {
+                    tag(ui, Icon::Link, "Linked: cut with the video (stays in sync). Right-click the header to change.", rgb(150, 150, 160));
+                } else {
+                    tag(ui, Icon::Unlink, "Independent: keeps running when the video is cut (music, ambience). Right-click the header to change.", rgb(230, 170, 60));
+                }
+                if trk.kind == TrackKind::Audio {
+                    let r = Rect::new(hr.right() - 4 * s - fx_w, fy, fx_w, fh);
+                    let on = !trk.cfx.is_empty();
+                    let b = ui.behave(id_n("trk-fx", i), r);
+                    let col = ui.chip_face(r, r.h / 2, on, b.hovered);
+                    ui.text_center(r, "Fx", col);
+                    ui.tip(r, if on { "Channel effects (on): levels, clean-up and effects for everything on this channel" } else { "Channel effects: levels, clean-up and effects for everything on this channel (Alt+drop an effect here too)" });
+                    if b.clicked {
+                        open_fx = Some((i, r.x, r.bottom() + 2 * s));
+                    }
+                }
             }
         }
         // Right-click a track header: its options (flags, level, linked / independent, delete).
@@ -1439,6 +1487,10 @@ Put the file back, or use Replace media."));
     }
     if pick.is_some() {
         ed.color_picker = pick;
+    }
+    if open_fx.is_some() {
+        ed.chan_fx = open_fx;
+        ed.chan_fx_rec = false;
     }
     ui.c.vline(headers.right() - 1, body.y, body.bottom(), 1, th.border);
 
@@ -1551,7 +1603,9 @@ Put the file back, or use Replace media."));
                 if let Some((lr, _)) = geo.row(c.track) {
                     let (x0, x1) = (t2x(c.start), t2x(c.end()));
                     ui.c.push_clip(lanes);
-                    let loose = super::effects_panel::placeable(&fid) && !ui.inp.mods.shift;
+                    // Drop: the whole clip; Shift: a part of it (placed); Alt: the whole channel.
+                    let alt = ui.inp.mods.alt;
+                    let loose = super::effects_panel::placeable(&fid) && ui.inp.mods.shift && !alt;
                     if super::effects_panel::is_transition(&fid) {
                         // The edge it would go on.
                         let xe = if x2t(mx) - c.start < c.end() - x2t(mx) { x0 } else { x1 };
@@ -1564,7 +1618,12 @@ Put the file back, or use Replace media."));
                             ui.c.fill_rect(br, with_alpha(th.accent_hover, 50));
                             ui.c.stroke_rect(br, 2 * s, th.accent_hover);
                         }
-                        ui.tip_hot(Rect::new(mx - 2, my - 2, 4, 4), "Drop: placed here for 3 s (drag its ends after). Shift+drop: on the whole clip.");
+                        ui.tip_hot(Rect::new(mx - 2, my - 2, 4, 4), "Shift+drop: placed here for 3 s (drag its ends after). Without Shift: the whole clip; Alt: the whole channel.");
+                    } else if alt && !super::effects_panel::is_transition(&fid) {
+                        // The whole channel.
+                        ui.c.fill_rect(Rect::new(lanes.x, lr.y + s, lanes.w, lr.h - 2 * s), with_alpha(th.accent_hover, 40));
+                        ui.c.stroke_rect(Rect::new(lanes.x, lr.y + s, lanes.w, lr.h - 2 * s), 2 * s, th.accent_hover);
+                        ui.tip_hot(Rect::new(mx - 2, my - 2, 4, 4), "Alt+drop: on the whole channel (its Fx button changes it)");
                     } else {
                         ui.c.stroke_rect(Rect::new(x0, lr.y + s, x1 - x0, lr.h - 2 * s), 2 * s, th.accent_hover);
                     }
@@ -1576,12 +1635,16 @@ Put the file back, or use Replace media."));
                 let msg = match under {
                     Some(c) => {
                         let shift = ui.inp.mods.shift;
-                        let r = if !super::effects_panel::placeable(&fid) || (shift && fid != super::effects_panel::FLOATER) {
+                        let alt = ui.inp.mods.alt;
+                        let tr = super::effects_panel::is_transition(&fid) || fid.starts_with("snd:");
+                        let r = if alt && !tr && fid != super::effects_panel::FLOATER {
+                            ed.channel_effect(&fid, c.id)
+                        } else if !super::effects_panel::placeable(&fid) || (!shift && fid != super::effects_panel::FLOATER) {
                             ed.drop_effect(&fid, c.id, x2t(mx))
                         } else {
                             let r = ed.place_region(&fid, c.id, x2t(mx));
-                            // Shift with the colour floater: over the whole clip.
-                            if let (true, Ok(_), Some(g)) = (shift, &r, ed.fx_sel) {
+                            // The colour floater without Shift: over the whole clip.
+                            if let (false, Ok(_), Some(g)) = (shift, &r, ed.fx_sel) {
                                 ed.fill_region(g);
                             }
                             if fid == super::effects_panel::FLOATER && r.is_ok() {
@@ -1640,7 +1703,7 @@ Put the file back, or use Replace media."));
             let w = 5 * s;
             ui.c.fill_triangle([(xx - w, ruler.y + 2 * s), (xx + w + 1, ruler.y + 2 * s), (xx, ruler.y + 2 * s + 2 * w)], mcol);
             if ruler.contains(ui.inp.mx, ui.inp.my) && (ui.inp.mx - xx).abs() <= w + 2 * s {
-                let name = format!("{}: {}  {}", m.kind.label(), m.name, short_tc(m.t, fps));
+                let name = format!("{}: {}  {}   (right-click: rename, change, delete)", m.kind.label(), m.name, short_tc(m.t, fps));
                 ui.text(xx + w + 3 * s, ruler.y + 2 * s, &name, mcol);
             }
         }
@@ -2202,10 +2265,24 @@ Put the file back, or use Replace media."));
                     let started = d.moved || (mx - d.start.0).abs() >= 3 || (my - d.start.1).abs() >= 3;
                     if started {
                         let dt = (mx - d.start.0) as f64 / pxps;
-                        let dtrack = match (d.start_track, track_at(my)) {
-                            (Some(a), Some(b)) if ed.tracks[a].kind == ed.tracks[b].kind => b as i64 - a as i64,
+                        // (The row under the pointer as the timeline was at the press:
+                        // a video track the move's placement added shows rows below
+                        // it one further down; that track itself stands for Titles,
+                        // which is what made it.)
+                        let row = track_at(my).map(|b| match d.added_at {
+                            Some(at) if b == at => d.titles_at().unwrap_or(b),
+                            Some(at) if b > at => b - 1,
+                            _ => b,
+                        });
+                        let dtrack = match (d.start_track, row) {
+                            (Some(a), Some(b)) if d.kind_at(a).is_some() && d.kind_at(a) == d.kind_at(b) => b as i64 - a as i64,
                             _ => 0,
                         };
+                        // Moving places like dropping a file: Ctrl onto free / new
+                        // tracks, Alt cuts at the drop point (Shift: no snapping).
+                        if matches!(kind, DragKind::Move { .. }) {
+                            ed.place = super::editor::Place { new_track: mods.ctrl, split_insert: mods.alt };
+                        }
                         let moved = ed.update_drag(dt, if matches!(kind, DragKind::Move { .. }) { dtrack } else { 0 }, snap_tol);
                         let tip = match kind {
                             DragKind::Move { .. } => format!("move {:+.2}s", moved),
@@ -2373,10 +2450,90 @@ pub(crate) fn playhead(ui: &mut Ui, px: i32, ruler: Rect, bottom: i32) {
 /// Text on clips: clips keep their deep colours in every theme, so their
 /// names stay light.
 const CLIP_TEXT: u32 = rgb(0xf2, 0xf5, 0xf2);
+
+/// The volume line of an audio clip (Select tool): its gain from -30 to +12
+/// dB, bottom to top (0 dB about two thirds up). Drag it up or down to change
+/// the clip's level (one undo step, half-dB steps, a catch at 0 dB);
+/// double-click puts it back to 0 dB.
+fn clip_volume(ui: &mut Ui, ed: &mut Editor, ci: usize, cr: Rect, area: Rect) {
+    const LO: f32 = -30.0;
+    const HI: f32 = 12.0;
+    let s = ui.s();
+    let c = ed.clips[ci].clone();
+    if c.kind != TrackKind::Audio || ed.tool != Tool::Select || cr.h < 16 * s || cr.w < 10 * s || ed.is_locked(&c) {
+        return;
+    }
+    let (top, span) = (cr.y + 3 * s, (cr.h - 6 * s).max(1));
+    let y_of = |db: f32| top + span - (((db.clamp(LO, HI) - LO) / (HI - LO)) * span as f32).round() as i32;
+    let db_of = |y: i32| LO + (top + span - y).clamp(0, span) as f32 / span as f32 * (HI - LO);
+    let ly = y_of(c.afx.gain_db);
+    let wid = id_n("clip-vol", c.id as usize);
+    let grab = Rect::new(cr.x, ly - 3 * s, cr.w, 7 * s).intersect(&area);
+    let pressed = ui.inp.pressed[0];
+    let b = ui.behave(wid, grab);
+    let active = ui.st.active == wid;
+    if b.hovered && pressed {
+        ed.record_edit("Clip volume");
+        // Double-click: back to 0 dB.
+        let now = std::time::Instant::now();
+        let again = ed.vol_click.is_some_and(|(id, t)| id == c.id && now.duration_since(t).as_millis() < 400);
+        ed.vol_click = Some((c.id, now));
+        if again {
+            ed.clips[ci].afx.gain_db = 0.0;
+        }
+    } else if active && b.held && ui.inp.my != ly {
+        let mut db = (db_of(ui.inp.my) * 2.0).round() / 2.0;
+        if db.abs() < 0.75 {
+            db = 0.0;
+        }
+        ed.clips[ci].afx.gain_db = db;
+    }
+    let hot = b.hovered || active;
+    if hot {
+        ui.st.cursor = Cursor::ResizeV;
+    }
+    let ly = y_of(ed.clips[ci].afx.gain_db);
+    let col = with_alpha(CLIP_TEXT, if hot { 240 } else { 150 });
+    ui.c.fill_rect(Rect::new(cr.x, ly - if hot { s } else { 0 }, cr.w, if hot { 2 * s } else { s }), col);
+    if hot {
+        let g = ed.clips[ci].afx.gain_db;
+        let label = if g == 0.0 { "0 dB".to_string() } else { format!("{g:+.1} dB") };
+        let tx = ui.inp.mx.clamp(cr.x + 2 * s, (cr.right() - ui.measure(&label) - 4 * s).max(cr.x + 2 * s));
+        let ty = if ly - cr.y > 14 * s { ly - 13 * s } else { ly + 3 * s };
+        ui.text(tx, ty, &label, CLIP_TEXT);
+        ui.tip(grab, "The clip's volume: drag up or down; double-click for 0 dB");
+    }
+}
 const CLIP_TEXT_DIM: u32 = rgb(0xc2, 0xca, 0xc4);
 
 #[allow(clippy::too_many_arguments)]
-fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, color: u32, audio: Option<&AudioState>, pxps: f64, strip: &[(Rect, std::sync::Arc<crate::media::video::Image>)], offline: bool) {
+/// The waveform with the clip's effects (see wavefx): its sound through the
+/// effects, when rendered, and the channels' levels.
+struct WaveFx {
+    rendered: Option<std::sync::Arc<Vec<u8>>>,
+    mixes: std::sync::Arc<Vec<super::audio::TrackMix>>,
+}
+
+impl WaveFx {
+    /// Audio clip `c`'s level at timeline time `t`: its gain, fades and
+    /// keyframes, and its channel's fader, level points and ducks.
+    fn level(&self, c: &Clip, env: &[(f64, f32, f32)], t: f64) -> f32 {
+        let a = &c.afx;
+        let mut g = 10f32.powf(a.gain_db / 20.0);
+        let local = t - c.start;
+        if a.fade_in > 0.0 && local < a.fade_in {
+            g *= super::fades::curve(a.fade_curve, (local.max(0.0) / a.fade_in) as f32);
+        }
+        if a.fade_out > 0.0 && local > c.dur - a.fade_out {
+            g *= super::fades::curve(a.fade_curve, ((c.dur - local).max(0.0) / a.fade_out) as f32);
+        }
+        let e = super::audio::env_gains(env, t);
+        g * e[0].max(e[1]) * self.mixes.get(c.track).map_or(1.0, |m| m.level(t))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, color: u32, audio: Option<&AudioState>, pxps: f64, strip: &[(Rect, std::sync::Arc<crate::media::video::Image>)], offline: bool, wave: Option<&WaveFx>) {
     use crate::gfx::mix;
     let s = ui.s();
     // Clip body: the track colour, darkened so content (waveform, label) pops.
@@ -2408,12 +2565,29 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
                 let edge = with_alpha(rgb(255, 255, 255), if enabled { 230 } else { 90 });
                 ui.c.hline(body.x, body.right(), cy, 1, with_alpha(mix(color, rgb(255, 255, 255), 60), a));
                 let mut prev_h = 0;
+                let env = if wave.is_some() { super::compose::sound_envelope(c) } else { Vec::new() };
+                let rbpp = super::audio::RATE as f64 / PEAK_BLOCK as f64 / pxps;
                 for x in clip.x..clip.right() {
-                    let t = c.src_at(c.start + (x - r.x) as f64 / pxps);
-                    let b0 = (t * pcm.rate as f64 / PEAK_BLOCK as f64) as usize;
-                    let b1 = (b0 + bpp.ceil().max(1.0) as usize).min(pcm.peaks.len());
-                    let pk = pcm.peaks.get(b0..b1).and_then(|p| p.iter().max().copied()).unwrap_or(0);
-                    let h = ((pk as f32 / 255.0).sqrt() * half).round() as i32;
+                    let tl = c.start + (x - r.x) as f64 / pxps;
+                    let amp = match wave.and_then(|w| w.rendered.as_ref()) {
+                        // Through the clip's effects (peaks of the clip, timeline time).
+                        Some(rp) => {
+                            let b0 = ((tl - c.start).max(0.0) * super::audio::RATE as f64 / PEAK_BLOCK as f64) as usize;
+                            let b1 = (b0 + rbpp.ceil().max(1.0) as usize).min(rp.len());
+                            rp.get(b0..b1).and_then(|p| p.iter().max().copied()).unwrap_or(0) as f32 / 255.0
+                        }
+                        None => {
+                            let t = c.src_at(tl);
+                            let b0 = (t * pcm.rate as f64 / PEAK_BLOCK as f64) as usize;
+                            let b1 = (b0 + bpp.ceil().max(1.0) as usize).min(pcm.peaks.len());
+                            pcm.peaks.get(b0..b1).and_then(|p| p.iter().max().copied()).unwrap_or(0) as f32 / 255.0
+                        }
+                    };
+                    let amp = match wave {
+                        Some(w) => (amp * w.level(c, &env, tl)).min(1.0),
+                        None => amp,
+                    };
+                    let h = (amp.sqrt() * half).round() as i32;
                     if h > 0 {
                         ui.c.vline(x, cy - h, cy + h + 1, 1, fill);
                         let hc = h / 2;
@@ -2552,6 +2726,16 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
     let used = super::effects_panel::inspector_region(ui, ed, r, kx, kw, y);
     if used > 0 {
         return;
+    }
+
+    // --- A selected area (Alt+click its banner)
+    if let Some(ai) = ed.selected_area() {
+        y = area_inspector(ui, ed, ai, r, kx, kw, y);
+        if ed.selected.is_empty() {
+            return;
+        }
+    } else {
+        ed.area_sel = None;
     }
 
     // --- A selected transition
@@ -3887,9 +4071,25 @@ mod tests {
         assert!((h.ed.areas[0].start - 2.0).abs() < 1e-6 && (h.ed.areas[0].end - 4.0).abs() < 1e-6, "{:?}", h.ed.areas[0]);
         assert!(!h.ed.areas[0].remove, "a drag doesn't toggle");
         assert_eq!(h.ed.history.len(), undo_before + 1);
-        // Drag the end: resize.
+        // The ends have handles only while Ctrl is held: a plain drag there
+        // leaves the time as it is, with Ctrl it changes it.
         h.drag((h.x(4.0), y), (h.x(5.0), y), 0, Mods::default());
+        assert!((h.ed.areas[0].end - 4.0).abs() < 1e-6, "no handle without Ctrl: {:?}", h.ed.areas[0]);
+        h.drag((h.x(4.0), y), (h.x(5.0), y), 0, Mods { ctrl: true, ..Mods::default() });
         assert!((h.ed.areas[0].end - 5.0).abs() < 1e-6, "{:?}", h.ed.areas[0]);
+        // Alt+click: selected for the Inspector, not toggled.
+        let open = h.ed.areas[0].remove;
+        h.drag((h.x(3.0), y), (h.x(3.0), y), 0, Mods { alt: true, ..Mods::default() });
+        assert_eq!(h.ed.selected_area(), Some(0));
+        assert_eq!(h.ed.areas[0].remove, open, "Alt+click doesn't toggle");
+        // Its time changed from the Inspector stays the same selected area.
+        assert_eq!(h.ed.set_area_span(0, 2.0, 5.5), Some(0));
+        assert_eq!(h.ed.selected_area(), Some(0));
+        assert!((h.ed.areas[0].end - 5.5).abs() < 0.05);
+        h.ed.set_area_span(0, 2.0, 5.0);
+        // A plain click elsewhere on the timeline lets go of it.
+        h.click((h.x(9.0), h.y(h.v1())));
+        assert_eq!(h.ed.selected_area(), None);
         // The bin deletes it.
         h.click((h.x(5.0) - 4 - 8, y));
         assert!(h.ed.areas.is_empty(), "{:?}", h.ed.areas);
@@ -3995,6 +4195,32 @@ mod tests {
     }
 
     #[test]
+    fn right_click_on_a_marker_opens_its_menu() {
+        let mut h = Harness::new();
+        h.ed.add_chapter(5.0);
+        let i = h.ed.markers.iter().position(|m| (m.t - 5.0).abs() < 0.1).unwrap();
+        h.frame();
+        let m = Metrics::new(1);
+        let ruler_y = lanes_rect(h.r, &m).y - m.ruler_h / 2;
+        // On its flag: the marker's menu.
+        h.at(h.x(5.0) + 2, ruler_y);
+        h.inp.pressed[1] = true;
+        h.inp.down[1] = true;
+        h.frame();
+        assert_eq!(h.ed.marker_menu.map(|m| m.2), Some(i));
+        assert!(h.ed.ruler_menu.is_none());
+        // Elsewhere on the ruler: the ruler's own menu.
+        h.ed.marker_menu = None;
+        h.inp.down[1] = false;
+        h.frame();
+        h.at(h.x(8.0), ruler_y);
+        h.inp.pressed[1] = true;
+        h.inp.down[1] = true;
+        h.frame();
+        assert!(h.ed.marker_menu.is_none() && h.ed.ruler_menu.is_some());
+    }
+
+    #[test]
     fn title_right_click_opens_only_the_title_menu() {
         let mut h = Harness::new();
         h.ed.program.position = 1.0;
@@ -4032,16 +4258,35 @@ mod tests {
     }
 
     #[test]
-    fn effects_drop_loose_for_3_seconds_and_shift_fills_the_clip() {
+    fn effects_drop_on_the_clip_shift_for_3_seconds_alt_for_the_channel() {
         let mut h = Harness::new();
         let v1 = h.v1();
         let a_clip = h.ed.clips.iter().find(|c| c.kind == TrackKind::Audio && c.start == 0.0).unwrap().clone();
         let a1 = a_clip.track;
-        // A sound effect dropped on clip A's video at 0.5 s: 3 s on its audio track.
+        // A plain drop: on the whole clip (its sound, for a sound effect on video).
+        h.ed.fx_drag = Some(("a_highpass".into(), (0, 0), true));
+        h.at(h.x(0.5), h.y(v1));
+        h.inp.released[0] = true;
+        h.frame();
+        assert_eq!(h.ed.clip(a_clip.id).unwrap().afx.highpass, Some(80.0), "{:?}", h.notes);
+        assert!(h.ed.tracks[a1].fx.is_empty());
+        // Alt: on the channel.
+        h.inp.mods.alt = true;
+        h.ed.fx_drag = Some(("a_limiter".into(), (0, 0), true));
+        h.at(h.x(0.5), h.y(v1));
+        h.inp.released[0] = true;
+        h.frame();
+        h.inp.mods = Mods::default();
+        assert_eq!(h.ed.tracks[a1].cfx.limiter, Some(-1.0), "{:?}", h.notes);
+        h.ed.undo();
+        h.ed.undo();
+        // Shift: a sound effect dropped on clip A's video at 0.5 s: 3 s on its audio track.
+        h.inp.mods.shift = true;
         h.ed.fx_drag = Some(("s_spin".into(), (0, 0), true));
         h.at(h.x(0.5), h.y(v1));
         h.inp.released[0] = true;
         h.frame();
+        h.inp.mods = Mods::default();
         let g = h.ed.tracks[a1].fx.first().cloned().expect("placed on the audio track");
         assert!((g.start - 0.5).abs() < 0.06 && (g.len() - 3.0).abs() < 1e-6, "{g:?}");
         assert!(g.is_audio() && h.ed.fx_sel == Some(g.id));
@@ -4067,11 +4312,13 @@ mod tests {
         h.inp.down[1] = false;
         assert!(h.ed.fx_menu.is_some() && h.ed.clip_menu.is_none());
         h.ed.fx_menu = None;
-        // Dropped near the end of clip A (0..4 s) it stays on the clip.
+        // Shift+dropped near the end of clip A (0..4 s): a part, kept on the clip.
+        h.inp.mods.shift = true;
         h.ed.fx_drag = Some(("v_blur".into(), (0, 0), true));
         h.at(h.x(3.5), h.y(v1));
         h.inp.released[0] = true;
         h.frame();
+        h.inp.mods = Mods::default();
         let b = h.ed.tracks[v1].fx.first().cloned().expect("on the video track");
         assert!((b.start - 1.0).abs() < 0.06 && !b.is_audio(), "{b:?}");
         assert!(h.video(0.0).vfx.is_empty());
@@ -4079,22 +4326,18 @@ mod tests {
         let full = crate::app::fxregion::grade_at(&h.video(0.0).vfx, &h.ed.tracks[v1].fx, 2.5).blur;
         let edge = crate::app::fxregion::grade_at(&h.video(0.0).vfx, &h.ed.tracks[v1].fx, 1.05).blur;
         assert!((full - 8.0).abs() < 1e-4 && edge < 1.0, "{full} {edge}");
-        // Shift+drop: on the whole clip, as before.
-        h.inp.mods.shift = true;
+        // A plain drop: on the whole clip.
         h.ed.fx_drag = Some(("v_blur".into(), (0, 0), true));
         h.at(h.x(7.0), h.y(v1));
         h.inp.released[0] = true;
         h.frame();
-        h.inp.mods = Mods::default();
         assert_eq!(h.video(6.0).vfx.blur, 8.0);
         assert_eq!(h.ed.tracks[v1].fx.len(), 1);
-        // The colour floater with Shift: fills clip B.
-        h.inp.mods.shift = true;
+        // The colour floater dropped plainly: fills clip B.
         h.ed.fx_drag = Some(("v_floater".into(), (0, 0), true));
         h.at(h.x(7.0), h.y(v1));
         h.inp.released[0] = true;
         h.frame();
-        h.inp.mods = Mods::default();
         let f = h.ed.region(h.ed.fx_sel.unwrap()).unwrap().clone();
         assert!((f.start - 6.0).abs() < 1e-6 && (f.end - 10.0).abs() < 1e-6 && f.label == "Colour floater", "{f:?}");
         // Remove: gone, undo brings it back.
@@ -5083,6 +5326,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
     // Strips: interaction first (the bin wins over the strip it's on), then drawing.
     let snap = if ed.snapping && !ui.inp.mods.shift { ed.view.snap_px * s as f64 / pxps } else { 0.0 };
     let mut toggle = None;
+    let mut select = None;
     let mut delete = None;
     let mut hot: Option<(usize, AreaPart)> = None;
     let mut bin_hot = None;
@@ -5122,13 +5366,17 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
                 delete = Some(i);
             }
         }
+        // The resize handles exist only while Ctrl is held (an overview for
+        // changing times); otherwise the banner is one piece: click it to cut /
+        // keep, Alt+click to see it in the Inspector.
+        let resizing = ui.inp.mods.ctrl || ed.area_drag.is_some();
         for (part, r) in [
             (AreaPart::Start, strip_box(sa - grab, sa + grab)),
             (AreaPart::End, strip_box(sb - grab, sb + grab)),
-            (AreaPart::Body, strip_box(sa + grab, sb - grab)),
+            (AreaPart::Body, if resizing { strip_box(sa + grab, sb - grab) } else { strip_box(sa, sb) }),
         ] {
             let r = r.intersect(&lanes);
-            if r.w <= 0 {
+            if r.w <= 0 || (part != AreaPart::Body && !resizing) {
                 continue;
             }
             let wid = id_n(match part {
@@ -5139,9 +5387,9 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
             let b = ui.behave(wid, r);
             if bin_hot != Some(i) {
                 ui.tip(r, match part {
-                    AreaPart::Body if q.remove => "Closed flag: cut when playing and exporting. Click to keep it; Ctrl+drag to move it; right-click for a transition and more.",
-                    AreaPart::Body => "Open flag: kept. Click to cut it; Ctrl+drag to move it; right-click for more.",
-                    _ => "Drag to resize the area",
+                    AreaPart::Body if q.remove => "Closed flag: cut when playing and exporting. Click to keep it; Alt+click to see it in the Inspector; hold Ctrl for its handles (drag them to change its time, or drag it to move it); right-click for a transition and more.",
+                    AreaPart::Body => "Open flag: kept. Click to cut it; Alt+click to see it in the Inspector; hold Ctrl for its handles (drag them to change its time, or drag it to move it); right-click for more.",
+                    _ => "Drag to change the area's time",
                 });
             }
             if (b.hovered || b.held) && bin_hot != Some(i) {
@@ -5163,7 +5411,11 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
             }
             let stayed = ed.banner_press.is_none_or(|x0| (ui.inp.mx - x0).abs() <= 4 * s);
             if b.clicked && part == AreaPart::Body && stayed && !ed.area_drag.as_ref().is_some_and(|d| d.moved) {
-                toggle = Some(i);
+                if ui.inp.mods.alt {
+                    select = Some(i);
+                } else {
+                    toggle = Some(i);
+                }
             }
             // Right-click the banner: the area's menu (flag, transition, sound...).
             if b.hovered && ui.inp.pressed[1] && !rclick {
@@ -5182,6 +5434,14 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
     if let Some(i) = toggle {
         ed.toggle_area(i);
     }
+    if let Some(i) = select {
+        ed.select_area(i);
+    } else if ui.inp.pressed[0] && lanes.contains(ui.inp.mx, ui.inp.my) && hot.is_none() && bin_hot.is_none() {
+        // A press anywhere else on the timeline lets go of the area.
+        ed.area_sel = None;
+    }
+    let sel_area = ed.selected_area();
+    let resizing = ui.inp.mods.ctrl || ed.area_drag.is_some();
     let active = ed.area_drag.as_ref().map(|d| (d.index, d.part));
     ui.c.push_clip(lanes);
     for (i, q) in ed.areas.iter().enumerate() {
@@ -5247,12 +5507,26 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
                 ui.tip(Rect::new(bx.x, bx.y, bx.w + 14 * s, bx.h), &tip);
             }
         }
-        for (x, part) in [(sa, AreaPart::Start), (sb, AreaPart::End)] {
-            let h = hot == Some((i, part)) || active == Some((i, part));
-            let w = if h { 7 * s } else { 5 * s };
-            let gr = Rect::new(x - w / 2, strip.y - s, w, strip.h + 2 * s);
-            ui.c.fill_rect(gr, if h { rgb(255, 255, 255) } else { col });
-            ui.c.stroke_rect(gr, 1, with_alpha(0, 220));
+        if sel_area == Some(i) {
+            ui.c.stroke_rect(strip.shrink(-s), 2 * s, rgb(255, 255, 255));
+        }
+        // The handles, with their times, only while Ctrl is held.
+        if resizing {
+            for (x, part, t) in [(sa, AreaPart::Start, q.start), (sb, AreaPart::End, q.end)] {
+                let h = hot == Some((i, part)) || active == Some((i, part));
+                let w = if h { 7 * s } else { 5 * s };
+                let gr = Rect::new(x - w / 2, strip.y - s, w, strip.h + 2 * s);
+                ui.c.fill_rect(gr, if h { rgb(255, 255, 255) } else { col });
+                ui.c.stroke_rect(gr, 1, with_alpha(0, 220));
+                let tc = short_tc(t, ed.fps);
+                let tw = ui.measure(&tc) + 8 * s;
+                let tx = if part == AreaPart::Start { x - tw - 3 * s } else { x + 3 * s };
+                let tr = Rect::new(tx, strip.y - ui.m.text_h() - 4 * s, tw, ui.m.text_h() + 2 * s);
+                if tr.y > lanes.y {
+                    ui.c.fill_round_rect(tr, 2 * s, with_alpha(0, 190));
+                    ui.text_center(tr, &tc, rgb(255, 255, 255));
+                }
+            }
         }
     }
     ui.c.pop_clip();
@@ -5276,6 +5550,95 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
         }
     }
     rclick
+}
+
+/// The Inspector for area `i`: what it is, kept or cut, its time (frame by
+/// frame), its note and transition, removing it. Returns the y under it.
+fn area_inspector(ui: &mut Ui, ed: &mut Editor, i: usize, r: Rect, kx: i32, kw: i32, mut y: i32) -> i32 {
+    use super::editor::areas::MarkKind;
+    let th = ui.th;
+    let s = ui.s();
+    let rh = ui.m.row_h;
+    let q = ed.areas[i].clone();
+    let hr = Rect::new(r.x, y, r.w, rh + 2 * s);
+    ui.c.fill_rect(hr, th.panel_header);
+    ui.c.fill_rect(Rect::new(hr.x, hr.y, 4 * s, hr.h), area_col(&q));
+    let what = match q.kind {
+        MarkKind::Review => "editor's recommendation".to_string(),
+        k => k.what().to_string(),
+    };
+    ui.text_left(hr.shrink_xy(ui.m.pad + 4 * s, 0), &format!("Area: {what}"), th.text);
+    y += hr.h + 4 * s;
+    let lw = 90 * s;
+    let row = |ui: &mut Ui, y: i32, label: &str| ui.text_left(Rect::new(kx, y, lw, rh), label, th.text_dim);
+    // Kept or cut.
+    row(ui, y, "On playback");
+    let mut cx = kx + lw;
+    for (cut, label, tip) in [(false, "Kept", "It plays (an open flag)"), (true, "Cut", "Cut when playing and exporting (a closed flag)")] {
+        let w = super::timeline_popups::chip_w(ui, label);
+        let cr = Rect::new(cx, y, w, rh);
+        ui.tip(cr, tip);
+        if super::timeline_popups::chip(ui, id_n("insp-area-cut", cut as usize), cr, label, q.remove == cut) && q.remove != cut {
+            ed.toggle_area(i);
+        }
+        cx += w + 4 * s;
+    }
+    y += rh + 4 * s;
+    // Its time: a frame at a time either way (the length follows).
+    let frame = 1.0 / ed.fps.max(1.0);
+    let mut span = None;
+    for (k, label, t) in [(0usize, "Starts", q.start), (1, "Ends", q.end)] {
+        row(ui, y, label);
+        let bw = 24 * s;
+        let minus = Rect::new(kx + lw, y, bw, rh);
+        let val = Rect::new(minus.right() + 4 * s, y, (kw - lw - 2 * bw - 8 * s).max(40 * s), rh);
+        let plus = Rect::new(val.right() + 4 * s, y, bw, rh);
+        ui.c.fill_round_rect(val, 3 * s, th.panel_alt);
+        ui.text_center(val, &ed.timecode(t), th.text);
+        ui.tip(minus, "A frame earlier");
+        ui.tip(plus, "A frame later");
+        let d = if ui.button(id_n("insp-area-m", k), minus, "-") {
+            -frame
+        } else if ui.button(id_n("insp-area-p", k), plus, "+") {
+            frame
+        } else {
+            0.0
+        };
+        if d != 0.0 {
+            span = Some(if k == 0 { (q.start + d, q.end) } else { (q.start, q.end + d) });
+        }
+        y += rh + 4 * s;
+    }
+    if let Some((a, b)) = span {
+        ed.set_area_span(i, a, b);
+    }
+    row(ui, y, "Length");
+    ui.text_left(Rect::new(kx + lw, y, kw - lw, rh), &format!("{:.2} s", q.end - q.start), th.text);
+    y += rh + 4 * s;
+    if q.kind == MarkKind::Review {
+        row(ui, y, "Note");
+        let note = if q.label.is_empty() { "Write a note...".to_string() } else { q.label.clone() };
+        if ui.button(id("insp-area-note"), Rect::new(kx + lw, y, kw - lw, rh), &note) {
+            let mut f = crate::ui::textfield::TextField { focused: true, ..Default::default() };
+            f.set(&q.label);
+            f.select_all();
+            ed.area_note = Some((i, f));
+        }
+        y += rh + 4 * s;
+    }
+    row(ui, y, "Transition");
+    let tl = q.tr.as_ref().map(|t| t.label().to_string()).unwrap_or_else(|| "As set for all cuts".into());
+    let tb = Rect::new(kx + lw, y, kw - lw, rh);
+    ui.tip(tb, "The transition where this area's cut joins (its menu: transition, sound and more)");
+    if ui.button(id("insp-area-tr"), tb, &format!("{tl}  v")) {
+        ed.area_menu = Some((tb.x, tb.bottom(), i));
+    }
+    y += rh + 6 * s;
+    if ui.button(id("insp-area-rm"), Rect::new(kx, y, 160 * s, rh), "Remove the area") {
+        ed.delete_area(i);
+        ed.area_sel = None;
+    }
+    y + rh + 10 * s
 }
 
 /// The selected video clip's path mask on the timeline preview: its outline

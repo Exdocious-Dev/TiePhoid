@@ -29,6 +29,9 @@ pub struct EncodeSettings {
     /// H.264 by Tiephoid's own encoder instead of Windows' (also used where
     /// Windows has none, and on other systems).
     pub own_encoder: bool,
+    /// Several sound tracks, by name (e.g. one per language; players offer
+    /// them as choices). Empty: one sound track (the mix), unnamed.
+    pub sound_names: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -94,21 +97,42 @@ pub struct Mp4Writer {
     inner: Option<win::Writer>,
     own: Option<OwnVideo>,
     path: std::path::PathBuf,
-    /// Tiephoid's AAC encoder and the frames it made so far (about 1 MB a minute).
-    sound: Option<Box<(crate::media::aac_enc::AacEncoder, Vec<Vec<u8>>, u32)>>,
-    /// Sound samples (per channel) given so far.
-    sound_len: u64,
+    /// Per sound track: Tiephoid's AAC encoder, the frames it made so far
+    /// (about 1 MB a minute), its bit rate, and its name.
+    sound: Vec<Sound>,
+    /// Sound samples (per channel) given so far, per sound track.
+    sound_len: Vec<u64>,
+}
+
+struct Sound {
+    enc: crate::media::aac_enc::AacEncoder,
+    frames: Vec<Vec<u8>>,
+    bitrate: u32,
+    name: String,
 }
 
 impl Mp4Writer {
     pub fn create(path: &Path, s: &EncodeSettings) -> Result<Mp4Writer, String> {
-        let sound = if s.audio { Some(Box::new((crate::media::aac_enc::AacEncoder::new(48000, 2, s.audio_bitrate)?, Vec::<Vec<u8>>::new(), s.audio_bitrate))) } else { None };
+        let names: Vec<String> = if !s.audio { Vec::new() } else if s.sound_names.is_empty() { vec![String::new()] } else { s.sound_names.clone() };
+        let mut sound = Vec::new();
+        for name in names {
+            sound.push(Sound { enc: crate::media::aac_enc::AacEncoder::new(48000, 2, s.audio_bitrate)?, frames: Vec::new(), bitrate: s.audio_bitrate, name });
+        }
+        let sound_len = vec![0; sound.len()];
+        // H.264: the graphics card's encoder when there is one (the fast path),
+        // otherwise Tiephoid's own (not Windows' software encoder: about the
+        // same quality, and nothing of the OS's needed). HEVC / AV1 need the card.
+        // (TIEPHOID_WIN_SOFT=1: Windows' software encoder still, for comparing.)
         #[cfg(windows)]
-        if !s.own_encoder {
+        let card = s.codec != VideoCodec::H264
+            || std::env::var_os("TIEPHOID_WIN_SOFT").is_some()
+            || (super::hw_encode_enabled() && super::hardware_codecs().iter().any(|(w, _)| w == "H.264 encoder"));
+        #[cfg(windows)]
+        if !s.own_encoder && card {
             // Windows writes the picture only; with no H.264 encoder there, our own takes over.
             let video_only = EncodeSettings { audio: false, ..s.clone() };
             match win::Writer::create(path, &video_only) {
-                Ok(w) => return Ok(Mp4Writer { inner: Some(w), own: None, path: path.to_path_buf(), sound, sound_len: 0 }),
+                Ok(w) => return Ok(Mp4Writer { inner: Some(w), own: None, path: path.to_path_buf(), sound, sound_len }),
                 Err(e) if s.codec != VideoCodec::H264 => return Err(e),
                 Err(_) => {}
             }
@@ -129,16 +153,22 @@ impl Mp4Writer {
             bframes: true,
         });
         use crate::media::mp4_write::{Mp4Mux, TrackSpec, VideoKind};
-        let spec = TrackSpec::Video { kind: VideoKind::H264, width: s.width as u16, height: s.height as u16, config: enc.avcc(), timescale: 90_000 };
+        // A time scale the frame rate divides exactly (e.g. 24000/1001 fps:
+        // 120 000 ticks a second, 5005 a frame), so the picture never drifts
+        // from the sound; at least 90 000 ticks a second.
+        let (num, den) = (s.fps_num.max(1) as u64, s.fps_den.max(1) as u64);
+        let k = 90_000u64.div_ceil(num).max(1);
+        let (timescale, frame_ticks) = if num * k <= u32::MAX as u64 && den * k <= u32::MAX as u64 { ((num * k) as u32, (den * k) as u32) } else { (90_000, (90_000.0 * den as f64 / num as f64).round() as u32) };
+        let spec = TrackSpec::Video { kind: VideoKind::H264, width: s.width as u16, height: s.height as u16, config: enc.avcc(), timescale };
         let mux = Mp4Mux::create(path, &[spec]).map_err(|e| format!("{}: {e}", path.display()))?;
-        let dur = (90_000.0 * s.fps_den as f64 / s.fps_num.max(1) as f64).round() as u32;
+        let dur = frame_ticks;
         Ok(Mp4Writer {
             #[cfg(windows)]
             inner: None,
             own: Some(OwnVideo { enc, mux, dur, written: 0 }),
             path: path.to_path_buf(),
             sound,
-            sound_len: 0,
+            sound_len,
         })
     }
 
@@ -167,14 +197,15 @@ impl Mp4Writer {
 
     /// Interleaved stereo 16-bit audio at 48 kHz, following on from the last
     /// (`first` is where it starts, for checking).
-    pub fn audio(&mut self, pcm: &[i16], first: u64) -> Result<(), String> {
-        let Some((enc, frames, _)) = self.sound.as_deref_mut() else { return Ok(()) };
-        if first != self.sound_len {
-            return Err(format!("sound out of order (at {first}, expected {})", self.sound_len));
+    /// Sound track `k` (of `EncodeSettings::sound_names`; 0 when there is one).
+    pub fn audio_track(&mut self, k: usize, pcm: &[i16], first: u64) -> Result<(), String> {
+        let Some(snd) = self.sound.get_mut(k) else { return Ok(()) };
+        if first != self.sound_len[k] {
+            return Err(format!("sound out of order (at {first}, expected {})", self.sound_len[k]));
         }
         let f: Vec<f32> = pcm.iter().map(|s| *s as f32 / 32768.0).collect();
-        frames.extend(enc.encode(&f));
-        self.sound_len += (pcm.len() / 2) as u64;
+        snd.frames.extend(snd.enc.encode(&f));
+        self.sound_len[k] += (pcm.len() / 2) as u64;
         Ok(())
     }
 
@@ -190,17 +221,26 @@ impl Mp4Writer {
         if let Some(w) = self.inner {
             w.finish()?;
         }
-        let Some((mut enc, mut frames, bitrate)) = self.sound.map(|b| *b) else { return Ok(()) };
-        frames.extend(enc.finish());
-        use crate::media::{aac_enc, mp4_write};
-        let spec = mp4_write::TrackSpec::Aac { rate: 48000, channels: 2, asc: enc.asc(), bitrate };
-        let err = |e: std::io::Error| format!("adding the sound to the file: {e}");
-        let mut mux = mp4_write::Mp4Mux::append_to(&self.path, &[spec]).map_err(err)?;
-        for f in &frames {
-            mux.write(0, f, aac_enc::FRAME as u32, 0, true).map_err(err)?;
+        if self.sound.is_empty() {
+            return Ok(());
         }
-        mux.skip_start(0, aac_enc::PRIMING as u32);
-        mux.show_for(0, self.sound_len);
+        use crate::media::{aac_enc, mp4_write};
+        let mut sound = self.sound;
+        for snd in &mut sound {
+            let rest = snd.enc.finish();
+            snd.frames.extend(rest);
+        }
+        let specs: Vec<mp4_write::TrackSpec> = sound.iter().map(|snd| mp4_write::TrackSpec::Aac { rate: 48000, channels: 2, asc: snd.enc.asc(), bitrate: snd.bitrate, name: snd.name.clone() }).collect();
+        let err = |e: std::io::Error| format!("adding the sound to the file: {e}");
+        let mut mux = mp4_write::Mp4Mux::append_to(&self.path, &specs).map_err(err)?;
+        // (Track after track: each its own run of chunks.)
+        for (k, snd) in sound.iter().enumerate() {
+            for f in &snd.frames {
+                mux.write(k, f, aac_enc::FRAME as u32, 0, true).map_err(err)?;
+            }
+            mux.skip_start(k, aac_enc::PRIMING as u32);
+            mux.show_for(k, self.sound_len[k]);
+        }
         mux.finish().map_err(err)
     }
 }

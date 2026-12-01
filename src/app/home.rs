@@ -50,16 +50,6 @@ fn masked() -> TextField {
 }
 
 impl OfficeForm {
-    /// Tab moves to the next text box (Shift+Tab the one before), round the form.
-    fn tab_from(&mut self, from: usize, back: bool) {
-        let n = if self.original.is_none() { 5 } else { 3 };
-        let to = if back { (from + n - 1) % n } else { (from + 1) % n };
-        let fields = [&mut self.name, &mut self.project_name, &mut self.export_name, &mut self.phrase, &mut self.phrase2];
-        for (i, fl) in fields.into_iter().enumerate() {
-            fl.focused = i == to;
-        }
-    }
-
     fn new(o: Option<&Office>) -> OfficeForm {
         let base = o.cloned().unwrap_or_default();
         let field = |s: &str| {
@@ -652,8 +642,7 @@ impl Home {
                 let (l, rr) = row(y);
                 ui.text_left(l, "Name", th.text_dim);
                 let ev = f.name.ui(ui, rr, "The series' name, e.g. Dog Walking Daily");
-                // Tab / Shift+Tab: the box it was pressed in, and which way.
-                let mut tab = ev.tab.map(|b| (0, b));
+                // (Tab / Shift+Tab move between the boxes: ui::TabRing.)
                 // Enter in any box makes (or saves) the office.
                 let mut enter = ev.enter;
                 y += rh + 6 * s;
@@ -686,18 +675,12 @@ impl Home {
                 ui.text_left(l, "Project names", th.text_dim);
                 let e = f.project_name.ui(ui, rr, office::DEFAULT_PROJECT);
                 enter |= e.enter;
-                if let Some(b) = e.tab {
-                    tab = Some((1, b));
-                }
                 ui.tip(rr, &help);
                 y += rh + 2 * s;
                 let (l, rr) = row(y);
                 ui.text_left(l, "Export names", th.text_dim);
                 let e = f.export_name.ui(ui, rr, office::DEFAULT_EXPORT);
                 enter |= e.enter;
-                if let Some(b) = e.tab {
-                    tab = Some((2, b));
-                }
                 ui.tip(rr, &help);
                 y += rh + 2 * s;
                 let ex = format!("e.g. {}.tieproj  /  {}.mp4", office::expand(&o.project_name, &o, &ep, true), office::expand(&o.export_name, &o, &ep, false));
@@ -743,21 +726,11 @@ impl Home {
                     ui.text_left(l, "Pass phrase", th.text_dim);
                     let e = f.phrase.ui(ui, rr, "Optional: leave empty for an office without a supervisor");
                     enter |= e.enter;
-                    if let Some(b) = e.tab {
-                        tab = Some((3, b));
-                    }
-                    ui.tip(rr, "Optional. With a pass phrase you become the office's supervisor: renaming or deleting episodes, and deleting the office, will ask for it on any PC (only a fingerprint of it is saved: keep it somewhere safe). Left empty, the office has no supervisor; one can be set later in Office settings.");
+                    ui.tip(rr, "Optional. With a pass phrase you become the office's supervisor: renaming or deleting episodes, and deleting the office, will ask for it on any PC (only a fingerprint of it is saved: keep it somewhere safe). It guards against mistakes, not against someone who can edit the office's files. Left empty, the office has no supervisor; one can be set later in Office settings.");
                     y += rh + 4 * s;
                     let (l, rr) = row(y);
                     ui.text_left(l, "Repeat it", th.text_dim);
-                    let e = f.phrase2.ui(ui, rr, "The same phrase again");
-                enter |= e.enter;
-                if let Some(b) = e.tab {
-                        tab = Some((4, b));
-                    }
-                }
-                if let Some((from, back)) = tab {
-                    f.tab_from(from, back);
+                        enter |= f.phrase2.ui(ui, rr, "The same phrase again").enter;
                 }
                 if !f.error.is_empty() {
                     ui.text_left(Rect::new(inner.x, pr.bottom() - 14 * s - 2 * rh - 8 * s, inner.w, rh), &f.error, crate::gfx::rgb(240, 110, 110));
@@ -870,7 +843,7 @@ impl Home {
                     Confirm::DeleteEpisode(o, e) => (format!("Delete the episode {}?", stem(&e.path)), format!("Its folder in {o} (project, backups, its own media and sounds) goes to the Recycle Bin, or is deleted for good on a shared drive. Its finished exports stay."), "Delete"),
                     Confirm::RenameEpisode(o, e) => (format!("Rename {}", stem(&e.path)), format!("The new title goes into the project, and its folder and file take the name {o} gives it."), "Rename"),
                     Confirm::DeleteOffice(o) => (format!("Delete the office {o}?"), format!("All its episodes, exports, backups, media and sounds go too ({} episode(s)). To the Recycle Bin on this PC; on a shared drive they're deleted for good.", office::episodes(o).len()), "Delete the office"),
-                    Confirm::SetPhrase(o) => (format!("Supervisor pass phrase for {o}"), "Renaming and deleting episodes, and deleting the office, will ask for it on any PC. Only a fingerprint of it is saved, never the phrase: keep it somewhere safe.".to_string(), "Save the pass phrase"),
+                    Confirm::SetPhrase(o) => (format!("Supervisor pass phrase for {o}"), "Renaming and deleting episodes, and deleting the office, will ask for it on any PC. Only a fingerprint of it is saved, never the phrase: keep it somewhere safe. It guards against mistakes, not against someone who can edit the office's files.".to_string(), "Save the pass phrase"),
                 };
                 ui.text_left(Rect::new(inner.x, y, inner.w, rh), &title, if ok_label.starts_with("Delete") { red } else { th.text });
                 y += rh + 6 * s;
