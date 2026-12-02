@@ -1,0 +1,308 @@
+//! Libraries: things kept for re-use across projects (theme songs, music,
+//! sounds, pictures, titles).
+//!
+//! * Global: in the work folder (the offices folder), outside any office:
+//!   `<offices folder>/Library`. On a shared folder each person's additions,
+//!   removals and notes go in their own file (`entries/<name>.tielib`), and
+//!   everyone reads them all: the list shows who added what and when.
+//! * Local: inside the office (`<office>/Library/library.tielibl`), or beside
+//!   the project when it isn't in an office (`<project folder>/Library`).
+//!
+//! Small things (pictures, sounds, music, titles) are copied in (`files/`), so
+//! the library still works when the original moves; big media (video) is only
+//! referenced where it is. Each entry has a notes field (e.g. where it came
+//! from, for copyright questions).
+
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    Global,
+    Local,
+}
+
+/// A library entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Item {
+    pub id: String,
+    pub name: String,
+    /// "music", "sound", "picture", "title", "video" or "other".
+    pub kind: String,
+    /// Copied into the library (else the original file, referenced).
+    pub copied: bool,
+    /// As written: relative to the library folder when copied, else the original's path.
+    pub stored: String,
+    pub by: String,
+    pub at: u64,
+    pub notes: String,
+}
+
+impl Item {
+    /// The file on disk.
+    pub fn path(&self, dir: &Path) -> PathBuf {
+        if self.copied {
+            dir.join(&self.stored)
+        } else {
+            PathBuf::from(&self.stored)
+        }
+    }
+}
+
+/// What kind a file is (by its extension).
+pub fn kind_of(p: &Path) -> &'static str {
+    let e = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match e.as_str() {
+        "mp3" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "aif" | "aiff" => "music",
+        "wav" => "sound",
+        "png" | "jpg" | "jpeg" => "picture",
+        "tietitle" => "title",
+        "mp4" | "mov" | "mkv" | "webm" | "ts" | "m2ts" | "mts" | "avi" => "video",
+        _ => "other",
+    }
+}
+
+/// Small enough to copy in by default (everything but video).
+pub fn copy_by_default(p: &Path) -> bool {
+    kind_of(p) != "video"
+}
+
+/// A file the music import asks about (sound files: music, sounds).
+pub fn is_music(p: &Path) -> bool {
+    matches!(kind_of(p), "music" | "sound")
+}
+
+/// The global library's folder.
+pub fn global_dir() -> Option<PathBuf> {
+    super::office::root().map(|r| r.join("Library"))
+}
+
+/// The local library's folder for a project: its office's, else beside the
+/// project (None for a project not saved yet).
+pub fn local_dir(project: Option<&Path>) -> Option<PathBuf> {
+    let p = project?;
+    match super::office::office_dir_of(p) {
+        Some(o) => Some(o.join("Library")),
+        None => p.parent().map(|d| d.join("Library")),
+    }
+}
+
+/// The folder of a scope (for this project).
+pub fn dir_of(scope: Scope, project: Option<&Path>) -> Option<PathBuf> {
+    match scope {
+        Scope::Global => global_dir(),
+        Scope::Local => local_dir(project),
+    }
+}
+
+/// The file this user writes to in a library folder.
+fn own_file(scope: Scope, dir: &Path, user: &str) -> PathBuf {
+    match scope {
+        Scope::Global => {
+            let n = super::office::safe_name(user);
+            dir.join("entries").join(format!("{}.tielib", if n.is_empty() { "me".to_string() } else { n }))
+        }
+        Scope::Local => dir.join("library.tielibl"),
+    }
+}
+
+/// Every record file of a library folder.
+fn record_files(scope: Scope, dir: &Path) -> Vec<PathBuf> {
+    match scope {
+        Scope::Global => std::fs::read_dir(dir.join("entries"))
+            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "tielib")).collect())
+            .unwrap_or_default(),
+        Scope::Local => vec![dir.join("library.tielibl")],
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\t', "\\t").replace('\n', "\\n")
+}
+
+fn unesc(s: &str) -> String {
+    let mut out = String::new();
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some(o) => out.push(o),
+                None => {}
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// A removal: who and when (shown, so a shared library says what went).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Removed {
+    pub name: String,
+    pub by: String,
+    pub at: u64,
+}
+
+/// The library's entries (oldest first), and what was removed.
+pub fn list(scope: Scope, dir: &Path) -> (Vec<Item>, Vec<Removed>) {
+    let mut items: Vec<Item> = Vec::new();
+    let mut removes: Vec<(String, String, u64)> = Vec::new();
+    let mut notes: Vec<(String, String, u64)> = Vec::new();
+    for f in record_files(scope, dir) {
+        let Ok(text) = super::safe_write::read_text_limited(&f, 16 << 20) else { continue };
+        for line in text.lines() {
+            let mut it = line.split('\t');
+            let rec = it.next().unwrap_or("");
+            let fields: Vec<(&str, &str)> = it.filter_map(|kv| kv.split_once('=')).collect();
+            let get = |k: &str| fields.iter().find(|(a, _)| *a == k).map(|(_, v)| unesc(v)).unwrap_or_default();
+            let at = get("at").parse().unwrap_or(0);
+            match rec {
+                "add" => items.push(Item { id: get("id"), name: get("name"), kind: get("kind"), copied: get("copied") == "1", stored: get("file"), by: get("by"), at, notes: get("notes") }),
+                "remove" => removes.push((get("id"), get("by"), at)),
+                "notes" => notes.push((get("id"), get("text"), at)),
+                _ => {}
+            }
+        }
+    }
+    // The newest note of each entry.
+    notes.sort_by_key(|n| n.2);
+    for (id, text, _) in notes {
+        if let Some(i) = items.iter_mut().find(|i| i.id == id) {
+            i.notes = text;
+        }
+    }
+    let mut removed = Vec::new();
+    items.retain(|i| match removes.iter().find(|r| r.0 == i.id) {
+        Some(r) => {
+            removed.push(Removed { name: i.name.clone(), by: r.1.clone(), at: r.2 });
+            false
+        }
+        None => true,
+    });
+    items.sort_by_key(|i| i.at);
+    (items, removed)
+}
+
+/// Appends a record line to this user's file.
+fn append(scope: Scope, dir: &Path, user: &str, line: String) -> Result<(), String> {
+    let f = own_file(scope, dir, user);
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    let mut text = super::safe_write::read_text_limited(&f, 16 << 20).unwrap_or_default();
+    if text.is_empty() {
+        text = "tiephoid-library\tversion=1\n".into();
+    }
+    text.push_str(&line);
+    text.push('\n');
+    super::safe_write::write_atomic(&f, text).map_err(|e| e.to_string())
+}
+
+/// Adds `file` to the library: copied in (`copy`) or referenced where it is.
+pub fn add(scope: Scope, dir: &Path, file: &Path, copy: bool, user: &str) -> Result<Item, String> {
+    let name = file.file_name().ok_or("no file name")?.to_string_lossy().into_owned();
+    let stored = if copy {
+        let files = dir.join("files");
+        std::fs::create_dir_all(&files).map_err(|e| format!("{}: {e}", files.display()))?;
+        // A name of its own in the library (the same file twice: one copy).
+        let size = std::fs::metadata(file).map_err(|e| format!("{}: {e}", file.display()))?.len();
+        let (stem, ext) = name.rsplit_once('.').map_or((name.clone(), String::new()), |(a, b)| (a.to_string(), format!(".{b}")));
+        let mut n = 1;
+        loop {
+            let cand = if n == 1 { name.clone() } else { format!("{stem} ({n}){ext}") };
+            let dest = files.join(&cand);
+            match std::fs::metadata(&dest) {
+                Ok(m) if m.len() == size => break format!("files/{cand}"),
+                Ok(_) => n += 1,
+                Err(_) => {
+                    std::fs::copy(file, &dest).map_err(|e| format!("copying into the library: {e}"))?;
+                    break format!("files/{cand}");
+                }
+            }
+        }
+    } else {
+        file.display().to_string()
+    };
+    let at = now();
+    let id = format!("{}-{at}-{}", super::office::safe_name(user), name.len() ^ (at as usize & 0xFFFF));
+    let item = Item { id, name, kind: kind_of(file).into(), copied: copy, stored, by: user.to_string(), at, notes: String::new() };
+    append(
+        scope,
+        dir,
+        user,
+        format!("add\tid={}\tname={}\tkind={}\tcopied={}\tfile={}\tby={}\tat={at}", esc(&item.id), esc(&item.name), item.kind, item.copied as u8, esc(&item.stored), esc(user)),
+    )?;
+    Ok(item)
+}
+
+/// Removes an entry (recorded: who and when). A copied file stays on disk.
+pub fn remove(scope: Scope, dir: &Path, id: &str, user: &str) -> Result<(), String> {
+    append(scope, dir, user, format!("remove\tid={}\tby={}\tat={}", esc(id), esc(user), now()))
+}
+
+/// An entry's notes (e.g. where it came from).
+pub fn set_notes(scope: Scope, dir: &Path, id: &str, text: &str, user: &str) -> Result<(), String> {
+    append(scope, dir, user, format!("notes\tid={}\ttext={}\tby={}\tat={}", esc(id), esc(text), esc(user), now()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tiephoid-lib-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    /// Music is copied in, video referenced; notes and removals are recorded
+    /// with who did them.
+    #[test]
+    fn add_notes_remove() {
+        let d = tmp("local");
+        let lib = d.join("Library");
+        let song = d.join("Theme.mp3");
+        std::fs::write(&song, b"music").unwrap();
+        let video = d.join("Big.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let a = add(Scope::Local, &lib, &song, copy_by_default(&song), "Sam").unwrap();
+        let b = add(Scope::Local, &lib, &video, copy_by_default(&video), "Sam").unwrap();
+        assert!(a.copied && a.path(&lib).is_file() && a.path(&lib).starts_with(&lib));
+        assert!(!b.copied && b.path(&lib) == video);
+        set_notes(Scope::Local, &lib, &a.id, "From the free music archive, CC0", "Sam").unwrap();
+        let (items, _) = list(Scope::Local, &lib);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].notes, "From the free music archive, CC0");
+        remove(Scope::Local, &lib, &b.id, "Alex").unwrap();
+        let (items, removed) = list(Scope::Local, &lib);
+        assert_eq!(items.len(), 1);
+        assert_eq!(removed, vec![Removed { name: "Big.mp4".into(), by: "Alex".into(), at: removed[0].at }]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The global library: each person writes their own file, everyone reads all.
+    #[test]
+    fn global_library_merges_everyones_files() {
+        let d = tmp("global");
+        let lib = d.join("Library");
+        for (who, f) in [("Sam", "a.wav"), ("Alex", "b.png")] {
+            let p = d.join(f);
+            std::fs::write(&p, f).unwrap();
+            add(Scope::Global, &lib, &p, true, who).unwrap();
+        }
+        assert!(lib.join("entries").join("Sam.tielib").is_file() && lib.join("entries").join("Alex.tielib").is_file());
+        let (items, _) = list(Scope::Global, &lib);
+        let mut by: Vec<&str> = items.iter().map(|i| i.by.as_str()).collect();
+        by.sort();
+        assert_eq!(by, vec!["Alex", "Sam"]);
+        assert_eq!(kind_of(Path::new("x.FLAC")), "music");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

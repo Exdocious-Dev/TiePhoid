@@ -338,6 +338,8 @@ const WAKE_TIMER: usize = 2;
 struct State {
     /// Full screen: the window's rect before, and whether it was maximized.
     fullscreen: Option<(RECT, bool)>,
+    /// Compact (the first window): the window's rect before, and whether it was maximized.
+    compact: Option<(RECT, bool)>,
     app: Box<dyn App>,
     canvas: Canvas,
     hwnd: HWND,
@@ -431,6 +433,7 @@ pub fn run(title: &str, width: i32, height: i32, app: Box<dyn App>) {
 
         let state = Box::new(State {
             fullscreen: None,
+            compact: None,
             app,
             canvas: Canvas::new(width.max(1), height.max(1)),
             hwnd: null_mut(),
@@ -754,6 +757,33 @@ unsafe fn after_present(st: &mut State, hwnd: HWND, out: &super::FrameOutput) {
             super::WindowCmd::Close => {
                 send(st, Event::CloseRequested);
                 InvalidateRect(hwnd, null(), 0);
+            }
+            super::WindowCmd::Compact(Some((w, h))) => {
+                let zoomed = IsZoomed(hwnd) != 0;
+                if st.compact.is_none() {
+                    if zoomed {
+                        ShowWindow(hwnd, 9 /* SW_RESTORE */);
+                    }
+                    let mut before = RECT::default();
+                    GetWindowRect(hwnd, &mut before);
+                    st.compact = Some((before, zoomed));
+                }
+                // Centred in the screen's work area (the taskbar left alone).
+                let mut mi = MONITORINFO { cb_size: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+                GetMonitorInfoW(MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */), &mut mi);
+                let a = mi.rc_work;
+                let (w, h) = (w.min(a.right - a.left), h.min(a.bottom - a.top));
+                SetWindowPos(hwnd, null_mut(), a.left + (a.right - a.left - w) / 2, a.top + (a.bottom - a.top - h) / 2, w, h, 0x0004 | 0x0020);
+                InvalidateRect(hwnd, null(), 0);
+            }
+            super::WindowCmd::Compact(None) => {
+                if let Some((r, zoomed)) = st.compact.take() {
+                    SetWindowPos(hwnd, null_mut(), r.left, r.top, r.right - r.left, r.bottom - r.top, 0x0004 | 0x0020);
+                    if zoomed {
+                        ShowWindow(hwnd, 3 /* SW_MAXIMIZE */);
+                    }
+                    InvalidateRect(hwnd, null(), 0);
+                }
             }
             super::WindowCmd::Fullscreen(on) => {
                 if on && st.fullscreen.is_none() {

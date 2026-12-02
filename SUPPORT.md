@@ -8,6 +8,6 @@ playback, more tools and fixes for the problems people report.
 
 - In the program: **Help > About > Support Tiephoid**, or the **support Tiephoid** reminder at the bottom
   right of the window.
-- Support page: https://example.com/support-tiephoid (placeholder until the real page is ready)
+- Until Tiephoid has its website, this page is the support page: both Support buttons open it.
 
 Every copy and changed version keeps these ways to support the project (see [NOTICE.md](NOTICE.md)).

@@ -88,6 +88,25 @@ pub struct Designer {
     /// under way (mouse and position at the press).
     pos: Option<(i32, i32)>,
     move_drag: Option<(i32, i32, i32, i32)>,
+    /// Undo / redo: the design before each change, and after an undo.
+    undo: Vec<Design>,
+    redo: Vec<Design>,
+    /// A change under way (a drag, typing): the design before it, and when it last changed.
+    change_from: Option<(Design, std::time::Instant)>,
+    /// A layer is selected (else nothing is: the panel offers adding things).
+    chosen: bool,
+    /// A press on the stage: when, where, and the design then (held still for a
+    /// second, it lists every layer under the mouse instead).
+    press: Option<(std::time::Instant, i32, i32, Design)>,
+    /// That list: where, and the layers under the mouse (front first).
+    pick_menu: Option<(i32, i32, Vec<usize>)>,
+    /// A layer being dragged to another level in the list.
+    layer_drag: Option<usize>,
+    /// Where the frame was drawn last (screen pixels).
+    frame_rect: Rect,
+    /// Saving as a custom title: the name being confirmed (the original's to
+    /// replace it, a new one for a copy of its own).
+    save_prompt: Option<TextField>,
 }
 
 /// A drag on the stage: mouse and layer state at the press.
@@ -97,13 +116,21 @@ struct StageDrag {
     my: i32,
     x0: f32,
     y0: f32,
-    s0: f32,
     /// The handle held (see `handle_points`), or None: the layer's body.
     handle: Option<usize>,
     /// Shift at the press on a handle: scaling instead of moving.
     scaling: bool,
     /// The layer's box at the press (frame pixels: x, y, w, h).
     rect0: (f32, f32, f32, f32),
+    /// Its width / height stretch and turn at the press.
+    sx0: f32,
+    sy0: f32,
+    rot0: f32,
+    /// What resizing works from: a point of the layer that sat on an anchor
+    /// point at the press (frame pixels), else None (its centre).
+    anchor: Option<(f32, f32)>,
+    /// The mouse has gone past the jitter allowance (nothing moves before).
+    moved: bool,
 }
 
 /// A box's handle points: corners and edge middles clockwise from the top
@@ -204,6 +231,15 @@ impl Designer {
             tl_vscroll: 0,
             key_drag: None,
             sound_dd: None, sound_replace: None, sound_menu: None, sound_drag: None, outer_blocked: false, want_sound_file: false, key_clone: None, zoom_pinned: false, on_top: false, follows: None, zoom_open: false, bar_anchor: None, detached: false, pos: None, move_drag: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            change_from: None,
+            chosen: true,
+            press: None,
+            pick_menu: None,
+            layer_drag: None,
+            frame_rect: Rect::default(),
+            save_prompt: None,
         };
         d.name.set(&d.design.name);
         d.load_text();
@@ -211,7 +247,12 @@ impl Designer {
     }
 
     pub fn typing(&self) -> bool {
-        self.text.focused || self.name.focused
+        self.text.focused || self.name.focused || self.save_prompt.as_ref().is_some_and(|f| f.focused)
+    }
+
+    /// The playhead (seconds into the title).
+    pub fn time(&self) -> f64 {
+        self.t
     }
 
     pub fn is_playing(&self) -> bool {
@@ -232,7 +273,10 @@ impl Designer {
     }
 
     fn load_text(&mut self) {
-        if let Some(Content::Text { text, .. }) = self.design.layers.get(self.sel).map(|l| &l.content) {
+        if let Some(Content::Text { text, spans, .. }) = self.design.layers.get_mut(self.sel).map(|l| &mut l.content) {
+            // Word ranges only inside its words (a damaged or older title may have others).
+            let n = text.chars().count();
+            spans.retain(|sp| sp.a < sp.b && sp.b <= n);
             self.text.set(text);
         }
     }
@@ -247,7 +291,7 @@ impl Designer {
     pub fn add_picture(&mut self, path: &str) {
         let mut l = Layer::text("Picture", "", 0.1, 0);
         l.name = design::file_name(path);
-        l.content = Content::Picture { path: path.to_string(), size: 0.3 };
+        l.content = Content::Picture { path: path.to_string(), size: 0.3, tint: 0, flip: false, stretch: false };
         self.design.layers.push(l);
         self.sel = self.design.layers.len() - 1;
         self.draft = None;
@@ -291,6 +335,22 @@ impl Designer {
         let rh = ui.m.row_h;
         let full = ui.c.bounds();
         let mut res = DesignerUi::None;
+        // Ctrl+Z / Ctrl+Y (Ctrl+Shift+Z): its own undo and redo (the words being
+        // typed keep theirs).
+        if !self.typing() {
+            for (k, m) in ui.inp.keys.iter() {
+                if m.ctrl && matches!(k, crate::platform::Key::Char('z' | 'Z')) {
+                    if m.shift {
+                        self.redo_step();
+                    } else {
+                        self.undo_step();
+                    }
+                } else if m.ctrl && matches!(k, crate::platform::Key::Char('y' | 'Y')) {
+                    self.redo_step();
+                }
+            }
+        }
+        let before = self.design.clone();
         // The colour wheel is on top: under it, nothing else takes the mouse.
         let was_blocked = ui.blocked;
         self.outer_blocked = was_blocked;
@@ -298,7 +358,7 @@ impl Designer {
             ui.blocked = true;
         }
         // One of its own menus open: it takes every click, nothing under it reacts.
-        if self.sound_dd.is_some() || self.sound_menu.is_some() {
+        if self.sound_dd.is_some() || self.sound_menu.is_some() || self.pick_menu.is_some() || self.save_prompt.is_some() {
             ui.blocked = true;
         }
         let m = 24 * s;
@@ -345,6 +405,20 @@ impl Designer {
         }
         if ui.button(id("ds-x"), Rect::new(b.right() - 32 * s, b.y + 6 * s, 24 * s, 22 * s), "x") {
             res = DesignerUi::Close;
+        }
+        // Undo / redo (Ctrl+Z, Ctrl+Y), left of the pin / close.
+        {
+            let uw = 58 * s;
+            let rr = Rect::new(b.right() - 32 * s - (if self.detached { 120 * s } else { 8 * s }) - uw, b.y + 6 * s, uw, 22 * s);
+            let ur = Rect::new(rr.x - uw - 4 * s, rr.y, uw, rr.h);
+            ui.tip(ur, "Undo the last change in the designer (Ctrl+Z)");
+            ui.tip(rr, "Redo it (Ctrl+Y or Ctrl+Shift+Z)");
+            if ui.button(id("ds-undo"), ur, "Undo") {
+                self.undo_step();
+            }
+            if ui.button(id("ds-redo"), rr, "Redo") {
+                self.redo_step();
+            }
         }
         let body = Rect::new(b.x + 10 * s, b.y + 34 * s, b.w - 20 * s, b.h - 44 * s);
         let left = Rect::new(body.x, body.y, 190 * s, body.h);
@@ -411,23 +485,16 @@ impl Designer {
             let _ = std::fs::remove_file(&p);
             res = DesignerUi::Notify(format!("Deleted the preset {}", design::file_name(&p.to_string_lossy())));
         }
-        let mut fy = list.bottom() + 8 * s;
-        self.name.ui(ui, Rect::new(left.x, fy, left.w, rh), "Custom title name...");
-        fy += rh + 4 * s;
+        // Saving as a custom title: only when asked, the name confirmed each time.
+        let fy = list.bottom() + 8 * s + rh + 4 * s;
         let save_r = Rect::new(left.x, fy, left.w, rh);
-        ui.tip(save_r, if self.target.is_some() {
-            "Also keep a copy as your own custom title (in Titles > Custom, for any project). The title on the timeline is changed either way, and changing the copy later never changes this one."
-        } else {
-            "Keep this as your own custom title (in Titles > Custom, for any project)"
-        });
-        let saved_clicked = if self.target.is_some() { ui.button(id("ds-save"), save_r, "Save as custom title") } else { ui.accent_button(id("ds-save"), save_r, "Save as custom title") };
+        ui.tip(save_r, "Keep this as your own custom title (Titles > Custom, in every project): its name is asked (the same name replaces it, a new name makes a copy of its own)");
+        let saved_clicked = if self.target.is_some() { ui.button(id("ds-save"), save_r, "Save as custom title...") } else { ui.accent_button(id("ds-save"), save_r, "Save as custom title...") };
         if saved_clicked {
-            let name = if self.name.text.trim().is_empty() { "My title".to_string() } else { self.name.text.trim().to_string() };
-            self.design.name = name.clone();
-            res = DesignerUi::Notify(match design::save_preset(&self.design, &name) {
-                Ok(_) => format!("Saved \"{name}\" as a custom title (Titles > Custom, in every project)"),
-                Err(e) => format!("Could not save the custom title: {e}"),
-            });
+            let mut f = TextField { focused: true, ..Default::default() };
+            f.set(if self.design.name.trim().is_empty() { "My title" } else { self.design.name.trim() });
+            f.select_all();
+            self.save_prompt = Some(f);
         }
 
         // ---- stage: the frame with half a frame of room each side
@@ -435,6 +502,7 @@ impl Designer {
         let fw = (b.w / 3).min((mid.h * 4 / 7) * 16 / 9).min(mid.w * 3 / 4);
         let fh = fw * 9 / 16;
         let frame = Rect::new(mid.cx() - fw / 2, mid.cy() - fh / 2, fw, fh);
+        self.frame_rect = frame;
         // See-through: a title is drawn over the video, nothing is behind it.
         let cell = 8 * s;
         for cy in 0..(frame.h + cell - 1) / cell {
@@ -461,7 +529,7 @@ impl Designer {
         ui.c.stroke_rect(safe, 1, with_alpha(0xFF_FFFF, 40));
         // The selected layer's box and handles; hook points (Alt shows them).
         let boxf = |p: &design::Patch| (p.x as f32, p.y as f32, p.w as f32, p.h as f32);
-        let sel_box = patches.iter().find(|(i, _)| *i == self.sel).map(|(_, p)| boxf(p));
+        let sel_box = patches.iter().find(|(i, _)| *i == self.sel && self.chosen).map(|(_, p)| boxf(p));
         let others: Vec<(f32, f32, f32, f32)> = patches.iter().filter(|(i, _)| *i != self.sel).map(|(_, p)| boxf(p)).collect();
         let hooks = hook_points(frame.w as f32, frame.h as f32, &others);
         let hs = (6 * s) as f32;
@@ -495,56 +563,147 @@ impl Designer {
         // Dragging on the stage: a handle of the selected layer, else the top
         // layer under the mouse.
         let sb = ui.behave(id("ds-stage"), mid);
+        let under = |mx: i32, my: i32| -> Vec<usize> { patches.iter().rev().filter(|(_, p)| Rect::new(frame.x + p.x, frame.y + p.y, p.w, p.h).contains(mx, my)).map(|(i, _)| *i).collect() };
         if sb.held && ui.inp.pressed[0] {
+            // A handle of the selected layer; else the selected layer itself
+            // inside its box (it stays the one moved, even under a picture);
+            // else the front layer under the mouse; nothing there: nothing selected.
+            let inside_sel = sel_box.is_some_and(|b| Rect::new(frame.x + b.0 as i32, frame.y + b.1 as i32, b.2 as i32, b.3 as i32).contains(ui.inp.mx, ui.inp.my));
             let pick = match handle_under(ui.inp.mx, ui.inp.my) {
                 Some(h) => Some((self.sel, Some(h))),
-                None => patches.iter().rev().find(|(_, p)| Rect::new(frame.x + p.x, frame.y + p.y, p.w, p.h).contains(ui.inp.mx, ui.inp.my)).map(|(i, _)| (*i, None)),
+                None if inside_sel => Some((self.sel, None)),
+                None => under(ui.inp.mx, ui.inp.my).first().map(|i| (*i, None)),
             };
-            if let Some((i, handle)) = pick {
-                if i != self.sel {
-                    self.sel = i;
-                    self.draft = None;
-                    self.load_text();
+            self.press = Some((std::time::Instant::now(), ui.inp.mx, ui.inp.my, self.design.clone()));
+            match pick {
+                Some((i, handle)) => {
+                    if i != self.sel || !self.chosen {
+                        self.sel = i;
+                        self.chosen = true;
+                        self.draft = None;
+                        self.load_text();
+                    }
+                    let k = shown.layers[i].state(self.t);
+                    let rect0 = patches.iter().find(|(j, _)| *j == i).map(|(_, p)| boxf(p)).unwrap_or_default();
+                    // An outer handle resizes; the centre handle moves (Shift: turns);
+                    // the body moves. Resizing works from a point of the layer that
+                    // sits on an anchor point (the centre first, then outwards), else
+                    // from its centre.
+                    let scaling = handle.is_some_and(|h| h < 8);
+                    let pts = handle_points(rect0);
+                    let range = (8 * s) as f32;
+                    let anchor = handle.filter(|h| *h < 8).and_then(|h| {
+                        [8, opposite(h), (h + 2) % 8, (h + 6) % 8, (h + 1) % 8, (h + 7) % 8, (h + 3) % 8, (h + 5) % 8]
+                            .into_iter()
+                            .filter(|j| *j != h)
+                            .map(|j| pts[j])
+                            .find(|p| hooks.iter().any(|q| (q.0 - p.0).abs() <= range && (q.1 - p.1).abs() <= range))
+                    });
+                    self.drag = Some(StageDrag { mx: ui.inp.mx, my: ui.inp.my, x0: k.x, y0: k.y, handle, scaling, rect0, sx0: k.sx, sy0: k.sy, rot0: k.rot, anchor, moved: false });
                 }
-                let k = shown.layers[i].state(self.t);
-                let rect0 = patches.iter().find(|(j, _)| *j == i).map(|(_, p)| boxf(p)).unwrap_or_default();
-                self.drag = Some(StageDrag { mx: ui.inp.mx, my: ui.inp.my, x0: k.x, y0: k.y, s0: k.scale, handle, scaling: handle.is_some() && ui.inp.mods.shift, rect0 });
+                None => {
+                    self.chosen = false;
+                    self.drag = None;
+                }
+            }
+        }
+        // A press doesn't move anything until the mouse has gone past a small
+        // allowance (a hand's jitter); past it while held, it is a move (a list
+        // that opened closes, and the selected layer moves).
+        let jitter = 5 * s;
+        if let (true, Some(g)) = (ui.inp.down[0], self.drag.as_mut()) {
+            if !g.moved && ((ui.inp.mx - g.mx).abs() > jitter || (ui.inp.my - g.my).abs() > jitter) {
+                g.moved = true;
+                self.pick_menu = None;
+            }
+        }
+        // Held within the allowance for a second: every layer under the mouse, to
+        // pick from. It stays open after the release, until a layer is picked or
+        // somewhere else is clicked (then the next hold works the same way).
+        if let Some((t0, px, py, _)) = &self.press {
+            let moved = self.drag.is_some_and(|g| g.moved) || (ui.inp.mx - px).abs() > jitter || (ui.inp.my - py).abs() > jitter;
+            if !ui.inp.down[0] || moved {
+                self.press = None;
+            } else if t0.elapsed().as_secs_f32() >= 1.0 {
+                let list = under(*px, *py);
+                let (px, py) = (*px, *py);
+                self.press = None;
+                if !list.is_empty() {
+                    self.pick_menu = Some((px, py, list));
+                }
             }
         }
         if !ui.inp.down[0] {
             self.drag = None;
         }
         let mut hooked: Option<(f32, f32)> = None;
-        if let (true, Some(g)) = (sb.held, self.drag) {
+        if let (true, Some(g)) = (sb.held, self.drag.filter(|g| g.moved)) {
             let (fw, fh) = (frame.w as f32, frame.h as f32);
             let (dx, dy) = ((ui.inp.mx - g.mx) as f32, (ui.inp.my - g.my) as f32);
             let range = (8 * s) as f32;
             let pts0 = handle_points(g.rect0);
-            if g.scaling {
-                // Scale from the opposite handle; the held point hooks on.
-                let i = g.handle.unwrap_or(8);
-                let a = pts0[opposite(i)];
+            if g.handle == Some(8) && ui.inp.mods.shift {
+                // The centre handle with Shift: turning about the layer's centre,
+                // in steps that grow finer away from the centre (30, 15, 10, 5, 1
+                // degrees, then free).
+                let c = (frame.x as f32 + g.x0 * fw, frame.y as f32 + g.y0 * fh);
+                let a0 = (g.my as f32 - c.1).atan2(g.mx as f32 - c.0);
+                let (mx, my) = (ui.inp.mx as f32 - c.0, ui.inp.my as f32 - c.1);
+                let mut rot = g.rot0 + (my.atan2(mx) - a0).to_degrees();
+                let dist = (mx * mx + my * my).sqrt() / s as f32;
+                let step = match dist {
+                    d if d < 40.0 => 30.0,
+                    d if d < 80.0 => 15.0,
+                    d if d < 120.0 => 10.0,
+                    d if d < 160.0 => 5.0,
+                    d if d < 200.0 => 1.0,
+                    _ => 0.0,
+                };
+                if step > 0.0 {
+                    rot = (rot / step).round() * step;
+                }
+                self.edit_key(|k| {
+                    k.x = g.x0;
+                    k.y = g.y0;
+                    k.rot = rot;
+                });
+            } else if g.scaling {
+                // An outer handle: resizing from the anchored point (or the centre),
+                // worked out from the layer as it was at the press, so Shift pressed
+                // or let go any time puts it back and starts over. The held point
+                // hooks onto anchor points. Text and pictures keep their proportions;
+                // Shift lets a picture stretch, only the way it is dragged.
+                let i = g.handle.unwrap_or(0);
+                let c = (g.rect0.0 + g.rect0.2 / 2.0, g.rect0.1 + g.rect0.3 / 2.0);
+                let a = g.anchor.unwrap_or(c);
                 let p0 = pts0[i];
                 let mut p = (p0.0 + dx, p0.1 + dy);
                 if let Some((d, h)) = hook(&[p], &hooks, range) {
                     p = (p.0 + d.0, p.1 + d.1);
                     hooked = Some(h);
                 }
-                // The centre handle scales around the centre by distance.
-                let f = if i == 8 {
-                    let d0 = (g.rect0.2.max(1.0) + g.rect0.3.max(1.0)) / 4.0;
-                    ((d0 + dx - dy) / d0).max(0.05)
-                } else {
-                    let (vx, vy) = (p0.0 - a.0, p0.1 - a.1);
-                    let l2 = (vx * vx + vy * vy).max(1.0);
-                    (((p.0 - a.0) * vx + (p.1 - a.1) * vy) / l2).max(0.05)
+                let ratio = |now: f32, was: f32| if was.abs() < 1.0 { 1.0 } else { (now / was).abs().max(0.02) };
+                let (rx, ry) = (ratio(p.0 - a.0, p0.0 - a.0), ratio(p.1 - a.1, p0.1 - a.1));
+                let is_picture = matches!(shown.layers.get(self.sel).map(|l| &l.content), Some(Content::Picture { .. }));
+                let stretch_box = matches!(shown.layers.get(self.sel).map(|l| &l.content), Some(Content::Picture { stretch: true, .. }));
+                let stretchy = is_picture && (stretch_box || ui.inp.mods.shift);
+                let (fx, fy) = match (i, stretchy) {
+                    (1 | 5, true) => (1.0, ry),
+                    (3 | 7, true) => (rx, 1.0),
+                    (_, true) => (rx, ry),
+                    (1 | 5, false) => (ry, ry),
+                    (3 | 7, false) => (rx, rx),
+                    (_, false) => (rx.min(ry), rx.min(ry)),
                 };
+                // Within its limits (a twentieth to twenty times), each way; the
+                // anchored point stays where it was.
+                let (nsx, nsy) = ((g.sx0 * fx).clamp(0.05, 20.0), (g.sy0 * fy).clamp(0.05, 20.0));
+                let (gx, gy) = (nsx / g.sx0.max(1e-6), nsy / g.sy0.max(1e-6));
                 let c0 = (g.x0 * fw, g.y0 * fh);
-                let anchor = if i == 8 { c0 } else { a };
-                let (nx, ny) = ((anchor.0 + (c0.0 - anchor.0) * f) / fw, (anchor.1 + (c0.1 - anchor.1) * f) / fh);
-                let ns = (g.s0 * f).clamp(0.05, 20.0);
+                let (nx, ny) = ((a.0 + (c0.0 - a.0) * gx) / fw, (a.1 + (c0.1 - a.1) * gy) / fh);
                 self.edit_key(|k| {
-                    k.scale = ns;
+                    k.sx = nsx;
+                    k.sy = nsy;
                     k.x = nx;
                     k.y = ny;
                 });
@@ -594,7 +753,28 @@ impl Designer {
             ui.c.stroke_rect(Rect::new(hx - 5 * s, hy - 5 * s, 10 * s + 1, 10 * s + 1), 1, rgb(120, 220, 255));
         }
         ui.c.pop_clip();
-        ui.tip(mid, "Drag a layer or a handle to move it; Shift+drag a handle to scale (from the opposite one). Points hook onto the frame, its centre, just outside it, the safe area and other layers when close; hold Alt to see them. Shift on the layer: the centre lines; Ctrl: straight across or up / down.");
+        ui.tip(mid, "Drag a layer to move it. Shift (at the press or during the drag) resizes from its centre: a side handle the width or height alone, a corner both, the middle evenly. Hold the mouse still for a second to pick from every layer under it. Click empty space to select nothing. Points hook onto the frame, its centre, the safe area and other layers; hold Alt to see them; Ctrl: straight across or up / down.");
+        // The list of layers under the mouse (held still for a second).
+        if let Some((px, py, list)) = self.pick_menu.clone() {
+            let was = ui.blocked;
+            ui.blocked = self.outer_blocked;
+            let rows: Vec<(String, bool)> = list.iter().map(|i| (self.layer_label(*i), true)).collect();
+            let (picked, close) = super::timeline_popups::menu_list(ui, "ds-pick", px, py, &rows);
+            if let Some(k) = picked {
+                self.sel = list[k];
+                self.chosen = true;
+                self.draft = None;
+                self.load_text();
+            }
+            // Picked, Escape, or a click elsewhere: closed, and a new hold opens it again.
+            // (Not the release of the hold that opened it: that keeps it open.)
+            if close && (picked.is_some() || ui.inp.pressed[0] || ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape)) {
+                self.pick_menu = None;
+                self.press = None;
+                self.drag = None;
+            }
+            ui.blocked = was;
+        }
 
         // ---- layers and settings
         self.draw_layers(ui, right, &mut res);
@@ -632,9 +812,144 @@ impl Designer {
             }
         }
         ui.blocked = was_blocked;
+        if let Some(n) = self.draw_save_prompt(ui, b) {
+            res = n;
+        }
         self.draw_wheel(ui);
         self.wheel_fresh = false;
+        // A change: one undo step for the whole drag / burst of typing (kept
+        // once the mouse is up and nothing changed for a moment).
+        if self.design != before {
+            let from = self.change_from.take().map(|(d, _)| d).unwrap_or(before);
+            self.change_from = Some((from, std::time::Instant::now()));
+        } else if let Some((_, t)) = &self.change_from {
+            if !ui.inp.down[0] && t.elapsed().as_millis() > 500 {
+                self.commit_change();
+            } else {
+                ui.st.animating = true;
+            }
+        }
         res
+    }
+
+    /// The name box for saving as a custom title: Save (a new name: a copy of its
+    /// own) or Replace (the name of one already saved), Cancel.
+    fn draw_save_prompt(&mut self, ui: &mut Ui, over: Rect) -> Option<DesignerUi> {
+        let th = ui.th;
+        let s = ui.s();
+        let rh = ui.m.row_h;
+        let f = self.save_prompt.as_mut()?;
+        let w = (420 * s).min(over.w - 20 * s);
+        let h = rh * 4 + 40 * s;
+        let b = Rect::new(over.cx() - w / 2, over.cy() - h / 2, w, h);
+        ui.popup_box(b);
+        let inner = b.shrink_xy(14 * s, 12 * s);
+        ui.text_left(Rect::new(inner.x, inner.y, inner.w, rh), "Save as a custom title", th.text);
+        let fr = Rect::new(inner.x, inner.y + rh + 6 * s, inner.w, rh);
+        let ev = f.ui(ui, fr, "Its name");
+        let name = f.text.trim().to_string();
+        let exists = !name.is_empty() && design::saved_presets().iter().any(|(_, d)| d.name.trim().eq_ignore_ascii_case(&name));
+        let note = if name.is_empty() {
+            "Type a name".to_string()
+        } else if exists {
+            format!("\"{name}\" is saved already: Replace overwrites it")
+        } else {
+            "A new name: saved as a custom title of its own".to_string()
+        };
+        ui.text_left(Rect::new(inner.x, fr.bottom() + 4 * s, inner.w, rh), &note, if exists { rgb(240, 170, 80) } else { th.text_faint });
+        let bw = 110 * s;
+        let ok = Rect::new(inner.right() - bw, inner.bottom() - rh, bw, rh);
+        let cancel = Rect::new(ok.x - bw - 8 * s, ok.y, bw, rh);
+        let go = ui.accent_button(id("ds-save-go"), ok, if exists { "Replace" } else { "Save" }) || ev.enter;
+        let drop = ui.button(id("ds-save-x"), cancel, "Cancel") || ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape);
+        if go && !name.is_empty() {
+            self.save_prompt = None;
+            self.design.name = name.clone();
+            self.name.set(&name);
+            return Some(DesignerUi::Notify(match design::save_preset(&self.design, &name) {
+                Ok(_) => format!("Saved \"{name}\" as a custom title (Titles > Custom, in every project)"),
+                Err(e) => format!("Could not save the custom title: {e}"),
+            }));
+        }
+        if drop {
+            self.save_prompt = None;
+        }
+        None
+    }
+
+    /// Frames are wanted without input: a hold being timed, or a change about to
+    /// become an undo step.
+    pub fn wants_frames(&self) -> bool {
+        self.press.is_some() || self.change_from.is_some()
+    }
+
+    /// The change under way becomes an undo step.
+    fn commit_change(&mut self) {
+        if let Some((d, _)) = self.change_from.take() {
+            if d != self.design {
+                self.undo.push(d);
+                if self.undo.len() > 200 {
+                    self.undo.remove(0);
+                }
+                self.redo.clear();
+            }
+        }
+    }
+
+    /// The design as it was before the last change.
+    pub fn undo_step(&mut self) {
+        self.commit_change();
+        if let Some(d) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.design, d));
+            self.after_history();
+        }
+    }
+
+    /// The change undone last, again.
+    pub fn redo_step(&mut self) {
+        self.commit_change();
+        if let Some(d) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.design, d));
+            self.after_history();
+        }
+    }
+
+    fn after_history(&mut self) {
+        self.sel = self.sel.min(self.design.layers.len().saturating_sub(1));
+        self.draft = None;
+        self.drag = None;
+        self.load_text();
+    }
+
+    /// A new text layer, in front, selected.
+    fn add_text(&mut self) {
+        let mut l = Layer::text("Text", "New text", 0.08, 0xFFFF_FFFF);
+        if let Content::Text { shadow, .. } = &mut l.content {
+            shadow.on = true;
+        }
+        // Clear of the layers already there (not stacked exactly over one, where
+        // clicking the one behind would reach the new one).
+        let taken: Vec<(f32, f32)> = self.design.layers.iter().map(|o| o.state(self.t)).map(|k| (k.x, k.y)).collect();
+        // The middle, else the first free line below / above it in turn.
+        let y = [0.5f32, 0.62, 0.38, 0.74, 0.26, 0.86, 0.14].into_iter().find(|y| !taken.iter().any(|(tx, ty)| (tx - 0.5).abs() < 0.05 && (ty - y).abs() < 0.06)).unwrap_or(0.5);
+        for k in &mut l.keys {
+            k.x = 0.5;
+            k.y = y;
+        }
+        self.design.layers.push(l);
+        self.sel = self.design.layers.len() - 1;
+        self.chosen = true;
+        self.draft = None;
+        self.load_text();
+    }
+
+    /// A layer's line in the lists: what it is and its words or file.
+    fn layer_label(&self, i: usize) -> String {
+        match self.design.layers.get(i).map(|l| &l.content) {
+            Some(Content::Text { text, .. }) => format!("Text: {}", text.lines().next().unwrap_or("")),
+            Some(Content::Picture { path, .. }) => format!("Picture: {}", design::file_name(path)),
+            None => String::new(),
+        }
     }
 
     /// The colour wheel popup for the selected layer's letters / outline / box.
@@ -683,54 +998,123 @@ impl Designer {
         let r = Rect::new(r.x, r.y, inner.w, r.h);
         ui.c.push_clip(area);
         let mut y = area.y - self.prop_scroll;
-        ui.text_left(Rect::new(r.x, y, r.w, rh), "Layers (top is in front)", th.text_dim);
+        ui.text_left(Rect::new(r.x, y, r.w, rh), "Layers (the top one is in front)", th.text_dim);
         y += rh;
         let n = self.design.layers.len();
         let mut pick = None;
-        for i in (0..n).rev() {
-            let l = &self.design.layers[i];
-            let kind = if matches!(l.content, Content::Picture { .. }) { "Picture" } else { "Text" };
-            let label = match &l.content {
-                Content::Text { text, .. } => format!("{kind}: {}", text.lines().next().unwrap_or("")),
-                Content::Picture { path, .. } => format!("{kind}: {}", design::file_name(path)),
-            };
-            if list_row(ui, id_n("ds-layer", i), Rect::new(r.x, y, r.w, rh), &label, i == self.sel) {
+        // Front first (the newest in front); drag a row's grip to another level.
+        let list_y = y;
+        if !ui.inp.down[0] {
+            self.layer_drag = None;
+        }
+        let grip_w = 16 * s;
+        for (row_i, i) in (0..n).rev().enumerate() {
+            let rr = Rect::new(r.x, list_y + row_i as i32 * rh, r.w, rh);
+            let gr = Rect::new(rr.x, rr.y, grip_w, rh);
+            let gb = ui.behave(id_n("ds-grip", i), gr);
+            ui.tip(gr, "Drag up or down to put this layer in front of or behind the others");
+            if gb.hovered || self.layer_drag == Some(i) {
+                ui.st.cursor = crate::platform::Cursor::ResizeV;
+            }
+            if gb.held && ui.inp.pressed[0] {
+                self.layer_drag = Some(i);
+            }
+            let held = self.layer_drag == Some(i);
+            let ink = if held || gb.hovered { th.accent_hover } else { th.text_faint };
+            for k in 0..3 {
+                ui.c.hline(gr.x + 4 * s, gr.right() - 4 * s, gr.cy() - 3 * s + k * 3 * s, 1, ink);
+            }
+            let label = self.layer_label(i);
+            if list_row(ui, id_n("ds-layer", i), Rect::new(rr.x + grip_w, rr.y, rr.w - grip_w, rh), &label, i == self.sel && self.chosen) {
                 pick = Some(i);
             }
             y += rh;
         }
+        // The dragged row follows the mouse: it moves to the level under it.
+        if let Some(i) = self.layer_drag {
+            let row = ((ui.inp.my - list_y).max(0) / rh.max(1)) as usize;
+            let target = n.saturating_sub(1).saturating_sub(row.min(n.saturating_sub(1)));
+            if target != i && i < n {
+                let l = self.design.layers.remove(i);
+                self.design.layers.insert(target, l);
+                // The selection stays on the same layer.
+                if self.sel == i {
+                    self.sel = target;
+                } else if i < self.sel && target >= self.sel {
+                    self.sel -= 1;
+                } else if i > self.sel && target <= self.sel {
+                    self.sel += 1;
+                }
+                self.layer_drag = Some(target);
+            }
+        }
         if let Some(i) = pick {
             self.sel = i;
+            self.chosen = true;
             self.draft = None;
             self.load_text();
         }
         let bw = (r.w - 12 * s) / 4;
         let row = |k: i32| Rect::new(r.x + k * (bw + 4 * s), y + 2 * s, bw, rh);
         if ui.button(id("ds-add-text"), row(0), "+ Text") {
-            let mut l = Layer::text("Text", "New text", 0.08, 0xFFFF_FFFF);
-            if let Content::Text { shadow, .. } = &mut l.content {
-                shadow.on = true;
-            }
-            self.design.layers.push(l);
-            self.sel = self.design.layers.len() - 1;
-            self.draft = None;
-            self.load_text();
+            self.add_text();
         }
         if ui.button(id("ds-add-pic"), row(1), "+ Picture") {
             *res = DesignerUi::PickPicture;
         }
         ui.tip(row(1), "A PNG or JPEG picture (logo, sticker, photo...); PNG transparency is kept");
-        if ui.button(id("ds-up"), row(2), "Forward") && self.sel + 1 < n {
-            self.design.layers.swap(self.sel, self.sel + 1);
+        ui.tip(row(2), "A copy of the selected layer, in front of it");
+        if ui.button(id("ds-dup"), row(2), "Duplicate") && self.chosen && self.sel < n {
+            let mut l = self.design.layers[self.sel].clone();
+            for k in &mut l.keys {
+                k.x += 0.03;
+                k.y += 0.03;
+            }
+            self.design.layers.insert(self.sel + 1, l);
             self.sel += 1;
+            self.draft = None;
+            self.load_text();
         }
-        if ui.button(id("ds-del"), row(3), "Delete") && n > 1 {
+        if ui.button(id("ds-del"), row(3), "Delete") && n > 1 && self.chosen {
             self.design.layers.remove(self.sel);
             self.sel = self.sel.min(self.design.layers.len() - 1);
+            self.chosen = false;
             self.draft = None;
             self.load_text();
         }
         y += rh + 10 * s;
+        // Nothing selected: adding things, and how selecting works.
+        if !self.chosen {
+            ui.c.hline(r.x, r.right(), y - 4 * s, 1, th.border);
+            ui.text_left(Rect::new(r.x, y, r.w, rh), "Add to the title", th.text_dim);
+            y += rh + 2 * s;
+            let big = Rect::new(r.x, y, r.w, rh + 6 * s);
+            if ui.accent_button(id("ds-q-text"), big, "+ Text: a line of words") {
+                self.add_text();
+            }
+            y += big.h + 4 * s;
+            let half = (r.w - 4 * s) / 2;
+            if ui.button(id("ds-q-pic"), Rect::new(r.x, y, half, rh + 4 * s), "+ Picture...") {
+                *res = DesignerUi::PickPicture;
+            }
+            let sr = Rect::new(r.x + half + 4 * s, y, half, rh + 4 * s);
+            if ui.button(id("ds-q-snd"), sr, "+ Sound here...") {
+                self.sound_dd = Some((sr.x, sr.bottom()));
+            }
+            y += rh + 12 * s;
+            y += ui.text_wrap(
+                Rect::new(r.x, y, r.w, 6 * rh),
+                "Click a layer on the stage or in the list to change it. Hold the mouse still on the stage for a second to pick from every layer under it (e.g. text under a picture). The selected layer stays the one you move until you click outside it.",
+                th.text_faint,
+            );
+            self.prop_total = y + self.prop_scroll - area.y;
+            ui.c.pop_clip();
+            return;
+        }
+        // (Counted again: the buttons above may have added or removed a layer, and
+        // the settings below must be the selected layer's, not the old last one's;
+        // else its words box wrote the new layer's words over it.)
+        let n = self.design.layers.len();
         let sel = self.sel.min(n.saturating_sub(1));
         // Place, size, opacity (keyframed).
         let k = self.shown().layers.get(sel).map(|l| l.state(self.t)).unwrap_or_default();
@@ -752,6 +1136,34 @@ impl Designer {
             }
             y += rh + 2 * s;
         }
+        // Width and height on their own: a picture allowed to stretch (text keeps
+        // its proportions; Scale above sizes it).
+        let stretchy = matches!(self.design.layers.get(sel).map(|l| &l.content), Some(Content::Picture { stretch: true, .. }));
+        for (key, label, val) in [(5, "Width", format!("{:.0}%", k.sx * 100.0)), (6, "Height", format!("{:.0}%", k.sy * 100.0))].into_iter().filter(|_| stretchy) {
+            let d = stepper(ui, r, y, key, label, &val);
+            if d != 0.0 {
+                let step = if ui.inp.mods.shift { 0.25 } else { 0.05 };
+                self.edit_key(|k| {
+                    if key == 5 {
+                        k.sx = (k.sx + d * step).clamp(0.05, 20.0);
+                    } else {
+                        k.sy = (k.sy + d * step).clamp(0.05, 20.0);
+                    }
+                });
+            }
+            y += rh + 2 * s;
+        }
+        if (k.sx - k.sy).abs() > 0.001 {
+            let rr = Rect::new(r.x, y, 140 * s, rh);
+            ui.tip(rr, "Width and height back to the layer's own shape");
+            if ui.button(id("ds-size-reset"), rr, "Original shape") {
+                self.edit_key(|k| {
+                    k.sx = 1.0;
+                    k.sy = 1.0;
+                });
+            }
+            y += rh + 2 * s;
+        }
         // Keyframed letter colour ("none" = the layer's own colour below).
         if matches!(self.design.layers.get(sel).map(|l| &l.content), Some(Content::Text { .. })) {
             ui.text_left(Rect::new(r.x, y, 60 * s, rh), "Colour", th.text_dim);
@@ -765,6 +1177,7 @@ impl Designer {
         ui.c.hline(r.x, r.right(), y - 4 * s, 1, th.border);
         // What the layer is.
         let mut changed_text = None;
+        let mut fill_frame = false;
         let mut want_fonts = false;
         let mut open_wheel: Option<(u8, u32, Rect)> = None;
         if let Some(l) = self.design.layers.get_mut(sel) {
@@ -784,6 +1197,11 @@ impl Designer {
                         let chars: Vec<char> = self.text.text.chars().collect();
                         let line_at = |pos: usize| chars[..pos.min(chars.len())].iter().filter(|c| **c == '\n').count();
                         let (a, b) = self.text.selection().unwrap_or((self.text.caret, self.text.caret));
+                        // (Held inside the words: the caret and the layer's word ranges can be a
+                        // step behind a text that just changed; a range past its end never slices.)
+                        let n_chars = chars.len();
+                        let (a, b) = (a.min(n_chars), b.min(n_chars).max(a.min(n_chars)));
+                        spans.retain(|sp| sp.a < sp.b && sp.b <= n_chars);
                         let (la, lb) = (line_at(a), line_at(b));
                         let n_lines = chars.iter().filter(|c| **c == '\n').count() + 1;
                         if lines.len() < n_lines {
@@ -928,24 +1346,66 @@ impl Designer {
                     y = shadow_controls(ui, r, y, 0, "Drop shadow", "Behind the letters, as if cast on a wall behind them", shadow);
                     y = shadow_controls(ui, r, y, 1, "Inner shadow", "Inside the letters, cast from their edges (they look cut in or raised)", inner);
                 }
-                Content::Picture { path, size } => {
+                Content::Picture { path, size, tint, flip, stretch } => {
                     ui.text_left(Rect::new(r.x, y, r.w, rh), &format!("Picture: {}", design::file_name(path)), th.text_dim);
                     y += rh;
                     if design::picture(path).is_none() {
                         ui.text_left(Rect::new(r.x, y, r.w, rh), "Could not read it (PNG or JPEG pictures)", rgb(240, 110, 110));
                         y += rh;
                     }
-                    let d = stepper(ui, r, y, 12, "Height", &format!("{:.0}%", *size * 100.0));
+                    let d = stepper(ui, r, y, 12, "Picture size", &format!("{:.0}%", *size * 100.0));
                     if d != 0.0 {
                         *size = (*size + d * 0.01).clamp(0.01, 3.0);
+                    }
+                    y += rh + 2 * s;
+                    {
+                        // A colour laid over it (its strength below), mirrored, filling the frame.
+                        ui.text_left(Rect::new(r.x, y, 60 * s, rh), "Tint", th.text_dim);
+                        ui.tip(Rect::new(r.x, y, 60 * s, rh), "A colour laid over the picture (the crossed-out swatch: none)");
+                        if let Some(c) = swatches(ui, Rect::new(r.x + 60 * s, y, r.w - 60 * s, rh), "ds-tint", *tint | if *tint == 0 { 0 } else { 0xFF00_0000 }, true) {
+                            *tint = if c == 0 { 0 } else { (c & 0xFF_FFFF) | (*tint & 0xFF00_0000).max(0x8000_0000) };
+                        }
+                        y += rh + 2 * s;
+                        if *tint != 0 {
+                            let a = *tint >> 24;
+                            let d = stepper(ui, r, y, 13, "Tint strength", &format!("{:.0}%", a as f32 / 2.55));
+                            if d != 0.0 {
+                                let na = (a as i32 + d as i32 * 26).clamp(26, 255) as u32;
+                                *tint = (*tint & 0xFF_FFFF) | (na << 24);
+                            }
+                            y += rh + 2 * s;
+                        }
+                        ui.checkbox(id("ds-flip"), Rect::new(r.x, y, r.w, rh), "Mirrored (left to right)", flip);
+                        y += rh + 2 * s;
+                        let sr = Rect::new(r.x, y, r.w, rh);
+                        ui.tip(sr, "Width and height change on their own when resizing (else the picture keeps its shape)");
+                        ui.checkbox(id("ds-stretch"), sr, "Stretch (width and height on their own)", stretch);
+                        y += rh + 4 * s;
+                    }
+                    let fr = Rect::new(r.x, y, 140 * s, rh);
+                    ui.tip(fr, "The picture as tall as the frame, in its middle");
+                    if ui.button(id("ds-fill"), fr, "Fill the frame") {
+                        *size = 1.0;
+                        fill_frame = true;
                     }
                     y += rh + 2 * s;
                 }
             }
         }
+        if fill_frame {
+            self.edit_key(|k| {
+                k.x = 0.5;
+                k.y = 0.5;
+                k.scale = 1.0;
+                k.sx = 1.0;
+                k.sy = 1.0;
+            });
+        }
         if let Some(t) = changed_text {
             if let Some(Content::Text { text, spans, .. }) = self.design.layers.get_mut(sel).map(|l| &mut l.content) {
                 design::follow_spans(spans, text, &t);
+                let n = t.chars().count();
+                spans.retain(|sp| sp.a < sp.b && sp.b <= n);
                 *text = t;
             }
         }
@@ -1590,6 +2050,312 @@ mod tests {
         let (at, t) = place_copy(&mut keys, 0, Some(at), 1.0, false, 3.0);
         assert!((t - (1.0 - 1.0 / 60.0)).abs() < 1e-9 && keys[at].t == t);
         assert!(keys.windows(2).all(|w| w[0].t < w[1].t));
+    }
+
+    /// Frames of the designer filling a 1400 x 900 window, with this input.
+    struct Bench {
+        d: Designer,
+        st: crate::ui::UiState,
+        inp: crate::ui::Input,
+    }
+    impl Bench {
+        fn new(layers: usize) -> Bench {
+            let mut design = design::builtin_presets()[0].clone();
+            design.layers.truncate(1);
+            while design.layers.len() < layers {
+                let mut l = design.layers[0].clone();
+                l.name = format!("L{}", design.layers.len());
+                design.layers.push(l);
+            }
+            // Every layer in the middle of the frame, at rest.
+            for l in &mut design.layers {
+                l.keys = vec![design::Key { t: 0.0, x: 0.5, y: 0.5, ..design::Key::default() }];
+            }
+            let mut d = Designer::new(None, design);
+            d.detached = true;
+            let mut b = Bench { d, st: Default::default(), inp: Default::default() };
+            b.inp.inside = true;
+            b.frame();
+            b
+        }
+        fn frame(&mut self) {
+            let mut c = crate::gfx::Canvas::new(1400, 900);
+            {
+                let mut ui = Ui { c: &mut c, inp: &self.inp, st: &mut self.st, th: &crate::ui::theme::DARK, m: crate::ui::Metrics::new(1), blocked: false };
+                self.d.draw(&mut ui);
+                if self.inp.released[0] {
+                    ui.st.active = 0;
+                }
+            }
+            self.inp.end_frame();
+        }
+        fn mid(&self) -> (i32, i32) {
+            (self.d.frame_rect.cx(), self.d.frame_rect.cy())
+        }
+        fn press(&mut self, x: i32, y: i32, shift: bool) {
+            self.inp.mx = x;
+            self.inp.my = y;
+            self.inp.mods.shift = shift;
+            self.inp.pressed[0] = true;
+            self.inp.down[0] = true;
+            self.frame();
+        }
+        fn move_to(&mut self, x: i32, y: i32, shift: bool) {
+            self.inp.mx = x;
+            self.inp.my = y;
+            self.inp.mods.shift = shift;
+            self.frame();
+        }
+        fn release(&mut self) {
+            self.inp.down[0] = false;
+            self.inp.released[0] = true;
+            self.frame();
+        }
+        fn key0(&self, i: usize) -> design::Key {
+            self.d.design.layers[i].keys[0]
+        }
+    }
+
+    /// Undo / redo in the designer: a whole drag is one step.
+    #[test]
+    fn undo_and_redo_steps() {
+        let mut b = Bench::new(1);
+        let (x, y) = b.mid();
+        let x0 = b.key0(0).x;
+        b.press(x, y, false);
+        for k in 1..=5 {
+            b.move_to(x + k * 8, y, false);
+        }
+        b.release();
+        let moved = b.key0(0).x;
+        assert!(moved > x0 + 0.01, "dragged: {x0} -> {moved}");
+        b.d.undo_step();
+        assert!((b.key0(0).x - x0).abs() < 1e-6, "one undo takes the whole drag back");
+        b.d.redo_step();
+        assert!((b.key0(0).x - moved).abs() < 1e-6, "redo puts it back");
+        b.d.undo_step();
+        b.d.undo_step(); // nothing more to undo: stays
+        assert!((b.key0(0).x - x0).abs() < 1e-6);
+    }
+
+    /// Held still for a second on stacked layers: a list of them (front first),
+    /// and nothing moves; picking one selects it, and it stays the one dragged
+    /// inside its box even though another layer is in front.
+    #[test]
+    fn holding_still_lists_the_layers_under_the_mouse() {
+        let mut b = Bench::new(3);
+        let (x, y) = b.mid();
+        b.d.chosen = false;
+        b.press(x, y, false);
+        assert_eq!(b.d.sel, 2, "nothing selected: the front layer");
+        // A second later, still held and not moved.
+        if let Some(p) = b.d.press.as_mut() {
+            p.0 -= std::time::Duration::from_millis(1100);
+        }
+        b.move_to(x + 1, y, false);
+        let list = b.d.pick_menu.as_ref().map(|m| m.2.clone()).expect("the list of layers under the mouse");
+        assert_eq!(list, vec![2, 1, 0]);
+        assert!((b.key0(2).x - 0.5).abs() < 1e-6, "nothing moved");
+        b.release();
+        // Picking the back layer (as the list would) selects it ...
+        b.d.pick_menu = None;
+        b.d.sel = 0;
+        b.d.chosen = true;
+        // ... and a drag inside its box moves it, not the one in front.
+        b.press(x, y, false);
+        b.move_to(x + 40, y, false);
+        b.release();
+        assert!(b.key0(0).x > 0.51 && (b.key0(2).x - 0.5).abs() < 1e-6, "the selected layer moved: {} / front {}", b.key0(0).x, b.key0(2).x);
+    }
+
+    /// A hold within the jitter allowance moves nothing; after a second the list
+    /// opens and stays open after the release; a pick closes it; the next hold
+    /// opens it again; moving past the allowance while held closes it and moves
+    /// the selected layer.
+    #[test]
+    fn hold_to_pick_is_reliable() {
+        let mut b = Bench::new(3);
+        b.d.chosen = false;
+        let (x, y) = b.mid();
+        for round in 0..2 {
+            b.press(x, y, false);
+            // A hand's jitter: nothing moves.
+            b.move_to(x + 3, y - 2, false);
+            b.move_to(x - 2, y + 3, false);
+            assert!((b.key0(2).x - 0.5).abs() < 1e-6, "round {round}: jitter moved nothing");
+            if let Some(p) = b.d.press.as_mut() {
+                p.0 -= std::time::Duration::from_millis(1100);
+            }
+            b.move_to(x + 1, y, false);
+            assert!(b.d.pick_menu.is_some(), "round {round}: the list opened");
+            b.release();
+            assert!(b.d.pick_menu.is_some(), "round {round}: still open after the release");
+            b.frame();
+            // Picking (as a click on its row does) closes it.
+            b.d.sel = 0;
+            b.d.pick_menu = None;
+            b.d.chosen = round == 1;
+        }
+        // Held past the allowance after the list opened: it closes and the layer moves.
+        b.d.chosen = true;
+        b.d.sel = 0;
+        b.press(x, y, false);
+        if let Some(p) = b.d.press.as_mut() {
+            p.0 -= std::time::Duration::from_millis(1100);
+        }
+        b.move_to(x + 1, y, false);
+        assert!(b.d.pick_menu.is_some());
+        b.move_to(x + 40, y, false);
+        assert!(b.d.pick_menu.is_none(), "moving closed the list");
+        b.release();
+        assert!(b.key0(0).x > 0.51, "the selected layer moved: {}", b.key0(0).x);
+    }
+
+    /// The body only moves (Shift too); the centre handle with Shift turns the
+    /// layer about its centre in steps (30 degrees near the centre).
+    #[test]
+    fn body_moves_and_centre_handle_turns() {
+        let mut b = Bench::new(1);
+        b.d.chosen = true;
+        let (x, y) = b.mid();
+        // Body, Shift held: a move, no resizing.
+        let f = b.d.frame_rect;
+        let p = design::render_layer(&b.d.design.layers[0], 0.0, f.w, f.h).unwrap();
+        let (bx, by) = (f.x + p.x + p.w / 4, f.y + p.y + p.h / 2);
+        b.press(bx, by, true);
+        b.move_to(bx + 40, by, true);
+        b.release();
+        let k = b.key0(0);
+        assert!(k.x > 0.51 && (k.sx - 1.0).abs() < 1e-6, "moved, not resized: {} / {}", k.x, k.sx);
+        // The centre handle with Shift, near the centre: turned in 30 degree steps.
+        let c = (f.x + (k.x * f.w as f32) as i32, f.y + (k.y * f.h as f32) as i32);
+        b.press(c.0, c.1, true);
+        b.move_to(c.0 + 25, c.1 + 2, true);
+        b.move_to(c.0 + 2, c.1 + 25, true);
+        b.release();
+        let r = b.key0(0).rot;
+        assert!((r % 30.0).abs() < 1e-3 && r.abs() > 1.0, "turned in 30 degree steps: {r}");
+        let _ = (x, y);
+    }
+
+    /// Outer handle of a text: it grows in proportion about its centre when
+    /// nothing is anchored (the centre stays).
+    #[test]
+    fn outer_handle_resizes_in_proportion() {
+        let mut b = Bench::new(1);
+        b.d.chosen = true;
+        // Off the frame's anchor points: a little away from the middle.
+        b.d.design.layers[0].keys[0].x = 0.45;
+        b.d.design.layers[0].keys[0].y = 0.43;
+        b.frame();
+        let f = b.d.frame_rect;
+        let p = design::render_layer(&b.d.design.layers[0], 0.0, f.w, f.h).unwrap();
+        let (hx, hy) = (f.x + p.x + p.w, f.y + p.y + p.h / 2);
+        b.press(hx, hy, false);
+        b.move_to(hx + 50, hy, false);
+        b.release();
+        let k = b.key0(0);
+        assert!(k.sx > 1.1 && (k.sx - k.sy).abs() < 1e-4, "in proportion: {} x {}", k.sx, k.sy);
+        assert!((k.x - 0.45).abs() < 0.01, "the centre stays: {}", k.x);
+    }
+
+    /// The crash of 2026-12-02: a layer's word range reaching past its text
+    /// (here letter 7 of a one-letter text) with the caret inside it no longer
+    /// slices out of range; the stale range is dropped.
+    #[test]
+    fn stale_word_ranges_never_slice_out_of_range() {
+        let mut b = Bench::new(1);
+        b.d.sel = 0;
+        b.d.chosen = true;
+        if let Content::Text { text, spans, .. } = &mut b.d.design.layers[0].content {
+            *text = "X".into();
+            *spans = vec![design::Span { a: 0, b: 7, align: 0, shift: 0.0 }];
+        }
+        b.d.text.set("X");
+        b.d.text.caret = 1;
+        b.frame();
+        if let Content::Text { spans, .. } = &b.d.design.layers[0].content {
+            assert!(spans.iter().all(|sp| sp.b <= 1), "the stale range went");
+        }
+    }
+
+    /// + Text adds a layer and leaves the text already there exactly as it was
+    /// (it was overwritten with "New text": the panel edited the old last layer
+    /// with the new layer's words).
+    #[test]
+    fn adding_text_keeps_the_text_already_there() {
+        let mut b = Bench::new(1);
+        b.d.sel = 0;
+        b.d.chosen = true;
+        let original = "Transition incoming\nthis\nLeft Right".to_string();
+        if let Content::Text { text, .. } = &mut b.d.design.layers[0].content {
+            *text = original.clone();
+        }
+        b.d.load_text();
+        // Where + Text is (from a recorded frame), then a click on it.
+        crate::ui::audit::start();
+        b.frame();
+        let (widgets, _) = crate::ui::audit::take();
+        let add = widgets.iter().find(|w| w.id == id("ds-add-text")).expect("+ Text").r;
+        b.press(add.cx(), add.cy(), false);
+        b.release();
+        b.frame();
+        assert_eq!(b.d.design.layers.len(), 2, "a layer added");
+        assert!(matches!(&b.d.design.layers[0].content, Content::Text { text, .. } if *text == original), "the first text is untouched: {:?}", b.d.layer_label(0));
+        assert!(matches!(&b.d.design.layers[1].content, Content::Text { text, .. } if text == "New text"));
+        assert_eq!(b.d.sel, 1);
+    }
+
+    /// A new text layer doesn't land exactly over one already there.
+    #[test]
+    fn new_text_lands_clear_of_the_others() {
+        let mut b = Bench::new(1);
+        b.d.add_text();
+        b.d.add_text();
+        let pos: Vec<(f32, f32)> = b.d.design.layers.iter().map(|l| (l.keys[0].x, l.keys[0].y)).collect();
+        for i in 0..pos.len() {
+            for j in 0..i {
+                assert!((pos[i].1 - pos[j].1).abs() > 0.05, "layers {j} and {i} stacked: {pos:?}");
+            }
+        }
+    }
+
+    /// Text resizes in proportion (never stretched), whichever handle is held.
+    #[test]
+    fn text_keeps_its_proportions() {
+        let mut b = Bench::new(1);
+        b.d.chosen = true;
+        let f = b.d.frame_rect;
+        let (x, y) = b.mid();
+        // The right edge's handle: a side handle, Shift held.
+        let p = b.d.design.layers[0].clone();
+        let patch = design::render_layer(&p, 0.0, f.w, f.h).unwrap();
+        let hx = f.x + patch.x + patch.w;
+        b.press(hx, y, true);
+        b.move_to(hx + 60, y, true);
+        b.release();
+        let k = b.key0(0);
+        assert!(k.sx > 1.1 && (k.sx - k.sy).abs() < 1e-4, "bigger in proportion: {} x {}", k.sx, k.sy);
+        let _ = x;
+    }
+
+    /// Clicking empty stage selects nothing (the panel offers adding instead);
+    /// the layer list's grip moves a layer to another level.
+    #[test]
+    fn nothing_selected_and_reordering() {
+        let mut b = Bench::new(3);
+        let f = b.d.frame_rect;
+        b.press(f.x + 4, f.y + 4, false);
+        b.release();
+        assert!(!b.d.chosen, "empty stage: nothing selected");
+        // The back layer's grip dragged above the list's first row: in front now.
+        let back = b.d.design.layers[0].name.clone();
+        b.d.layer_drag = Some(0);
+        b.inp.down[0] = true;
+        b.move_to(1300, 0, false); // (the row comes from the height)
+        b.release();
+        assert_eq!(b.d.design.layers[2].name, back, "moved to the front");
+        assert_eq!(b.d.design.layers.len(), 3);
     }
 
     #[test]

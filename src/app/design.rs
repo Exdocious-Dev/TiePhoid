@@ -75,11 +75,15 @@ pub struct Key {
     /// Letter colour at this keyframe (0xAARRGGBB; 0 = the layer's own),
     /// blended between keyframes.
     pub color: u32,
+    /// Width and height on top of `scale` (1 = as drawn): a layer can be
+    /// made wider or taller than it is, each on its own.
+    pub sx: f32,
+    pub sy: f32,
 }
 
 impl Default for Key {
     fn default() -> Self {
-        Key { t: 0.0, x: 0.5, y: 0.5, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Out, color: 0 }
+        Key { t: 0.0, x: 0.5, y: 0.5, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Out, color: 0, sx: 1.0, sy: 1.0 }
     }
 }
 
@@ -114,6 +118,12 @@ pub enum Content {
         path: String,
         /// Height as a share of the frame height, at scale 1.
         size: f32,
+        /// A colour laid over the picture (0xAARRGGBB, its alpha the strength; 0 = none).
+        tint: u32,
+        /// Mirrored left to right.
+        flip: bool,
+        /// Width and height can change on their own (else it keeps its shape).
+        stretch: bool,
     },
 }
 
@@ -291,7 +301,7 @@ impl Layer {
         let (a, b) = (k[i - 1], k[i]);
         let f = a.ease.apply(((t - a.t) / (b.t - a.t).max(1e-6)) as f32);
         let l = |p: f32, q: f32| p + (q - p) * f;
-        Key { t, x: l(a.x, b.x), y: l(a.y, b.y), scale: l(a.scale, b.scale), opacity: l(a.opacity, b.opacity).clamp(0.0, 1.0), rot: l(a.rot, b.rot), ease: a.ease, color: mix_color(a.color, b.color, self.base_color(), f) }
+        Key { t, x: l(a.x, b.x), y: l(a.y, b.y), scale: l(a.scale, b.scale), opacity: l(a.opacity, b.opacity).clamp(0.0, 1.0), rot: l(a.rot, b.rot), ease: a.ease, color: mix_color(a.color, b.color, self.base_color(), f), sx: l(a.sx, b.sx), sy: l(a.sy, b.sy) }
     }
 
     /// The layer's own letter colour (text), else white.
@@ -394,7 +404,10 @@ fn over(dst: &mut u32, col: u32, a: f32) {
 
 pub fn render_layer(l: &Layer, t: f64, w: i32, h: i32) -> Option<Patch> {
     let st = l.state(t);
-    let p = render_upright(l, st, w, h)?;
+    let mut p = render_upright(l, st, w, h)?;
+    if (st.sx - 1.0).abs() > 0.002 || (st.sy - 1.0).abs() > 0.002 {
+        p = stretch_patch(&p, st.sx, st.sy)?;
+    }
     let r = st.rot.rem_euclid(360.0);
     if r.min(360.0 - r) < 0.05 {
         return Some(p);
@@ -413,6 +426,44 @@ fn mix_color(a: u32, b: u32, base: u32, f: f32) -> u32 {
         ((x + (y - x) * f.clamp(0.0, 1.0)).round() as u32) << sh
     };
     ch(24) | ch(16) | ch(8) | ch(0)
+}
+
+/// `p` made `sx` times as wide and `sy` times as tall about its centre (smooth).
+pub fn stretch_patch(p: &Patch, sx: f32, sy: f32) -> Option<Patch> {
+    let (sx, sy) = (sx.clamp(0.02, 50.0), sy.clamp(0.02, 50.0));
+    let (nw, nh) = (((p.w as f32 * sx).round() as i32).max(1), ((p.h as f32 * sy).round() as i32).max(1));
+    if nw as i64 * nh as i64 > 40_000_000 {
+        return None;
+    }
+    let get = |x: i32, y: i32| -> [f32; 4] {
+        let (x, y) = (x.clamp(0, p.w - 1), y.clamp(0, p.h - 1));
+        let c = p.px[(y * p.w + x) as usize];
+        let a = (c >> 24) as f32 / 255.0;
+        [a, ((c >> 16) & 255) as f32 * a, ((c >> 8) & 255) as f32 * a, (c & 255) as f32 * a]
+    };
+    let mut px = vec![0u32; (nw * nh) as usize];
+    for y in 0..nh {
+        let fy = (y as f32 + 0.5) / sy - 0.5;
+        let y0 = fy.floor() as i32;
+        let ty = fy - y0 as f32;
+        for x in 0..nw {
+            let fx = (x as f32 + 0.5) / sx - 0.5;
+            let x0 = fx.floor() as i32;
+            let tx = fx - x0 as f32;
+            let (a, b, c, d) = (get(x0, y0), get(x0 + 1, y0), get(x0, y0 + 1), get(x0 + 1, y0 + 1));
+            let mut o = [0f32; 4];
+            for i in 0..4 {
+                o[i] = (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + d[i] * tx) * ty;
+            }
+            if o[0] <= 0.002 {
+                continue;
+            }
+            let ch = |v: f32| (v / o[0]).round().clamp(0.0, 255.0) as u32;
+            px[(y * nw + x) as usize] = ((o[0] * 255.0).round() as u32) << 24 | ch(o[1]) << 16 | ch(o[2]) << 8 | ch(o[3]);
+        }
+    }
+    let (cx, cy) = (p.x as f32 + p.w as f32 / 2.0, p.y as f32 + p.h as f32 / 2.0);
+    Some(Patch { x: (cx - nw as f32 / 2.0).round() as i32, y: (cy - nh as f32 / 2.0).round() as i32, w: nw, h: nh, px })
 }
 
 /// `p` turned `deg` degrees clockwise about its centre (smooth edges).
@@ -467,7 +518,7 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32) -> Option<Patch> {
     }
     let (cx, cy) = (st.x * w as f32, st.y * h as f32);
     match &l.content {
-        Content::Picture { path, size } => {
+        Content::Picture { path, size, tint, flip, .. } => {
             let img = picture(path)?;
             let ph = (size * h as f32 * st.scale).max(1.0);
             let pw = ph * img.w as f32 / img.h.max(1) as f32;
@@ -487,7 +538,17 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32) -> Option<Patch> {
                     if sx >= img.w {
                         continue;
                     }
-                    let p = img.px[sy * img.w + sx];
+                    let sx = if *flip { img.w - 1 - sx } else { sx };
+                    let mut p = img.px[sy * img.w + sx];
+                    if *tint != 0 {
+                        // The tint over the picture's own colours, by its strength.
+                        let k = (*tint >> 24) as f32 / 255.0;
+                        let ch = |sh: u32| {
+                            let (a, b) = (((p >> sh) & 255) as f32, ((*tint >> sh) & 255) as f32);
+                            ((a + (a * b / 255.0 - a) * k).round().clamp(0.0, 255.0) as u32) << sh
+                        };
+                        p = (p & 0xFF00_0000) | ch(16) | ch(8) | ch(0);
+                    }
                     let a = ((p >> 24) as f32 / 255.0) * st.opacity;
                     over(&mut px[(y * bw + x) as usize], p | 0xFF00_0000, a);
                 }
@@ -765,8 +826,8 @@ impl Design {
         let len = ((y0 - y1) / speed) as f64;
         let x = l.keys.first().map_or(0.5, |k| k.x);
         l.keys = vec![
-            Key { t: 0.0, x, y: y0, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Linear, color: 0 },
-            Key { t: len, x, y: y1, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Linear, color: 0 },
+            Key { t: 0.0, x, y: y0, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Linear, color: 0, sx: 1.0, sy: 1.0 },
+            Key { t: len, x, y: y1, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Linear, color: 0, sx: 1.0, sy: 1.0 },
         ];
         self.len = len.clamp(0.5, 600.0);
     }
@@ -791,12 +852,21 @@ impl Design {
                     }
                     o += &format!("words={}\nfont={}\nsize={size}\ncolor={color:08X}\noutline={outline:08X} {outline_w}\nshadow={}\ninner={}\nbox={boxed:08X}\nbold={}\nalign={align}\n", esc(text), esc(font), shadow.to_text(), inner.to_text(), *bold as u8);
                 }
-                Content::Picture { path, size } => {
+                Content::Picture { path, size, tint, flip, stretch } => {
                     o += &format!("picture={}\npath={}\nsize={size}\n", esc(&l.name), esc(path));
+                    if *stretch {
+                        o += "stretch=1\n";
+                    }
+                    if *tint != 0 {
+                        o += &format!("tint={tint:08X}\n");
+                    }
+                    if *flip {
+                        o += "flip=1\n";
+                    }
                 }
             }
             for k in &l.keys {
-                o += &format!("key={} {} {} {} {} {} {} {:08X}\n", k.t, k.x, k.y, k.scale, k.opacity, k.ease.id(), k.rot, k.color);
+                o += &format!("key={} {} {} {} {} {} {} {:08X} {} {}\n", k.t, k.x, k.y, k.scale, k.opacity, k.ease.id(), k.rot, k.color, k.sx, k.sy);
             }
         }
         o
@@ -828,11 +898,11 @@ impl Design {
                     l.keys.clear();
                     d.layers.push(l);
                 }
-                ("picture", _) => d.layers.push(Layer { name: unesc(v), content: Content::Picture { path: String::new(), size: 0.3 }, keys: Vec::new() }),
+                ("picture", _) => d.layers.push(Layer { name: unesc(v), content: Content::Picture { path: String::new(), size: 0.3, tint: 0, flip: false, stretch: false }, keys: Vec::new() }),
                 ("key", Some(l)) => {
                     let p: Vec<&str> = v.split(' ').collect();
                     let f = |i: usize, def: f32| p.get(i).and_then(|x| x.parse().ok()).unwrap_or(def);
-                    l.keys.push(Key { t: p.first().and_then(|x| x.parse().ok()).unwrap_or(0.0), x: f(1, 0.5), y: f(2, 0.5), scale: f(3, 1.0).max(0.0), opacity: f(4, 1.0).clamp(0.0, 1.0), rot: f(6, 0.0).clamp(-36000.0, 36000.0), ease: Ease::from_id(p.get(5).unwrap_or(&"")), color: p.get(7).and_then(|x| u32::from_str_radix(x, 16).ok()).unwrap_or(0) });
+                    l.keys.push(Key { t: p.first().and_then(|x| x.parse().ok()).unwrap_or(0.0), x: f(1, 0.5), y: f(2, 0.5), scale: f(3, 1.0).max(0.0), opacity: f(4, 1.0).clamp(0.0, 1.0), rot: f(6, 0.0).clamp(-36000.0, 36000.0), ease: Ease::from_id(p.get(5).unwrap_or(&"")), color: p.get(7).and_then(|x| u32::from_str_radix(x, 16).ok()).unwrap_or(0), sx: f(8, 1.0).clamp(0.05, 20.0), sy: f(9, 1.0).clamp(0.05, 20.0) });
                 }
                 (k, Some(l)) => match &mut l.content {
                     Content::Text { text, font, size, color, outline, outline_w, shadow, inner, boxed, bold, align, lines, spans } => match k {
@@ -866,9 +936,12 @@ impl Design {
                         "align" => *align = v.parse().unwrap_or(1u8).min(2),
                         _ => {}
                     },
-                    Content::Picture { path, size } => match k {
+                    Content::Picture { path, size, tint, flip, stretch } => match k {
+                        "stretch" => *stretch = v == "1",
                         "path" => *path = unesc(v),
                         "size" => *size = v.parse().unwrap_or(0.3f32).clamp(0.005, 3.0),
+                        "tint" => *tint = u32::from_str_radix(v, 16).unwrap_or(0),
+                        "flip" => *flip = v == "1",
                         _ => {}
                     },
                 },
@@ -922,7 +995,7 @@ pub fn save_preset(d: &Design, name: &str) -> std::io::Result<PathBuf> {
 
 /// The built-in presets.
 pub fn builtin_presets() -> Vec<Design> {
-    let key = |t: f64, x: f32, y: f32, scale: f32, opacity: f32, ease: Ease| Key { t, x, y, scale, opacity, rot: 0.0, ease, color: 0 };
+    let key = |t: f64, x: f32, y: f32, scale: f32, opacity: f32, ease: Ease| Key { t, x, y, scale, opacity, rot: 0.0, ease, color: 0, sx: 1.0, sy: 1.0 };
     let text = |words: &str, size: f32, color: u32, outline: u32, boxed: u32, keys: Vec<Key>| -> Layer {
         let mut l = Layer::text("Text", words, size, color);
         if let Content::Text { outline: o, boxed: b, shadow, .. } = &mut l.content {
@@ -999,7 +1072,7 @@ pub fn builtin_presets() -> Vec<Design> {
 /// Ready-made titles for videos (subscribe, newsletter, credits, like and
 /// comment): starting points to change and save as your own.
 pub fn template_presets() -> Vec<Design> {
-    let key = |t: f64, x: f32, y: f32, scale: f32, opacity: f32, ease: Ease| Key { t, x, y, scale, opacity, rot: 0.0, ease, color: 0 };
+    let key = |t: f64, x: f32, y: f32, scale: f32, opacity: f32, ease: Ease| Key { t, x, y, scale, opacity, rot: 0.0, ease, color: 0, sx: 1.0, sy: 1.0 };
     let text = |name: &str, words: &str, size: f32, color: u32, boxed: u32, bold: bool, keys: Vec<Key>| -> Layer {
         let mut l = Layer::text(name, words, size, color);
         if let Content::Text { boxed: b, bold: bd, shadow, .. } = &mut l.content {
@@ -1088,6 +1161,35 @@ pub fn file_name(p: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Width / height stretch and a picture's tint and mirror are saved; an
+    /// older key line (without them) reads as the layer's own shape.
+    #[test]
+    fn stretch_tint_and_mirror_are_saved() {
+        use super::{Content, Design, Key, Layer};
+        let mut d = Design { name: "t".into(), layers: Vec::new(), len: 3.0, roll: 0.0, sounds: Vec::new() };
+        let mut l = Layer::text("Pic", "", 0.1, 0);
+        l.content = Content::Picture { path: "C:/x.png".into(), size: 0.4, tint: 0x80FF_0000, flip: true, stretch: true };
+        l.keys = vec![Key { sx: 2.0, sy: 0.5, ..Key::default() }];
+        d.layers.push(l);
+        let back = Design::from_text(&d.to_text()).unwrap();
+        assert_eq!(back.layers[0].keys[0].sx, 2.0);
+        assert_eq!(back.layers[0].keys[0].sy, 0.5);
+        assert!(matches!(back.layers[0].content, Content::Picture { tint: 0x80FF_0000, flip: true, stretch: true, .. }));
+        let old = d.to_text().replace(" 2 0.5\n", "\n");
+        let old = Design::from_text(&old).unwrap();
+        assert_eq!((old.layers[0].keys[0].sx, old.layers[0].keys[0].sy), (1.0, 1.0));
+    }
+
+    /// A stretched patch is that much wider / taller, about the same centre.
+    #[test]
+    fn stretching_keeps_the_centre() {
+        let p = super::Patch { x: 100, y: 50, w: 40, h: 20, px: vec![0xFFFF_FFFF; 800] };
+        let q = super::stretch_patch(&p, 2.0, 0.5).unwrap();
+        assert_eq!((q.w, q.h), (80, 10));
+        assert_eq!((q.x + q.w / 2, q.y + q.h / 2), (120, 60));
+        assert!(q.px.iter().all(|c| *c == 0xFFFF_FFFF));
+    }
+
     /// Drop and inner shadows: each lands where its direction and distance put
     /// it, in its colour; both are saved; older files ("shadow=1") open with
     /// the drop shadow as it always was.

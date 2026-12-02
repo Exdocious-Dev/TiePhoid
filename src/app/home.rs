@@ -183,7 +183,7 @@ pub struct Home {
     open: Option<String>,
     pub form: Option<Form>,
     /// Offices with their episodes, read every few seconds (not every frame).
-    cache: Option<(Instant, Vec<(Office, Vec<(office::Entry, String)>)>)>,
+    cache: Option<(Instant, Vec<(Office, Vec<(office::Entry, String)>, (usize, usize))>)>,
     /// Offices oldest first (else newest first); None until read from the settings folder.
     oldest_first: Option<bool>,
     /// The project open behind the home screen (it can't be renamed or deleted).
@@ -270,7 +270,7 @@ impl Home {
         self.recent_cache = None;
     }
 
-    fn offices(&mut self) -> Vec<(Office, Vec<(office::Entry, String)>)> {
+    fn offices(&mut self) -> Vec<(Office, Vec<(office::Entry, String)>, (usize, usize))> {
         if let Some((t, v)) = &self.cache {
             if t.elapsed() < Duration::from_secs(3) {
                 return v.clone();
@@ -281,17 +281,25 @@ impl Home {
         if !self.oldest_first() {
             offices.reverse();
         }
-        let v: Vec<(Office, Vec<(office::Entry, String)>)> = offices
+        let v: Vec<(Office, Vec<(office::Entry, String)>, (usize, usize))> = offices
             .into_iter()
             .map(|o| {
-                let eps = office::entries(&o)
+                let eps: Vec<(office::Entry, String)> = office::entries(&o)
                     .into_iter()
                     .map(|e| {
-                        let when = std::fs::metadata(&e.path).ok().and_then(|m| m.modified().ok()).map(date_text).unwrap_or_default();
+                        let mut when = std::fs::metadata(&e.path).ok().and_then(|m| m.modified().ok()).map(date_text).unwrap_or_default();
+                        // Who is working on it now (a shared office).
+                        let team = super::team::summary(&e.path);
+                        if !team.is_empty() {
+                            when = format!("{team} - {when}");
+                        }
                         (e, when)
                     })
                     .collect();
-                (o, eps)
+                // Working together: episodes someone has taken, and being worked on now.
+                let taken = eps.iter().filter(|(e, _)| !super::team::takes(&e.path).is_empty()).count();
+                let busy = eps.iter().filter(|(e, _)| !super::team::others(&e.path, "").is_empty()).count();
+                (o, eps, (taken, busy))
             })
             .collect();
         self.cache = Some((Instant::now(), v.clone()));
@@ -496,7 +504,7 @@ impl Home {
         let head_h = rh + 16 * s;
         let heights: Vec<i32> = offices
             .iter()
-            .map(|(o, eps)| {
+            .map(|(o, eps, _)| {
                 let open = self.open.as_deref() == Some(o.name.as_str());
                 head_h + if open { (eps.len().max(1) as i32) * (rh + 4 * s) + 8 * s } else { 0 }
             })
@@ -505,7 +513,7 @@ impl Home {
         let list = ui.vscroll(id_n("home-bar", 1), list, &mut self.scroll[1], content, 40 * s);
         ui.c.push_clip(list);
         let mut y = list.y - self.scroll[1];
-        for (i, (o, eps)) in offices.iter().enumerate() {
+        for (i, (o, eps, (taken, busy))) in offices.iter().enumerate() {
             let cr = Rect::new(list.x, y, list.w, heights[i]);
             y += heights[i] + 6 * s;
             if cr.bottom() < list.y || cr.y > list.bottom() {
@@ -557,10 +565,16 @@ impl Home {
             let missing = eps.iter().filter(|e| e.0.missing).count();
             let count = eps.len() - missing;
             let lock = if o.guard.is_empty() { "" } else { "supervised   " };
+            let team = match (*taken, *busy) {
+                (0, 0) => String::new(),
+                (t, 0) => format!(", {t} taken"),
+                (0, b) => format!(", {b} being worked on"),
+                (t, b) => format!(", {t} taken, {b} being worked on"),
+            };
             let detail = if missing > 0 {
-                format!("{lock}{count} episode{}, {missing} missing   next: {next}", if count == 1 { "" } else { "s" })
+                format!("{lock}{count} episode{}{team}, {missing} missing   next: {next}", if count == 1 { "" } else { "s" })
             } else {
-                format!("{lock}{count} episode{}   next: {next}", if count == 1 { "" } else { "s" })
+                format!("{lock}{count} episode{}{team}   next: {next}", if count == 1 { "" } else { "s" })
             };
             let arrow = if open { "v" } else { ">" };
             Self::card_text(ui, Rect::new(cr.x + 10 * s, cr.y, head.w - 24 * s, head_h), &format!("{arrow}  {}", o.name), &detail, if b.hovered { th.accent_hover } else { th.text });

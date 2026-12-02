@@ -27,6 +27,8 @@ pub use win32::run;
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod x11;
+#[cfg(target_os = "linux")]
+mod vaapi;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use x11::run;
 
@@ -153,6 +155,9 @@ pub enum WindowCmd {
     Close,
     /// Fill the whole screen (no taskbar) or go back.
     Fullscreen(bool),
+    /// A small window of this size (pixels), centred on the screen (the
+    /// window Tiephoid starts with); None: back to how it was.
+    Compact(Option<(i32, i32)>),
 }
 
 /// What a point of the window is, for the OS (dragging / snapping the window).
@@ -409,7 +414,14 @@ pub fn hardware_codecs() -> Vec<(String, String)> {
         })
         .clone()
     }
-    #[cfg(not(windows))]
+    // Linux: the graphics card's VA-API decoders (listed; decoding through them
+    // is the next stage, Tiephoid's own decoders play everything meanwhile).
+    #[cfg(target_os = "linux")]
+    {
+        static LIST: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
+        LIST.get_or_init(vaapi::decoders).clone()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     Vec::new()
 }
 

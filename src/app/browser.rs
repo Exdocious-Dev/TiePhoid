@@ -83,6 +83,8 @@ pub struct FileBrowser {
     pub save_ext: &'static str,
     /// Opened for the Title designer: shown in its window when it has one.
     pub for_designer: bool,
+    /// Adding files to a library (not importing them into the project).
+    pub for_library: Option<super::libstore::Scope>,
 }
 
 fn human_size(b: u64) -> String {
@@ -142,6 +144,7 @@ impl FileBrowser {
             recent: Vec::new(),
             save_ext: EXTENSION,
             for_designer: false,
+            for_library: None,
         };
         b.load();
         b

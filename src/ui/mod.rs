@@ -817,6 +817,27 @@ impl<'a> Ui<'a> {
         b.clicked
     }
 
+    /// An option button (one of several, a round mark) with its label;
+    /// true when clicked.
+    pub fn radio(&mut self, wid: u64, r: Rect, label: &str, selected: bool) -> bool {
+        let b = self.behave(wid, r);
+        #[cfg(test)]
+        audit::label(wid, label);
+        let th = self.th;
+        let s = self.m.s;
+        let d = 12 * s;
+        let bx = Rect::new(r.x, r.cy() - d / 2, d, d);
+        self.c.fill_round_rect(bx, d / 2, if b.hovered { th.button_hover } else { th.panel_alt });
+        self.outline(bx, d / 2, b.hovered || selected);
+        if selected {
+            let dot = bx.shrink(3 * s);
+            self.c.fill_round_rect(dot, dot.w / 2, if b.hovered { th.accent_hover } else { th.accent });
+        }
+        let tr = Rect::new(bx.right() + 6 * s, r.y, r.w - d - 6 * s, r.h);
+        self.text_left(tr, label, th.text);
+        b.clicked
+    }
+
     /// Horizontal slider for a value in `0..=1`. Returns true while changed.
     pub fn slider(&mut self, wid: u64, r: Rect, v: &mut f32) -> bool {
         let b = self.behave(wid, r);

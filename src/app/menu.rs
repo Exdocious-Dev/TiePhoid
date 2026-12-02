@@ -34,6 +34,10 @@ pub enum Action {
     Save,
     SaveAs,
     ImportMedia,
+    /// Files chosen to go into a library (global or local).
+    LibraryAdd(super::libstore::Scope),
+    /// Library files brought into the project.
+    UseFiles(Vec<std::path::PathBuf>),
     /// Import a file, then clip (id) plays it instead (Replace media > Choose a file).
     ReplaceFromFile(u64),
     Export,

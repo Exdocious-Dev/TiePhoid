@@ -33,6 +33,11 @@ pub mod prefs_dialog;
 pub mod proxy;
 mod project_ops;
 pub mod quiet;
+pub mod install_dialog;
+pub mod libstore;
+pub mod merge;
+pub mod team;
+pub mod team_dialog;
 pub mod safe_write;
 pub mod gpu_fx;
 pub mod scenes;
@@ -89,6 +94,15 @@ pub struct Tiephoid {
     pop_windows: bool,
     /// "Save layout as workstation": the name being typed, and an error.
     ws_prompt: Option<(crate::ui::textfield::TextField, String)>,
+    /// Help > Install Tiephoid...: the licence and the choices.
+    install_dialog: Option<install_dialog::InstallDialog>,
+    /// Music just imported: which to keep in a library (ticked), and which one.
+    lib_prompt: Option<(Vec<(PathBuf, bool)>, libstore::Scope, i32)>,
+    /// The first start, until the licence is accepted: the files to open and
+    /// the session to start (nothing opens before).
+    held_start: Option<(Vec<PathBuf>, Option<PathBuf>, bool)>,
+    /// The first window's size asked of the system (it is only the dialog).
+    compact_sent: Option<(i32, i32)>,
     /// The layout as last remembered (it comes back at the next start).
     last_dock: String,
     /// Bumped when a popup that is already open is opened again (its window comes to the front).
@@ -116,6 +130,9 @@ pub struct Tiephoid {
     fullscreen_since: std::time::Instant,
     /// A transition sound being listened to, and when it ends.
     sound_preview: Option<(audio::Engine, std::time::Instant)>,
+    /// The Title designer's preview sound: its player, the designer's time last
+    /// frame, and what it plays (sounds and length: a change starts it afresh).
+    designer_sound: Option<(audio::Engine, f64, u64)>,
     /// Running playback engine and whether it serves the program (true) or
     /// the source monitor (false).
     engine: Option<(audio::Engine, bool)>,
@@ -142,6 +159,10 @@ pub struct Tiephoid {
     dirty: (bool, Option<std::time::Instant>),
     /// Question dialog (save changes? / recover?).
     ask: Option<Ask>,
+    /// Working together: the project file as we know it, who else is on it.
+    team: team::TeamState,
+    /// The Team dialog (who is on the episode, work orders, notes).
+    team_dialog: Option<team_dialog::TeamDialog>,
     /// What to do after the Save As browser saves (e.g. quit).
     after_save: Option<Then>,
     /// The window asked to close (handled at the next frame).
@@ -189,6 +210,10 @@ impl Tiephoid {
             cc_win: None,
             pop_windows: crate::platform::popup_windows() && !cfg!(test),
             ws_prompt: None,
+            install_dialog: None,
+            lib_prompt: None,
+            held_start: None,
+            compact_sent: None,
             last_dock: String::new(),
             designer_res: None,
             support_hidden: false,
@@ -202,6 +227,7 @@ impl Tiephoid {
             fullscreen_window: false,
             fullscreen_since: std::time::Instant::now(),
             sound_preview: None,
+            designer_sound: None,
             prefs: Prefs::load(),
             prefs_dialog: None,
             engine: None,
@@ -218,6 +244,8 @@ impl Tiephoid {
             saved_text: String::new(),
             dirty: (false, None),
             ask: None,
+            team: team::TeamState::default(),
+            team_dialog: None,
             after_save: None,
             close_requested: false,
             session: false,
@@ -237,7 +265,23 @@ impl Tiephoid {
         };
         app.apply_prefs(true);
         app.mark_saved();
-        // A project (double-clicked .tieproj) opens; media files are imported.
+        // A copy that isn't installed starts with its one window: Run portable
+        // (the licence first, every time), Install / Update, or Cancel; nothing
+        // else opens before. (TIEPHOID_NO_WELCOME=1 skips it while developing.)
+        let first = !cfg!(test) && !crate::platform::install::is_installed() && std::env::var_os("TIEPHOID_NO_WELCOME").is_none();
+        if first {
+            app.install_dialog = Some(install_dialog::InstallDialog::welcome());
+            app.held_start = Some((files, None, false));
+            return app;
+        }
+        app.open_start_files(files);
+        app
+    }
+
+    /// The files Tiephoid was started with: a project (double-clicked
+    /// .tieproj) opens, media files are imported; none, the home screen.
+    fn open_start_files(&mut self, files: Vec<PathBuf>) {
+        let app = self;
         let (projects, media): (Vec<PathBuf>, Vec<PathBuf>) = files.into_iter().partition(|p| browser::is_project(p));
         // Started without a project or media: the home screen.
         if projects.is_empty() && media.is_empty() {
@@ -249,7 +293,79 @@ impl Tiephoid {
         if !media.is_empty() {
             app.import_paths(&media, None);
         }
-        app
+    }
+
+    /// The licence accepted at the first start: remembered, then what was held
+    /// back opens and the session starts.
+    fn finish_first_start(&mut self) {
+        self.prefs.licence_accepted = VERSION.to_string();
+        save_prefs_into(&self.prefs, &mut self.status);
+        if let Some((files, project, session)) = self.held_start.take() {
+            self.open_start_files(files);
+            if session {
+                self.start_session(project);
+            }
+        }
+    }
+
+    /// A frame of the first start: only the licence and the choice, on the
+    /// plain background (nothing of the editor behind it).
+    fn first_start_frame(&mut self, canvas: &mut Canvas) -> FrameOutput {
+        let th = crate::ui::theme::current();
+        let m = Metrics::new(self.scale);
+        self.ui.cursor = Cursor::Arrow;
+        self.ui.caret_shown = false;
+        self.ui.ring.new_frame();
+        if std::mem::take(&mut self.close_requested) {
+            self.quit = true;
+        }
+        let (res, cursor) = {
+            let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: false };
+            let res = self.install_dialog.as_mut().map(|d| d.draw(&mut ui));
+            ui.draw_tip();
+            if self.input.released[0] {
+                ui.st.active = 0;
+            }
+            (res, ui.st.cursor)
+        };
+        let busy = self.install_dialog.as_ref().is_some_and(|d| d.busy());
+        let mut window = None;
+        if let Some(d) = self.install_dialog.as_ref() {
+            // The window is just the dialog: its size for the page shown, and its
+            // title bar the part that drags the window.
+            let bar_h = if crate::platform::custom_title_bar() { m.menu_h } else { 0 };
+            let want = d.wanted_size(m.s, bar_h);
+            if self.compact_sent != Some(want) {
+                self.compact_sent = Some(want);
+                window = Some(crate::platform::WindowCmd::Compact(Some(want)));
+            }
+            if let Some((h, buttons_x)) = d.caption {
+                self.bar_layout = menu::BarLayout { menus_end: 0, buttons_x, height: h };
+            }
+        }
+        match res {
+            Some(install_dialog::InstallUi::Quit) | Some(install_dialog::InstallUi::Closed) => self.quit = true,
+            Some(install_dialog::InstallUi::Minimize) => window = Some(crate::platform::WindowCmd::Minimize),
+            Some(install_dialog::InstallUi::RunPortable) => {
+                // The editor's own window again.
+                window = Some(crate::platform::WindowCmd::Compact(None));
+                self.compact_sent = None;
+                // Portable: its settings and data beside it (a read-only drive: the user folder).
+                if let Err(e) = crate::platform::install::run_here_portable() {
+                    self.status = format!("Running portable with your settings in your user folder ({e})");
+                }
+                self.install_dialog = None;
+                self.prefs = Prefs::load();
+                self.apply_prefs(true);
+                self.finish_first_start();
+            }
+            Some(install_dialog::InstallUi::StartInstalled(exe)) => {
+                let _ = std::process::Command::new(&exe).spawn(); // the installed copy starts; this one closes either way
+                self.quit = true;
+            }
+            _ => {}
+        }
+        FrameOutput { cursor, quit: self.quit, animate: busy, window, wake_ms: crate::ui::textfield::caret_wake(&self.ui), ..Default::default() }
     }
 
     /// Put the preferences into effect. `startup` also sets the "at start"
@@ -786,9 +902,13 @@ impl Tiephoid {
                     self.guard(Then::OpenPath(p));
                 }
             }
-            Action::Install | Action::Uninstall => {
+            Action::Install => {
                 self.menu.close();
-                let r = if matches!(a, Action::Install) { crate::platform::install::request_install() } else { crate::platform::install::request_uninstall() };
+                self.install_dialog = Some(install_dialog::InstallDialog::from_help());
+            }
+            Action::Uninstall => {
+                self.menu.close();
+                let r = crate::platform::install::request_uninstall();
                 self.status = match r {
                     Ok(m) => m.lines().next().unwrap_or("").to_string(),
                     Err(e) => format!("Could not do that: {e}"),
@@ -808,6 +928,12 @@ impl Tiephoid {
                 self.replace_target = Some(cid);
                 self.apply(Action::ImportMedia);
             }
+            Action::LibraryAdd(scope) => {
+                let mut b = FileBrowser::new(self.last_dir.clone());
+                b.for_library = Some(scope);
+                self.browser = Some(b);
+            }
+            Action::UseFiles(paths) => self.import_paths(&paths, None),
             Action::ImportMedia => {
                 self.menu.close();
                 let mut start = self.last_dir.clone();
@@ -1274,6 +1400,9 @@ impl Tiephoid {
             if designer_here && self.browser.is_none() && k == Key::Space {
                 continue; // Space plays the title in the designer
             }
+            if designer_here && self.browser.is_none() && m.ctrl && matches!(k, Key::Char('z' | 'Z' | 'y' | 'Y')) {
+                continue; // the designer's own undo / redo
+            }
             if self.browser.is_some() {
                 if k == Key::Escape {
                     self.browser = None;
@@ -1286,6 +1415,9 @@ impl Tiephoid {
                     self.modal = None;
                 }
                 continue;
+            }
+            if self.install_dialog.is_some() || self.lib_prompt.is_some() || self.team_dialog.is_some() {
+                continue; // the Install dialog / library question reads its own keys
             }
             if self.ws_prompt.is_some() {
                 if k == Key::Escape {
@@ -1387,12 +1519,20 @@ impl Tiephoid {
         canvas.clear(th.app_bg);
         self.ui.cursor = Cursor::Arrow;
         self.editor.overlays.clear();
+        // What the libraries need to know: the project's file and who is working.
+        self.editor.project_file = self.project_path.clone();
+        self.sync_user_name();
+        // The first start: the licence before anything else.
+        if self.install_dialog.as_ref().is_some_and(|d| d.first_start()) {
+            return self.first_start_frame(canvas);
+        }
 
         let mut actions = Vec::new();
         if std::mem::take(&mut self.close_requested) && self.ask.is_none() {
             self.guard(Then::Quit);
         }
         self.autosave_tick();
+        self.team_tick();
         let title = self.project_title();
         self.handle_keys(&mut actions);
         if let Some(program) = self.editor.fullscreen {
@@ -1412,6 +1552,9 @@ impl Tiephoid {
         let overlay = self.menu.is_open()
             || self.modal.is_some()
             || self.ws_prompt.is_some()
+            || self.install_dialog.is_some()
+            || self.lib_prompt.is_some()
+            || self.team_dialog.is_some()
             || self.browser.is_some()
             || (self.export_dialog.is_some() && !self.pop_windows)
             || (self.prefs_dialog.is_some() && !self.pop_windows)
@@ -1842,8 +1985,7 @@ impl Tiephoid {
                 match support_pill(&mut ui, inner) {
                     SupportPill::Open => {
                         if !cfg!(test) {
-                            let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
-                            let _ = std::process::Command::new(prog).arg(SUPPORT_URL).spawn(); // a browser not opening leaves nothing to undo
+                            open_support();
                         }
                     }
                     SupportPill::Hide => self.support_hidden = true,
@@ -1855,7 +1997,21 @@ impl Tiephoid {
             };
             let iw = ui.measure(&info);
             ui.text_right(inner, &info, th.text_faint);
-            let left = Rect::new(inner.x, inner.y, (inner.w - iw - 20 * s).max(0), inner.h);
+            let mut left = Rect::new(inner.x, inner.y, (inner.w - iw - 20 * s).max(0), inner.h);
+            // An office episode: who else is on it; click for the Team dialog.
+            if self.team.here_for.is_some() {
+                let label = if self.team.others.is_empty() { "Team: just you".to_string() } else { format!("Team: {}", self.team.others.iter().map(|w| w.name.as_str()).collect::<Vec<_>>().join(", ")) };
+                let label = crate::gfx::font::ellipsize(&label, 220 * s, s);
+                let cw = timeline_popups::chip_w(&ui, &label);
+                if left.w > cw + 200 * s {
+                    let cr = Rect::new(left.right() - cw, left.y + (left.h - m.row_h) / 2, cw, m.row_h);
+                    ui.tip(cr, "Working together: who is on this episode, who has taken what, and notes for everyone");
+                    if timeline_popups::chip(&mut ui, id("status-team"), cr, &label, !self.team.others.is_empty()) {
+                        self.team_dialog = Some(team_dialog::TeamDialog::default());
+                    }
+                    left.w -= cw + 12 * s;
+                }
+            }
             ui.text_left(left, &self.status, th.text_dim);
         }
 
@@ -1935,10 +2091,48 @@ impl Tiephoid {
             }
         }
         let mut to_import = None;
+        // Files to add to a library (after drawing): which library, the files, copy or the usual.
+        let mut lib_add: Option<(libstore::Scope, Vec<PathBuf>, Option<bool>)> = None;
         let mut to_open = None;
         let mut to_save = None;
         let mut export_target: Option<PathBuf> = None;
         let mut used_folder: Option<PathBuf>;
+        // The Team dialog.
+        let mut team_out = team_dialog::TeamOut::None;
+        if let (Some(d), Some(p)) = (self.team_dialog.as_mut(), self.team.here_for.clone()) {
+            let was = ui.blocked;
+            ui.blocked = false;
+            team_out = d.draw(&mut ui, &p, &self.editor.user_name, self.editor.program.position);
+            ui.blocked = was;
+        } else if self.team_dialog.is_some() {
+            self.team_dialog = None; // the episode was closed
+        }
+        // Music just imported: keep any of it in a library?
+        if self.lib_prompt.is_some() {
+            let was = ui.blocked;
+            ui.blocked = false;
+            let local_ok = libstore::local_dir(self.project_path.as_deref()).is_some();
+            if let Some((scope, files)) = draw_lib_prompt(&mut ui, &mut self.lib_prompt, local_ok) {
+                lib_add = Some((scope, files, Some(true)));
+            }
+            ui.blocked = was;
+        }
+        // The Install dialog, over everything.
+        if let Some(d) = self.install_dialog.as_mut() {
+            let was = ui.blocked;
+            ui.blocked = false;
+            match d.draw(&mut ui) {
+                install_dialog::InstallUi::None => {}
+                install_dialog::InstallUi::StartInstalled(exe) => {
+                    self.install_dialog = None;
+                    let _ = std::process::Command::new(&exe).spawn(); // the installed copy starts; this one stays open
+                    self.status = "Tiephoid is installed and started".into();
+                }
+                // (Quit and Run portable only come from the first window, handled there.)
+                _ => self.install_dialog = None,
+            }
+            ui.blocked = was;
+        }
         // (The designer's file browser is drawn in its own window when it has one.)
         let in_designer = designer_popped;
         if let Some(b) = self.browser.as_mut().filter(|b| !(b.for_designer && in_designer)) {
@@ -1947,6 +2141,7 @@ impl Tiephoid {
             let for_export = b.is_export();
             let for_srt = b.save_ext == "srt";
             let for_png = b.save_ext == "png";
+            let for_lib = b.for_library;
             let for_sound = b.save_ext == "sound";
             let for_cube = b.save_ext == "cube";
             match b.draw(&mut ui) {
@@ -1992,6 +2187,12 @@ impl Tiephoid {
                     self.browser = None;
                     self.after_save = None;
                     self.replace_target = None;
+                }
+                BrowserResult::Import(paths) if for_lib.is_some() => {
+                    self.browser = None;
+                    if let Some(scope) = for_lib {
+                        lib_add = Some((scope, paths, None));
+                    }
                 }
                 BrowserResult::Import(paths) => {
                     to_import = Some(paths);
@@ -2116,6 +2317,11 @@ impl Tiephoid {
         self.editor.dropped = None;
         if let Some(paths) = to_import {
             self.import_paths(&paths, None);
+            self.ask_library(&paths);
+        }
+        self.team_answer(team_out);
+        if let Some((scope, files, copy)) = lib_add {
+            self.status = self.add_to_library(scope, &files, copy);
         }
         if let Some(p) = to_open {
             self.open_path(&p);
@@ -2193,6 +2399,7 @@ impl Tiephoid {
                 || self.sound_preview.is_some()
                 || self.tip_wait
                 || self.ui.animating
+                || self.designer.as_ref().is_some_and(|d| d.wants_frames())
                 || !self.editor.proxy_jobs.is_empty()
                 || self.editor.fx_drag.is_some(),
             // The caret's blink, and the support reminder's next glow.
@@ -2243,6 +2450,62 @@ fn designer_browser_result(designer: &mut Option<designer::Designer>, browser: &
     *browser = None;
 }
 
+/// "Keep this music in a library?": a tick per file, Global / Local, Add / Not now.
+fn draw_lib_prompt(ui: &mut Ui, prompt: &mut Option<(Vec<(PathBuf, bool)>, libstore::Scope, i32)>, local_ok: bool) -> Option<(libstore::Scope, Vec<PathBuf>)> {
+    let th = ui.th;
+    let s = ui.s();
+    let rh = ui.m.row_h;
+    let full = ui.c.bounds();
+    let (files, scope, scroll) = prompt.as_mut()?;
+    ui.c.fill_rect(full, with_alpha(0, 120));
+    let w = (560 * s).min(full.w - 30 * s);
+    let list_h = (files.len() as i32 * (rh + 2 * s)).min(8 * rh);
+    let h = (list_h + 7 * rh + 40 * s).min(full.h - 30 * s);
+    let b = full.center_sized(w, h);
+    ui.popup_box(b);
+    let inner = b.shrink_xy(16 * s, 12 * s);
+    let mut y = inner.y;
+    ui.text_left(Rect::new(inner.x, y, inner.w, rh), "Keep this music in a library?", th.text);
+    y += rh + 4 * s;
+    y += ui.text_wrap(Rect::new(inner.x, y, inner.w, 2 * rh), "Ticked files are copied into the library for every project to use (theme songs, music beds). The others are only used here, where they are.", th.text_faint) + 4 * s;
+    let mut x = inner.x;
+    for (k, sc, label) in [(0usize, libstore::Scope::Global, "Global (every project)"), (1, libstore::Scope::Local, "Local (this office / project)")] {
+        let cw = timeline_popups::chip_w(ui, label);
+        let cr = Rect::new(x, y, cw, rh);
+        if (sc == libstore::Scope::Global || local_ok) && timeline_popups::chip(ui, id_n("libq-scope", k), cr, label, *scope == sc) {
+            *scope = sc;
+        }
+        x += cw + 6 * s;
+    }
+    y += rh + 6 * s;
+    let list = Rect::new(inner.x, y, inner.w, list_h);
+    let view = ui.vscroll(id("libq-bar"), list, scroll, files.len() as i32 * (rh + 2 * s), rh * 2);
+    ui.c.push_clip(view);
+    for (i, (p, on)) in files.iter_mut().enumerate() {
+        let r = Rect::new(view.x, view.y + i as i32 * (rh + 2 * s) - *scroll, view.w, rh);
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        ui.checkbox(id_n("libq-file", i), r, &name, on);
+    }
+    ui.c.pop_clip();
+    let bw = 150 * s;
+    let add = Rect::new(inner.right() - bw, inner.bottom() - rh - 4 * s, bw, rh + 4 * s);
+    let not = Rect::new(add.x - 110 * s - 8 * s, add.y, 110 * s, add.h);
+    let n_on = files.iter().filter(|f| f.1).count();
+    let go = ui.accent_button(id("libq-add"), add, &format!("Add the ticked ({n_on})"));
+    let skip = ui.button(id("libq-not"), not, "Not now") || ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape);
+    if go {
+        let (files, scope) = (files.clone(), *scope);
+        *prompt = None;
+        let chosen: Vec<PathBuf> = files.into_iter().filter(|f| f.1).map(|f| f.0).collect();
+        return (!chosen.is_empty()).then_some((scope, chosen));
+    }
+    if skip {
+        *prompt = None;
+    }
+    None
+}
+
+
 const POP_DESIGNER: u64 = 5;
 
 impl Tiephoid {
@@ -2252,6 +2515,114 @@ impl Tiephoid {
     }
 
     /// Whether the Title designer is in its own window now.
+    /// The Title designer playing: its sounds play with it, from its playhead
+    /// (started again when it loops round or its sounds change; stopped with it).
+    fn designer_sound_tick(&mut self) {
+        let Some(d) = self.designer.as_ref().filter(|d| d.is_playing()) else {
+            self.designer_sound = None;
+            return;
+        };
+        let (t, design) = (d.time(), d.design.clone());
+        let mut sig: u64 = design.len.to_bits();
+        for snd in &design.sounds {
+            sig = sig.rotate_left(7) ^ snd.t.to_bits() ^ (snd.db.to_bits() as u64) ^ snd.name.bytes().fold(0u64, |a, b| a.rotate_left(5) ^ b as u64);
+        }
+        let fresh = match &self.designer_sound {
+            Some((_, last_t, s)) => *s != sig || t + 1e-3 < *last_t,
+            None => true,
+        };
+        if fresh {
+            let title = titles::Title { start: 0.0, end: design.len, design };
+            let srcs = sounds::title_sources(std::slice::from_ref(&title));
+            let gain = if self.editor.muted { 0.0 } else { self.editor.volume };
+            self.designer_sound = Some((audio::Engine::start(srcs, t, gain, 0), t, sig));
+        } else if let Some(ds) = self.designer_sound.as_mut() {
+            ds.1 = t;
+        }
+    }
+
+    /// Adds files to a library (small things copied in, video referenced);
+    /// what happened, for the status bar.
+    fn add_to_library(&mut self, scope: libstore::Scope, paths: &[PathBuf], copy: Option<bool>) -> String {
+        let Some(dir) = libstore::dir_of(scope, self.project_path.as_deref()) else {
+            return "Save the project first: its local library is kept beside it".into();
+        };
+        let user = self.editor.user_name.clone();
+        let (mut ok, mut err) = (0, None);
+        for p in paths.iter().filter(|p| p.is_file()) {
+            match libstore::add(scope, &dir, p, copy.unwrap_or_else(|| libstore::copy_by_default(p)), &user) {
+                Ok(_) => ok += 1,
+                Err(e) => err = Some(e),
+            }
+        }
+        self.editor.lib.shelf = true;
+        self.editor.lib.scope = Some(scope);
+        match err {
+            Some(e) => format!("{ok} added to the library; one couldn't be: {e}"),
+            None => format!("{ok} file(s) added to the {} library", if scope == libstore::Scope::Global { "global" } else { "local" }),
+        }
+    }
+
+    /// Music among files just imported: asks which to keep in a library.
+    fn ask_library(&mut self, paths: &[PathBuf]) {
+        let music: Vec<(PathBuf, bool)> = paths.iter().filter(|p| p.is_file() && libstore::is_music(p)).map(|p| (p.clone(), true)).collect();
+        if music.is_empty() || cfg!(test) {
+            return;
+        }
+        let scope = if self.project_path.as_deref().and_then(office::office_dir_of).is_some() { libstore::Scope::Local } else { libstore::Scope::Global };
+        self.lib_prompt = Some((music, scope, 0));
+    }
+
+    /// The Team dialog's choice, acted on.
+    fn team_answer(&mut self, out: team_dialog::TeamOut) {
+        use team_dialog::TeamOut;
+        let Some(p) = self.team.here_for.clone() else { return };
+        let user = self.editor.user_name.clone();
+        let res = match out {
+            TeamOut::None => return,
+            TeamOut::Close => {
+                self.team_dialog = None;
+                return;
+            }
+            TeamOut::Take(part) => team::take(&p, &user, &part).map(|_| {
+                self.team.part = part.clone();
+                if part.is_empty() { "You have taken this episode".to_string() } else { format!("You have taken: {part}") }
+            }),
+            TeamOut::LetGo => {
+                team::let_go(&p, &user);
+                self.team.part.clear();
+                Ok("You let go of what you had taken".to_string())
+            }
+            TeamOut::Note(text, t) => team::add_note_at(&p, &user, &text, t).map(|_| match t {
+                Some(t) => format!("Note added at {} for everyone on this episode", team_dialog::tc(t)),
+                None => "Note added for everyone on this episode".to_string(),
+            }),
+            TeamOut::Seek(t) => {
+                self.editor.program.playing = false;
+                self.editor.program.position = t.clamp(0.0, self.editor.duration.max(t));
+                self.editor.reveal = Some(t);
+                self.team_dialog = None;
+                return;
+            }
+        };
+        self.team.last_check = None; // the timeline's notes are read again at once
+        self.team.last_here = None; // the part shows in our working file at once
+        if let Some(d) = self.team_dialog.as_mut() {
+            d.refresh();
+        }
+        self.status = match res {
+            Ok(m) => m,
+            Err(e) => format!("Couldn't write to the episode's Team folder: {e}"),
+        };
+    }
+
+    /// Who is working: the name in Preferences, else the computer's user name.
+    pub(crate) fn sync_user_name(&mut self) {
+        if self.editor.user_name.is_empty() || (!self.prefs.user_name.trim().is_empty() && self.editor.user_name != self.prefs.user_name.trim()) {
+            self.editor.user_name = if self.prefs.user_name.trim().is_empty() { std::env::var("USERNAME").or_else(|_| std::env::var("USER")).unwrap_or_else(|_| "me".into()) } else { self.prefs.user_name.trim().to_string() };
+        }
+    }
+
     fn designer_popped(&self) -> bool {
         self.designer.is_some() && self.pop_windows && self.browser.as_ref().is_none_or(|b| b.for_designer) && self.home.is_none()
     }
@@ -2667,7 +3038,58 @@ fn draw_color_picker(ui: &mut Ui, ed: &mut Editor) -> bool {
 /// The project's support (donation) page, opened by Help > About > Support
 /// Tiephoid. License condition: this button and link stay in every copy and
 /// changed version, reached the same way. (Placeholder until the page exists.)
-pub const SUPPORT_URL: &str = "https://example.com/support-tiephoid";
+/// The support website, once there is one ("" until then: the support page
+/// that comes with the program, SUPPORT.md, is shown instead).
+pub const SUPPORT_URL: &str = "";
+
+/// The support page as a small web page: SUPPORT.md (built into the program).
+pub fn support_page_html() -> String {
+    let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut body = String::new();
+    for l in include_str!("../../SUPPORT.md").lines() {
+        let l = l.trim_end();
+        let bold = |t: String| {
+            let mut out = String::new();
+            for (i, part) in t.split("**").enumerate() {
+                if i % 2 == 1 {
+                    out += &format!("<b>{part}</b>");
+                } else {
+                    out += part;
+                }
+            }
+            out
+        };
+        if let Some(h) = l.strip_prefix("# ") {
+            body += &format!("<h1>{}</h1>\n", esc(h));
+        } else if let Some(item) = l.trim_start().strip_prefix("- ") {
+            body += &format!("<li>{}</li>\n", bold(esc(item)));
+        } else if l.is_empty() {
+            body += "<br>\n";
+        } else {
+            body += &format!("{} \n", bold(esc(l)));
+        }
+    }
+    format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>Support Tiephoid</title><style>body{{font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.5;background:#101418;color:#e8ece8}}h1{{color:#5cff8a}}b{{color:#ffb050}}</style></head><body>{body}</body></html>")
+}
+
+/// Opens the support page: the website when there is one, else the page that
+/// comes with the program (written into the settings folder and shown in the browser).
+fn open_support() {
+    let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let target = if SUPPORT_URL.is_empty() {
+        let Some(p) = prefs::config_dir().map(|d| d.join("support.html")) else { return };
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        if crate::app::safe_write::write_atomic(&p, support_page_html()).is_err() {
+            return; // nothing to open (a settings folder that can't be written)
+        }
+        p.display().to_string()
+    } else {
+        SUPPORT_URL.to_string()
+    };
+    let _ = std::process::Command::new(prog).arg(target).spawn(); // a browser not opening leaves nothing to undo
+}
 
 /// What the support reminder was clicked for.
 enum SupportPill {
@@ -2734,7 +3156,7 @@ fn support_pill(ui: &mut Ui, inner: Rect) -> SupportPill {
     ui.c.fill_triangle([(hx - k - k / 6, hy - k / 6), (hx + k + k / 6, hy - k / 6), (hx, hy + k)], heart);
     ui.text_left(Rect::new(hx + k + 8 * s, r.y, main.right() - hx - k - 8 * s, r.h), SUPPORT_TEXT, if b.hovered || glow.is_some_and(|a| a > 60) { th.text } else { th.text_dim });
     ui.text_center(xr, "x", if xb.hovered { th.text } else { th.text_faint });
-    ui.tip(main, &format!("Tiephoid is free for everyone. If it brings you joy, please consider supporting it: opens {SUPPORT_URL}"));
+    ui.tip(main, "Tiephoid is free for everyone. If it brings you joy, please consider supporting it: opens the support page");
     ui.tip(xr, "Hide until Tiephoid starts again");
     if xb.clicked {
         SupportPill::Hide
@@ -2811,10 +3233,9 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> bool {
         let sw = ui.measure(sl) + 24 * s;
         let sr = Rect::new(br.x - sw - 10 * s, br.y, sw, br.h);
         if ui.button(id("modal-support"), sr, sl) && !cfg!(test) {
-            let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
-            let _ = std::process::Command::new(prog).arg(SUPPORT_URL).spawn(); // a browser not opening leaves nothing to undo
+            open_support();
         }
-        ui.tip(sr, &format!("Opens {SUPPORT_URL}"));
+        ui.tip(sr, "Opens the support page: how to support Tiephoid");
     }
     ui.c.pop_clip();
 
@@ -2842,6 +3263,7 @@ impl App for Tiephoid {
                 }
                 if !media.is_empty() {
                     self.import_paths(&media, Some((x, y)));
+                    self.ask_library(&media);
                 }
             }
             Event::MouseUp { button, x, y } => self.input.button_event(button, false, x, y),
@@ -2884,6 +3306,7 @@ impl App for Tiephoid {
         let audio_clock = self.engine.as_ref().filter(|(e, _)| e.position().is_some()).map(|(_, p)| *p);
         self.editor.tick(audio_clock);
         self.update_audio();
+        self.designer_sound_tick();
         // Clicks/keys may change state after parts of the UI were drawn; a
         // second pass with consumed input makes the frame consistent.
         let passes = if self.input.clicked_any() || !self.input.keys.is_empty() { 2 } else { 1 };
@@ -3437,6 +3860,70 @@ mod tests {
         assert!(!app.editor.markers.iter().any(|m| m.name.ends_with("Big opening")));
     }
 
+    /// The support page comes with the program (until the website): SUPPORT.md as HTML.
+    #[test]
+    fn the_support_page_comes_with_the_program() {
+        let h = support_page_html();
+        assert!(h.contains("<h1>Supporting Tiephoid</h1>"));
+        assert!(h.contains("<b>") && !h.contains("**"));
+        assert!(!h.contains("example.com"));
+    }
+
+    /// The first start: nothing opens (not even a project given at start) until
+    /// the licence is accepted; then the held project opens and it is remembered.
+    #[test]
+    fn nothing_opens_before_the_licence_is_accepted() {
+        let dir = scratch("first-start");
+        let path = dir.join("held.tieproj");
+        let mut a = app_with_edit();
+        assert!(a.save_to(&path));
+        let mut app = Tiephoid::new(Vec::new());
+        app.home = None;
+        app.install_dialog = Some(install_dialog::InstallDialog::welcome());
+        app.held_start = Some((vec![path.clone()], None, false));
+        app.start_session(Some(path.clone()));
+        let mut c = Canvas::new(1200, 800);
+        for _ in 0..3 {
+            app.frame(&mut c);
+        }
+        assert!(app.project_path.is_none(), "nothing opened yet");
+        assert!(!app.session, "no session yet");
+        app.install_dialog = None;
+        app.finish_first_start();
+        assert_eq!(app.project_path.as_deref(), Some(path.as_path()));
+        assert!(app.session);
+        assert_eq!(app.prefs.licence_accepted, VERSION);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Files added to the global library: music copied in, video referenced;
+    /// the Library view then shows that library.
+    #[test]
+    fn files_go_into_the_library() {
+        let dir = scratch("lib-add");
+        let song = dir.join("Theme.mp3");
+        let video = dir.join("Show.mp4");
+        std::fs::write(&song, b"song").unwrap();
+        std::fs::write(&video, b"video").unwrap();
+        let mut app = app_with_edit();
+        if let Some(g) = libstore::global_dir() {
+            let _ = std::fs::remove_dir_all(&g);
+        }
+        let msg = app.add_to_library(libstore::Scope::Global, &[song.clone(), video.clone()], None);
+        assert!(msg.contains("2 file(s)"), "{msg}");
+        let g = libstore::global_dir().unwrap();
+        let (items, _) = libstore::list(libstore::Scope::Global, &g);
+        assert_eq!(items.len(), 2);
+        let s = items.iter().find(|i| i.name == "Theme.mp3").unwrap();
+        let v = items.iter().find(|i| i.name == "Show.mp4").unwrap();
+        assert!(s.copied && s.path(&g).is_file() && !v.copied && v.path(&g) == video);
+        assert!(app.editor.lib.shelf);
+        // Without a saved project there is no local library.
+        assert!(app.add_to_library(libstore::Scope::Local, &[song], None).contains("Save the project first"));
+        let _ = std::fs::remove_dir_all(&g);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The Colour tab keeps its picture in view: the settings scroll in a box
     /// of their own, and the panel itself doesn't scroll (the picture with it).
     #[test]
@@ -3706,6 +4193,201 @@ mod tests {
 
     /// Minimised windows report 0 x 0 and may still be painted (the
     /// platform layer clamps the canvas to 1 x 1): every size must render.
+    /// Two people on one office episode: a save never overwrites the other's
+    /// newer save (Replace keeps theirs in Backups, Keep both saves a copy), an
+    /// unchanged project follows the other's save, and each sees who is on it.
+    #[test]
+    fn two_people_never_overwrite_each_others_saves() {
+        let o = office::Office { name: "Team Test".into(), ..Default::default() };
+        office::save(&o).unwrap();
+        let ep = office::EpisodeInfo { office: o.name.clone(), season: 1, episode: 1, title: "Shared".into() };
+        let mut jo = Tiephoid::new(Vec::new());
+        jo.prefs.user_name = "Jo".into();
+        jo.apply(Action::NewEpisode(Box::new((o.clone(), ep))));
+        let p = jo.project_path.clone().expect("saved");
+        let mut sam = Tiephoid::new(Vec::new());
+        sam.prefs.user_name = "Sam".into();
+        sam.open_path(&p);
+        // Both are on it, and each sees the other.
+        jo.team_tick();
+        sam.team_tick();
+        assert_eq!(team::others(&p, "Sam").iter().map(|w| w.name.as_str()).collect::<Vec<_>>(), ["Jo"]);
+        // Sam saves first; Jo's save then asks instead of overwriting.
+        sam.editor.add_track(crate::app::editor::TrackKind::Audio, "Sam's track");
+        sam.save(None);
+        assert!(sam.ask.is_none());
+        let sams = std::fs::read_to_string(&p).unwrap();
+        jo.editor.add_track(crate::app::editor::TrackKind::Audio, "Jo's track");
+        jo.save(Some(Then::New));
+        let Some(Ask::Conflict { by, then, merged, .. }) = jo.ask.clone() else { panic!("Jo's save must ask") };
+        assert!(merged.unwrap_err().contains("tracks"), "both added a track: not merged");
+        assert_eq!(by.map(|b| b.0).as_deref(), Some("Sam"));
+        assert_eq!(then, Some(Then::New), "what was to happen next waits for the answer");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), sams, "nothing overwritten yet");
+        // Replace: Sam's version kept in Backups, Jo's saved.
+        let q = jo.ask.take().unwrap();
+        jo.answer(q, 1);
+        let backups: Vec<_> = std::fs::read_dir(p.parent().unwrap().join("Backups")).unwrap().flatten().map(|e| e.path()).collect();
+        assert!(backups.iter().any(|b| std::fs::read_to_string(b).ok().as_deref() == Some(sams.as_str())), "Sam's save kept");
+        assert!(std::fs::read_to_string(&p).unwrap().contains("Jo's track"));
+        // Sam had no unsaved changes: Sam's project follows Jo's save (after playback).
+        sam.editor.program.playing = true;
+        sam.team.last_check = None;
+        sam.team_tick();
+        assert!(!sam.editor.project_text(None, false).contains("Jo's track"), "not during playback");
+        sam.editor.program.playing = false;
+        sam.team.last_check = None;
+        sam.team_tick();
+        assert!(sam.editor.project_text(None, false).contains("Jo's track"), "opened the newer save: {}", sam.status);
+        // Sam saves again; Jo (with changes) picks Keep both: a copy, Sam's stays.
+        sam.editor.add_track(crate::app::editor::TrackKind::Audio, "Sam again");
+        sam.save(None);
+        jo.open_path(&p); // Then::New above started a new project
+        jo.team.mark_disk(None);
+        jo.team.disk = Some(1); // as if opened before Sam's save
+        jo.editor.add_track(crate::app::editor::TrackKind::Audio, "Jo again");
+        jo.save(None);
+        let q = jo.ask.take().expect("asks again");
+        jo.answer(q, 0);
+        let copy = jo.project_path.clone().unwrap();
+        assert!(copy != p && copy.to_string_lossy().contains("Jo's copy"), "{copy:?} {}", jo.status);
+        assert!(std::fs::read_to_string(&p).unwrap().contains("Sam again"), "Sam's save stays");
+        assert_eq!(team::team_dir(&copy), team::team_dir(&p), "the copy belongs to the episode");
+        jo.end_session();
+        sam.end_session();
+        let _ = std::fs::remove_dir_all(office::dir_of("Team Test").unwrap());
+    }
+
+    /// The status bar's Team pill opens the Team dialog: taking a part and
+    /// adding a note land in the episode's Team folder; Escape closes it.
+    #[test]
+    fn team_dialog_takes_a_part_and_adds_notes() {
+        let o = office::Office { name: "Team UI".into(), ..Default::default() };
+        office::save(&o).unwrap();
+        let ep = office::EpisodeInfo { office: o.name.clone(), season: 1, episode: 1, title: "Pill".into() };
+        let mut app = Tiephoid::new(Vec::new());
+        app.prefs.user_name = "Jo".into();
+        app.apply(Action::NewEpisode(Box::new((o.clone(), ep))));
+        let p = app.project_path.clone().unwrap();
+        let mut c = Canvas::new(1440, 860);
+        let click = |app: &mut Tiephoid, c: &mut Canvas, r: Rect| {
+            let (x, y) = (r.cx(), r.cy());
+            app.input.mx = x;
+            app.input.my = y;
+            app.input.inside = true;
+            app.input.pressed[0] = true;
+            app.input.down[0] = true;
+            app.input.press_pos = (x, y);
+            app.frame(c);
+            app.input.down[0] = false;
+            app.input.released[0] = true;
+            app.frame(c);
+        };
+        let find = |app: &mut Tiephoid, c: &mut Canvas, wid: u64| -> Rect {
+            crate::ui::audit::start();
+            app.frame(c);
+            let (ws, _) = crate::ui::audit::take();
+            ws.iter().find(|w| w.id == wid).map(|w| w.r).expect("drawn")
+        };
+        app.frame(&mut c);
+        let pill = find(&mut app, &mut c, crate::ui::id("status-team"));
+        click(&mut app, &mut c, pill);
+        assert!(app.team_dialog.is_some(), "the pill opens the Team dialog");
+        // Type a part and take it.
+        app.input.text = "Intro to 2:30".into();
+        if let Some(d) = app.team_dialog.as_mut() {
+            d.focus_part();
+        }
+        app.frame(&mut c);
+        let take = find(&mut app, &mut c, crate::ui::id("team-take"));
+        click(&mut app, &mut c, take);
+        assert_eq!(team::my_take(&p, "Jo").map(|t| t.part).as_deref(), Some("Intro to 2:30"));
+        assert!(team::summary(&p).contains("Jo has: Intro to 2:30"));
+        // A note, added with Enter.
+        if let Some(d) = app.team_dialog.as_mut() {
+            d.focus_note();
+        }
+        app.input.text = "Colour after the intro".into();
+        app.frame(&mut c);
+        app.input.keys = vec![(Key::Enter, Mods::default())];
+        app.frame(&mut c);
+        assert_eq!(team::notes(&p).first().map(|n| (n.name.as_str(), n.text.as_str(), n.t)), Some(("Jo", "Colour after the intro", None)));
+        // A note at the playhead: ticked "At ...", it carries the moment and shows on the ruler.
+        app.editor.program.position = 4.0;
+        let at = find(&mut app, &mut c, crate::ui::id("team-note-at"));
+        click(&mut app, &mut c, at);
+        if let Some(d) = app.team_dialog.as_mut() {
+            d.focus_note();
+        }
+        app.input.text = "Cough here".into();
+        app.frame(&mut c);
+        app.input.keys = vec![(Key::Enter, Mods::default())];
+        app.frame(&mut c);
+        assert_eq!(team::notes(&p).iter().find(|n| n.text == "Cough here").and_then(|n| n.t), Some(4.0));
+        app.team.last_check = None;
+        app.team_tick();
+        assert_eq!(app.editor.team_notes.iter().map(|n| (n.0, n.2.as_str())).collect::<Vec<_>>(), [(4.0, "Cough here")]);
+        // Clicking the note's row goes to its moment (and closes the dialog).
+        app.editor.program.position = 0.0;
+        app.team_dialog.as_mut().unwrap().refresh();
+        let k = team::notes(&p).iter().position(|n| n.t.is_some()).unwrap();
+        let row = find(&mut app, &mut c, crate::ui::id_n("team-note-go", k));
+        click(&mut app, &mut c, row);
+        assert!((app.editor.program.position - 4.0).abs() < 1e-6 && app.team_dialog.is_none(), "went to the note");
+        app.team_dialog = Some(team_dialog::TeamDialog::default());
+        app.frame(&mut c);
+        // Escape leaves the box first, then closes the dialog.
+        app.input.keys = vec![(Key::Escape, Mods::default())];
+        app.frame(&mut c);
+        app.input.keys = vec![(Key::Escape, Mods::default())];
+        app.frame(&mut c);
+        assert!(app.team_dialog.is_none(), "Escape closes it");
+        app.end_session();
+        assert!(team::others(&p, "").is_empty(), "leaving removes our working file");
+        let _ = std::fs::remove_dir_all(office::dir_of("Team UI").unwrap());
+    }
+
+    /// Two people changing different things: Jo's save merges Sam's changes
+    /// with Jo's (both markers end up in the project; Sam's save kept in Backups).
+    #[test]
+    fn different_changes_merge_into_one_save() {
+        let o = office::Office { name: "Merge Test".into(), ..Default::default() };
+        office::save(&o).unwrap();
+        let ep = office::EpisodeInfo { office: o.name.clone(), season: 1, episode: 1, title: "Both".into() };
+        let mut jo = Tiephoid::new(Vec::new());
+        jo.prefs.user_name = "Jo".into();
+        jo.apply(Action::NewEpisode(Box::new((o.clone(), ep))));
+        let p = jo.project_path.clone().unwrap();
+        let mut sam = Tiephoid::new(Vec::new());
+        sam.prefs.user_name = "Sam".into();
+        sam.open_path(&p);
+        use crate::app::editor::{Marker, MarkerKind};
+        sam.editor.markers.push(Marker { t: 3.0, name: "Sam's".into(), kind: MarkerKind::default() });
+        sam.save(None);
+        jo.editor.markers.push(Marker { t: 8.0, name: "Jo's".into(), kind: MarkerKind::default() });
+        jo.editor.program.position = 2.5;
+        jo.save(None);
+        let q = jo.ask.take().expect("asks");
+        let Ask::Conflict { merged, .. } = &q else { panic!() };
+        assert!(merged.is_ok(), "{merged:?}");
+        jo.answer(q, 0); // Merge
+        let names: Vec<String> = jo.editor.markers.iter().map(|m| m.name.clone()).collect();
+        assert!(names.contains(&"Sam's".to_string()) && names.contains(&"Jo's".to_string()), "{names:?} {}", jo.status);
+        assert!(jo.status.starts_with("Merged"), "{}", jo.status);
+        assert!(!jo.is_dirty(true), "the merge is saved");
+        assert_eq!(jo.editor.program.position, 2.5, "the playhead stays");
+        let saved = std::fs::read_to_string(&p).unwrap();
+        assert!(saved.contains("Sam's") && saved.contains("Jo's"));
+        assert!(std::fs::read_dir(p.parent().unwrap().join("Backups")).unwrap().count() >= 1, "Sam's save kept");
+        // Jo saving again now asks nothing (the merge is what Jo has).
+        jo.editor.markers.push(Marker { t: 9.0, name: "more".into(), kind: MarkerKind::default() });
+        jo.save(None);
+        assert!(jo.ask.is_none());
+        jo.end_session();
+        sam.end_session();
+        let _ = std::fs::remove_dir_all(office::dir_of("Merge Test").unwrap());
+    }
+
     #[test]
     fn new_episode_opens_saved_in_its_office() {
         let mut app = Tiephoid::new(Vec::new());
@@ -3927,7 +4609,7 @@ mod tests {
         // (window w, h, UI scale)
         let sizes = [(800, 500, 1), (1024, 640, 1), (1280, 720, 1), (1366, 768, 1), (1440, 860, 1), (1600, 900, 1), (1920, 1080, 1), (2560, 1440, 2), (3840, 2160, 2)];
         let mut found: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-        let states: Vec<&str> = vec!["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style"];
+        let states: Vec<&str> = vec!["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "library-view", "library-prompt", "team", "save-conflict"];
         for state in &states {
             // Set the state up.
             app.home = None;
@@ -3941,6 +4623,9 @@ mod tests {
             app.editor.clip_menu = None;
             app.editor.track_menu = None;
             app.editor.pending_add = None;
+            app.team_dialog = None;
+            app.lib_prompt = None;
+            app.ask = None;
             let mut variants: Vec<Box<dyn Fn(&mut Tiephoid)>> = Vec::new();
             match *state {
                 "panels" => {
@@ -4115,6 +4800,44 @@ mod tests {
                         }
                     }))
                 }
+                "first-start" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome()))),
+                "library-view" => variants.push(Box::new(|app: &mut Tiephoid| {
+                    app.install_dialog = None;
+                    app.dock.show(crate::app::panels::PanelId::MediaLibrary);
+                    app.editor.lib.shelf = true;
+                    app.editor.lib.scope = Some(libstore::Scope::Global);
+                })),
+                "save-conflict" => {
+                    for merged in [Ok(String::new()), Err("you both changed the same parts (3 places)".to_string())] {
+                        variants.push(Box::new(move |app: &mut Tiephoid| {
+                            app.ask = Some(Ask::Conflict { path: PathBuf::from("C:/Offices/Dog Walking Daily/Projects/S1E003 - Getting happy/S1E003 - Getting happy.tieproj"), by: Some(("Sam Longername".into(), 0)), then: None, merged: merged.clone() });
+                        }));
+                    }
+                }
+                "team" => variants.push(Box::new(|app: &mut Tiephoid| {
+                    // An office episode with two others on it, work orders and notes.
+                    let mut o = office::Office { name: "Audit Team".into(), ..Default::default() };
+                    let _ = office::save(&o);
+                    let ep = office::EpisodeInfo { office: o.name.clone(), season: 1, episode: 7, title: "A rather long episode title for the audit".into() };
+                    let p = office::make_episode(&mut o, &ep).unwrap_or_else(|_| office::dir_of("Audit Team").unwrap().join("Projects").join("S1E007").join("S1E007.tieproj"));
+                    let _ = std::fs::write(&p, "");
+                    for (who, part) in [("Sam Longername", "Intro to 2:30 and the opening titles"), ("Jo", "")] {
+                        let _ = team::here(&p, who, 1, part);
+                        let _ = team::take(&p, who, part);
+                        let _ = team::add_note(&p, who, "Music at 1:10 is from the global library; check the licence before export");
+                    }
+                    app.project_path = Some(p.clone());
+                    app.team.here_for = Some(p);
+                    app.team.others = Vec::new();
+                    app.team_dialog = Some(team_dialog::TeamDialog::default());
+                })),
+                "library-prompt" => variants.push(Box::new(|app: &mut Tiephoid| {
+                    app.lib_prompt = Some(((1..=4).map(|i| (PathBuf::from(format!("C:/Music/Theme song {i}.mp3")), i % 2 == 1)).collect(), libstore::Scope::Global, 0));
+                })),
+                "install-existing" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome().on_existing()))),
+                "install-browse" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::from_help().on_browse()))),
+                "install-licence" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome().on_licence()))),
+                "install" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::from_help()))),
                 "caption-style" => variants.push(Box::new(|app: &mut Tiephoid| {
                     app.dock.show(crate::app::panels::PanelId::Transcript);
                     app.editor.transcript.tab = 1;
@@ -4190,6 +4913,9 @@ mod tests {
                 std::fs::write(&p, "tiephoid-project	version=1
 ").unwrap();
                 app.prefs.recent = vec![p.clone(), PathBuf::from("C:/Videos/Old edit.tieproj")];
+                // Working together: Sam has taken a part and is on it now.
+                let _ = team::take(&p, "Sam", "Intro to 2:30");
+                let _ = team::here(&p, "Sam", 1, "Intro to 2:30");
                 let mut h = home::Home::default();
                 h.refresh();
                 // Supervised, with a second episode deleted outside Tiephoid (missing).
@@ -4212,6 +4938,28 @@ mod tests {
                 app.home = Some(h);
             } else {
                 app.home = None;
+            }
+            // TIEPHOID_SHOT_CONFLICT=1: a save finding someone else's newer save (mergeable).
+            if std::env::var_os("TIEPHOID_SHOT_CONFLICT").is_some() {
+                app.ask = Some(Ask::Conflict { path: PathBuf::from("S1E003 - Getting happy.tieproj"), by: Some(("Sam".into(), 0)), then: None, merged: Ok(String::new()) });
+            }
+            // TIEPHOID_SHOT_TEAM=1: the Team dialog on an office episode.
+            if std::env::var_os("TIEPHOID_SHOT_TEAM").is_some() {
+                let mut o = office::Office { name: "Dog Walking Daily".into(), seasons: true, ..Default::default() };
+                let _ = office::save(&o);
+                let ep = office::EpisodeInfo { office: o.name.clone(), season: 1, episode: 3, title: "Team shot".into() };
+                let p = office::make_episode(&mut o, &ep).unwrap();
+                let _ = team::here(&p, "Sam", 1, "Intro to 2:30");
+                let _ = team::take(&p, "Sam", "Intro to 2:30");
+                let _ = team::here(&p, "Jo", 1, "");
+                let _ = team::take(&p, "Jo", "");
+                let _ = team::add_note(&p, "Sam", "Music at 1:10 is from the global library");
+                let _ = team::add_note(&p, "Jo", "Colour still to do after the intro");
+                app.project_path = Some(p.clone());
+                app.team.here_for = Some(p.clone());
+                app.team.others = team::others(&p, "Jo");
+                app.prefs.user_name = "Jo".into();
+                app.team_dialog = Some(team_dialog::TeamDialog::default());
             }
             // TIEPHOID_SHOT_CHANFX=1: the first audio channel's effects window, a few on.
             if std::env::var_os("TIEPHOID_SHOT_CHANFX").is_some() {

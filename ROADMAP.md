@@ -4,17 +4,10 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Next
 
-1. **Fixes from testing**: pictures in the title designer, overlays and right-click menus always on top,
-   naming chapters, sounds in titles.
-2. **Timeline areas** with handles shown while Ctrl is held, Alt+click to inspect them.
-3. **Seeing styles while changing them**: captions and colour keep their example in view.
-4. **Every panel comfortable anywhere** in the layout.
-5. **Libraries**: global and office libraries for music, titles and pictures, with who added each and notes.
-6. **Working together**: work folders per user, more than one person on an office at a time.
-7. **An installer** with the terms to accept.
-8. **Linux**: hardware decoding (drawing on the graphics card, dropping files, audio devices and popup
-   windows are in).
-9. **Better speech-to-text**: more accurate captions, faster recognition, more languages.
+1. **Linux**: hardware decoding (the graphics card's decoders are found; decoding through them next), release
+   builds that start on older Linux systems.
+2. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
+3. **Better speech-to-text**: more accurate captions, faster recognition, more languages.
 
 ## Later
 
@@ -28,6 +21,11 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Done
 
+- **Working together**: saves that never overwrite each other (merged when you changed different things), who
+  is on which episode, work orders and notes for the team.
+- **Libraries**: global and office libraries for music, sounds, pictures and titles, with who added each and notes.
+- **An installer** with the terms to accept: portable, install, update or repair.
+- **Every panel comfortable anywhere** in the layout; the title designer reworked (undo, handles, layers).
 - **Stabilization and scene detection**: shake (sideways, up and down, turning, zooming) and rolling-shutter
   skew steadied; scene cuts marked.
 - **Tiephoid's own H.264 encoder**: exports need nothing from Windows. It is used wherever there is no hardware

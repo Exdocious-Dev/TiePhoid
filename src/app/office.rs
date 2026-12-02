@@ -91,6 +91,12 @@ pub struct EpisodeInfo {
 static CHOSEN_ROOT: std::sync::RwLock<Option<PathBuf>> = std::sync::RwLock::new(None);
 
 /// Sets the offices folder from Preferences > General (empty: Documents\Tiephoid\Offices).
+/// The office a project belongs to (the folder above it holding an office
+/// file), if any.
+pub fn office_dir_of(project: &Path) -> Option<PathBuf> {
+    project.ancestors().skip(1).take(4).find(|d| d.join(FILE).is_file()).map(Path::to_path_buf)
+}
+
 /// The offices folder is on another computer (a team shares it).
 pub fn root_is_shared() -> bool {
     root().is_some_and(|r| crate::platform::is_remote(&r))

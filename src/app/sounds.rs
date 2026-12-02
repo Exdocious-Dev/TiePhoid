@@ -149,8 +149,13 @@ pub fn title_sources(titles: &[super::titles::Title]) -> Vec<Source> {
             let Some(p) = pcm(&snd.name) else { continue };
             let start = ((t.start + snd.t) * r).round() as i64;
             let skip = (-start).max(0);
-            let fx = super::audiofx::AudioFx { gain_db: snd.db, ..Default::default() };
-            out.push(Source { speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm: p.clone(), start: start + skip, src_in: skip, len: (p.duration() * r) as i64 - skip, track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None });
+            // A song longer than the title stops at its end, faded out over its last
+            // half second (a short effect plays whole).
+            let left = t.end - t.start - snd.t;
+            let cut = p.duration() > left;
+            let len = if cut { (left * r) as i64 } else { (p.duration() * r) as i64 } - skip;
+            let fx = super::audiofx::AudioFx { gain_db: snd.db, fade_out: if cut { left.clamp(0.0, 0.5) } else { 0.0 }, ..Default::default() };
+            out.push(Source { speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm: p.clone(), start: start + skip, src_in: skip, len: len.max(0), track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None });
         }
     }
     out
@@ -503,6 +508,31 @@ pub fn pick(chosen: &str, favs: &[String], seed: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// A sound placed in a title changes what plays (the player rebuilds its mix):
+    /// placing, moving or giving a title a sound changes the audio signature, and
+    /// the sound is among the sources.
+    #[test]
+    fn title_sounds_reach_playback() {
+        let mut ed = crate::app::editor::Editor::default();
+        let name = super::list_cached().first().cloned().expect("a built-in sound");
+        let i = ed.add_title(crate::app::design::builtin_presets()[0].clone());
+        let before = ed.audio_signature();
+        ed.titles[i].design.sounds.push(crate::app::design::TitleSound { t: 0.5, name, db: -6.0 });
+        let with = ed.audio_signature();
+        assert_ne!(before, with, "a sound added: the mix is rebuilt");
+        ed.titles[i].start += 1.0;
+        ed.titles[i].end += 1.0;
+        assert_ne!(with, ed.audio_signature(), "the title moved: so does its sound");
+        let srcs = super::title_sources(&ed.played_titles());
+        assert_eq!(srcs.len(), 1);
+        // A sound longer than what is left of the title stops at the title's end.
+        let t = &mut ed.titles[i];
+        t.end = t.start + 0.6;
+        let srcs = super::title_sources(&ed.played_titles());
+        let r = crate::app::audio::RATE as f64;
+        assert!(srcs[0].len <= (0.1 * r) as i64 + 1, "cut at the end: {} frames", srcs[0].len);
+    }
+
     /// A sound file brought in is copied into the sounds folder once; another
     /// file of the same name gets a name of its own.
     #[test]

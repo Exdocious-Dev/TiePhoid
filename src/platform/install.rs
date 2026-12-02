@@ -1,105 +1,475 @@
-//! Installing Tiephoid on this computer: the program in its own folder, the
-//! `.tieproj` file association (double-click a project to open it), a menu
-//! entry, and (Windows) an entry in the installed apps list to uninstall it.
-//! No installer program: `tiephoid.exe --install` does it.
+//! Installing Tiephoid on this computer: the program in a folder the user
+//! picks, the `.tieproj` file association (double-click a project to open it),
+//! menu / desktop shortcuts, and (Windows) an entry in the installed apps list
+//! to uninstall it. No installer program: the app's Install dialog (Help >
+//! Install Tiephoid...) gathers the choices (a `Plan`, the licence accepted)
+//! and `tiephoid --install <plan>` does it.
 //!
-//! * Windows: `C:\Program Files\Tiephoid\tiephoid.exe` for all users. Needs
+//! * Windows, for everyone: `C:\Program Files\Tiephoid` by default; needs
 //!   administrator rights, so the app asks Windows to run `--install`
-//!   elevated (the usual permission prompt).
-//! * Linux: for the current user, no root: `~/.local/bin/tiephoid`, a
+//!   elevated (the usual permission prompt). Just for me: no rights needed,
+//!   `%LOCALAPPDATA%\Programs\Tiephoid` by default, registered for this user.
+//! * Linux: for the current user, no root: `~/.local/bin` by default, a
 //!   `.desktop` menu entry, the `application/x-tiephoid-project` file type
 //!   and an icon.
 //!
-//! Settings stay in the user's settings folder (%APPDATA%\Tiephoid or
-//! ~/.config/tiephoid): programs must not write into Program Files.
+//! The install leaves a record beside the program (`tiephoid-install.txt`):
+//! what was chosen, so uninstalling undoes exactly that. Settings and data
+//! stay in the user's settings folder (%APPDATA%\Tiephoid or ~/.config/tiephoid),
+//! or, when chosen, in a Data folder beside the program (a portable install).
+//! Where shared offices are and the user's name are part of those settings.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-/// Where an installed Tiephoid lives.
-pub fn install_dir() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Tiephoid"))
-    }
-    #[cfg(not(windows))]
-    {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("bin"))
-    }
+/// The licence's version: raised when its terms change, so an update shows
+/// the user what changed (LICENCE_CHANGES) before they carry on.
+pub const LICENCE_VERSION: u32 = 1;
+
+/// What each licence version changed, in a sentence or two (shown on update:
+/// only the versions newer than the one the user accepted).
+pub const LICENCE_CHANGES: &[(u32, &str)] = &[(
+    1,
+    "Tiephoid became free and open source: the GNU General Public License version 3 or later, with additional terms that keep Help > About > Support Tiephoid and the support reminder in every copy, mark changed versions as changed, and grant no right to the Tiephoid name or logo. A notice says the authors are not responsible for hardware failures or lost data.",
+)];
+
+/// The changes since licence version `from` (the one the user accepted).
+pub fn licence_changes_since(from: u32) -> Vec<(u32, &'static str)> {
+    LICENCE_CHANGES.iter().filter(|(v, _)| *v > from).copied().collect()
 }
 
-fn installed_exe() -> Option<PathBuf> {
-    install_dir().map(|d| d.join(if cfg!(windows) { "tiephoid.exe" } else { "tiephoid" }))
+/// Where an install can go: a fixed start the user can't change, and the
+/// part after it that they choose.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    /// For this user: in their own folder (no administrator rights).
+    JustMe,
+    /// For everyone (Windows): under Program Files\Exdocious (administrator rights).
+    Everyone,
+    /// Anywhere the user picks (their own rights decide).
+    Custom,
 }
 
-/// Is this running copy the installed one?
-pub fn is_installed() -> bool {
-    let (Ok(me), Some(inst)) = (std::env::current_exe(), installed_exe()) else { return false };
-    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    inst.exists() && canon(&me) == canon(&inst)
-}
-
-/// From the app: install (Windows asks for administrator rights first).
-pub fn request_install() -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        win::run_elevated("--install")?;
-        Ok("Installing Tiephoid - answer the Windows prompt to continue".into())
-    }
-    #[cfg(not(windows))]
-    {
-        install()
-    }
-}
-
-/// From the app: uninstall.
-pub fn request_uninstall() -> Result<String, String> {
-    #[cfg(windows)]
-    {
-        win::run_elevated("--uninstall")?;
-        Ok("Uninstalling Tiephoid - answer the Windows prompt to continue".into())
-    }
-    #[cfg(not(windows))]
-    {
-        uninstall()
-    }
-}
-
-/// `--install`: copy the program, register the file type and menu entry.
-pub fn install() -> Result<String, String> {
-    let me = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = install_dir().ok_or("no install folder")?;
-    let exe = installed_exe().ok_or("no install folder")?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let same = std::fs::canonicalize(&me).ok() == std::fs::canonicalize(&exe).ok();
-    if !same {
-        std::fs::copy(&me, &exe).map_err(|e| format!("copying to {}: {e}", exe.display()))?;
-    }
-    #[cfg(windows)]
-    win::register(&exe)?;
-    #[cfg(not(windows))]
-    unix::register(&exe)?;
-    Ok(format!("Tiephoid is installed in {}.\n.tieproj projects now open in Tiephoid.", dir.display()))
-}
-
-/// `--uninstall`: remove the registration, menu entry and program.
-pub fn uninstall() -> Result<String, String> {
-    #[cfg(windows)]
-    win::unregister()?;
-    #[cfg(not(windows))]
-    unix::unregister()?;
-    if let Some(exe) = installed_exe() {
-        // A running program file can't be deleted on Windows: removed at the next restart then.
-        if std::fs::remove_file(&exe).is_err() {
-            #[cfg(windows)]
-            win::delete_on_reboot(&exe);
+impl Place {
+    /// The fixed start of the folder (None for Custom: the whole path is theirs).
+    pub fn base(self) -> Option<PathBuf> {
+        let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+        match self {
+            Place::JustMe => {
+                if cfg!(windows) {
+                    env("USERPROFILE")
+                } else {
+                    env("HOME")
+                }
+            }
+            Place::Everyone => env("ProgramFiles").map(|p| p.join("Exdocious")),
+            Place::Custom => None,
         }
-        #[cfg(windows)]
-        if let Some(d) = install_dir() {
-            if std::fs::remove_dir(&d).is_err() {
-                win::delete_on_reboot(&d);
+    }
+
+    /// The usual part after the base.
+    pub fn default_rest(self) -> &'static str {
+        match self {
+            Place::JustMe if cfg!(windows) => r"AppData\Local\Programs\Exdocious\Tiephoid",
+            Place::JustMe => ".local/share/exdocious/tiephoid",
+            Place::Everyone => "Tiephoid",
+            Place::Custom => "",
+        }
+    }
+}
+
+/// The folder for `place`: its base and the user's part, which must stay
+/// inside the base (no "..", no drive or root of its own).
+pub fn place_dir(place: Place, rest: &str) -> Result<PathBuf, String> {
+    let rest = rest.trim();
+    if place == Place::Custom {
+        let p = PathBuf::from(rest);
+        if rest.is_empty() || !p.is_absolute() {
+            return Err("Type the whole folder (e.g. D:\\Apps\\Tiephoid)".into());
+        }
+        return Ok(p);
+    }
+    let base = place.base().ok_or("no base folder")?;
+    let r = Path::new(rest);
+    if rest.is_empty() {
+        return Err("Name a folder for it".into());
+    }
+    if r.is_absolute() || r.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+        return Err("Only a folder inside the one shown (no .., drive or leading slash)".into());
+    }
+    if rest.chars().any(|c| "<>:\"|?*".contains(c) || c.is_control()) {
+        return Err("A folder name can't contain < > : \" | ? *".into());
+    }
+    Ok(base.join(r))
+}
+
+/// "1.2.3" as numbers, for comparing versions.
+pub fn version_key(v: &str) -> (u32, u32, u32) {
+    let mut it = v.trim().split('.').map(|p| p.trim().parse::<u32>().unwrap_or(0));
+    (it.next().unwrap_or(0), it.next().unwrap_or(0), it.next().unwrap_or(0))
+}
+
+/// An installed Tiephoid found on this computer.
+#[derive(Clone, Debug)]
+pub struct Installed {
+    pub plan: Plan,
+    pub version: String,
+    /// The licence version accepted for it (0: none recorded: the full licence is shown).
+    pub licence: u32,
+}
+
+/// The installed Tiephoid, if there is one: where the system's installed apps
+/// list (Windows) or the desktop's menu entry (Linux) points, and the record
+/// beside it.
+pub fn find_installed() -> Option<Installed> {
+    let dir = installed_location()?;
+    let text = std::fs::read_to_string(dir.join(RECORD)).ok();
+    let field = |k: &str| text.as_deref().and_then(|t| t.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string()));
+    let plan = field("plan=").and_then(|a| Plan::from_arg(&a)).unwrap_or_else(|| {
+        let mut p = Plan::new(true);
+        p.dir = dir.clone();
+        p
+    });
+    let version = field("version=").or_else(registered_version).unwrap_or_else(|| "0.0.0".into());
+    let licence = field("licence_version=").and_then(|v| v.parse().ok()).unwrap_or(0);
+    dir.join(exe_name()).is_file().then_some(Installed { plan, version, licence })
+}
+
+#[cfg(windows)]
+fn installed_location() -> Option<PathBuf> {
+    win::read_uninstall("InstallLocation").map(PathBuf::from)
+}
+#[cfg(windows)]
+fn registered_version() -> Option<String> {
+    win::read_uninstall("DisplayVersion")
+}
+#[cfg(not(windows))]
+fn installed_location() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).unwrap_or_else(|| home.join(".local").join("share"));
+    let entry = std::fs::read_to_string(data.join("applications/tiephoid.desktop")).ok()?;
+    let exec = entry.lines().find_map(|l| l.strip_prefix("Exec="))?;
+    let exe = exec.trim().strip_prefix('"').and_then(|e| e.split('"').next()).unwrap_or(exec.split_whitespace().next()?);
+    Path::new(exe).parent().map(Path::to_path_buf)
+}
+#[cfg(not(windows))]
+fn registered_version() -> Option<String> {
+    None
+}
+
+/// What an install does (chosen in the Install dialog).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plan {
+    /// The folder the program goes in.
+    pub dir: PathBuf,
+    /// Windows: for everyone on the PC (administrator rights) or just this user.
+    pub everyone: bool,
+    /// Settings and data in a Data folder beside the program (portable).
+    pub data_beside: bool,
+    pub start_menu: bool,
+    pub desktop: bool,
+    /// `.tieproj` projects open in Tiephoid.
+    pub associate: bool,
+}
+
+/// The record an install leaves beside the program.
+const RECORD: &str = "tiephoid-install.txt";
+
+impl Plan {
+    /// The usual folder for everyone / just this user.
+    pub fn default_dir(everyone: bool) -> Option<PathBuf> {
+        let place = if everyone && cfg!(windows) { Place::Everyone } else { Place::JustMe };
+        place_dir(place, place.default_rest()).ok()
+    }
+
+    pub fn new(everyone: bool) -> Plan {
+        let everyone = everyone && cfg!(windows);
+        Plan { dir: Plan::default_dir(everyone).unwrap_or_default(), everyone, data_beside: false, start_menu: true, desktop: false, associate: true }
+    }
+
+    /// As one command-line argument (key=value;...; the folder last).
+    pub fn to_arg(&self) -> String {
+        let b = |v: bool| if v { "1" } else { "0" };
+        format!("everyone={};data={};menu={};desktop={};assoc={};dir={}", b(self.everyone), b(self.data_beside), b(self.start_menu), b(self.desktop), b(self.associate), self.dir.display())
+    }
+
+    pub fn from_arg(a: &str) -> Option<Plan> {
+        let (head, dir) = a.split_once(";dir=")?;
+        let mut p = Plan::new(false);
+        p.dir = PathBuf::from(dir);
+        for kv in head.split(';') {
+            let (k, v) = kv.split_once('=')?;
+            let on = v == "1";
+            match k {
+                "everyone" => p.everyone = on && cfg!(windows),
+                "data" => p.data_beside = on,
+                "menu" => p.start_menu = on,
+                "desktop" => p.desktop = on,
+                "assoc" => p.associate = on,
+                _ => {}
+            }
+        }
+        (!p.dir.as_os_str().is_empty()).then_some(p)
+    }
+}
+
+/// The install this running program belongs to: its record, beside it.
+pub fn current() -> Option<Plan> {
+    let exe = std::env::current_exe().ok()?;
+    let text = std::fs::read_to_string(exe.parent()?.join(RECORD)).ok()?;
+    text.lines().find_map(|l| l.strip_prefix("plan=")).and_then(Plan::from_arg)
+}
+
+/// Run from where it is (e.g. a flash drive) with its settings beside it:
+/// this file beside the program says so.
+const PORTABLE: &str = "tiephoid-portable.txt";
+
+/// Settings and data beside the program: an install that chose it, or a copy
+/// run from where it is (a flash drive). Where they live, then.
+#[cfg_attr(test, allow(dead_code))] // (settings use it; tests keep theirs in a temp folder)
+pub fn data_beside() -> Option<PathBuf> {
+    if let Some(p) = current().filter(|p| p.data_beside) {
+        return Some(p.dir.join("Data"));
+    }
+    let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+    dir.join(PORTABLE).is_file().then(|| dir.join("Data"))
+}
+
+/// Run as it is from its own folder, its settings and data in a Data folder
+/// beside it (carried over from the user's settings folder the first time).
+pub fn run_here_portable() -> Result<PathBuf, String> {
+    let dir = std::env::current_exe().map_err(|e| e.to_string())?.parent().ok_or("no folder")?.to_path_buf();
+    let data = dir.join("Data");
+    carry_settings(&data)?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    crate::app::safe_write::write_atomic(
+        dir.join(PORTABLE),
+        format!("tiephoid-portable	version=1
+Settings and data are kept in the Data folder beside the program.
+licence=GPL-3.0-or-later with NOTICE.md (accepted)
+since={secs}
+"),
+    )
+    .map_err(|e| format!("{}: {e} (is the drive read-only?)", dir.display()))?;
+    Ok(data)
+}
+
+/// The user's settings so far copied into `data` (a portable copy starts as
+/// they were); nothing is overwritten.
+fn carry_settings(data: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
+    if let Some(old) = crate::app::prefs::config_dir().filter(|o| o != data) {
+        for name in ["preferences.cfg", "workspaces.cfg", "dock.cfg"] {
+            let (a, b) = (old.join(name), data.join(name));
+            if a.is_file() && !b.exists() {
+                let _ = std::fs::copy(&a, &b); // settings start fresh if one can't be copied
             }
         }
     }
+    Ok(())
+}
+
+fn exe_name() -> &'static str {
+    if cfg!(windows) {
+        "tiephoid.exe"
+    } else {
+        "tiephoid"
+    }
+}
+
+/// Is this running copy an installed one? (Its install record beside it; or,
+/// for installs made before there was a record, the old fixed place.)
+pub fn is_installed() -> bool {
+    if current().is_some() {
+        return true;
+    }
+    let old = if cfg!(windows) { std::env::var_os("ProgramFiles").map(|p| PathBuf::from(p).join("Tiephoid")) } else { std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("bin")) };
+    let (Ok(me), Some(inst)) = (std::env::current_exe(), old.map(|d| d.join(exe_name()))) else { return false };
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    inst.exists() && canon(&me) == canon(&inst)
+}
+
+/// How an install asked from the app went.
+pub enum Asked {
+    Done(Result<String, String>),
+    /// Running with administrator rights (the Windows prompt): its outcome
+    /// will be written to this file (no message box to click).
+    Waiting(PathBuf),
+}
+
+/// From the app: install as `plan` says (for everyone, Windows asks for
+/// administrator rights first and the outcome comes back in a file; else it
+/// is done at once).
+/// Install `plan`, first removing the install `old` (a clean reinstall),
+/// moving its Data folder along when `migrate`. One administrator prompt
+/// covers both when either is for everyone.
+pub fn request_replace(plan: &Plan, old: Option<&Plan>, migrate: bool) -> Asked {
+    #[cfg(windows)]
+    if plan.everyone || old.is_some_and(|o| o.everyone) {
+        let out = std::env::temp_dir().join(format!("tiephoid-install-{}.txt", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let mut args = format!("--install \"{}\" --result \"{}\"", plan.to_arg(), out.display());
+        if let Some(o) = old {
+            args += &format!(" --replace \"{}\"", o.to_arg());
+            if migrate {
+                args += " --migrate";
+            }
+        }
+        return match win::run_elevated(&args) {
+            Ok(()) => Asked::Waiting(out),
+            Err(e) => Asked::Done(Err(e)),
+        };
+    }
+    Asked::Done(install_replacing(plan, old, migrate))
+}
+
+/// A clean reinstall: the old install's registration, shortcuts, program and
+/// record go (its Data folder moved to the new place when `migrate`), then
+/// `plan` is installed.
+pub fn install_replacing(plan: &Plan, old: Option<&Plan>, migrate: bool) -> Result<String, String> {
+    let mut moved = String::new();
+    if let Some(o) = old {
+        let data = o.dir.join("Data");
+        if migrate && o.data_beside && data.is_dir() && o.dir != plan.dir {
+            let to = if plan.data_beside { plan.dir.join("Data") } else { user_settings_dir().ok_or("no settings folder")? };
+            copy_tree(&data, &to).map_err(|e| format!("moving the settings and data to {}: {e}", to.display()))?;
+            let _ = std::fs::remove_dir_all(&data); // copied: the old copy goes (left if it can't be removed)
+            moved = format!("\nThe settings and data were moved to {}.", to.display());
+        }
+        #[cfg(windows)]
+        win::unregister(o)?;
+        #[cfg(not(windows))]
+        unix::unregister()?;
+        if o.dir != plan.dir {
+            let _ = std::fs::remove_file(o.dir.join(RECORD));
+            let exe = o.dir.join(exe_name());
+            if std::fs::remove_file(&exe).is_err() {
+                #[cfg(windows)]
+                win::delete_on_reboot(&exe);
+            }
+            let _ = std::fs::remove_dir(&o.dir); // only when empty (a Data folder left behind stays)
+        }
+    }
+    install(plan).map(|m| m + &moved)
+}
+
+/// The usual settings folder (not a portable one).
+fn user_settings_dir() -> Option<PathBuf> {
+    if cfg!(windows) {
+        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Tiephoid"))
+    } else {
+        std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config"))).map(|d| d.join("tiephoid"))
+    }
+}
+
+/// Copies the folder `from` into `to` (made if needed), files already there kept.
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    for e in std::fs::read_dir(from)? {
+        let e = e?;
+        let (a, b) = (e.path(), to.join(e.file_name()));
+        if a.is_dir() {
+            copy_tree(&a, &b)?;
+        } else if !b.exists() {
+            std::fs::copy(&a, &b)?;
+        }
+    }
+    Ok(())
+}
+
+/// The outcome an elevated install wrote (None while it is still running).
+pub fn read_result(file: &Path) -> Option<Result<String, String>> {
+    let t = std::fs::read_to_string(file).ok()?;
+    let (head, msg) = t.split_once('\n').unwrap_or((t.as_str(), ""));
+    let r = if head.trim() == "ok" { Ok(msg.to_string()) } else { Err(msg.to_string()) };
+    let _ = std::fs::remove_file(file);
+    Some(r)
+}
+
+/// From the app: uninstall (an install for everyone asks for administrator rights).
+pub fn request_uninstall() -> Result<String, String> {
+    #[cfg(windows)]
+    if current().is_none_or(|p| p.everyone) {
+        win::run_elevated("--uninstall")?;
+        return Ok("Uninstalling Tiephoid - answer the Windows prompt to continue".into());
+    }
+    uninstall()
+}
+
+/// The program and its record put in `plan.dir` (the part of an install that
+/// is only files: no registration). Settings carried over for a portable one.
+fn install_files(plan: &Plan, me: &Path) -> Result<PathBuf, String> {
+    let dir = &plan.dir;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let exe = dir.join(exe_name());
+    let same = std::fs::canonicalize(me).ok() == std::fs::canonicalize(&exe).ok();
+    if !same {
+        std::fs::copy(me, &exe).map_err(|e| format!("copying to {}: {e}", exe.display()))?;
+    }
+    if plan.data_beside {
+        // The user's settings so far come along (a portable install starts as they were).
+        carry_settings(&dir.join("Data"))?;
+    }
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
+    let record = format!(
+        "tiephoid-install\tversion=1\nplan={}\nversion={}\nlicence=GPL-3.0-or-later with NOTICE.md (accepted when installing)\nlicence_version={LICENCE_VERSION}\ninstalled={secs}\n",
+        plan.to_arg(),
+        env!("CARGO_PKG_VERSION")
+    );
+    crate::app::safe_write::write_atomic(dir.join(RECORD), record).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(exe)
+}
+
+/// `--install <plan>`: copy the program, register the file type, shortcuts
+/// and (Windows) the installed apps entry, as the plan says.
+pub fn install(plan: &Plan) -> Result<String, String> {
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = install_files(plan, &me)?;
+    #[cfg(windows)]
+    win::register(&exe, plan)?;
+    #[cfg(not(windows))]
+    unix::register(&exe, plan)?;
+    let mut msg = format!("Tiephoid is installed in {}.", plan.dir.display());
+    if plan.associate {
+        msg += "\n.tieproj projects now open in Tiephoid.";
+    }
+    if plan.data_beside {
+        msg += "\nIts settings and data are kept beside it (Data folder).";
+    }
+    Ok(msg)
+}
+
+/// `--uninstall`: undo what the install did (its record says what): the
+/// registration, shortcuts and program. Settings, data and projects are kept.
+pub fn uninstall() -> Result<String, String> {
+    let plan = current().unwrap_or_else(|| Plan::new(true));
+    #[cfg(windows)]
+    win::unregister(&plan)?;
+    #[cfg(not(windows))]
+    unix::unregister()?;
+    let exe = plan.dir.join(exe_name());
+    let _ = std::fs::remove_file(plan.dir.join(RECORD));
+    // A running program file can't be deleted on Windows. For everyone: removed
+    // at the next restart (needs the administrator rights it was run with). Just
+    // for me: a moment after this program has closed (the system's command
+    // shell waits two seconds, then deletes it and its folder when empty).
+    if std::fs::remove_file(&exe).is_err() {
+        #[cfg(windows)]
+        if plan.everyone {
+            win::delete_on_reboot(&exe);
+        } else {
+            use std::os::windows::process::CommandExt;
+            let script = format!("ping -n 3 127.0.0.1 >nul & del /f /q \"{}\" & rmdir \"{}\"", exe.display(), plan.dir.display());
+            // (Passed as it is: the shell reads its own quotes.)
+            let _ = std::process::Command::new("cmd").arg("/c").raw_arg(&script).creation_flags(0x0800_0000 /* CREATE_NO_WINDOW */).spawn(); // left behind if it can't run: harmless
+        }
+    }
+    // The folder goes when empty (a portable install's Data folder stays).
+    #[cfg(windows)]
+    if std::fs::remove_dir(&plan.dir).is_err() && !plan.data_beside {
+        win::delete_on_reboot(&plan.dir);
+    }
+    #[cfg(not(windows))]
+    let _ = std::fs::remove_dir(&plan.dir);
     Ok("Tiephoid is uninstalled. Your settings and projects were kept.".into())
 }
 
@@ -113,6 +483,7 @@ mod win {
     #[allow(clippy::upper_case_acronyms)] // the Windows API's own name
     type HKEY = *mut c_void;
     const HKEY_LOCAL_MACHINE: HKEY = 0x8000_0002u32 as usize as HKEY;
+    const HKEY_CURRENT_USER: HKEY = 0x8000_0001u32 as usize as HKEY;
     const KEY_WRITE: u32 = 0x20006;
     const REG_SZ: u32 = 1;
 
@@ -176,15 +547,27 @@ mod win {
         Ok(())
     }
 
-    pub fn register(exe: &Path) -> Result<(), String> {
+    /// Start menu and desktop folders, for everyone or for this user.
+    fn shortcut_dirs(everyone: bool) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+        let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
+        if everyone {
+            (env("ProgramData").map(|p| p.join(r"Microsoft\Windows\Start Menu\Programs")), env("PUBLIC").map(|p| p.join("Desktop")))
+        } else {
+            (env("APPDATA").map(|p| p.join(r"Microsoft\Windows\Start Menu\Programs")), env("USERPROFILE").map(|p| p.join("Desktop")))
+        }
+    }
+
+    pub fn register(exe: &Path, plan: &super::Plan) -> Result<(), String> {
         let e = exe.display().to_string();
-        let root = HKEY_LOCAL_MACHINE;
+        let root = if plan.everyone { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
         // File type
-        set(root, r"Software\Classes\.tieproj", None, "Tiephoid.Project")?;
-        set(root, r"Software\Classes\.tieproj", Some("Content Type"), "application/x-tiephoid-project")?;
-        set(root, r"Software\Classes\Tiephoid.Project", None, "Tiephoid Project")?;
-        set(root, r"Software\Classes\Tiephoid.Project\DefaultIcon", None, &format!("\"{e}\",0"))?;
-        set(root, r"Software\Classes\Tiephoid.Project\shell\open\command", None, &format!("\"{e}\" \"%1\""))?;
+        if plan.associate {
+            set(root, r"Software\Classes\.tieproj", None, "Tiephoid.Project")?;
+            set(root, r"Software\Classes\.tieproj", Some("Content Type"), "application/x-tiephoid-project")?;
+            set(root, r"Software\Classes\Tiephoid.Project", None, "Tiephoid Project")?;
+            set(root, r"Software\Classes\Tiephoid.Project\DefaultIcon", None, &format!("\"{e}\",0"))?;
+            set(root, r"Software\Classes\Tiephoid.Project\shell\open\command", None, &format!("\"{e}\" \"%1\""))?;
+        }
         set(root, r"Software\Classes\Applications\tiephoid.exe\shell\open\command", None, &format!("\"{e}\" \"%1\""))?;
         set(root, r"Software\Classes\Applications\tiephoid.exe", Some("FriendlyAppName"), "Tiephoid")?;
         // Installed apps list (uninstall)
@@ -195,27 +578,55 @@ mod win {
         set(root, u, Some("Publisher"), "Tiephoid")?;
         set(root, u, Some("InstallLocation"), &exe.parent().map(|p| p.display().to_string()).unwrap_or_default())?;
         set(root, u, Some("UninstallString"), &format!("\"{e}\" --uninstall"))?;
-        // Start menu entry
-        if let Some(pd) = std::env::var_os("ProgramData") {
-            let lnk = std::path::PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs\Tiephoid.lnk");
-            let _ = shortcut(exe, &lnk); // a missing shortcut doesn't stop Tiephoid working
+        // Start menu and desktop shortcuts (a missing one doesn't stop Tiephoid working).
+        let (menu, desk) = shortcut_dirs(plan.everyone);
+        if let Some(d) = menu.filter(|_| plan.start_menu) {
+            let _ = shortcut(exe, &d.join("Tiephoid.lnk"));
+        }
+        if let Some(d) = desk.filter(|_| plan.desktop) {
+            let _ = shortcut(exe, &d.join("Tiephoid.lnk"));
         }
         unsafe { SHChangeNotify(0x0800_0000 /* SHCNE_ASSOCCHANGED */, 0, std::ptr::null(), std::ptr::null()) };
         Ok(())
     }
 
-    pub fn unregister() -> Result<(), String> {
-        let root = HKEY_LOCAL_MACHINE;
+    pub fn unregister(plan: &super::Plan) -> Result<(), String> {
+        let root = if plan.everyone { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
         unsafe {
             for k in [r"Software\Classes\.tieproj", r"Software\Classes\Tiephoid.Project", r"Software\Classes\Applications\tiephoid.exe", r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tiephoid"] {
                 RegDeleteTreeW(root, w(k).as_ptr());
             }
             SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null());
         }
-        if let Some(pd) = std::env::var_os("ProgramData") {
-            let _ = std::fs::remove_file(std::path::PathBuf::from(pd).join(r"Microsoft\Windows\Start Menu\Programs\Tiephoid.lnk"));
+        let (menu, desk) = shortcut_dirs(plan.everyone);
+        for d in [menu, desk].into_iter().flatten() {
+            let _ = std::fs::remove_file(d.join("Tiephoid.lnk"));
         }
         Ok(())
+    }
+
+    /// A value of the installed apps entry (this user's first, then everyone's).
+    pub fn read_uninstall(name: &str) -> Option<String> {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegGetValueW(k: HKEY, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
+        }
+        let key = w(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tiephoid");
+        let val = w(name);
+        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let mut buf = vec![0u16; 1024];
+            let mut len = (buf.len() * 2) as u32;
+            // SAFETY: a buffer of `len` bytes; RRF_RT_REG_SZ (2) nul-terminates it.
+            let r = unsafe { RegGetValueW(root, key.as_ptr(), val.as_ptr(), 2, null_mut(), buf.as_mut_ptr() as *mut c_void, &mut len) };
+            if r == 0 {
+                let n = (len as usize / 2).saturating_sub(1).min(buf.len());
+                let s = String::from_utf16_lossy(&buf[..n]);
+                if !s.is_empty() {
+                    return Some(s);
+                }
+            }
+        }
+        None
     }
 
     pub fn delete_on_reboot(p: &Path) {
@@ -272,8 +683,9 @@ mod unix {
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
     }
 
-    pub fn register(exe: &Path) -> Result<(), String> {
+    pub fn register(exe: &Path, plan: &super::Plan) -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
+        let _ = plan; // (an installed copy always opens .tieproj projects: the menu entry carries the file type)
         let _ = std::fs::set_permissions(exe, std::fs::Permissions::from_mode(0o755));
         let data = data_home().ok_or("no home folder")?;
         let w = |p: PathBuf, text: &[u8]| -> Result<(), String> {
@@ -384,5 +796,80 @@ mod tests {
         let p = super::png(&px, 16);
         assert_eq!(&p[1..4], b"PNG");
         assert!(p.len() > 16 * 16 * 4);
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    /// The folder stays inside its fixed start; versions compare as numbers.
+    #[test]
+    fn places_stay_inside_their_base() {
+        let me = Place::JustMe.base().unwrap();
+        assert_eq!(place_dir(Place::JustMe, "Apps/Tiephoid").unwrap(), me.join("Apps/Tiephoid"));
+        for bad in ["", "..", "../Other", "a/../../b", "/root", "C:\\x", "x:y"] {
+            assert!(place_dir(Place::JustMe, bad).is_err(), "{bad}");
+        }
+        assert!(place_dir(Place::Custom, "relative").is_err());
+        assert!(version_key("0.1.10") > version_key("0.1.9"));
+        assert!(version_key("0.2.0") > version_key("0.1.99"));
+        assert_eq!(licence_changes_since(0).len(), LICENCE_CHANGES.len());
+        assert!(licence_changes_since(LICENCE_VERSION).is_empty());
+    }
+
+    /// A clean reinstall into a new folder moves the old install's Data folder
+    /// there (files and folders inside it), and the old copy goes.
+    #[test]
+    fn data_moves_with_a_clean_reinstall() {
+        let d = std::env::temp_dir().join(format!("tiephoid-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let old = d.join("old").join("Data");
+        std::fs::create_dir_all(old.join("sounds")).unwrap();
+        std::fs::write(old.join("preferences.cfg"), "theme=neon_light").unwrap();
+        std::fs::write(old.join("sounds").join("ding.wav"), "x").unwrap();
+        let to = d.join("new").join("Data");
+        copy_tree(&old, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("preferences.cfg")).unwrap(), "theme=neon_light");
+        assert!(to.join("sounds").join("ding.wav").is_file());
+        // Files already in the new place are kept.
+        std::fs::write(old.join("preferences.cfg"), "changed").unwrap();
+        copy_tree(&old, &to).unwrap();
+        assert_eq!(std::fs::read_to_string(to.join("preferences.cfg")).unwrap(), "theme=neon_light");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A plan survives the trip through the command line (to the elevated copy).
+    #[test]
+    fn plans_round_trip() {
+        let mut p = Plan::new(false);
+        p.dir = PathBuf::from(r"D:\Apps\My Tiephoid; v2");
+        p.data_beside = true;
+        p.desktop = true;
+        p.associate = false;
+        assert_eq!(Plan::from_arg(&p.to_arg()), Some(p.clone()));
+        assert!(Plan::from_arg("rubbish").is_none());
+    }
+
+    /// The file part of an install: the program, its record and (portable) the
+    /// Data folder, in the chosen folder.
+    #[test]
+    fn install_files_puts_the_program_and_its_record_there() {
+        let d = std::env::temp_dir().join(format!("tiephoid-install-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let src = d.join("download").join(exe_name());
+        std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+        std::fs::write(&src, b"program").unwrap();
+        let mut p = Plan::new(false);
+        p.dir = d.join("Chosen place");
+        p.data_beside = true;
+        let exe = install_files(&p, &src).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"program");
+        let rec = std::fs::read_to_string(p.dir.join(RECORD)).unwrap();
+        let back = rec.lines().find_map(|l| l.strip_prefix("plan=")).and_then(Plan::from_arg).unwrap();
+        assert_eq!(back, p);
+        assert!(rec.contains("accepted"));
+        assert!(p.dir.join("Data").is_dir());
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

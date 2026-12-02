@@ -490,6 +490,29 @@ impl Model {
         unreachable!()
     }
 
+    /// The forward pass for recognising (keeps nothing for training, so
+    /// several pieces can be recognised at once without much memory).
+    pub fn infer(&self, feats: &[f32], t: usize) -> (Vec<f32>, usize) {
+        let mut x = feats.to_vec();
+        let mut t = t;
+        let n = self.layers.len();
+        for (li, l) in self.layers.iter().enumerate() {
+            let mut z = if self.norm && li > 0 { l.forward(&frame_norm(&x, l.cin, t).0, t) } else { l.forward(&x, t) };
+            let to = l.tout(t);
+            if li == n - 1 {
+                return (z, to);
+            }
+            if li > 0 {
+                z.iter_mut().zip(&x).for_each(|(a, b)| *a = a.max(0.0) + b);
+            } else {
+                z.iter_mut().for_each(|a| *a = a.max(0.0));
+            }
+            x = z;
+            t = to;
+        }
+        unreachable!()
+    }
+
     /// Back-propagates dlogits; adds into `grads` (same shape as the layers).
     pub fn backward(&self, cache: &Cache, dlogits: &[f32], grads: &mut [Conv]) {
         let n = self.layers.len();
@@ -814,32 +837,70 @@ pub fn transcribe(model: &Model, pcm: &[f32], cancel: &AtomicBool) -> Vec<Word> 
     transcribe_with(model, pcm, cancel, &|_| {})
 }
 
-/// As `transcribe`, reporting the share done (0..1) after every piece.
+/// One piece's words (times from the piece's start).
+fn transcribe_piece(model: &Model, pcm: &[f32]) -> Vec<Word> {
+    let (f, t) = features(pcm);
+    if t <= 10 {
+        return Vec::new();
+    }
+    let (logits, to) = model.infer(&f, t);
+    let words = match builtin_words() {
+        Some(lm) => beam_decode(&logits, to, lm, 24),
+        None => greedy(&logits, to),
+    };
+    // TIEPHOID_SPEECH_CONF: each word's confidence printed (for tuning UNSURE).
+    if std::env::var_os("TIEPHOID_SPEECH_CONF").is_some() {
+        for w in &words {
+            eprintln!("conf {:.3} {}", word_confidence(&logits, to, w), w.text);
+        }
+    }
+    mark_unsure(words, &logits, to)
+}
+
+/// As `transcribe`, reporting the share done (0..1) as pieces finish. The
+/// pieces (cut at quiet moments) are recognised on several cores at once;
+/// the words come out the same as one piece after another.
 pub fn transcribe_with(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
     let piece = 30 * RATE;
-    let mut out = Vec::new();
-    let mut at = 0;
-    while at < pcm.len() && !cancel.load(Ordering::Relaxed) {
-        let end = quiet_cut(pcm, at + piece);
-        let (f, t) = features(&pcm[at..end]);
-        if t > 10 {
-            let (logits, to, _) = model.forward(&f, t);
-            let off = at as f64 / RATE as f64;
-            let words = match builtin_words() {
-                Some(lm) => beam_decode(&logits, to, lm, 24),
-                None => greedy(&logits, to),
-            };
-            // TIEPHOID_SPEECH_CONF: each word's confidence printed (for tuning UNSURE).
-            if std::env::var_os("TIEPHOID_SPEECH_CONF").is_some() {
-                for w in &words {
-                    eprintln!("conf {:.3} {}", word_confidence(&logits, to, w), w.text);
+    let mut cuts = vec![0];
+    while *cuts.last().unwrap() < pcm.len() {
+        let at = *cuts.last().unwrap();
+        cuts.push(quiet_cut(pcm, at + piece).max(at + 1));
+    }
+    let pieces: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+    // A core is left for playback and drawing.
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(1, 8).min(pieces.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut got: Vec<Option<Vec<Word>>> = vec![None; pieces.len()];
+    std::thread::scope(|sc| {
+        let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<Word>)>();
+        for _ in 0..threads {
+            let (tx, next, pieces) = (tx.clone(), &next, &pieces);
+            sc.spawn(move || loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= pieces.len() || cancel.load(Ordering::Relaxed) {
+                    break;
                 }
-            }
-            let words = mark_unsure(words, &logits, to);
-            out.extend(words.into_iter().map(|w| Word { start: w.start + off, end: w.end + off, ..w }));
+                let (a, b) = pieces[i];
+                if tx.send((i, transcribe_piece(model, &pcm[a..b]))).is_err() {
+                    break;
+                }
+            });
         }
-        at = end;
-        progress(at as f64 / pcm.len().max(1) as f64);
+        drop(tx);
+        let mut done = 0;
+        for (i, words) in rx {
+            done += pieces[i].1 - pieces[i].0;
+            got[i] = Some(words);
+            progress(done as f64 / pcm.len().max(1) as f64);
+        }
+    });
+    let mut out = Vec::new();
+    for (i, words) in got.into_iter().enumerate() {
+        // Cancelled: only the pieces up to the first one not done.
+        let Some(words) = words else { break };
+        let off = pieces[i].0 as f64 / RATE as f64;
+        out.extend(words.into_iter().map(|w| Word { start: w.start + off, end: w.end + off, ..w }));
     }
     out
 }
@@ -1800,5 +1861,52 @@ mod half_tests {
             assert!(m.params() > 0 && m.norm);
         }
         assert!(Lm::from_bytes(BUILTIN_WORDS).expect("built-in word list").len() > 1000);
+    }
+}
+
+#[cfg(test)]
+mod speed_tests {
+    use super::*;
+
+    fn noise(secs: usize, seed: u64) -> Vec<f32> {
+        let mut s = seed;
+        (0..secs * RATE)
+            .map(|i| {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                let tone = ((i as f32 * 0.07).sin() * ((i / 4000) % 3) as f32) * 0.2;
+                tone + ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.05
+            })
+            .collect()
+    }
+
+    /// The lean recognising pass gives exactly the training pass's letters.
+    #[test]
+    fn recognising_pass_matches_the_training_pass() {
+        let mut m = Model::new(32, 2);
+        m.norm = true;
+        let (f, t) = features(&noise(3, 7));
+        let (a, ta, _) = m.forward(&f, t);
+        let (b, tb) = m.infer(&f, t);
+        assert_eq!((ta, &a), (tb, &b));
+    }
+
+    /// Pieces recognised side by side give the words of one after another.
+    #[test]
+    fn pieces_side_by_side_give_the_same_words() {
+        let Ok(m) = Model::load(std::path::Path::new("assets/speech.tiem")) else { return };
+        let pcm = noise(75, 3);
+        let together = transcribe_with(&m, &pcm, &AtomicBool::new(false), &|_| {});
+        let mut alone = Vec::new();
+        let mut at = 0;
+        while at < pcm.len() {
+            let end = quiet_cut(&pcm, at + 30 * RATE).max(at + 1);
+            let off = at as f64 / RATE as f64;
+            alone.extend(transcribe_piece(&m, &pcm[at..end]).into_iter().map(|w| (w.text, w.start + off)));
+            at = end;
+        }
+        let together: Vec<(String, f64)> = together.into_iter().map(|w| (w.text, w.start)).collect();
+        assert_eq!(together, alone);
     }
 }

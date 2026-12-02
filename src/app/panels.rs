@@ -1693,6 +1693,20 @@ Put the file back, or use Replace media."));
                 }
             }
         }
+        for (t, who, text) in &ed.team_notes {
+            let xx = t2x(*t);
+            if xx < lanes.x - 8 * s || xx > lanes.right() + 8 * s {
+                continue;
+            }
+            let w = 4 * s;
+            let cy = ruler.bottom() - w - s;
+            ui.c.fill_triangle([(xx - w, cy), (xx, cy - w), (xx + w + 1, cy)], th.orange);
+            ui.c.fill_triangle([(xx - w, cy), (xx + w + 1, cy), (xx, cy + w)], th.orange);
+            if ruler.contains(ui.inp.mx, ui.inp.my) && (ui.inp.mx - xx).abs() <= w + 2 * s && ui.inp.my >= cy - w - 2 * s {
+                let line = format!("{who}: {}  {}", text.replace('\n', " "), short_tc(*t, fps));
+                ui.text(xx + w + 3 * s, cy - ui.m.row_h / 2, &line, th.orange);
+            }
+        }
         for m in &ed.markers {
             let mcol = m.kind.color();
             let xx = t2x(m.t);
@@ -2666,9 +2680,10 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
             let tw = (ui.measure(&name) + 8 * s).min(vis_w - 4 * s);
             let tab = Rect::new(lx + 3 * s, r.y + 4 * s, tw, font::CAP_H * s + 6 * s);
             ui.c.fill_round_rect(tab, 2 * s, with_alpha(0, 150));
-            ui.text(tab.x + 4 * s, tab.y + 3 * s, &name, CLIP_TEXT);
+            // (Longer than the clip: shortened with "...", the whole name in its tip.)
+            ui.text_left(tab.shrink_xy(4 * s, 0), &name, CLIP_TEXT);
         } else {
-            ui.text(lx + 4 * s, r.y + s + (hh - font::CAP_H * s) / 2, &name, CLIP_TEXT);
+            ui.text_left(Rect::new(lx + 4 * s, r.y + s, (vis_w - 8 * s).max(0), hh), &name, CLIP_TEXT);
         }
         ui.c.pop_clip();
     }
@@ -4218,6 +4233,39 @@ mod tests {
         h.inp.down[1] = true;
         h.frame();
         assert!(h.ed.marker_menu.is_none() && h.ed.ruler_menu.is_some());
+    }
+
+    /// Every panel can go anywhere in the layout: each is drawn alone in a wide,
+    /// short strip (where the timeline usually is), a tall narrow column, a small
+    /// box and a medium one, and must stay usable (nothing cut off or out of reach).
+    #[test]
+    fn every_panel_is_usable_in_every_place() {
+        let mut problems = Vec::new();
+        for (w, h) in [(1400, 190), (270, 860), (420, 260), (900, 600)] {
+            for p in PanelId::ALL {
+                let mut h0 = Harness::new();
+                h0.ed.add_caption(1.0, "Hello and welcome back to the show");
+                h0.ed.add_area(4.0, 5.0, crate::app::editor::areas::MarkKind::Quiet, "", true);
+                let r = Rect::new(0, 0, w, h);
+                let mut canvas = Canvas::new(w, h);
+                let mut st = UiState::default();
+                let inp = Input::default();
+                let mut out = Vec::new();
+                // Twice: the first frame measures what the panel holds.
+                for frame in 0..2 {
+                    if frame == 1 {
+                        crate::ui::audit::start();
+                    }
+                    let mut ui = Ui { c: &mut canvas, inp: &inp, st: &mut st, th: &DARK, m: Metrics::new(1), blocked: false };
+                    draw(&mut ui, &mut h0.ed, p, r, &mut out);
+                }
+                let (widgets, texts) = crate::ui::audit::take();
+                for issue in crate::ui::audit::check(&widgets, &texts, r, 1) {
+                    problems.push(format!("{} in {w}x{h}: {issue}", p.title()));
+                }
+            }
+        }
+        assert!(problems.is_empty(), "{} problem(s):\n{}", problems.len(), problems.join("\n"));
     }
 
     #[test]

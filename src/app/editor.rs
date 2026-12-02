@@ -587,6 +587,12 @@ pub struct Editor {
     pub mixer_scroll: i32,
     /// Media Library view state (selection, folders, filter, thumbnails).
     pub lib: super::library::LibState,
+    /// The project's file (for its local library), and who is working (libraries record it).
+    pub project_file: Option<std::path::PathBuf>,
+    pub user_name: String,
+    /// Notes about moments on the timeline from everyone on this office
+    /// episode: (time, who, text); drawn on the ruler.
+    pub team_notes: Vec<(f64, String, String)>,
     /// Ask which audio tracks to bring in for files with several (Preferences).
     pub add_ask: bool,
     /// All audio tracks ticked by default in the picker (else the first).
@@ -847,6 +853,9 @@ impl Default for Editor {
             track_meter: Vec::new(),
             mixer_scroll: 0,
             lib: Default::default(),
+            project_file: None,
+            user_name: String::new(),
+            team_notes: Vec::new(),
             add_ask: true,
             add_all_audio: false,
             pending_add: None,
@@ -1315,6 +1324,22 @@ impl Editor {
                     for b in a.summary().concat().bytes() {
                         mix(b as u64);
                     }
+                }
+            }
+        }
+        // Sounds placed in titles (the title's place and each sound's file, time
+        // and level): a title placed, moved or given a sound plays it at once.
+        for t in &self.titles {
+            if t.design.sounds.is_empty() {
+                continue;
+            }
+            mix(t.start.to_bits());
+            mix(t.end.to_bits());
+            for snd in &t.design.sounds {
+                mix(snd.t.to_bits());
+                mix(snd.db.to_bits() as u64);
+                for b in snd.name.bytes() {
+                    mix(b as u64);
                 }
             }
         }

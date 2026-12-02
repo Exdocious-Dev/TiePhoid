@@ -29,6 +29,10 @@ pub struct TranscriptView {
     /// Caption style: the settings' scroll under the pinned sample, and how tall they were.
     style_scroll: i32,
     style_h: i32,
+    /// The lines' text size, in tenths (10 = the interface's; up to 30): larger
+    /// for reading, e.g. with the panel where the timeline usually is. 0 = not
+    /// set yet (the first time a wide, short place makes it larger).
+    pub zoom: u8,
     /// Quiet times: the name being typed for a new preset (Save as preset).
     quiet_name: Option<crate::ui::textfield::TextField>,
     /// The font list is open (Caption style), and its scroll.
@@ -114,6 +118,13 @@ pub fn join_caption(caps: &mut Vec<Caption>, i: usize) -> bool {
     true
 }
 
+/// The next text size up or down (in tenths: 10, 13, 16, 20, 25, 30).
+fn step_zoom(z: u8, d: i32) -> u8 {
+    const STEPS: [u8; 6] = [10, 13, 16, 20, 25, 30];
+    let i = STEPS.iter().position(|v| *v >= z).unwrap_or(0) as i32;
+    STEPS[(i + d).clamp(0, STEPS.len() as i32 - 1) as usize]
+}
+
 pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let s = ui.s();
     let rh = ui.m.row_h;
@@ -134,6 +145,26 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
             tv.editing = None;
         }
         x += w + 6 * s;
+    }
+    // The lines' text size (Transcript tab): A- / A+ (and Ctrl+wheel over the list).
+    if tv.zoom == 0 {
+        // A wide, short place (where the timeline usually is) starts larger.
+        tv.zoom = if r.w > 3 * r.h { 16 } else { 10 };
+    }
+    if tv.tab == 0 {
+        let bw = 30 * s;
+        let plus = Rect::new(inner.right() - bw, inner.y, bw, rh);
+        let minus = Rect::new(plus.x - bw - 4 * s, inner.y, bw, rh);
+        if minus.x > x {
+            ui.tip(minus, "Smaller text (Ctrl+wheel over the lines)");
+            ui.tip(plus, "Larger text (Ctrl+wheel over the lines)");
+            if ui.button(id("tr-zoom-m"), minus, "A-") {
+                tv.zoom = step_zoom(tv.zoom, -1);
+            }
+            if ui.button(id("tr-zoom-p"), plus, "A+") {
+                tv.zoom = step_zoom(tv.zoom, 1);
+            }
+        }
     }
     let top = y + rh + 8 * s;
     let body = Rect::new(inner.x, top, inner.w, (inner.bottom() - top).max(0));
@@ -349,7 +380,14 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         ui.text_center(list, &msg, th.text_faint);
         return;
     }
-    let row_h = rh * 2 + 2 * s;
+    // The text row is as tall as its text size.
+    let zoom = tv.zoom.clamp(10, 30) as i32;
+    let s10 = s * zoom;
+    let text_h = (ui.m.text_h() * zoom / 10 + 6 * s).max(rh);
+    let row_h = rh + text_h + 2 * s;
+    if ui.hover(list) && ui.inp.mods.ctrl && ui.inp.wheel != 0.0 {
+        tv.zoom = step_zoom(tv.zoom, if ui.inp.wheel > 0.0 { 1 } else { -1 });
+    }
     let current = ed.captions.iter().position(|c| now >= c.start && now < c.end);
     if ed.program.playing && current.is_some() && current != tv.followed && tv.editing.is_none() {
         let i = current.unwrap_or(0) as i32;
@@ -421,7 +459,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             bx -= bw + 3 * s;
         }
         // Bottom row: the text.
-        let text_r = Rect::new(rr.x + 6 * s, ry + rh + s, rr.w - 12 * s, rh - 2 * s);
+        let text_r = Rect::new(rr.x + 6 * s, ry + rh + s, rr.w - 12 * s, text_h - 2 * s);
         if tv.editing == Some(i) {
             tv.field.focused = true;
             let ev = tv.field.ui(ui, text_r, "Type the line...");
@@ -434,7 +472,24 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                 ui.c.fill_round_rect(text_r, 3 * s, th.button_hover);
             }
             let shown = if c.text.is_empty() { "(empty - double-click to type)".to_string() } else { c.text.replace('\n', " / ") };
-            ui.text_left(text_r.shrink_xy(4 * s, 0), &shown, if c.text.is_empty() { th.text_faint } else { th.text });
+            let col = if c.text.is_empty() { th.text_faint } else { th.text };
+            if zoom == 10 {
+                ui.text_left(text_r.shrink_xy(4 * s, 0), &shown, col);
+            } else {
+                // Larger: drawn at its size, shortened with "..." to fit.
+                let room = text_r.w - 8 * s;
+                let mut t = shown.clone();
+                if crate::gfx::font::measure_x10(&t, s10) > room {
+                    while !t.is_empty() && crate::gfx::font::measure_x10(&(t.clone() + "..."), s10) > room {
+                        t.pop();
+                    }
+                    t.push_str("...");
+                }
+                let ty = text_r.y + (text_r.h - ui.m.text_h() * zoom / 10) / 2;
+                ui.c.push_clip(text_r);
+                crate::gfx::font::draw_x10(ui.c, text_r.x + 4 * s, ty, &t, s10, col);
+                ui.c.pop_clip();
+            }
             ui.tip(text_r, if c.text.is_empty() { "Click to go there, double-click to type" } else { &c.text });
             if b2.clicked {
                 action = Some((i, 0));

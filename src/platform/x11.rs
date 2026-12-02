@@ -812,6 +812,8 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
         }
         let popups: std::cell::RefCell<Vec<XPopup>> = std::cell::RefCell::new(Vec::new());
         let moveresize = XInternAtom(d, c"_NET_WM_MOVERESIZE".as_ptr(), 0);
+        // Compact (the first window): the size before.
+        let mut compact_before: Option<(i32, i32)> = None;
         let mut handle = |ev: &mut XEvent, app: &mut Box<dyn App>, w: &mut i32, h: &mut i32| -> bool {
             let ty = ev.type_;
             // (Every event kind handled here has its window where a button event has it.)
@@ -1102,6 +1104,21 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                             XDefineCursor(d, p.win, cursors[i]);
                         }
                     }
+                }
+                // The small first window (the window manager places it), and back.
+                match out.window {
+                    Some(super::WindowCmd::Compact(Some((cw, ch)))) => {
+                        if compact_before.is_none() {
+                            compact_before = Some((w, h));
+                        }
+                        (xlib().XResizeWindow)(d, win, cw.max(1) as c_uint, ch.max(1) as c_uint);
+                    }
+                    Some(super::WindowCmd::Compact(None)) => {
+                        if let Some((bw, bh)) = compact_before.take() {
+                            (xlib().XResizeWindow)(d, win, bw.max(1) as c_uint, bh.max(1) as c_uint);
+                        }
+                    }
+                    _ => {}
                 }
                 if let Some(super::WindowCmd::Fullscreen(on)) = out.window {
                     // Ask the window manager (EWMH _NET_WM_STATE_FULLSCREEN).

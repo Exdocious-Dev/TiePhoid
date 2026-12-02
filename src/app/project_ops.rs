@@ -12,6 +12,7 @@
 
 use super::browser::{BrowseMode, FileBrowser};
 use super::editor::Editor;
+use super::team;
 use super::{prefs, Tiephoid};
 use crate::gfx::{font, with_alpha, Rect};
 use crate::platform::Key;
@@ -39,6 +40,10 @@ pub enum Ask {
     SaveChanges(Then),
     /// Autosaves from a session that did not close properly.
     Recover(Vec<AutoSave>),
+    /// The project's file was saved by someone else after we opened it:
+    /// keep both, replace theirs (kept in Backups), or open theirs.
+    /// `merged`: both saves in one, when they can be merged (else why not).
+    Conflict { path: PathBuf, by: Option<(String, u64)>, then: Option<Then>, merged: Result<String, String> },
 }
 
 /// A list window: every recent project, or every autosave.
@@ -90,7 +95,7 @@ fn file_name(p: &Path) -> String {
 }
 
 /// "just now", "5 min ago", "3 h ago", "2 days ago".
-fn ago(secs: u64) -> String {
+pub(crate) fn ago(secs: u64) -> String {
     let d = now_secs().saturating_sub(secs);
     match d {
         0..=59 => "just now".into(),
@@ -153,6 +158,12 @@ impl Tiephoid {
     /// offers to recover a crashed session, and opens a project given on the
     /// command line. (Tests construct the app without this.)
     pub fn start_session(&mut self, project: Option<PathBuf>) {
+        // The first start: after the licence is accepted (finish_first_start).
+        if let Some(h) = self.held_start.as_mut() {
+            h.1 = project;
+            h.2 = true;
+            return;
+        }
         self.session = true;
         self.last_autosave = Instant::now();
         self.session_id = format!("{}-{}", std::process::id(), now_secs());
@@ -185,6 +196,10 @@ impl Tiephoid {
 
     /// The session ends normally: its autosaves and the marker go.
     pub(super) fn end_session(&mut self) {
+        // Off the episode: our working file goes (others stop seeing us on it).
+        if let Some(p) = self.team.here_for.take() {
+            team::leave(&p, &self.editor.user_name);
+        }
         if !self.session {
             return;
         }
@@ -303,11 +318,14 @@ impl Tiephoid {
     pub(super) fn save(&mut self, then: Option<Then>) {
         match self.project_path.clone() {
             Some(p) => {
+                // A newer save by someone else takes `then` into its question.
+                self.after_save = then;
                 if self.save_to(&p) {
-                    if let Some(t) = then {
+                    if let Some(t) = self.after_save.take() {
                         self.run_then(t);
                     }
                 }
+                self.after_save = None;
             }
             None => self.save_as(then),
         }
@@ -325,9 +343,38 @@ impl Tiephoid {
         self.after_save = then;
     }
 
+    /// Saves to `p`, unless someone else saved it after we opened / saved it:
+    /// then asks first (the pending `after_save` goes with the question).
     pub(super) fn save_to(&mut self, p: &Path) -> bool {
+        if self.project_path.as_deref() == Some(p) && self.team.changed_on_disk(p) {
+            let then = self.after_save.take();
+            let merged = self.try_merge(p);
+            self.ask = Some(Ask::Conflict { path: p.to_path_buf(), by: team::last_save(p), then, merged });
+            self.status = "Someone else saved this project after you opened it: choose what to keep".into();
+            return false;
+        }
+        self.write_project(p)
+    }
+
+    /// Our unsaved work and the other person's newer save in one project text
+    /// (checked to open), or why they can't be merged.
+    fn try_merge(&self, p: &Path) -> Result<String, String> {
+        let base = self.team.base.clone().ok_or("the version you opened isn't known")?;
+        let theirs = crate::app::safe_write::read_text_limited(p, crate::app::safe_write::MAX_PROJECT_BYTES).map_err(|e| e.to_string())?;
+        let mine = self.editor.project_text(Some(p), true);
+        let merged = super::merge::merge(&base, &theirs, &mine)?;
+        let mut check = Editor::default();
+        check.load_project_text(&merged, Some(p)).map_err(|e| format!("the merged project doesn't open ({e})"))?;
+        Ok(merged)
+    }
+
+    /// Writes the project to `p` (no questions).
+    pub(super) fn write_project(&mut self, p: &Path) -> bool {
         match self.editor.save_project(p) {
             Ok(()) => {
+                self.team.mark_disk(Some(p));
+                self.sync_user_name();
+                team::note_save(p, &self.editor.user_name);
                 self.project_path = Some(p.to_path_buf());
                 self.mark_saved();
                 self.remember_recent(p);
@@ -353,6 +400,7 @@ impl Tiephoid {
         match res {
             Ok(rep) => {
                 self.engine = None;
+                self.team.mark_disk(Some(p));
                 self.project_path = Some(p.to_path_buf());
                 self.mark_saved();
                 self.remember_recent(p);
@@ -386,6 +434,7 @@ impl Tiephoid {
         match res {
             Ok(_) => {
                 self.engine = None;
+                self.team.mark_disk(a.owner.as_deref());
                 self.project_path = a.owner.clone();
                 self.saved_text.clear(); // recovered work is unsaved
                 self.dirty = (true, Some(Instant::now()));
@@ -437,6 +486,7 @@ impl Tiephoid {
         self.engine = None;
         self.apply_prefs(true);
         self.project_path = None;
+        self.team.mark_disk(None);
         self.mark_saved();
         self.status = "New project created".into();
     }
@@ -521,6 +571,134 @@ impl Tiephoid {
                 }
                 _ => self.status = "Kept for now - File > Recover Autosaves lists it".into(),
             },
+            Ask::Conflict { path, by, then, merged } => {
+                self.sync_user_name();
+                let who = by.map(|b| b.0).unwrap_or_default();
+                // The buttons start with Merge when the saves can be merged.
+                let choice = if merged.is_ok() { choice.wrapping_sub(1) } else { choice };
+                let done = match choice {
+                    // Merge: theirs kept in Backups (just in case), both in one saved and opened.
+                    usize::MAX => {
+                        let text = merged.unwrap_or_default();
+                        let kept = team::keep_theirs(&path, &who);
+                        match crate::app::safe_write::write_atomic(&path, text.as_bytes()) {
+                            Ok(()) => {
+                                let pos = self.editor.program.position;
+                                team::note_save(&path, &self.editor.user_name);
+                                self.open_path(&path);
+                                self.editor.program.position = pos.min(self.editor.duration);
+                                let theirs = if who.is_empty() { "the other save".to_string() } else { format!("{who}'s") };
+                                self.status = match kept {
+                                    Ok(k) => format!("Merged your changes with {theirs} and saved (the other version is kept as {})", file_name(&k)),
+                                    Err(_) => format!("Merged your changes with {theirs} and saved"),
+                                };
+                                self.project_path.as_deref() == Some(path.as_path())
+                            }
+                            Err(e) => {
+                                self.status = format!("Couldn't save the merged project: {e}");
+                                false
+                            }
+                        }
+                    }
+                    // Keep both: theirs stays the project; yours is saved as a copy (and stays open).
+                    0 => {
+                        let cp = team::copy_path(&path, &self.editor.user_name);
+                        let ok = self.write_project(&cp);
+                        if ok {
+                            let theirs = if who.is_empty() { "the other save".to_string() } else { format!("{who}'s save") };
+                            self.status = format!("Your version is saved as {} ({theirs} stays as it is)", file_name(&cp));
+                        }
+                        ok
+                    }
+                    // Replace: theirs copied into Backups first, then yours saved.
+                    1 => match team::keep_theirs(&path, &who) {
+                        Ok(kept) => {
+                            let ok = self.write_project(&path);
+                            if ok {
+                                self.status = format!("Saved; the other version is kept as {}", file_name(&kept));
+                            }
+                            ok
+                        }
+                        Err(e) => {
+                            self.status = format!("Not saved: the other version couldn't be kept first ({e})");
+                            false
+                        }
+                    },
+                    // Open theirs (your unsaved changes are let go).
+                    2 => {
+                        self.open_path(&path);
+                        false
+                    }
+                    _ => false,
+                };
+                if done {
+                    if let Some(t) = then {
+                        self.run_then(t);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Working together, every few seconds: our own working file in the
+    /// episode's Team folder, who else is on it, and a newer save by someone
+    /// else (opened straight away when we have no unsaved changes).
+    pub(super) fn team_tick(&mut self) {
+        self.sync_user_name();
+        let user = self.editor.user_name.clone();
+        let project = self.project_path.clone();
+        let in_office = project.clone().filter(|p| team::team_dir(p).is_some());
+        if self.team.here_for != in_office {
+            if let Some(old) = self.team.here_for.take() {
+                team::leave(&old, &user);
+            }
+            if let Some(p) = in_office {
+                self.team.part = team::my_take(&p, &user).map(|t| t.part).unwrap_or_default();
+                self.team.here_for = Some(p);
+                self.team.since = now_secs();
+                self.team.last_here = None;
+                self.team.others.clear();
+            }
+        }
+        if let Some(p) = self.team.here_for.clone() {
+            if self.team.last_here.is_none_or(|t| t.elapsed() >= Duration::from_secs(team::HERE_EVERY)) {
+                self.team.last_here = Some(Instant::now());
+                let _ = team::here(&p, &user, self.team.since, &self.team.part);
+            }
+        }
+        let Some(p) = project else { return };
+        if self.team.last_check.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            return;
+        }
+        self.team.last_check = Some(Instant::now());
+        self.editor.team_notes = if self.team.here_for.is_some() { team::notes(&p).into_iter().filter_map(|n| Some((n.t?, n.name, n.text))).collect() } else { Vec::new() };
+        if self.team.here_for.is_some() {
+            let now = team::others(&p, &user);
+            let new: Vec<team::Worker> = now.iter().filter(|w| !self.team.others.iter().any(|o| o.name == w.name)).cloned().collect();
+            if !new.is_empty() {
+                let verb = if new.len() == 1 { "is" } else { "are" };
+                self.status = format!("{} {verb} working on this episode too: saves never overwrite each other's", team::names(&new));
+            }
+            self.team.others = now;
+        }
+        // Not while a dialog is open, nor during playback (it would stop it): later.
+        let busy = self.ask.is_some() || self.home.is_some() || self.browser.is_some() || self.editor.program.playing || self.editor.source.playing;
+        if !busy && self.team.changed_cheap(&p) {
+            let who = team::last_save(&p).map(|b| b.0).filter(|n| *n != user).unwrap_or_else(|| "Someone".into());
+            if !self.is_dirty(true) {
+                let pos = self.editor.program.position;
+                self.open_path(&p);
+                if self.project_path.as_deref() == Some(p.as_path()) {
+                    self.editor.program.position = pos.min(self.editor.duration);
+                    self.status = format!("{who} saved a newer version of this project: it is open now");
+                }
+            } else if !self.team.newer_told {
+                self.team.newer_told = true;
+                self.status = match self.try_merge(&p) {
+                    Ok(_) => format!("{who} saved this project after you opened it: you changed different things, so saving can merge both"),
+                    Err(why) => format!("{who} saved this project after you opened it ({why}): saving will ask what to keep"),
+                };
+            }
         }
     }
 }
@@ -556,6 +734,24 @@ fn ask_text(ask: &Ask, title: &str) -> (String, Vec<String>, Vec<&'static str>) 
                 vec!["Tiephoid did not close properly last time.".into(), what, "Not now keeps it (File > Recover Autosaves) for a while.".into()],
                 vec!["Recover", "Discard", "Not now"],
             )
+        }
+        Ask::Conflict { path, by, merged, .. } => {
+            let first = match by {
+                Some((who, at)) => format!("{who} saved {} {}, after you opened it.", file_name(path), ago(*at)),
+                None => format!("{} was saved again after you opened it (by someone else, or another Tiephoid window).", file_name(path)),
+            };
+            let mut lines = vec![first];
+            let mut buttons = vec!["Keep both", "Replace", "Open theirs", "Cancel"];
+            match merged {
+                Ok(_) => {
+                    lines.push("Merge: your changes and theirs together (you changed different things).".into());
+                    buttons.insert(0, "Merge");
+                }
+                Err(why) => lines.push(format!("They can't be merged: {why}.")),
+            }
+            lines.push("Keep both: yours is saved as a copy, theirs stays as it is.".into());
+            lines.push("Replace: theirs is kept in Backups first. Open theirs: your changes are let go.".into());
+            ("Someone else saved this".into(), lines, buttons)
         }
     }
 }

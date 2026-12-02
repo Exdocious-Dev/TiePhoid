@@ -1206,12 +1206,29 @@ fn main() {
         unsafe { signal(13, 0) };
     }
     if let Some(mode) = args.first().filter(|a| *a == "--install" || *a == "--uninstall") {
-        let r = if mode == "--install" { platform::install::install() } else { platform::install::uninstall() };
+        let r = if mode == "--install" {
+            // The plan from the Install dialog; none = for everyone, the usual places.
+            let plan = args.get(1).and_then(|a| platform::install::Plan::from_arg(a)).unwrap_or_else(|| platform::install::Plan::new(true));
+            // A clean reinstall: the old install to remove first (and its data to move).
+            let old = args.iter().position(|a| a == "--replace").and_then(|i| args.get(i + 1)).and_then(|a| platform::install::Plan::from_arg(a));
+            platform::install::install_replacing(&plan, old.as_ref(), args.iter().any(|a| a == "--migrate"))
+        } else {
+            platform::install::uninstall()
+        };
         let (ok, msg) = match r {
             Ok(m) => (true, m),
             Err(e) => (false, format!("Tiephoid could not finish: {e}")),
         };
-        show_message(&msg, ok);
+        // Asked by the app (--result <file>): the outcome goes back to it in the
+        // file, no message box; --quiet: none at all.
+        let flag = |f: &str| args.iter().position(|a| a == f);
+        if let Some(i) = flag("--result") {
+            if let Some(f) = args.get(i + 1) {
+                let _ = std::fs::write(f, format!("{}\n{msg}", if ok { "ok" } else { "error" }));
+            }
+        } else if flag("--quiet").is_none() {
+            show_message(&msg, ok);
+        }
         std::process::exit(if ok { 0 } else { 1 });
     }
     if args.first().map(|a| a == "--train-speech").unwrap_or(false) {

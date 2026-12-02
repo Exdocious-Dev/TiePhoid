@@ -396,6 +396,9 @@ pub struct Prefs {
     /// Your name: needed when the offices folder is on another computer, so
     /// the people sharing it see who added or changed what.
     pub user_name: String,
+    /// The licence was accepted (the version it was accepted in): the first
+    /// start's question isn't asked again.
+    pub licence_accepted: String,
     /// Interface scale: 0 = automatic (DPI), else 1..=4.
     pub ui_scale: u8,
     /// Smooth interface text (the system font, anti-aliased) or the pixel font.
@@ -509,6 +512,7 @@ impl Default for Prefs {
             theme: "neon_dark".into(),
             offices_dir: String::new(),
             user_name: String::new(),
+            licence_accepted: String::new(),
             ui_scale: 0,
             smooth_text: true,
             status_bar: true,
@@ -605,6 +609,11 @@ pub fn config_dir() -> Option<PathBuf> {
     {
         return Some(test_dir("config"));
     }
+    // A portable install keeps them beside the program.
+    #[cfg(not(test))]
+    if let Some(d) = crate::platform::install::data_beside() {
+        return Some(d);
+    }
     #[cfg(all(windows, not(test)))]
     {
         std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("Tiephoid"))
@@ -666,6 +675,7 @@ impl Prefs {
                 "general.theme" => p.theme = v.to_string(),
                 "general.offices_dir" => p.offices_dir = v.to_string(),
                 "general.user_name" => p.user_name = v.to_string(),
+                "general.licence_accepted" => p.licence_accepted = v.to_string(),
                 "general.ui_scale" => p.ui_scale = num(4).map(|n| n as u8).unwrap_or(p.ui_scale),
                 "general.status_bar" => p.status_bar = b(v),
                 "general.smooth_text" => p.smooth_text = b(v),
@@ -759,6 +769,7 @@ impl Prefs {
         kv("general.theme", self.theme.clone());
         kv("general.offices_dir", self.offices_dir.clone());
         kv("general.user_name", self.user_name.clone());
+        kv("general.licence_accepted", self.licence_accepted.clone());
         kv("general.ui_scale", self.ui_scale.to_string());
         kv("general.status_bar", self.status_bar.to_string());
         kv("general.smooth_text", self.smooth_text.to_string());
