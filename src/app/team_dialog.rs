@@ -25,6 +25,10 @@ pub struct TeamDialog {
     /// The next note is about the playhead's moment.
     at_playhead: bool,
     scroll: i32,
+    /// The note being answered (id, who wrote it).
+    reply_to: Option<(String, String)>,
+    /// Done notes hidden.
+    hide_done: bool,
     /// Read every few seconds (others write to the Team folder too).
     cache: Option<(Instant, Vec<Worker>, Vec<Take>, Vec<Note>)>,
 }
@@ -41,6 +45,10 @@ pub enum TeamOut {
     Note(String, Option<f64>),
     /// Go to a note's moment.
     Seek(f64),
+    /// A reply (text, the note's id).
+    Reply(String, String),
+    /// A note marked done (true) or open again.
+    Done(String, bool),
 }
 
 impl TeamDialog {
@@ -139,36 +147,89 @@ impl TeamDialog {
 
         // Notes.
         ui.text_left(Rect::new(inner.x, y, inner.w, rh), "Notes", th.text_dim);
+        let ndone = notes.iter().filter(|n| n.done.is_some()).count();
+        if ndone > 0 {
+            let label = format!("Hide done ({ndone})");
+            let hw = super::timeline_popups::chip_w(ui, &label);
+            let hr = Rect::new(inner.right() - hw, y, hw, rh);
+            ui.tip(hr, "Hide the notes someone has marked done (they stay in the Team folder)");
+            if super::timeline_popups::chip(ui, id("team-hide-done"), hr, &label, self.hide_done) {
+                self.hide_done = !self.hide_done;
+            }
+        }
         y += rh;
+        if let Some((_, who)) = self.reply_to.clone() {
+            let lr = Rect::new(inner.x, y, inner.w, rh);
+            ui.text_left(lr, &format!("Replying to {who} (Esc: a new note instead)"), th.accent);
+            y += rh;
+        }
         let aw = ui.measure("Add") + 28 * s;
         let tick = format!("At {}", tc(playhead));
         let kw = ui.measure(&tick) + 36 * s;
         let nr = Rect::new(inner.x, y, inner.w - aw - kw - 16 * s, rh);
         let kr = Rect::new(nr.right() + 8 * s, y, kw, rh);
         let ar = Rect::new(kr.right() + 8 * s, y, aw, rh);
-        let ev = self.note.ui(ui, nr, "A note for everyone on this episode...");
-        ui.tip(kr, "The note is about this moment (the playhead): it shows on the timeline's ruler for everyone");
-        ui.checkbox(id("team-note-at"), kr, &tick, &mut self.at_playhead);
-        if (ui.button(id("team-note"), ar, "Add") || (ev.enter && self.note.focused)) && !self.note.text.trim().is_empty() {
-            out = TeamOut::Note(self.note.text.trim().to_string(), self.at_playhead.then_some(playhead));
+        let ev = self.note.ui(ui, nr, if self.reply_to.is_some() { "Your reply..." } else { "A note for everyone on this episode..." });
+        if self.reply_to.is_none() {
+            ui.tip(kr, "The note is about this moment (the playhead): it shows on the timeline's ruler for everyone");
+            ui.checkbox(id("team-note-at"), kr, &tick, &mut self.at_playhead);
+        }
+        if (ui.button(id("team-note"), ar, if self.reply_to.is_some() { "Reply" } else { "Add" }) || (ev.enter && self.note.focused)) && !self.note.text.trim().is_empty() {
+            out = match self.reply_to.take() {
+                Some((re, _)) => TeamOut::Reply(self.note.text.trim().to_string(), re),
+                None => TeamOut::Note(self.note.text.trim().to_string(), self.at_playhead.then_some(playhead)),
+            };
             self.note.set("");
         }
         y += rh + 6 * s;
         let close_h = rh + 4 * s;
         let list = Rect::new(inner.x, y, inner.w, (inner.bottom() - close_h - 8 * s - y).max(0));
         ui.c.fill_round_rect(list, 4 * s, th.panel_alt);
-        let view = ui.vscroll(id("team-notes-bar"), list.shrink(3 * s), &mut self.scroll, notes.len() as i32 * rh + 4 * s, rh);
-        ui.c.push_clip(view);
-        if notes.is_empty() {
-            ui.text_left(Rect::new(view.x + 6 * s, view.y, view.w, rh), "No notes yet", th.text_faint);
-        }
-        for (i, n) in notes.iter().enumerate() {
-            let r = Rect::new(view.x + 6 * s, view.y + i as i32 * rh - self.scroll, view.w - 12 * s, rh);
-            if r.bottom() < view.y || r.y > view.bottom() {
+        // Notes newest first, each with its replies under it (oldest first).
+        let ids: Vec<String> = notes.iter().map(|n| n.id()).collect();
+        let mut rows: Vec<(&Note, bool)> = Vec::new();
+        for n in notes.iter().filter(|n| n.re.as_ref().is_none_or(|r| !ids.contains(r))) {
+            if self.hide_done && n.done.is_some() {
                 continue;
             }
+            rows.push((n, false));
+            let id = n.id();
+            let mut replies: Vec<&Note> = notes.iter().filter(|r| r.re.as_deref() == Some(id.as_str())).collect();
+            replies.sort_by_key(|r| r.at);
+            rows.extend(replies.into_iter().map(|r| (r, true)));
+        }
+        let view = ui.vscroll(id("team-notes-bar"), list.shrink(3 * s), &mut self.scroll, rows.len() as i32 * rh + 4 * s, rh);
+        ui.c.push_clip(view);
+        if rows.is_empty() {
+            ui.text_left(Rect::new(view.x + 6 * s, view.y, view.w, rh), if notes.is_empty() { "No notes yet" } else { "Every note is done" }, th.text_faint);
+        }
+        for (i, (n, reply)) in rows.iter().enumerate() {
+            let full = Rect::new(view.x + 6 * s, view.y + i as i32 * rh - self.scroll, view.w - 12 * s, rh);
+            if full.bottom() < view.y || full.y > view.bottom() {
+                continue;
+            }
+            // Reply and Done on the notes themselves (not on replies).
+            let (rw, dw) = (ui.measure("Reply") + 14 * s, ui.measure("Reopen") + 14 * s);
+            let tools = !reply;
+            let r = if *reply { Rect::new(full.x + 22 * s, full.y, full.w - 22 * s, rh) } else if tools { Rect::new(full.x, full.y, full.w - rw - dw - 10 * s, rh) } else { full };
+            if tools {
+                let rr = Rect::new(full.right() - rw - dw - 4 * s, full.y + 2 * s, rw, rh - 4 * s);
+                let dr = Rect::new(full.right() - dw, full.y + 2 * s, dw, rh - 4 * s);
+                ui.tip(rr, "Answer this note (the reply shows under it for everyone)");
+                if ui.button(crate::ui::id_n("team-reply", i), rr, "Reply") {
+                    self.reply_to = Some((n.id(), n.name.clone()));
+                    self.note.focused = true;
+                    self.part.focused = false;
+                }
+                let done = n.done.is_some();
+                ui.tip(dr, if done { "Open it again (it shows on the ruler again)" } else { "Mark it done for everyone: it leaves the timeline's ruler" });
+                if ui.button(crate::ui::id_n("team-done", i), dr, if done { "Reopen" } else { "Done" }) {
+                    out = TeamOut::Done(n.id(), !done);
+                }
+            }
             let at = n.t.map(|t| format!(" at {}", tc(t))).unwrap_or_default();
-            let line = format!("{}, {}{at}: {}", n.name, ago(n.at), n.text.replace('\n', " "));
+            let done_txt = n.done.as_ref().map(|(by, _)| format!(" (done - {by})")).unwrap_or_default();
+            let line = format!("{}{}, {}{at}{done_txt}: {}", if *reply { "Reply - " } else { "" }, n.name, ago(n.at), n.text.replace('\n', " "));
             if let Some(t) = n.t {
                 // A note about a moment: click to go there.
                 let b = ui.behave(crate::ui::id_n("team-note-go", i), r);
@@ -179,7 +240,10 @@ impl TeamDialog {
                     out = TeamOut::Seek(t);
                 }
             }
-            ui.text_left(r, &line, if is_me(&n.name) { th.text_dim } else { th.text });
+            let col = if n.done.is_some() { th.text_faint } else if is_me(&n.name) { th.text_dim } else { th.text };
+            ui.c.push_clip(r);
+            ui.text_left(r, &line, col);
+            ui.c.pop_clip();
             ui.tip(r, &if n.t.is_some() { format!("{}\n(click: go there)", n.text) } else { n.text.clone() });
         }
         ui.c.pop_clip();
@@ -192,6 +256,7 @@ impl TeamDialog {
         } else if typing && ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape) {
             self.part.focused = false;
             self.note.focused = false;
+            self.reply_to = None;
         }
         ui.c.pop_clip();
         out

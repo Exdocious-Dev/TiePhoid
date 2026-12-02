@@ -282,7 +282,8 @@ impl StreamInfo {
             _ => {
                 self.detail = match self.kind {
                     StreamKind::Audio => {
-                        format!("{} {} kHz {}", self.codec.name(), self.sample_rate as f64 / 1000.0, channel_name(self.channels))
+                        let name = if self.codec == Codec::Mp3 && self.codec_tag.ends_with("mp2") { "MP2" } else { self.codec.name() };
+                        format!("{name} {} kHz {}", self.sample_rate as f64 / 1000.0, channel_name(self.channels))
                     }
                     _ => self.codec.name().to_string(),
                 }

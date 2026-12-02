@@ -64,6 +64,22 @@ pub enum Cmd {
     ToolArea,
     ToolSuggest,
     QuietTimes,
+    CutFillers,
+    HoldLastFrame,
+    DuckUnderVoices,
+    MarkBeats,
+    SaveTemplate,
+    RampSlow,
+    RampNormal,
+    RampFast,
+    MatchColours,
+    MakeMulticam,
+    ReframeVertical,
+    TrackShape,
+    Angle1,
+    Angle2,
+    Angle3,
+    Angle4,
     ZoomIn,
     ZoomOut,
     ZoomFit,
@@ -146,6 +162,22 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::ToolArea, "tool_area", "Cut area tool", "Tools", &["A"]),
     c(Cmd::ToolSuggest, "tool_suggest", "Suggest cut tool", "Tools", &["R"]),
     c(Cmd::QuietTimes, "quiet_times", "Quiet times window", "Editing", &["Q"]),
+    c(Cmd::CutFillers, "cut_fillers", "Cut fillers and long pauses (from the captions)", "Editing", &[]),
+    c(Cmd::HoldLastFrame, "hold_last_frame", "Hold the last frame of the selected video clip", "Editing", &[]),
+    c(Cmd::DuckUnderVoices, "duck_under_voices", "Lower the music under the voices", "Editing", &[]),
+    c(Cmd::MarkBeats, "mark_beats", "Mark the beats of the selected music clip", "Editing", &[]),
+    c(Cmd::RampSlow, "ramp_slow", "Speed ramp into slow motion at the playhead", "Editing", &[]),
+    c(Cmd::RampNormal, "ramp_normal", "Speed ramp back to normal speed at the playhead", "Editing", &[]),
+    c(Cmd::RampFast, "ramp_fast", "Speed ramp up to 2x at the playhead", "Editing", &[]),
+    c(Cmd::TrackShape, "track_shape", "Track the selected clip's shape (its blur / mask follows the subject)", "Editing", &[]),
+    c(Cmd::ReframeVertical, "reframe_vertical", "Reframe the selected clip for vertical (follow the subject)", "Editing", &[]),
+    c(Cmd::MakeMulticam, "make_multicam", "Make a multicam from the selected clips (one per camera)", "Multicam", &[]),
+    c(Cmd::Angle1, "angle_1", "Multicam: cut to angle 1 at the playhead", "Multicam", &[]),
+    c(Cmd::Angle2, "angle_2", "Multicam: cut to angle 2 at the playhead", "Multicam", &[]),
+    c(Cmd::Angle3, "angle_3", "Multicam: cut to angle 3 at the playhead", "Multicam", &[]),
+    c(Cmd::Angle4, "angle_4", "Multicam: cut to angle 4 at the playhead", "Multicam", &[]),
+    c(Cmd::MatchColours, "match_colours", "Match the selected clip's colours to the clip before (or the other selected one)", "Editing", &[]),
+    c(Cmd::SaveTemplate, "save_template", "Save the selected clips as a template (intro / outro)", "Editing", &[]),
     c(Cmd::ZoomIn, "zoom_in", "Zoom the timeline in", "Timeline", &["Plus"]),
     c(Cmd::ZoomOut, "zoom_out", "Zoom the timeline out", "Timeline", &["Minus"]),
     c(Cmd::ZoomFit, "zoom_fit", "Fit the whole edit", "Timeline", &["Shift+Z"]),
@@ -421,6 +453,11 @@ pub struct Prefs {
     pub snap_default: bool,
     /// Snap distance in pixels.
     pub snap_px: u8,
+    /// Hold the last frame: how long (seconds).
+    pub hold_secs: f64,
+    /// Speed ramps: how long the change takes (seconds), and the slow-motion speed.
+    pub ramp_secs: f64,
+    pub ramp_slow: f64,
     pub follow_default: bool,
     pub filmstrips: bool,
     /// Tools panel layout: flow and wrap (true) or a row per group.
@@ -458,6 +495,8 @@ pub struct Prefs {
     /// false = next to the first clip's file, true = the Videos folder.
     /// Export folder: 0 next to the first clip, 1 Videos, 2 the last one used.
     pub export_folder: u8,
+    /// A long export finishing: a chime and the taskbar button flashes.
+    pub export_notice: bool,
     /// The folder the last export went to.
     pub export_dir: PathBuf,
     // Performance
@@ -502,6 +541,9 @@ pub struct Prefs {
     pub foul_words: Vec<String>,
     pub fine_words: Vec<String>,
     pub retake_phrases: Vec<String>,
+    pub filler_words: Vec<String>,
+    /// Long pauses cut by Cut fillers: longer than this (seconds); 0 = none.
+    pub filler_pause: f64,
     // Keyboard
     pub keys: Keymap,
 }
@@ -526,6 +568,9 @@ impl Default for Prefs {
             scroll_speed: 1,
             snap_default: true,
             snap_px: 8,
+            hold_secs: 2.0,
+            ramp_secs: 0.6,
+            ramp_slow: 0.3,
             follow_default: true,
             filmstrips: true,
             tools_flow: true,
@@ -545,6 +590,7 @@ impl Default for Prefs {
             export_quality: 0,
             export_size: 0,
             export_folder: 2,
+            export_notice: true,
             export_dir: PathBuf::new(),
             hw_decode: true,
             hw_encode: true,
@@ -570,6 +616,8 @@ impl Default for Prefs {
             foul_words: super::captions::WordLists::default().foul,
             fine_words: super::captions::WordLists::default().fine,
             retake_phrases: super::captions::WordLists::default().retake,
+            filler_words: super::captions::WordLists::default().filler,
+            filler_pause: super::captions::WordLists::default().pause,
             keys: Keymap::default(),
         }
     }
@@ -697,6 +745,9 @@ impl Prefs {
                 "timeline.scroll_speed" => p.scroll_speed = num(2).map(|n| n as u8).unwrap_or(p.scroll_speed),
                 "timeline.snap_default" => p.snap_default = b(v),
                 "timeline.snap_px" => p.snap_px = num(64).map(|n| n as u8).unwrap_or(p.snap_px),
+                "timeline.ramp_secs" => p.ramp_secs = v.parse::<f64>().ok().filter(|x| (0.1..=5.0).contains(x)).unwrap_or(p.ramp_secs),
+                "timeline.ramp_slow" => p.ramp_slow = v.parse::<f64>().ok().filter(|x| (0.1..=0.9).contains(x)).unwrap_or(p.ramp_slow),
+                "timeline.hold_secs" => p.hold_secs = v.parse::<f64>().ok().filter(|x| (0.1..=60.0).contains(x)).unwrap_or(p.hold_secs),
                 "timeline.follow_default" => p.follow_default = b(v),
                 "timeline.filmstrips" => p.filmstrips = b(v),
                 "timeline.tools_flow" => p.tools_flow = b(v),
@@ -718,6 +769,7 @@ impl Prefs {
                 // (older settings files)
                 "export.to_videos" => p.export_folder = if b(v) { 1 } else { 0 },
                 "export.folder" => p.export_folder = num(2).map(|n| n as u8).unwrap_or(p.export_folder),
+                "export.notice" => p.export_notice = b(v),
                 "export.dir" => p.export_dir = PathBuf::from(v),
                 "performance.hw_decode" => p.hw_decode = b(v),
                 "performance.hw_encode" => p.hw_encode = b(v),
@@ -743,6 +795,8 @@ impl Prefs {
                 "words.foul" => p.foul_words = word_list(v),
                 "words.fine" => p.fine_words = word_list(v),
                 "words.retake" => p.retake_phrases = word_list(v),
+                "words.filler" => p.filler_words = word_list(v),
+                "words.pause" => p.filler_pause = v.parse::<f64>().ok().filter(|x| (0.0..=10.0).contains(x)).unwrap_or(p.filler_pause),
                 _ => {
                     if let Some(id) = k.strip_prefix("keys.") {
                         if let Some(ci) = CMDS.iter().find(|i| i.id == id) {
@@ -787,6 +841,9 @@ impl Prefs {
         kv("timeline.scroll_speed", self.scroll_speed.to_string());
         kv("timeline.snap_default", self.snap_default.to_string());
         kv("timeline.snap_px", self.snap_px.to_string());
+        kv("timeline.hold_secs", self.hold_secs.to_string());
+        kv("timeline.ramp_secs", self.ramp_secs.to_string());
+        kv("timeline.ramp_slow", self.ramp_slow.to_string());
         kv("timeline.follow_default", self.follow_default.to_string());
         kv("timeline.filmstrips", self.filmstrips.to_string());
         kv("timeline.tools_flow", self.tools_flow.to_string());
@@ -806,6 +863,7 @@ impl Prefs {
         kv("export.quality", self.export_quality.to_string());
         kv("export.size", self.export_size.to_string());
         kv("export.folder", self.export_folder.to_string());
+        kv("export.notice", self.export_notice.to_string());
         kv("export.dir", self.export_dir.to_string_lossy().into_owned());
         kv("performance.hw_decode", self.hw_decode.to_string());
         kv("performance.hw_encode", self.hw_encode.to_string());
@@ -831,6 +889,8 @@ impl Prefs {
         kv("words.foul", self.foul_words.join(", "));
         kv("words.fine", self.fine_words.join(", "));
         kv("words.retake", self.retake_phrases.join(", "));
+        kv("words.filler", self.filler_words.join(", "));
+        kv("words.pause", self.filler_pause.to_string());
         for (cmd, combos) in &self.keys.binds {
             let list: Vec<String> = combos.iter().map(|c| c.file_label()).collect();
             kv(&format!("keys.{}", info(*cmd).id), list.join(", "));

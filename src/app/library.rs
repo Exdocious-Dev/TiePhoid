@@ -297,6 +297,8 @@ pub enum LibView {
 pub struct LibState {
     pub view: LibView,
     pub filter: TextField,
+    /// Only favourites shown.
+    pub favs_only: bool,
     /// Selected media ids (in the order they were selected).
     pub selection: Vec<u64>,
     anchor: Option<u64>,
@@ -330,7 +332,7 @@ pub struct LibState {
     /// An entry's notes being typed: (its id, the box).
     notes_edit: Option<(String, TextField)>,
     /// The library as read (folder, when, entries, removals): read again every few seconds.
-    shelf_cache: Option<(std::path::PathBuf, Instant, Vec<super::libstore::Item>, Vec<super::libstore::Removed>)>,
+    pub(crate) shelf_cache: Option<(std::path::PathBuf, Instant, Vec<super::libstore::Item>, Vec<super::libstore::Removed>)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -652,8 +654,22 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
 
     // ---- filter + remove row
     let (frow, rest) = rest.take_top(rh + pad);
-    let fr = Rect::new(frow.x + pad, frow.y, frow.w - 2 * pad, rh);
+    // Favourites only: a star chip beside the filter.
+    let fav_label = format!("Favourites ({})", ed.media.iter().filter(|m| m.in_library && ed.favourites.contains(&m.id)).count());
+    let fw = super::timeline_popups::chip_w(ui, &fav_label);
+    let room = frow.w - 2 * pad;
+    let show_chip = room > fw + 120 * s;
+    let fr = Rect::new(frow.x + pad, frow.y, if show_chip { room - fw - 6 * s } else { room }, rh);
     ed.lib.filter.ui(ui, fr, "Filter by name");
+    if show_chip {
+        let cr = Rect::new(fr.right() + 6 * s, frow.y, fw, rh);
+        ui.tip(cr, "Show only the files marked as favourites (right-click a file: Mark as favourite)");
+        if super::timeline_popups::chip(ui, id("lib-favs"), cr, &fav_label, ed.lib.favs_only) {
+            ed.lib.favs_only = !ed.lib.favs_only;
+        }
+    } else {
+        ed.lib.favs_only = false;
+    }
     let (srow, body) = rest.take_top(rh + pad);
     let nsel = ed.lib.selection.len();
     let rm_label = if nsel > 1 { format!("Remove ({nsel})") } else { "Remove".into() };
@@ -676,7 +692,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
 
     // ---- entries: filter, group, split into sections
     let f = ed.lib.filter.text.to_lowercase();
-    let mut items: Vec<&MediaItem> = ed.media.iter().filter(|m| m.in_library).filter(|m| f.is_empty() || m.info.file_name().to_lowercase().contains(&f)).collect();
+    let mut items: Vec<&MediaItem> = ed.media.iter().filter(|m| m.in_library).filter(|m| f.is_empty() || m.info.file_name().to_lowercase().contains(&f)).filter(|m| !ed.lib.favs_only || ed.favourites.contains(&m.id)).collect();
     items.sort_by_key(|m| m.info.file_name().to_lowercase());
     let kinds: HashMap<u64, Kind> = items.iter().map(|m| (m.id, kind_of(m))).collect();
     let streams: Streams = items
@@ -1211,7 +1227,19 @@ fn shelf_view(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
 }
 
+/// A tile's picture, with a star when it is a favourite.
 fn draw_picture(ui: &mut Ui, ed: &mut Editor, m: &MediaItem, img: Rect) {
+    draw_picture_only(ui, ed, m, img);
+    if ed.favourites.contains(&m.id) {
+        let s = ui.s();
+        let sz = (14 * s).min(img.h / 2).max(6);
+        let r = Rect::new(img.right() - sz - 3 * s, img.y + 3 * s, sz, sz);
+        ui.c.fill_round_rect(Rect::new(r.x - 2 * s, r.y - 2 * s, r.w + 4 * s, r.h + 4 * s), 3 * s, crate::gfx::with_alpha(0, 120));
+        ui.icon(r, Icon::Star, ui.th.orange);
+    }
+}
+
+fn draw_picture_only(ui: &mut Ui, ed: &mut Editor, m: &MediaItem, img: Rect) {
     let th = ui.th;
     let s = ui.s();
     match kind_of(m) {
@@ -1772,6 +1800,22 @@ pub fn draw_menus(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
             can_make |= !has;
             can_del |= has;
         }
+        // The proxy switched off for these (the original plays) or on again.
+        let with_proxy: Vec<u64> = vids.iter().filter(|(id, p)| ed.video.has_proxy(*id, p)).map(|(id, _)| *id).collect();
+        let all_off = !with_proxy.is_empty() && with_proxy.iter().all(|id| ed.video.no_proxy.contains(id));
+        let any_missing = ed.media.iter().any(|m| ed.is_offline(m.id) || (!cfg!(test) && !m.info.path.is_file()));
+        let extra_base = entries.len();
+        let sel_ids: Vec<u64> = ed.lib.selection.clone();
+        let all_fav = !sel_ids.is_empty() && sel_ids.iter().all(|id| ed.favourites.contains(id));
+        if !sel_ids.is_empty() {
+            entries.push(if all_fav { format!("Not a favourite{sfx}") } else { format!("Mark as favourite{sfx}") });
+        }
+        if !with_proxy.is_empty() {
+            entries.push(if all_off { format!("Use the proxy{sfx}") } else { format!("Use the original (not the proxy){sfx}") });
+        }
+        if any_missing {
+            entries.push("Find moved files...".to_string());
+        }
         let proxy_base = entries.len();
         if can_make {
             entries.push(format!("Make proxy{sfx}"));
@@ -1783,6 +1827,27 @@ pub fn draw_menus(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
         ed.lib.menu_rect = mr;
         let ids = ordered(&order, &ed.lib.selection);
         match choice {
+            Some(i) if i >= extra_base && i < proxy_base => {
+                if entries[i].starts_with("Find moved") {
+                    out.push(Action::RelinkMedia);
+                } else if entries[i].starts_with("Mark as favourite") || entries[i].starts_with("Not a favourite") {
+                    for id in &sel_ids {
+                        if all_fav {
+                            ed.favourites.remove(id);
+                        } else {
+                            ed.favourites.insert(*id);
+                        }
+                    }
+                    out.push(Action::Notify(if all_fav { format!("{} file(s) no longer favourites", sel_ids.len()) } else { format!("{} file(s) marked as favourites (Favourites shows only them)", sel_ids.len()) }));
+                } else {
+                    let off = !all_off;
+                    for id in &with_proxy {
+                        ed.video.set_proxy_off(*id, off);
+                    }
+                    out.push(Action::Notify(if off { format!("{} file(s) play from the original (the proxy is kept; switch back any time)", with_proxy.len()) } else { format!("{} file(s) play from their proxy again", with_proxy.len()) }));
+                }
+                ed.lib.menu = None;
+            }
             Some(i) if i >= proxy_base => {
                 if entries[i].starts_with("Make") {
                     let n = vids.iter().filter(|(id, _)| ed.make_proxy(*id)).count();

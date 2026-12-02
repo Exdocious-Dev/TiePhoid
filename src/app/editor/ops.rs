@@ -17,6 +17,8 @@ use std::collections::{HashMap, HashSet};
 const EPS: f64 = 1e-6;
 /// Shortest In..Out span.
 const MIN_SPAN: f64 = 0.1;
+/// A speed ramp is made of this many short pieces (plus the rest at the new speed).
+pub const RAMP_STEPS: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
@@ -191,6 +193,7 @@ impl Editor {
     pub fn snap_targets(&self, skip: &HashSet<u64>) -> Vec<f64> {
         let mut v = vec![0.0, self.program.position];
         v.extend(self.markers.iter().map(|m| m.t));
+        v.extend(self.beats.iter().copied());
         v.extend(self.mark_in);
         v.extend(self.mark_out);
         for c in self.clips.iter().filter(|c| !skip.contains(&c.id)) {
@@ -362,6 +365,188 @@ impl Editor {
         } else {
             what
         }
+    }
+
+    /// Speed ramp: from timeline time `t`, clip `id` and its linked clips
+    /// change speed smoothly to `to` over `len` seconds (in RAMP_STEPS short
+    /// pieces, eased), then play on at `to` to the end of their footage.
+    /// Everything after them (on unlocked tracks; markers, captions, titles)
+    /// moves along by the change in length. One undo step.
+    pub fn speed_ramp(&mut self, id: u64, t: f64, to: f64, len: f64) -> String {
+        let Some(group) = self.speed_group(id) else { return "That clip is on a locked track".into() };
+        let to = to.clamp(0.1, 16.0);
+        let t = self.snap_frame(t);
+        let cs: Vec<Clip> = group.iter().map(|&i| self.clips[i].clone()).collect();
+        if cs.iter().any(|c| c.speed <= 0.0) {
+            return "A freeze frame has no speed to ramp".into();
+        }
+        if cs.iter().any(|c| c.reverse) {
+            return "Speed ramps work on clips playing forwards".into();
+        }
+        if cs.iter().any(|c| t <= c.start + self.frame() || t >= c.end() - self.frame()) {
+            return "Put the playhead (or right-click) inside the clip where the ramp should start".into();
+        }
+        let s0 = cs[0].speed;
+        if (s0 - to).abs() < 0.01 {
+            return format!("The clip already plays at {}x there", fmt_speed(to));
+        }
+        let len = len.clamp(self.frame() * RAMP_STEPS as f64, 10.0);
+        let step = len / RAMP_STEPS as f64;
+        let old_end = cs.iter().map(Clip::end).fold(f64::MIN, f64::max);
+        // The pieces of each clip after `t`: (start, footage in, timeline length, speed).
+        let plan = |c: &Clip| -> Vec<(f64, f64, f64, f64)> {
+            let mut v = Vec::new();
+            let (mut at, mut src) = (t, c.src_at(t));
+            let src_end = c.in_point + c.dur * c.speed;
+            for k in 0..=RAMP_STEPS {
+                if src >= src_end - 1e-6 {
+                    break;
+                }
+                // Eased (slow at both ends of the ramp), the last piece at `to`.
+                let (sp, d) = if k < RAMP_STEPS {
+                    let x = (k as f64 + 0.5) / RAMP_STEPS as f64;
+                    (s0 + (to - s0) * (x * x * (3.0 - 2.0 * x)), step)
+                } else {
+                    (to, f64::INFINITY)
+                };
+                let d = d.min((src_end - src) / sp);
+                v.push((at, src, d, sp));
+                at += d;
+                src += d * sp;
+            }
+            v
+        };
+        let new_end = cs.iter().map(|c| plan(c).last().map_or(t, |p| p.0 + p.2)).fold(f64::MIN, f64::max);
+        let d = new_end - old_end;
+        // Room: slowing down pushes the rest of the edit along (as Hold the last frame does).
+        self.begin_edit(&format!("Speed ramp to {}x", fmt_speed(to)));
+        let ids: Vec<u64> = cs.iter().map(|c| c.id).collect();
+        let locked: Vec<bool> = self.tracks.iter().map(|tr| tr.locked).collect();
+        for o in self.clips.iter_mut().filter(|o| o.start >= old_end - EPS && !ids.contains(&o.id) && !locked.get(o.track).copied().unwrap_or(false)) {
+            o.start += d;
+        }
+        self.shift_marks_after(old_end, -d);
+        let links: Vec<u64> = (0..=RAMP_STEPS).map(|_| self.new_id()).collect();
+        for c in &cs {
+            let pieces = plan(c);
+            let n = pieces.len();
+            for (k, (at, src, dur, sp)) in pieces.into_iter().enumerate() {
+                let mut p = c.clone();
+                p.id = self.new_id();
+                p.link = if c.link == 0 { 0 } else { links[k] };
+                p.start = at;
+                p.in_point = src;
+                p.dur = dur;
+                p.speed = sp;
+                p.tin = None;
+                if k + 1 < n {
+                    p.tout = None;
+                }
+                p.hl = (0, 0, 0.0, 0);
+                self.clips.push(p);
+            }
+            if let Some(o) = self.clips.iter_mut().find(|o| o.id == c.id) {
+                o.dur = t - o.start;
+                o.tout = None;
+            }
+        }
+        self.update_duration();
+        let how = if d > 0.0 { format!("the rest of the edit moved {:.1} s later", d) } else { format!("the rest of the edit moved {:.1} s earlier", -d) };
+        format!("Speed ramp from {}x to {}x over {:.1} s ({how}; one undo puts it back)", fmt_speed(s0), fmt_speed(to), len)
+    }
+
+    /// Mark the beats of audio clip `id` (or the sound of its group): beat
+    /// ticks on the ruler over the clip, replacing any there. One undo step.
+    pub fn mark_beats(&mut self, id: u64) -> String {
+        let group = self.group_of(id);
+        let Some(c) = self.clips.iter().find(|o| group.contains(&o.id) && o.kind == TrackKind::Audio).cloned() else {
+            return "Mark the beats works on clips with sound".into();
+        };
+        if c.speed <= 0.0 {
+            return "A freeze frame has no sound".into();
+        }
+        let Some(pcm) = self.audio.pcm(c.media, c.stream) else { return "The sound is still being read - try again in a moment".into() };
+        let rate = pcm.rate.max(1);
+        let first = (c.in_point * rate as f64).round() as i64;
+        let total = (c.dur * c.speed * rate as f64).round().max(0.0) as usize;
+        // Mono, at a third of the rate or so (beats don't need more).
+        let step = (rate / 16_000).max(1) as usize;
+        let mut mono = Vec::with_capacity(total / step + 1);
+        let mut buf = vec![0i16; 48_000 * 2];
+        let mut done = 0usize;
+        while done < total {
+            let k = (buf.len() / 2).min(total - done);
+            pcm.read(first + done as i64, &mut buf[..k * 2]);
+            for f in buf[..k * 2].chunks(2 * step) {
+                let n = f.len() as f32;
+                mono.push(f.iter().map(|v| *v as f32).sum::<f32>() / n / 32768.0);
+            }
+            done += k;
+        }
+        let found = super::super::beats::detect(&mono, rate / step as u32);
+        if found.len() < 2 {
+            return "No steady beat found in this clip".into();
+        }
+        let bpm = 60.0 * (found.len() - 1) as f64 / (found[found.len() - 1] - found[0]).max(1e-6);
+        let times: Vec<f64> = found.iter().map(|s| c.t_at(c.in_point + s)).filter(|t| *t >= c.start - EPS && *t <= c.end() + EPS).collect();
+        self.begin_edit("Mark the beats");
+        self.beats.retain(|t| *t < c.start - EPS || *t > c.end() + EPS);
+        self.beats.extend(times.iter().copied());
+        self.beats.sort_by(f64::total_cmp);
+        format!("Marked {} beats (about {:.0} a minute): clips snap to the ticks on the ruler", times.len(), bpm * c.speed)
+    }
+
+    /// The beat ticks over clip `id` (its group) taken away. One undo step.
+    pub fn clear_beats(&mut self, id: u64) -> String {
+        let group = self.group_of(id);
+        let (a, b) = self.clips.iter().filter(|o| group.contains(&o.id)).fold((f64::MAX, f64::MIN), |(a, b), o| (a.min(o.start), b.max(o.end())));
+        let n = self.beats.iter().filter(|t| **t >= a - EPS && **t <= b + EPS).count();
+        if n == 0 {
+            return "No beat ticks over this clip".into();
+        }
+        self.begin_edit("Remove the beats");
+        self.beats.retain(|t| *t < a - EPS || *t > b + EPS);
+        format!("Removed {n} beat ticks")
+    }
+
+    /// Hold the last frame: after video clip `id` (or the video of its group)
+    /// a still of its last picture plays for `secs`; everything after it on
+    /// unlocked tracks (and markers, captions, titles...) moves along so the
+    /// edit stays in sync. One undo step; a message for the status bar.
+    pub fn hold_last_frame(&mut self, id: u64, secs: f64) -> String {
+        let group = self.group_of(id);
+        let Some(c) = self.clips.iter().filter(|o| group.contains(&o.id) && o.kind == TrackKind::Video).max_by(|a, b| a.end().total_cmp(&b.end())).cloned() else {
+            return "Hold the last frame works on video clips".into();
+        };
+        if self.is_locked(&c) {
+            return "That clip is on a locked track".into();
+        }
+        let secs = self.snap_frame(secs.clamp(0.1, 60.0)).max(self.frame());
+        let t = c.end();
+        let src = c.src_at(t - self.frame()).max(c.in_point.min(c.src_at(t)));
+        let xf = super::super::compose::xf_at(&c, t - self.frame());
+        self.begin_edit("Hold the last frame");
+        let locked: Vec<bool> = self.tracks.iter().map(|tr| tr.locked).collect();
+        for o in self.clips.iter_mut().filter(|o| o.start >= t - EPS && !locked.get(o.track).copied().unwrap_or(false)) {
+            o.start += secs;
+        }
+        self.shift_marks_after(t, -secs);
+        let mut hold = c.clone();
+        hold.id = self.new_id();
+        hold.link = 0;
+        hold.start = t;
+        hold.dur = secs;
+        hold.in_point = src;
+        hold.speed = 0.0;
+        hold.reverse = false;
+        hold.tin = None;
+        hold.tout = None;
+        hold.keys.clear();
+        hold.xf = xf;
+        hold.hl = (0, 0, 0.0, 0);
+        self.clips.push(hold);
+        self.update_duration();
+        format!("Held the last frame for {:.1} s (the rest of the edit moved along)", secs)
     }
 
     pub fn apply_trim(&mut self, orig: &[Clip], edge: Edge, d: f64) -> f64 {
@@ -791,6 +976,16 @@ impl Editor {
         for c in &mut self.captions {
             (c.start, c.end) = (mv(c.start), mv(c.end));
         }
+        // Beats follow their music.
+        self.beats.retain(|t| !(*t >= a - EPS && *t < b - EPS) || d < 0.0);
+        for t in &mut self.beats {
+            *t = mv(*t);
+        }
+        // The recogniser's word times follow too (Cut fillers stays exact).
+        self.words.retain(|w| !inside(w.start, w.end));
+        for w in &mut self.words {
+            (w.start, w.end) = (mv(w.start), mv(w.end));
+        }
         self.titles.retain(|t| !inside(t.start, t.end));
         for t in &mut self.titles {
             (t.start, t.end) = (mv(t.start), mv(t.end));
@@ -1104,6 +1299,50 @@ impl Editor {
 mod tests {
     use super::super::tests_support::*;
     use super::*;
+
+    /// A ramp to half speed: the footage before the playhead is untouched,
+    /// the speed eases down in steps, all the footage is still shown, the
+    /// next clip and a marker move later by the extra length; one undo.
+    #[test]
+    fn a_speed_ramp_eases_and_moves_the_rest_along() {
+        let mut e = Editor::default();
+        let a = add(&mut e, 1, 10.0);
+        let b = add(&mut e, 1, 4.0);
+        e.insert_media(a, 0.0, None);
+        e.insert_media(b, 10.0, None);
+        e.push_marker(12.0, "after", MarkerKind::default());
+        let v = e.clips.iter().find(|c| c.media == a && c.kind == TrackKind::Video).unwrap().id;
+        let n = e.clips.len();
+        let msg = e.speed_ramp(v, 4.0, 0.5, 1.0);
+        assert!(msg.starts_with("Speed ramp"), "{msg}");
+        let mut pieces: Vec<Clip> = e.clips.iter().filter(|c| c.media == a && c.kind == TrackKind::Video).cloned().collect();
+        pieces.sort_by(|x, y| x.start.total_cmp(&y.start));
+        assert_eq!(pieces.len(), RAMP_STEPS + 2);
+        assert!((pieces[0].dur - 4.0).abs() < 1e-6 && pieces[0].speed == 1.0);
+        // Easing down, one after the other, the footage continuous to its end.
+        for w in pieces.windows(2) {
+            assert!((w[0].end() - w[1].start).abs() < 1e-6);
+            assert!((w[0].in_point + w[0].dur * w[0].speed - w[1].in_point).abs() < 1e-6);
+            assert!(w[1].speed <= w[0].speed + 1e-9);
+        }
+        let last = pieces.last().unwrap();
+        assert!((last.speed - 0.5).abs() < 1e-9);
+        assert!((last.in_point + last.dur * last.speed - 10.0).abs() < 1e-6, "all the footage");
+        // Footage 4..10 s: 1 s of ramp shows ~0.75 s, the rest (5.25 s) at half speed takes 10.5 s.
+        let grow = last.end() - 10.0;
+        assert!((grow - (1.0 + 10.5 - 6.0)).abs() < 0.05, "{grow}");
+        assert!(e.clips.iter().filter(|c| c.media == b).all(|c| (c.start - (10.0 + grow)).abs() < 1e-6), "the next clip moved along");
+        assert!((e.markers.iter().find(|m| m.name == "after").unwrap().t - (12.0 + grow)).abs() < 0.02);
+        // The sound ramps with the picture (linked piece by piece).
+        let sound: Vec<&Clip> = e.clips.iter().filter(|c| c.media == a && c.kind == TrackKind::Audio).collect();
+        assert_eq!(sound.len(), RAMP_STEPS + 2);
+        for p in &pieces[1..] {
+            assert!(sound.iter().any(|s| s.link == p.link && (s.start - p.start).abs() < 1e-6));
+        }
+        assert!(e.speed_ramp(v, 0.0, 0.5, 1.0).contains("inside the clip"));
+        e.undo();
+        assert_eq!(e.clips.len(), n);
+    }
 
     /// Everything marked on a clip follows it when it is dragged: quiet and cut
     /// areas, markers, highlights, volume zones, level points and placed

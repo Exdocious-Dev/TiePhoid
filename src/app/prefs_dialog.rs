@@ -24,7 +24,7 @@ pub struct PrefsDialog {
     /// Keyboard page search (action names or keys; ":d" = the D key).
     search: crate::ui::textfield::TextField,
     /// What is being typed for the foul / never foul / retake lists.
-    word_fields: [crate::ui::textfield::TextField; 3],
+    word_fields: [crate::ui::textfield::TextField; 4],
     /// The audio tracks ticked at first ("1", "5, 14, 38", "Microphone").
     tracks_field: crate::ui::textfield::TextField,
     /// The offices folder being typed.
@@ -196,6 +196,9 @@ impl PrefsDialog {
                 p.scroll_speed = d.scroll_speed;
                 p.snap_default = d.snap_default;
                 p.snap_px = d.snap_px;
+                p.hold_secs = d.hold_secs;
+                p.ramp_secs = d.ramp_secs;
+                p.ramp_slow = d.ramp_slow;
                 p.follow_default = d.follow_default;
                 p.filmstrips = d.filmstrips;
                 p.waveforms = d.waveforms;
@@ -218,6 +221,7 @@ impl PrefsDialog {
                 p.export_quality = d.export_quality;
                 p.export_size = d.export_size;
                 p.export_folder = d.export_folder;
+                p.export_notice = d.export_notice;
             }
             5 => {
                 p.hw_decode = d.hw_decode;
@@ -238,6 +242,8 @@ impl PrefsDialog {
                 p.foul_words = d.foul_words.clone();
                 p.fine_words = d.fine_words.clone();
                 p.retake_phrases = d.retake_phrases.clone();
+                p.filler_words = d.filler_words.clone();
+                p.filler_pause = d.filler_pause;
             }
             _ => {
                 p.keys = Keymap::default();
@@ -347,6 +353,15 @@ impl PrefsDialog {
             p.snap_px = dists[i as usize];
         }
         toggle(ui, r, y, "Follow playhead on at start", "Scroll the timeline to keep the playhead in view while playing.", "p-follow", &mut p.follow_default);
+        if let Some(v) = slider_row(ui, r, y, "Hold the last frame", "How long Hold the last frame (clip menu, Inspector) shows a clip's last picture.", "p-hold", p.hold_secs as f32, 0.5, 10.0, 0.5, "s") {
+            p.hold_secs = v as f64;
+        }
+        if let Some(v) = slider_row(ui, r, y, "Speed ramp length", "How long a speed ramp (clip menu, Inspector) takes to change from one speed to the other.", "p-ramp", p.ramp_secs as f32, 0.2, 3.0, 0.1, "s") {
+            p.ramp_secs = v as f64;
+        }
+        if let Some(v) = slider_row(ui, r, y, "Slow motion speed", "The speed Ramp into slow motion goes to (0.3 = under a third of normal speed).", "p-rampslow", p.ramp_slow as f32, 0.1, 0.9, 0.05, "x") {
+            p.ramp_slow = v as f64;
+        }
         let dbs = [-24.0f32, -18.0, -12.0, -6.0, 6.0];
         let mut i = dbs.iter().position(|v| (*v - p.zone_db).abs() < 0.01).unwrap_or(2) as u8;
         if choice(ui, r, y, "New volume zones", "The level a new volume zone starts at (right-click menus and the Volume zone tool); drag it afterwards to change it.", "p-zonedb", &["-24 dB", "-18 dB", "-12 dB", "-6 dB", "+6 dB"], &mut i) {
@@ -433,6 +448,7 @@ impl PrefsDialog {
         choice(ui, r, y, "Quality", "Starting choice in the Export window.", "p-q", &["High", "Medium", "Small file"], &mut p.export_quality);
         choice(ui, r, y, "Size", "Starting output size.", "p-size", &["Sequence", "1080p", "720p", "480p"], &mut p.export_size);
         choice(ui, r, y, "Save to", "Where a new export starts out; Change... in the Export window picks any folder.", "p-dest", &["Next to the first clip", "Videos folder", "Last used folder"], &mut p.export_folder);
+        toggle(ui, r, y, "Tell me when a long export is done", "An export that took more than 20 seconds plays a short chime when it finishes and the taskbar button flashes (useful when working in another program meanwhile).", "p-expnotice", &mut p.export_notice);
     }
 
     fn page_performance(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
@@ -804,10 +820,11 @@ impl PrefsDialog {
         let p = &mut self.draft;
         toggle(ui, r, y, "Captions on the preview at start", "The caption under the playhead is shown over the picture when Tiephoid opens.", "p-capshow", &mut p.cap_show);
         toggle(ui, r, y, "Captions lane at start", "The Captions lane on the timeline, between video and audio, when Tiephoid opens.", "p-captl", &mut p.cap_timeline);
-        let lists: [(&str, &str, &str); 3] = [
+        let lists: [(&str, &str, &str); 4] = [
             ("Foul words", "Found by Foul words, Find retakes and Censor. End a word with * for every word starting so (\"fuck*\" also finds \"fucking\").", "Add a foul word (word* for word starts)"),
             ("Never foul", "Ordinary words that start like a foul one (\"cocktail\"): never counted, even when a foul entry matches.", "Add a word that is never foul"),
             ("Retake phrases", "A line saying one of these (\"let me try that again\") is flagged by Find retakes, with the line before it.", "Add a phrase"),
+            ("Filler words", "Cut by Cut fillers (Transcript > Check): \"um\", \"uh\". End a word with * for every word starting so.", "Add a filler word"),
         ];
         for (k, (title, desc, hint)) in lists.iter().enumerate() {
             heading(ui, r, y, &format!("{title} ({})", self.list(k).len()));
@@ -835,13 +852,17 @@ impl PrefsDialog {
             }
             *y += 8 * s;
         }
+        if let Some(v) = slider_row(ui, r, y, "Long pauses", "Cut fillers also cuts gaps between words longer than this (keeping 0.3 s each side); 0 keeps every pause.", "p-fpause", self.draft.filler_pause as f32, 0.0, 5.0, 0.1, "s") {
+            self.draft.filler_pause = v as f64;
+        }
     }
 
     fn list(&mut self, k: usize) -> &mut Vec<String> {
         match k {
             0 => &mut self.draft.foul_words,
             1 => &mut self.draft.fine_words,
-            _ => &mut self.draft.retake_phrases,
+            2 => &mut self.draft.retake_phrases,
+            _ => &mut self.draft.filler_words,
         }
     }
 

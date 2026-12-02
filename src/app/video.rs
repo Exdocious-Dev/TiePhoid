@@ -717,6 +717,8 @@ fn hw_worker(path: &std::path::Path, stream: usize, idx: &KeyIndex, sh: &(Mutex<
 }
 
 pub struct VideoCache {
+    /// Media whose proxy is switched off (the original plays, per clip's file).
+    pub no_proxy: std::collections::HashSet<u64>,
     index: HashMap<Key, Result<Arc<KeyIndex>, String>>,
     /// When an index failed, and how many times.
     index_failed: HashMap<Key, (Instant, u32)>,
@@ -768,6 +770,7 @@ impl Default for VideoCache {
     fn default() -> Self {
         let (tx, rx) = channel();
         VideoCache {
+            no_proxy: Default::default(),
             index: HashMap::new(),
             index_failed: HashMap::new(),
             frames: HashMap::new(),
@@ -808,7 +811,7 @@ impl VideoCache {
     /// Where frames of (media, stream) come from: its proxy when there is one
     /// (and proxies are on), else the file itself.
     fn route(&mut self, media: u64, stream: usize, path: &Path) -> (u64, usize, PathBuf) {
-        if !self.use_proxies || media & PROXY_ID != 0 {
+        if !self.use_proxies || media & PROXY_ID != 0 || self.no_proxy.contains(&media) {
             return (media, stream, path.to_path_buf());
         }
         let p = self.proxies.entry(media).or_insert_with(|| super::proxy::find(path));
@@ -877,6 +880,16 @@ impl VideoCache {
     pub fn forget_proxies(&mut self) {
         self.clear_proxies();
         self.proxies.clear();
+    }
+
+    /// Plays `media` from its original file (`off`) or its proxy again;
+    /// what was decoded for it is dropped either way.
+    pub fn set_proxy_off(&mut self, media: u64, off: bool) {
+        let changed = if off { self.no_proxy.insert(media) } else { self.no_proxy.remove(&media) };
+        if changed && !self.is_offline(media) {
+            self.set_offline(media, true);
+            self.set_offline(media, false);
+        }
     }
 
     /// Whether `media` (at `path`) has a finished proxy.

@@ -99,6 +99,15 @@ struct TRACKMOUSEEVENT {
     dwHoverTime: u32,
 }
 
+#[repr(C)]
+struct FLASHWINFO {
+    size: u32,
+    hwnd: HWND,
+    flags: u32,
+    count: u32,
+    timeout: u32,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(wc: *const WNDCLASSEXW) -> u16;
@@ -108,6 +117,7 @@ extern "system" {
     ) -> HWND;
     fn DefWindowProcW(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT;
     fn ShowWindow(h: HWND, cmd: i32) -> i32;
+    fn FlashWindowEx(info: *const FLASHWINFO) -> i32;
     fn SetForegroundWindow(h: HWND) -> i32;
     fn IsIconic(h: HWND) -> i32;
     fn GetMessageW(msg: *mut MSG, h: HWND, min: u32, max: u32) -> i32;
@@ -750,6 +760,11 @@ unsafe fn after_present(st: &mut State, hwnd: HWND, out: &super::FrameOutput) {
         match cmd {
             super::WindowCmd::Minimize => {
                 ShowWindow(hwnd, 6 /* SW_MINIMIZE */);
+            }
+            super::WindowCmd::Attention => {
+                // FLASHW_ALL | FLASHW_TIMERNOFG: until the window comes to the front.
+                let info = FLASHWINFO { size: std::mem::size_of::<FLASHWINFO>() as u32, hwnd, flags: 0x3 | 0xC, count: 0, timeout: 0 };
+                FlashWindowEx(&info);
             }
             super::WindowCmd::ToggleMaximize => {
                 ShowWindow(hwnd, if IsZoomed(hwnd) != 0 { 9 /* SW_RESTORE */ } else { 3 /* SW_MAXIMIZE */ });

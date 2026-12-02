@@ -407,6 +407,20 @@ pub struct QuietState {
     pub levels: Option<(u64, Vec<ClipLevels>)>,
     /// Settings changed while a slider is held: re-mark when it's let go.
     pub pending: bool,
+    /// The listen running is for ducking music under the voices (not quiet areas).
+    pub duck_after: bool,
+}
+
+/// Music lowered under the voices: talking closer together than this is one
+/// stretch (the music doesn't pump between sentences), and the zone starts
+/// this much before the talking and ends this much after.
+pub const DUCK_BRIDGE: f64 = 1.2;
+pub const DUCK_LEAD: f64 = 0.25;
+pub const DUCK_TAIL: f64 = 0.45;
+
+/// The zones to lower the music in, from when anyone is talking.
+pub fn duck_spans(talk: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    merge(talk.to_vec(), DUCK_BRIDGE).into_iter().map(|(a, b)| ((a - DUCK_LEAD).max(0.0), b + DUCK_TAIL)).collect()
 }
 
 impl Editor {
@@ -481,12 +495,62 @@ impl Editor {
         Ok(if marked { "Listening for quiet times...".into() } else { "No track is marked Voice: listening to every audio track...".into() })
     }
 
-    /// A finished listen: mark the areas. Some(message) when one finished.
+    /// A finished listen: mark the areas (or duck, when that's what it was
+    /// for). Some(message) when one finished.
     pub fn poll_quiet(&mut self) -> Option<String> {
         let levels = self.quiet.job.as_ref()?.poll()?;
         let sig = self.quiet.job.take().map(|j| j.sig).unwrap_or(0);
         self.quiet.levels = Some((sig, levels));
+        if std::mem::take(&mut self.quiet.duck_after) {
+            return Some(self.duck_under_voices());
+        }
         Some(self.remark_quiet())
+    }
+
+    /// Lower the music under the voices: on every audio track that isn't a
+    /// Voice track, a volume zone (at the volume-zone level) wherever someone
+    /// on a Voice track talks. Uses the last listen when it still matches the
+    /// voice clips, else listens first (then ducks). Zones already on a track
+    /// stay; new ones aren't put over them. One undo step.
+    pub fn duck_under_voices(&mut self) -> String {
+        let (voices, marked) = self.voice_tracks();
+        if !marked {
+            return "Mark the tracks with people talking as Voice first (track header right-click), so Tiephoid knows which is the music".into();
+        }
+        let music: Vec<usize> = self.tracks.iter().enumerate().filter(|(i, t)| t.kind == TrackKind::Audio && t.enabled && !voices.contains(i)).map(|(i, _)| i).collect();
+        if music.is_empty() {
+            return "No other audio track to lower: put the music on an audio track that isn't marked Voice".into();
+        }
+        if !self.quiet_levels_current() {
+            self.quiet.duck_after = true;
+            return match self.start_quiet() {
+                Ok(_) => "Listening to the voices first, then the music is lowered under them...".into(),
+                Err(e) => {
+                    self.quiet.duck_after = false;
+                    e
+                }
+            };
+        }
+        let Some((_, levels)) = &self.quiet.levels else { return String::new() };
+        let talk: Vec<(f64, f64)> = levels.iter().flat_map(|c| talking(&c.levels, &self.quiet.settings).into_iter().map(move |(a, b)| (c.start + a, c.start + b))).collect();
+        let spans = duck_spans(&talk);
+        let db = self.zone_db;
+        let mut adds: Vec<(usize, f64, f64)> = Vec::new();
+        for &t in &music {
+            for &(a, b) in &spans {
+                if !self.tracks[t].ducks.iter().any(|d| d.start < b && a < d.end) {
+                    adds.push((t, a, b));
+                }
+            }
+        }
+        if adds.is_empty() {
+            return if spans.is_empty() { "Nobody is talking on the Voice tracks".into() } else { "The music is already lowered there".into() };
+        }
+        self.areas_edit("Lower the music under the voices");
+        for &(t, a, b) in &adds {
+            self.push_duck_pub(t, a, b, db);
+        }
+        format!("Lowered {} track(s) by {db:.0} dB in {} place(s) where someone talks (volume zones: drag or delete any; one undo removes them all)", music.len(), spans.len())
     }
 
     /// Mark the quiet areas again from the measured levels (after a listen or
@@ -1010,5 +1074,38 @@ mod tests {
         // Before the clip (0-10 s minus 0.6 s) and the 2 s pause minus 0.6 s each side.
         assert_eq!(v.len(), 2, "{v:?}");
         assert!((v[1].0 - 11.6).abs() < 0.05 && (v[1].1 - 12.4).abs() < 0.05, "{v:?}");
+    }
+}
+
+#[cfg(test)]
+mod duck_tests {
+    use super::*;
+
+    /// Talking from 2-4 s and 4.6-6 s (one stretch: the gap is short) and
+    /// 10-11 s: the music track gets two zones, the voice track none; a
+    /// second run adds nothing; one undo removes them.
+    #[test]
+    fn music_goes_down_where_people_talk() {
+        let mut ed = Editor::default();
+        let audio: Vec<usize> = ed.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Audio).map(|(i, _)| i).collect();
+        let (voice, music) = (audio[0], audio[1]);
+        assert!(ed.duck_under_voices().contains("Voice"), "asks for Voice tracks first");
+        ed.tracks[voice].voice = true;
+        let mut levels = vec![-80.0f32; (12.0 / FRAME_SECS) as usize];
+        for (a, b) in [(2.0, 4.0), (4.6, 6.0), (10.0, 11.0)] {
+            for l in &mut levels[(a / FRAME_SECS) as usize..(b / FRAME_SECS) as usize] {
+                *l = -20.0;
+            }
+        }
+        ed.quiet.levels = Some((ed.voice_sig(), vec![ClipLevels { start: 0.0, levels }]));
+        let msg = ed.duck_under_voices();
+        assert!(msg.starts_with("Lowered"), "{msg}");
+        let d = &ed.tracks[music].ducks;
+        assert_eq!(d.len(), 2, "{d:?}");
+        assert!(d[0].start < 2.0 && d[0].end > 6.0 && d[1].start < 10.0 && d[1].end > 11.0);
+        assert!(ed.tracks[voice].ducks.is_empty());
+        assert!(ed.duck_under_voices().contains("already"));
+        ed.undo();
+        assert!(ed.tracks[music].ducks.is_empty());
     }
 }

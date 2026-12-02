@@ -26,7 +26,7 @@ pub enum Scope {
 pub struct Item {
     pub id: String,
     pub name: String,
-    /// "music", "sound", "picture", "title", "video" or "other".
+    /// "music", "sound", "picture", "title", "template", "video" or "other".
     pub kind: String,
     /// Copied into the library (else the original file, referenced).
     pub copied: bool,
@@ -56,6 +56,7 @@ pub fn kind_of(p: &Path) -> &'static str {
         "wav" => "sound",
         "png" | "jpg" | "jpeg" => "picture",
         "tietitle" => "title",
+        "tietemplate" => "template",
         "mp4" | "mov" | "mkv" | "webm" | "ts" | "m2ts" | "mts" | "avi" => "video",
         _ => "other",
     }

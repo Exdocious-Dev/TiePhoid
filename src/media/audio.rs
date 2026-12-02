@@ -450,9 +450,9 @@ fn own_mp3(path: &Path, stream: usize, out_rate: u32, progress: &AtomicU32) -> O
             bytes.extend_from_slice(&p.data);
         }
     }
-    // Layer III only: the layer bits of the first frame header are 01.
+    // Layer III or Layer II (MP2): the layer bits of the first frame header are 01 / 10.
     let sync = bytes.windows(2).position(|w| w[0] == 0xFF && w[1] & 0xE0 == 0xE0)?;
-    if (bytes[sync + 1] >> 1) & 3 != 1 {
+    if !matches!((bytes[sync + 1] >> 1) & 3, 1 | 2) {
         return None;
     }
     let (rate, ch, s) = super::mp3::decode(&bytes[sync..]).ok()?;

@@ -1200,7 +1200,7 @@ fn colour_tab(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
 
 /// The audio clean-up effects the Effects tab offers (fades and volume live
 /// on the clip's bumpers and the mixer now).
-const CLEANUP: [&str; 10] = ["a_voice", "a_loudness", "a_denoise", "a_deess", "a_highpass", "a_lowpass", "a_gate", "a_comp", "a_limiter", "a_reset"];
+const CLEANUP: [&str; 12] = ["a_voice", "a_loudness", "a_denoise", "a_dehum", "a_declick", "a_deess", "a_highpass", "a_lowpass", "a_gate", "a_comp", "a_limiter", "a_reset"];
 
 impl Editor {
     /// Puts effect `fid` on the selected clips (a transition on video clips'
@@ -1285,6 +1285,28 @@ impl Editor {
         self.record_edit(&format!("Audio effect: {}", label_of(fid)));
         for c in self.clips.iter_mut().filter(|c| targets.contains(&c.id)) {
             audiofx::apply(fid, &mut c.afx);
+        }
+        if fid == "a_dehum" {
+            // Which mains hum each clip has (50 or 60 Hz), heard from its sound.
+            let mut found = Vec::new();
+            for id in &targets {
+                if let Some((f, clear)) = self.hum_of(*id) {
+                    if let Some(c) = self.clips.iter_mut().find(|c| c.id == *id) {
+                        c.afx.dehum = Some(f);
+                    }
+                    found.push((f, clear));
+                }
+            }
+            let hz = |f: f32| found.iter().filter(|x| x.0 == f).count();
+            let unclear = found.iter().filter(|x| x.1 < 3.0).count();
+            let what = match (hz(50.0), hz(60.0)) {
+                (0, 0) => "50 Hz (the sound is still being read: change it in Effects > the clip if it is 60 Hz)".to_string(),
+                (_, 0) => "50 Hz hum".to_string(),
+                (0, _) => "60 Hz hum".to_string(),
+                (a, b) => format!("50 Hz on {a}, 60 Hz on {b}"),
+            };
+            let note = if unclear > 0 { format!(" ({unclear} clip(s) have little hum to take out)") } else { String::new() };
+            return Ok(format!("Hum removal on {} audio clip(s): {what}{note}", targets.len()));
         }
         Ok(format!("{} on {} audio clip(s)", label_of(fid), targets.len()))
     }
@@ -1890,8 +1912,10 @@ pub fn inspector_effects(ui: &mut Ui, ed: &mut Editor, c: &Clip, kx: i32, kw: i3
             }
         }
         // Optional parts: (key, label, value, lo, hi, unit)
-        let parts: [(&str, &str, Option<f32>, f32, f32, &str); 6] = [
+        let parts: [(&str, &str, Option<f32>, f32, f32, &str); 8] = [
             ("nr", "Noise reduction", cc.afx.denoise.map(|d| d * 100.0), 0.0, 100.0, "%"),
+            ("hum", "Hum removal", cc.afx.dehum, 50.0, 60.0, "Hz"),
+            ("clk", "Click removal", cc.afx.declick.map(|d| d * 100.0), 0.0, 100.0, "%"),
             ("ds", "De-esser", cc.afx.deess, -50.0, -10.0, "dB"),
             ("hp", "Rumble cut", cc.afx.highpass, 20.0, 300.0, "Hz"),
             ("lp", "Hiss cut", cc.afx.lowpass, 2000.0, 18000.0, "Hz"),
@@ -1906,6 +1930,8 @@ pub fn inspector_effects(ui: &mut Ui, ed: &mut Editor, c: &Clip, kx: i32, kw: i3
             let nv = if rm { None } else if ch { Some((lo + f * (hi - lo)).round()) } else { Some(v) };
             match k {
                 "nr" => cc.afx.denoise = nv.map(|v| v / 100.0),
+                "hum" => cc.afx.dehum = nv.map(|v| if v > 55.0 { 60.0 } else { 50.0 }),
+                "clk" => cc.afx.declick = nv.map(|v| v / 100.0),
                 "ds" => cc.afx.deess = nv,
                 "hp" => cc.afx.highpass = nv,
                 "lp" => cc.afx.lowpass = nv,

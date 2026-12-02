@@ -65,7 +65,7 @@ fn parse_tr(s: &str) -> Option<crate::app::transitions::Transition> {
 fn afx_text(a: &crate::app::audiofx::AudioFx) -> String {
     let o = |v: Option<f32>| v.map_or("-".to_string(), |v| v.to_string());
     format!(
-        "{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         a.gain_db,
         a.fade_in,
         a.fade_out,
@@ -78,7 +78,9 @@ fn afx_text(a: &crate::app::audiofx::AudioFx) -> String {
         a.fade_curve,
         a.space.map_or("-".to_string(), |(k, r)| format!("{k}:{r}")),
         o(a.denoise),
-        o(a.deess)
+        o(a.deess),
+        o(a.dehum),
+        o(a.declick)
     )
 }
 
@@ -98,6 +100,8 @@ fn parse_afx(s: &str) -> crate::app::audiofx::AudioFx {
         space: v.get(10).and_then(|x| x.split_once(':')).and_then(|(k, r)| Some((k.parse::<u8>().ok()?.min(crate::app::audiofx::SPACE.len() as u8 - 1), r.parse::<f32>().ok()?.clamp(0.0, 40.0)))),
         denoise: f(11).map(|d| d.clamp(0.0, 1.0)),
         deess: f(12).map(|t| t.clamp(-60.0, 0.0)),
+        dehum: f(13).map(|h| if h > 55.0 { 60.0 } else { 50.0 }),
+        declick: f(14).map(|d| d.clamp(0.0, 1.0)),
     }
 }
 
@@ -445,6 +449,12 @@ impl Editor {
             if !m.in_library {
                 r = r.f("hidden", 1);
             }
+            if self.video.no_proxy.contains(&m.id) {
+                r = r.f("noproxy", 1);
+            }
+            if self.favourites.contains(&m.id) {
+                r = r.f("fav", 1);
+            }
             if let Some(fd) = &m.folder {
                 r = r.s("folder", fd);
             }
@@ -575,6 +585,18 @@ impl Editor {
                 r = r.f("hl", h);
             }
             r.end();
+        }
+        if !self.multicam.is_empty() {
+            let list: Vec<String> = self.multicam.iter().map(|id| id.to_string()).collect();
+            Rec::new(&mut o, "multicam").f("angles", list.join(",")).end();
+        }
+        if !self.beats.is_empty() {
+            let list: Vec<String> = self.beats.iter().map(|t| format!("{t:.3}")).collect();
+            Rec::new(&mut o, "beats").f("t", list.join(",")).end();
+        }
+        for w in &self.words {
+            let r = Rec::new(&mut o, "word").f("start", w.start).f("end", w.end).s("text", &w.text);
+            if w.doubt { r.s("doubt", "1").end() } else { r.end() }
         }
         for c in &self.captions {
             let mut r = Rec::new(&mut o, "caption").f("start", c.start).f("end", c.end).s("text", &c.text);
@@ -709,6 +731,12 @@ impl Editor {
                 "media" => {
                     let id = f.u64("id", 0);
                     max_id = max_id.max(id);
+                    if f.s("noproxy") == "1" {
+                        fresh.video.no_proxy.insert(id);
+                    }
+                    if f.s("fav") == "1" {
+                        fresh.favourites.insert(id);
+                    }
                     pending.push(PendingMedia {
                         id,
                         path: PathBuf::from(f.s("path")),
@@ -846,6 +874,19 @@ impl Editor {
                 "marker" => fresh.markers.push(Marker { t: f.f64("t", 0.0).max(0.0), name: f.s("name"), kind: super::ops::MarkerKind::from_id(&f.s("kind")) }),
                 "episode" => {
                     fresh.episode = Some(crate::app::office::EpisodeInfo { office: f.s("office"), season: f.u64("season", 1) as u32, episode: f.u64("episode", 0) as u32, title: f.s("title") })
+                }
+                "multicam" => {
+                    fresh.multicam = f.s("angles").split(',').filter_map(|v| v.trim().parse::<u64>().ok()).collect();
+                }
+                "beats" => {
+                    fresh.beats = f.s("t").split(',').filter_map(|v| v.trim().parse::<f64>().ok()).filter(|t| t.is_finite() && *t >= 0.0).collect();
+                    fresh.beats.sort_by(f64::total_cmp);
+                }
+                "word" => {
+                    let (a, b) = (f.f64("start", 0.0).max(0.0), f.f64("end", 0.0));
+                    if b >= a {
+                        fresh.words.push(crate::media::speech::Word { start: a, end: b, text: f.s("text"), doubt: f.s("doubt") == "1" });
+                    }
                 }
                 "caption" => {
                     let (a, b) = (f.f64("start", 0.0).max(0.0), f.f64("end", 0.0));

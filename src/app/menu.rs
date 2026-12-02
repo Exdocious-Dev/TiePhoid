@@ -38,6 +38,17 @@ pub enum Action {
     LibraryAdd(super::libstore::Scope),
     /// Library files brought into the project.
     UseFiles(Vec<std::path::PathBuf>),
+    /// Find moved files: pick one missing file where it is now; the others are looked for near it.
+    RelinkMedia,
+    /// The selected clips (and the titles over them) saved as a template.
+    SaveTemplate,
+    /// The selected clip's colours matched to another clip's.
+    MatchColours,
+    MakeMulticam,
+    ReframeVertical,
+    TrackShape,
+    /// Cut the multicam to angle k (0 = angle 1) at the playhead.
+    MulticamAngle(usize),
     /// Import a file, then clip (id) plays it instead (Replace media > Choose a file).
     ReplaceFromFile(u64),
     Export,
@@ -215,6 +226,11 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             item("Highlight 1 s Around the Playhead", k(Cmd::Highlight), Action::HighlightAround),
             item("Highlight the Selected Clips", "", Action::HighlightSelected),
             item("Transitions on Every Cut (or the selected clips)", "", Action::TransitionCuts),
+            item("Save Selection as Template...", k(Cmd::SaveTemplate), Action::SaveTemplate),
+            item("Match Colours (to the clip before, or the other selected one)", k(Cmd::MatchColours), Action::MatchColours),
+            item("Make Multicam from the Selected Clips", k(Cmd::MakeMulticam), Action::MakeMulticam),
+            item("Reframe for Vertical (follow the subject)", k(Cmd::ReframeVertical), Action::ReframeVertical),
+            item("Track the Clip's Shape (blur / mask follows the subject)", k(Cmd::TrackShape), Action::TrackShape),
             Entry::Item { label: format!("Finish Flags ({})", cx.editor.areas.len()), shortcut: String::new(), action: Action::Finish, check: None, enabled: !cx.editor.areas.is_empty() },
             Entry::Separator,
             item("Select All", k(Cmd::SelectAll), Action::SelectAll),

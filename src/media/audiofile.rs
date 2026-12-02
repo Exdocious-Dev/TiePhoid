@@ -7,7 +7,7 @@ use super::{Codec, Container, MediaInfo, MediaError, Result, StreamInfo, StreamK
 use std::path::Path;
 
 /// Extensions offered for import as audio files.
-pub const AUDIO_EXTENSIONS: [&str; 15] = ["wav", "wave", "mp3", "flac", "aac", "wma", "aif", "aiff", "ogg", "opus", "alac", "caf", "ac3", "eac3", "ec3"];
+pub const AUDIO_EXTENSIONS: [&str; 17] = ["wav", "wave", "mp3", "mp2", "mpa", "flac", "aac", "wma", "aif", "aiff", "ogg", "opus", "alac", "caf", "ac3", "eac3", "ec3"];
 
 /// WAV header facts: (format code, channels, rate, bits, data offset, data length).
 struct Wav {
@@ -112,6 +112,7 @@ fn flac_probe(head: &[u8]) -> Option<(f64, u32, u16)> {
 fn codec_for(path: &Path) -> (Codec, &'static str) {
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref() {
         Some("mp3") => (Codec::Mp3, "MP3"),
+        Some("mp2") | Some("mpa") => (Codec::Mp3, "MP2"),
         Some("flac") => (Codec::Flac, "FLAC"),
         Some("aac") => (Codec::Aac, "AAC"),
         Some("ogg") => (Codec::Vorbis, "Ogg"),
@@ -286,7 +287,8 @@ pub fn decode(path: &Path, progress: &dyn Fn(f64)) -> Result<(u32, u16, Vec<f32>
         }
     }
     // MPEG audio (MP3): Tiephoid's own decoder on every system.
-    if path.extension().map(|e| e.eq_ignore_ascii_case("mp3")).unwrap_or(false) || super::mp3::looks_like_mp3(&d) {
+    // MPEG audio (MP3, and MP2: Layer II): Tiephoid's own decoder on every system.
+    if path.extension().is_some_and(|e| ["mp3", "mp2", "mpa"].iter().any(|x| e.eq_ignore_ascii_case(x))) || super::mp3::looks_like_mp3(&d) {
         if let Ok(r) = super::mp3::decode(&d) {
             progress(1.0);
             return Ok(r);

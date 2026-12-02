@@ -57,6 +57,8 @@ impl Quality {
 pub struct ExportJob {
     pub path: PathBuf,
     pub settings: EncodeSettings,
+    /// Bring each sound track's mix to this loudness (LUFS) with one gain; None = as mixed.
+    pub loudness: Option<f64>,
     /// Timeline range (seconds).
     pub range: (f64, f64),
     clips: Vec<Clip>,
@@ -101,7 +103,14 @@ pub struct ExportProgress {
     pub cancel: AtomicBool,
     /// Set when finished: Ok(message) or Err(reason).
     pub result: Mutex<Option<Result<String, String>>>,
+    /// What the loudness pass did (for the message).
+    pub note: Mutex<String>,
 }
+
+/// Loudness targets the export can bring the mix to (LUFS), with who plays at it.
+pub const LOUDNESS: [(f64, &str); 3] = [(-14.0, "YouTube, TikTok, Instagram, Spotify"), (-16.0, "Podcasts, Apple"), (-23.0, "TV (EBU R 128)")];
+/// Peaks are kept under this (dBFS) when raising the mix.
+pub const PEAK_CEILING: f64 = -1.0;
 
 /// Frame rate as a fraction: 29.97 -> 30000/1001, 60 -> 60/1.
 pub fn fps_fraction(fps: f64) -> (u32, u32) {
@@ -153,6 +162,7 @@ impl ExportJob {
         };
         Ok(ExportJob {
             path,
+            loudness: None,
             settings: EncodeSettings {
                 width: w,
                 height: h,
@@ -241,7 +251,7 @@ impl ExportJob {
                 }
                 Ok(n) => {
                     // Files written beside the video that failed (named after the result).
-                    let mut extra = String::new();
+                    let mut extra = pr.note.lock().map(|g| g.clone()).unwrap_or_default();
                     // Captions also go next to the video as SubRip (.srt), timed to the export.
                     if !self.captions.is_empty() {
                         let (a, b) = self.range;
@@ -311,6 +321,47 @@ impl ExportJob {
     /// The mixer sources of each sound track written: one set (everything)
     /// or one per `sound_sets` entry. Sounds on no audio track (transition
     /// and title sounds) are in every one.
+    /// The loudness pass: each sound track's mix measured over the range and
+    /// the gain (linear) that brings it to `loudness`, kept under the peak
+    /// ceiling. 1.0 each when off or silent. Notes what it did in `p.note`.
+    fn master_gains(&self, p: &ExportProgress) -> Vec<f32> {
+        let sets = self.sound_sources();
+        let Some(target) = self.loudness else { return vec![1.0; sets.len()] };
+        let (a, b) = self.range;
+        let a48 = (a * 48000.0).round() as i64;
+        let frames = ((b - a) * 48000.0).round().max(0.0) as usize;
+        let mut notes = Vec::new();
+        let gains = sets
+            .into_iter()
+            .map(|mut audio| {
+                let mut peak = 0i32;
+                let lufs = crate::media::loudness::integrated(48000, frames, &mut |from, out: &mut [i16]| {
+                    if p.cancel.load(Ordering::Relaxed) {
+                        out.fill(0);
+                        return;
+                    }
+                    mix_block(&mut audio, &self.mixes, a48 + from, out);
+                    peak = out.iter().fold(peak, |m, v| m.max((*v as i32).abs()));
+                });
+                let Some(lufs) = lufs else {
+                    notes.push("silent: left as it is".to_string());
+                    return 1.0;
+                };
+                let peak_db = 20.0 * (peak.max(1) as f64 / 32768.0).log10();
+                let want = (target - lufs).clamp(-20.0, 20.0);
+                let gain = want.min(PEAK_CEILING - peak_db);
+                notes.push(if gain < want - 0.05 {
+                    format!("{:.1} LUFS ({gain:+.1} dB; the peaks kept it {:.1} dB short of {target:.0})", lufs + gain, want - gain)
+                } else {
+                    format!("{:.1} LUFS ({gain:+.1} dB)", lufs + gain)
+                });
+                10f64.powf(gain / 20.0) as f32
+            })
+            .collect();
+        *p.note.lock().unwrap_or_else(|e| e.into_inner()) = format!("; loudness {}", notes.join(", "));
+        gains
+    }
+
     fn sound_sources(&self) -> Vec<Vec<Source>> {
         if self.sound_sets.is_empty() {
             return vec![self.audio.clone()];
@@ -342,10 +393,11 @@ impl ExportJob {
     /// WAV preset). Returns the number of sample frames.
     fn run_wav(&self, p: &ExportProgress) -> Result<u64, String> {
         let paths = self.wav_paths();
+        let gains = self.master_gains(p);
         let sets = self.sound_sources();
         let mut total = 0;
         for (k, (path, audio)) in paths.iter().zip(sets).enumerate() {
-            total = self.write_wav(path, audio, p, (k, paths.len()))?;
+            total = self.write_wav(path, audio, gains.get(k).copied().unwrap_or(1.0), p, (k, paths.len()))?;
             if p.cancel.load(Ordering::Relaxed) {
                 break;
             }
@@ -354,7 +406,7 @@ impl ExportJob {
     }
 
     /// One WAV file of `audio`'s mix (part `part.0` of `part.1`, for the progress).
-    fn write_wav(&self, path: &std::path::Path, mut audio: Vec<Source>, p: &ExportProgress, part: (usize, usize)) -> Result<u64, String> {
+    fn write_wav(&self, path: &std::path::Path, mut audio: Vec<Source>, gain: f32, p: &ExportProgress, part: (usize, usize)) -> Result<u64, String> {
         use std::io::Write;
         let (a, b) = self.range;
         let a48 = (a * 48000.0).round() as i64;
@@ -389,6 +441,7 @@ impl ExportJob {
             let len = ((total - pos) as usize).min(4800);
             mix.resize(len * 2, 0);
             mix_block(&mut audio, &self.mixes, a48 + pos as i64, &mut mix);
+            apply_gain(&mut mix, gain);
             buf.clear();
             for v in &mix {
                 buf.extend_from_slice(&v.to_le_bytes());
@@ -660,6 +713,7 @@ impl ExportJob {
                 (t_dec, t_draw)
             });
             let mut writer = writer;
+            let gains = if s.audio { self.master_gains(p) } else { Vec::new() };
             let mut sets = self.sound_sources();
             let mut audio_pos: u64 = 0;
             let mut mix = Vec::new();
@@ -680,6 +734,7 @@ impl ExportJob {
                         mix.resize(len * 2, 0);
                         for (k, audio) in sets.iter_mut().enumerate() {
                             mix_block(audio, &self.mixes, a48 + audio_pos as i64, &mut mix);
+                            apply_gain(&mut mix, gains.get(k).copied().unwrap_or(1.0));
                             writer.audio_track(k, &mix, audio_pos)?;
                         }
                         audio_pos += len as u64;
@@ -731,6 +786,15 @@ fn lanes_of(clips: &[Clip]) -> HashMap<u64, usize> {
 
 /// Mix the audio sources over `out.len() / 2` frames from timeline frame `pos` (48 kHz),
 /// each scaled by its track's fader, pan and level points.
+/// The loudness pass's gain on a mixed block (1.0 leaves it exactly as it is).
+fn apply_gain(mix: &mut [i16], g: f32) {
+    if (g - 1.0).abs() > 1e-6 {
+        for v in mix.iter_mut() {
+            *v = (*v as f32 * g).round().clamp(-32768.0, 32767.0) as i16;
+        }
+    }
+}
+
 pub fn mix_block(sources: &mut [Source], mixes: &[super::audio::TrackMix], pos: i64, out: &mut [i16]) {
     let n = out.len() / 2;
     let mut acc = vec![0f32; n * 2];
@@ -1262,6 +1326,58 @@ mod tests {
         assert_eq!(f.len(), 44 + 48_000 * 4);
         let peak = f[44..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]]).unsigned_abs()).max().unwrap();
         assert!((16000..=16500).contains(&peak), "peak {peak}");
+    }
+
+    /// The loudness pass: a quiet tone comes out at the target (measured on
+    /// the file); a loud one is held under the peak ceiling instead; off
+    /// leaves the samples exactly as mixed.
+    #[test]
+    fn exports_reach_the_loudness_asked_for() {
+        use crate::app::editor::tests_support::add;
+        let dir = std::env::temp_dir().join(format!("tie-loud-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let measure = |path: &std::path::Path| -> (f64, i32) {
+            let f = std::fs::read(path).unwrap();
+            let pcm: Vec<i16> = f[44..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+            let peak = pcm.iter().map(|v| (*v as i32).abs()).max().unwrap();
+            let lufs = crate::media::loudness::integrated(48000, pcm.len() / 2, &mut |from, out: &mut [i16]| {
+                let a = (from as usize * 2).min(pcm.len());
+                let n = out.len().min(pcm.len() - a);
+                out[..n].copy_from_slice(&pcm[a..a + n]);
+                out[n..].fill(0);
+            }).unwrap();
+            (lufs, peak)
+        };
+        for (amp, target, name) in [(1000.0, Some(-16.0), "quiet"), (30000.0, Some(-14.0), "loud"), (600.0, Some(-14.0), "spiky"), (1000.0, None, "off")] {
+            let mut ed = Editor::default();
+            let m = add(&mut ed, 1, 3.0);
+            ed.insert_media(m, 0.0, None);
+            let pcm = if name == "spiky" {
+                // A quiet tone with a full-scale click every half second.
+                let d: Vec<i16> = (0..144_000).flat_map(|i| {
+                    let v = if i % 24_000 == 0 { 32000 } else { ((2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48_000.0).sin() * amp) as i16 };
+                    [v, v]
+                }).collect();
+                Arc::new(crate::media::audio::Pcm::from_samples(48_000, d))
+            } else {
+                tone(1000.0, amp, 3.0)
+            };
+            ed.audio.insert_pcm(m, 1, pcm);
+            let out = dir.join(format!("{name}.wav"));
+            let mut job = ExportJob::from_editor(&ed, out.clone(), (0.0, 3.0), 1920, 1080, Quality::High).unwrap();
+            job.loudness = target;
+            let p = ExportProgress::default();
+            job.run(&p).unwrap();
+            let (lufs, peak) = measure(&out);
+            let note = p.note.lock().unwrap().clone();
+            match name {
+                "quiet" => assert!((lufs + 16.0).abs() < 0.3 && note.contains("LUFS"), "{lufs} {note}"),
+                "loud" => assert!((lufs + 14.0).abs() < 0.3 && peak < 30000, "lowered: {lufs} {peak} {note}"),
+                "spiky" => assert!(peak <= (32768.0 * 10f64.powf(-1.0 / 20.0)) as i32 + 2 && lufs < -14.5 && note.contains("peaks"), "held under the ceiling: {lufs} {peak} {note}"),
+                _ => assert!((peak - 1000).abs() <= 1 && note.is_empty(), "as mixed: {peak} {note}"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A tone: `amp` peak at `hz`, `secs` long, 48 kHz stereo.

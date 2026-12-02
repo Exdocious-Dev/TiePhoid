@@ -713,6 +713,8 @@ fn h264_decode(args: &[String]) -> i32 {
     };
     let t0 = std::time::Instant::now();
     let mut n = 0;
+    let by_poc = std::env::var_os("TIEPHOID_ORDER_POC").is_some();
+    let mut epoch = 0u64;
     while n < max {
         let p = match dmx.next_packet() {
             Ok(Some(p)) => p,
@@ -725,8 +727,22 @@ fn h264_decode(args: &[String]) -> i32 {
         if p.stream != v.index {
             continue;
         }
+        // TIEPHOID_ORDER_POC=1: display order from the pictures' order counts
+        // (restarting at each IDR) instead of the container's times (raw
+        // streams wrapped without real times, e.g. conformance bitstreams).
+        if by_poc {
+            let mut q = 0;
+            while q + 4 < p.data.len() {
+                let l = u32::from_be_bytes([p.data[q], p.data[q + 1], p.data[q + 2], p.data[q + 3]]) as usize;
+                if p.data[q + 4] & 0x1F == 5 {
+                    epoch += 1;
+                    break;
+                }
+                q += 4 + l;
+            }
+        }
         match dec.decode_parallel(&p.data, true) {
-            Ok(Some((d, _poc))) => inflight.push_back((p.pts, d)),
+            Ok(Some((d, poc))) => inflight.push_back((if by_poc { epoch as f64 * 4294967296.0 + poc as f64 } else { p.pts }, d)),
             Ok(None) => {}
             Err(e) => {
                 println!("picture {n} (pts {:.3}): {e}", p.pts);

@@ -17,7 +17,16 @@ use std::time::Instant;
 /// at that height (0 high = the sequence size); a width: exactly that frame,
 /// the picture fitted inside (bars where the shape differs). New ones go at
 /// the end (Preferences saves the index).
-const SIZES: [(&str, usize, usize); 6] = [("Sequence", 0, 0), ("1080p", 0, 1080), ("720p", 0, 720), ("480p", 0, 480), ("4K", 3840, 2160), ("Vertical 9:16", 1080, 1920)];
+const SIZES: [(&str, usize, usize); 8] = [("Sequence", 0, 0), ("1080p", 0, 1080), ("720p", 0, 720), ("480p", 0, 480), ("4K", 3840, 2160), ("Vertical 9:16", 1080, 1920), ("Square 1:1", 1080, 1080), ("Portrait 4:5", 1080, 1350)];
+
+/// One-click settings per platform: (name, what it sets, size, sound only, loudness).
+const PRESETS: [(&str, &str, usize, bool, Option<f64>); 5] = [
+    ("YouTube 1080p", "1920 x 1080, high quality, H.264, sound at -14 LUFS (where YouTube plays it)", 1, false, Some(-14.0)),
+    ("YouTube 4K", "3840 x 2160, high quality, H.264, sound at -14 LUFS", 4, false, Some(-14.0)),
+    ("Shorts / Reels / TikTok", "1080 x 1920 vertical (the frame filled), high quality, H.264, sound at -14 LUFS", 5, false, Some(-14.0)),
+    ("Instagram feed", "1080 x 1350 portrait 4:5 (the frame filled), high quality, H.264, sound at -14 LUFS", 7, false, Some(-14.0)),
+    ("Podcast (WAV)", "The sound only, as a WAV file, at -16 LUFS (where podcast apps play it)", 0, true, Some(-16.0)),
+];
 
 pub struct ExportDialog {
     pub path: PathBuf,
@@ -30,6 +39,8 @@ pub struct ExportDialog {
     own_encoder: bool,
     /// Sound only: a WAV file instead of a video.
     wav: bool,
+    /// The mix brought to this loudness (LUFS) when exporting; None = as mixed.
+    loudness: Option<f64>,
     in_out: bool,
     /// Fill a frame of another shape (crop) instead of bars.
     fill: bool,
@@ -304,6 +315,7 @@ impl ExportDialog {
             codec: Default::default(),
             own_encoder: false,
             wav: false,
+            loudness: None,
             in_out: ed.mark_in.is_some() || ed.mark_out.is_some(),
             fill: false,
             burn: ed.cap_burn,
@@ -411,6 +423,7 @@ impl ExportDialog {
             j.settings.video_bitrate = self.codec.bitrate_for(j.settings.video_bitrate);
             j.burn = self.burn;
             j.fill = self.fill;
+            j.loudness = self.loudness;
             j
         })
     }
@@ -573,18 +586,18 @@ impl ExportDialog {
             ui.text_left(l, "Preset", th.text_dim);
             let mut x = r.x;
             use crate::platform::hwenc::VideoCodec;
-            let presets: [(&str, &str, usize, bool); 4] = [
-                ("YouTube 1080p", "1920 x 1080, high quality, H.264", 1, false),
-                ("YouTube 4K", "3840 x 2160, high quality, H.264", 4, false),
-                ("Shorts / Reels", "1080 x 1920 vertical, high quality, H.264", 5, false),
-                ("Podcast (WAV)", "The sound only, as a WAV file", 0, true),
-            ];
-            for (i, (label, tip, size, wav)) in presets.iter().enumerate() {
+            for (i, (label, tip, size, wav, loud)) in PRESETS.iter().enumerate() {
                 let cw = ui.measure(label) + 16 * s;
-                let on = if *wav { self.wav } else { !self.wav && self.size == *size && self.quality == Quality::High && self.codec == VideoCodec::H264 };
-                let cr = Rect::new(x, r.y, cw, rh);
+                // Wraps onto another row in a narrow window.
+                if x > r.x && x + cw > r.right() {
+                    x = r.x;
+                    y += rh + 4 * s;
+                }
+                let on = self.loudness == *loud && if *wav { self.wav } else { !self.wav && self.size == *size && self.quality == Quality::High && self.codec == VideoCodec::H264 };
+                let cr = Rect::new(x, y, cw, rh);
                 ui.tip(cr, tip);
                 if chip(ui, id_n("exp-preset", i), cr, label, on) {
+                    self.loudness = *loud;
                     if *wav {
                         self.wav = true;
                         self.path.set_extension("wav");
@@ -635,6 +648,26 @@ impl ExportDialog {
                 if chip(ui, id("exp-fill"), fr, fl, self.fill) {
                     self.fill = !self.fill;
                 }
+            }
+            y += rh + 6 * s;
+            // Loudness: the whole mix raised or lowered to where a platform plays it.
+            let (l, r) = row(y);
+            ui.text_left(l, "Loudness", th.text_dim);
+            let mut x = r.x;
+            let mut opts: Vec<(Option<f64>, String, String)> = vec![(None, "As mixed".into(), "The sound exactly as mixed (no change)".into())];
+            opts.extend(crate::app::export::LOUDNESS.iter().map(|(v, who)| (Some(*v), format!("{v:.0} LUFS"), format!("The whole mix measured first, then raised or lowered to {v:.0} LUFS (where {who} play it); peaks kept under -1 dB"))));
+            for (i, (v, label, tip)) in opts.iter().enumerate() {
+                let cw = ui.measure(label) + 16 * s;
+                if x > r.x && x + cw > r.right() {
+                    x = r.x;
+                    y += rh + 4 * s;
+                }
+                let cr = Rect::new(x, y, cw, rh);
+                ui.tip(cr, tip);
+                if chip(ui, id_n("exp-loud", i), cr, label, self.loudness == *v) {
+                    self.loudness = *v;
+                }
+                x += cw + 6 * s;
             }
             y += rh + 6 * s;
             let (l, r) = row(y);

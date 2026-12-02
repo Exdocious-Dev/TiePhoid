@@ -291,6 +291,19 @@ pub struct Note {
     pub text: String,
     /// The moment on the timeline it is about (seconds), if any.
     pub t: Option<f64>,
+    /// A reply: the id of the note it answers.
+    pub re: Option<String>,
+    /// Marked done (resolved): by whom, when.
+    pub done: Option<(String, u64)>,
+    /// Its place among its writer's notes (with `name` and `at`, its id).
+    pub seq: usize,
+}
+
+impl Note {
+    /// The note's id (who wrote it and when): replies and "done" point at it.
+    pub fn id(&self) -> String {
+        format!("{}@{}#{}", office::safe_name(&self.name), self.at, self.seq)
+    }
 }
 
 /// Adds `user`'s note (to their own notes file).
@@ -320,19 +333,74 @@ pub fn add_note_at(project: &Path, user: &str, text: &str, t: Option<f64>) -> st
     write_atomic(f, all)
 }
 
+/// Appends one line to `user`'s notes file.
+fn append_note_line(project: &Path, user: &str, line: String) -> std::io::Result<()> {
+    let Some(f) = user_file(project, user, "tienotes") else { return Ok(()) };
+    if let Some(d) = f.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    let mut all = read_text_limited(&f, 1024 * 1024).unwrap_or_else(|_| format!("tiephoid-notes\tversion=1\nname={}\n", esc(user.trim())));
+    if !all.ends_with('\n') {
+        all.push('\n');
+    }
+    all.push_str(&line);
+    all.push('\n');
+    write_atomic(f, all)
+}
+
+/// `user`'s reply to note `re` (its id).
+pub fn add_reply(project: &Path, user: &str, re: &str, text: &str) -> std::io::Result<()> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(());
+    }
+    append_note_line(project, user, format!("reply={}\t{}\t{}", now(), esc(text), esc(re)))
+}
+
+/// Marks note `id` done (or open again); the latest mark by anyone counts.
+pub fn set_done(project: &Path, user: &str, id: &str, done: bool) -> std::io::Result<()> {
+    append_note_line(project, user, format!("{}={}\t{}", if done { "done" } else { "open" }, now(), esc(id)))
+}
+
 /// Everyone's notes on the episode, newest first.
 pub fn notes(project: &Path) -> Vec<Note> {
     let mut v = Vec::new();
+    let mut marks: Vec<(u64, String, bool, String)> = Vec::new();
     for t in read_dir_ext(project, "tienotes") {
         let name = fields(&t).find(|(k, _)| *k == "name").map(|(_, v)| unesc(v)).unwrap_or_default();
+        let mut seq = 0usize;
         for (k, val) in fields(&t) {
-            if k == "note" {
-                let mut it = val.splitn(3, '\t');
-                if let (Some(at), Some(text)) = (it.next(), it.next()) {
-                    let t = it.next().and_then(|x| x.trim().parse::<f64>().ok()).filter(|x| x.is_finite());
-                    v.push(Note { name: name.clone(), at: at.trim().parse().unwrap_or(0), text: unesc(text), t });
-                }
+            if k == "note" || k == "reply" {
+                seq += 1;
             }
+            match k {
+                "note" => {
+                    let mut it = val.splitn(3, '\t');
+                    if let (Some(at), Some(text)) = (it.next(), it.next()) {
+                        let t = it.next().and_then(|x| x.trim().parse::<f64>().ok()).filter(|x| x.is_finite());
+                        v.push(Note { name: name.clone(), at: at.trim().parse().unwrap_or(0), text: unesc(text), t, re: None, done: None, seq });
+                    }
+                }
+                "reply" => {
+                    let mut it = val.splitn(3, '\t');
+                    if let (Some(at), Some(text), Some(re)) = (it.next(), it.next(), it.next()) {
+                        v.push(Note { name: name.clone(), at: at.trim().parse().unwrap_or(0), text: unesc(text), t: None, re: Some(unesc(re.trim())), done: None, seq });
+                    }
+                }
+                "done" | "open" => {
+                    if let Some((at, id)) = val.split_once('\t') {
+                        marks.push((at.trim().parse::<u64>().unwrap_or(0), unesc(id.trim()), k == "done", name.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    // The latest done / open mark on each note counts.
+    marks.sort_by_key(|m| m.0);
+    for (at, id, done, by) in marks {
+        if let Some(n) = v.iter_mut().find(|n| n.id() == id) {
+            n.done = done.then_some((by, at));
         }
     }
     v.sort_by(|a, b| b.at.cmp(&a.at).then_with(|| a.name.cmp(&b.name)));
@@ -476,5 +544,16 @@ mod tests {
         assert!(n.iter().any(|x| x.name == "Sam" && x.text.starts_with("Music") && x.t.is_none()));
         add_note_at(&p, "Sam", "Cut this cough", Some(70.25)).unwrap();
         assert_eq!(notes(&p).iter().find(|x| x.text == "Cut this cough").and_then(|x| x.t), Some(70.25));
+        // A reply and a done mark (by someone else), then opened again.
+        let cough = notes(&p).into_iter().find(|x| x.text == "Cut this cough").unwrap();
+        add_reply(&p, "Jo", &cough.id(), "Cut, and the breath after it").unwrap();
+        set_done(&p, "Jo", &cough.id(), true).unwrap();
+        let n = notes(&p);
+        let reply = n.iter().find(|x| x.re.is_some()).unwrap();
+        assert_eq!((reply.name.as_str(), reply.re.as_deref()), ("Jo", Some(cough.id().as_str())));
+        assert_eq!(n.iter().find(|x| x.text == "Cut this cough").unwrap().done.as_ref().map(|d| d.0.as_str()), Some("Jo"));
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        set_done(&p, "Sam", &cough.id(), false).unwrap();
+        assert!(notes(&p).iter().find(|x| x.text == "Cut this cough").unwrap().done.is_none(), "opened again");
     }
 }

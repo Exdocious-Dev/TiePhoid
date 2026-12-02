@@ -1,7 +1,7 @@
 //! Audio effects on a clip, Tiephoid's own: applied the same way while
 //! playing and exporting, right after the clip's samples are read, in this
-//! order: high-pass (rumble) -> low-pass (hiss) -> noise gate -> compressor ->
-//! gain -> fades -> limiter.
+//! order: click removal -> high-pass (rumble) -> hum removal -> low-pass
+//! (hiss) -> noise gate -> compressor -> de-esser -> gain -> fades -> limiter.
 
 /// A clip's audio effects; None / 0 = that part is off.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -29,6 +29,10 @@ pub struct AudioFx {
     pub denoise: Option<f32>,
     /// De-esser threshold (dBFS of the 5 kHz-and-up band): sharp "s" sounds are softened above it.
     pub deess: Option<f32>,
+    /// Hum removal: the mains frequency (50 or 60 Hz) notched with its overtones.
+    pub dehum: Option<f32>,
+    /// Click removal strength (0..1).
+    pub declick: Option<f32>,
 }
 
 /// Space and fun sound effects: (id, label, what it does, default speed (Hz), speed matters).
@@ -123,6 +127,12 @@ impl AudioFx {
         if let Some(t) = self.deess {
             v.push(format!("De-esser {t:.0} dB"));
         }
+        if let Some(f) = self.dehum {
+            v.push(format!("Hum removal {f:.0} Hz"));
+        }
+        if let Some(d) = self.declick {
+            v.push(format!("Click removal {:.0}%", d * 100.0));
+        }
         if let Some((k, r)) = self.space {
             if let Some(sp) = SPACE.get(k as usize) {
                 v.push(if sp.4 { format!("{} ({r:.1}/s)", sp.1) } else { sp.1.to_string() });
@@ -145,6 +155,8 @@ pub const AUDIO_EFFECTS: &[(&str, &str, &str, &str)] = &[
     ("a_gate", "Noise gate", "Clean-up", "Silences the background between words (opens above -45 dB)."),
     ("a_denoise", "Noise reduction", "Clean-up", "Turns down steady background noise (fans, hiss, room hum) under the voice; measured from the clip itself."),
     ("a_deess", "De-esser", "Clean-up", "Softens sharp \"s\" and \"sh\" sounds (only when they get harsh)."),
+    ("a_dehum", "Hum removal", "Clean-up", "Takes out mains hum (50 or 60 Hz, found from the clip) and its overtones; the voice between them stays."),
+    ("a_declick", "Click removal", "Clean-up", "Takes out clicks and pops (mouth clicks, crackle, a bumped cable): short jumps are drawn in again from the sound around them."),
     ("a_comp", "Compressor", "Dynamics", "Evens out loud and soft parts (-20 dB, 3:1)."),
     ("a_voice", "Voice clean-up", "Presets", "Rumble cut, noise reduction, de-esser, compressor and limiter for speech."),
     ("a_reset", "Remove audio effects", "Presets", "Takes every audio effect off the clip."),
@@ -169,6 +181,8 @@ pub fn apply(id: &str, fx: &mut AudioFx) -> bool {
         "a_gate" => fx.gate = Some(-45.0),
         "a_denoise" => fx.denoise = Some(0.5),
         "a_deess" => fx.deess = Some(-30.0),
+        "a_dehum" => fx.dehum = Some(fx.dehum.unwrap_or(50.0)),
+        "a_declick" => fx.declick = Some(0.5),
         "a_comp" => fx.comp = Some((-20.0, 3.0)),
         "a_voice" => {
             fx.highpass = Some(80.0);
@@ -200,6 +214,15 @@ pub(crate) struct Biquad {
 }
 
 impl Biquad {
+    /// A notch at `f` (narrower for a larger `q`).
+    pub(crate) fn notch(f: f32, q: f32, rate: f32) -> Biquad {
+        let w = std::f32::consts::TAU * (f / rate).clamp(1e-4, 0.49);
+        let (sn, cs) = w.sin_cos();
+        let alpha = sn / (2.0 * q.max(0.1));
+        let a0 = 1.0 + alpha;
+        Biquad { b: [1.0 / a0, -2.0 * cs / a0, 1.0 / a0], a: [-2.0 * cs / a0, (1.0 - alpha) / a0], z: [0.0; 2] }
+    }
+
     pub(crate) fn new(high: bool, f: f32, rate: f32) -> Biquad {
         let w = std::f32::consts::TAU * (f / rate).clamp(1e-4, 0.49);
         let (sn, cs) = w.sin_cos();
@@ -229,6 +252,9 @@ pub struct FxState {
     /// De-esser: [detector high-pass L, R, split low-pass L, R] and the band's level.
     ds: Option<[Biquad; 4]>,
     ds_env: f32,
+    /// Hum notches (mains frequency, the filters) and click removal's state.
+    hum: Option<(f32, Vec<Biquad>)>,
+    clicks: super::audiorepair::ClickState,
 }
 
 /// Runs `fx` over `buf` (interleaved stereo, -1..1): `first` = frame of the
@@ -246,6 +272,9 @@ pub fn process_in(fx: &AudioFx, st: &mut FxState, buf: &mut [f32], first: i64, l
     }
     let r = rate as f32;
     let n = buf.len() / 2;
+    if let Some(k) = fx.declick {
+        super::audiorepair::declick(&mut st.clicks, buf, k, rate);
+    }
     if let Some(f) = fx.highpass {
         if st.hp.as_ref().is_none_or(|(g, _)| *g != f) {
             st.hp = Some((f, [Biquad::new(true, f, r); 2]));
@@ -254,6 +283,14 @@ pub fn process_in(fx: &AudioFx, st: &mut FxState, buf: &mut [f32], first: i64, l
         for i in 0..n {
             buf[i * 2] = q[0].run(buf[i * 2]);
             buf[i * 2 + 1] = q[1].run(buf[i * 2 + 1]);
+        }
+    }
+    if let Some(f) = fx.dehum {
+        if st.hum.as_ref().is_none_or(|(g, _)| *g != f) {
+            st.hum = Some((f, super::audiorepair::hum_filters(f, r)));
+        }
+        if let Some((_, q)) = st.hum.as_mut() {
+            super::audiorepair::dehum(q, buf);
         }
     }
     if let Some(f) = fx.lowpass {

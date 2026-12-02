@@ -266,6 +266,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                     (4, &foul_label, "Go to the next line with a foul word (they're marked red in the list), to keep the video within YouTube's rules", false),
                     (5, "Censor", "Mask foul words in the lines (\"f***\") and mute them on the CC tracks (one undo step)", false),
                     (6, "Find retakes", "Flag lines said again soon after (the earlier take, to cut) and lines with foul words, as suggestions on the timeline (one undo step)", false),
+                    (8, "Cut fillers", "Cut \"um\", \"uh\" and long pauses as areas (one undo step; the Areas panel can keep any). Exact with captions from speech; from an .srt they're suggestions to look at. Words and pause length: Preferences > Captions", false),
                 ],
             ),
         ],
@@ -320,6 +321,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             }
         }
         Some(5) => out.push(Action::Notify(ed.censor())),
+        Some(8) => out.push(Action::Notify(ed.cut_fillers_msg())),
         Some(6) => {
             let (r, f) = ed.flag_retakes_and_foul();
             out.push(Action::Notify(if r + f == 0 { "No new retakes or foul words found in the captions".into() } else { format!("Flagged {r} retake(s) and {f} line(s) with foul words (blue suggestions on the timeline; Areas panel lists them)") }));
@@ -331,6 +333,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     for (k, label, on, tip) in [
         (0, "Show on preview", ed.cap_show, "The line under the playhead over the picture"),
         (1, "Show on timeline", ed.cap_timeline, "A Captions lane on the timeline, between video and audio: drag a line's sides to time it, its middle to move it (click one to come here)"),
+        (2, "Edit the video by its text", ed.edit_by_text, "On: words you delete from a line (double-click it to type) are cut from the timeline, exactly where the recogniser heard them. Off: typing only fixes the caption's words"),
     ] {
         let w = chip_w(ui, label);
         if cx + w > r.right() && cx > r.x {
@@ -342,7 +345,11 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         if chip(ui, id_n("tr-sw", k), cr, label, on) {
             match k {
                 0 => ed.cap_show = !ed.cap_show,
-                _ => ed.cap_timeline = !ed.cap_timeline,
+                1 => ed.cap_timeline = !ed.cap_timeline,
+                _ => {
+                    ed.edit_by_text = !ed.edit_by_text;
+                    out.push(Action::Notify(if ed.edit_by_text { "Editing the video by its text: words deleted from a line are cut from the timeline".into() } else { "Typing in a line only fixes its words again".into() }));
+                }
             }
         }
         cx += w + 6 * s;
@@ -498,7 +505,12 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     }
     ui.c.pop_clip();
     if let Some((i, text, next)) = commit {
-        super::captions::commit_line(ed, i, text);
+        let cut = if ed.edit_by_text { super::captions::cut_removed_words(ed, i, text.clone()) } else { None };
+        match cut {
+            Some((n, true)) => out.push(Action::Notify(format!("Cut {n} stretch(es) of words from the timeline (red areas; one undo puts the words back)"))),
+            Some((n, false)) => out.push(Action::Notify(format!("Flagged {n} stretch(es) of words to cut (this line's word times aren't known exactly, so they're suggestions: check them on the timeline)"))),
+            None => super::captions::commit_line(ed, i, text),
+        }
         tv.editing = None;
         if next && i + 1 < ed.captions.len() {
             tv.start_edit(ed, i + 1);

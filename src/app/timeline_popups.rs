@@ -512,8 +512,21 @@ pub fn draw_track_menu(ui: &mut Ui, ed: &mut Editor, field: &mut crate::ui::text
     if kind == TrackKind::Audio {
         let label = "CC skips quiet areas";
         let on = ed.tracks[ti].cc_skip_quiet;
-        if chip(ui, id("tm-ccq"), Rect::new(inner.x, yy + 2 * s, chip_w(ui, label), rh - 4 * s), label, on) {
+        let qw = chip_w(ui, label);
+        if chip(ui, id("tm-ccq"), Rect::new(inner.x, yy + 2 * s, qw, rh - 4 * s), label, on) {
             ed.tracks[ti].cc_skip_quiet = !on;
+        }
+        // Music: lowered wherever someone on a Voice track talks.
+        if !ed.tracks[ti].voice {
+            let dl = "Lower under voices";
+            let dw = ui.measure(dl) + 16 * s;
+            if inner.w > qw + dw + 10 * s {
+                let dr = Rect::new(inner.right() - dw, yy + 2 * s, dw, rh - 4 * s);
+                ui.tip(dr, "Volume zones on the music tracks (every audio track not marked Voice) wherever someone on a Voice track talks; level: Preferences > volume zones. One undo removes them");
+                if ui.button(id("tm-duck"), dr, dl) {
+                    ed.notice = Some(ed.duck_under_voices());
+                }
+            }
         }
         yy += rh;
         // Level and pan
@@ -1071,6 +1084,42 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
     if c.speed != 0.0 {
         rows.push((MItem::act(if c.reverse { "Play forwards" } else { "Reverse" }, true), "reverse"));
     }
+    rows.push((MItem::act("Save as template (intro / outro)...", true), "tpl"));
+    let nvid = ed.clips.iter().filter(|o| o.kind == TrackKind::Video && ed.selected.contains(&o.id) && ed.multicam_track() != Some(o.track)).count();
+    if nvid >= 2 {
+        rows.push((MItem::act(format!("Make multicam ({nvid} angles)"), true), "mcam"));
+    }
+    if c.kind == TrackKind::Video && c.speed > 0.0 && !c.reverse && (c.vfx.mask.is_some() || c.keys.iter().any(|k| k.fx.mask.is_some())) {
+        match &ed.tracking {
+            Some(j) if j.clip == cid => rows.push((MItem::act(format!("Tracking... {}%", j.done.load(std::sync::atomic::Ordering::Relaxed) * 100 / j.total.max(1)), false), "")),
+            _ => rows.push((MItem::act("Track the shape from here (it follows the subject)", ed.tracking.is_none()), "track")),
+        }
+    }
+    if c.kind == TrackKind::Video && c.speed > 0.0 {
+        if ed.reframe.as_ref().is_some_and(|j| j.clip == cid) {
+            rows.push((MItem::act("Reframing...", false), ""));
+        } else {
+            rows.push((MItem::act("Reframe for vertical (follow the subject)", ed.reframe.is_none()), "reframe"));
+        }
+    }
+    if c.kind == TrackKind::Video {
+        if ed.color_match.is_some() {
+            rows.push((MItem::act("Matching colours...", false), ""));
+        } else if let Some(r) = ed.match_reference(cid) {
+            let what = if ed.selected.contains(&r) { "the selected clip" } else { "the clip before" };
+            rows.push((MItem::act(format!("Match colours to {what}"), true), "cmatch"));
+        }
+    }
+    if c.speed > 0.0 && !c.reverse {
+        rows.push((MItem::act(format!("Speed ramp here: into slow motion ({}x)", super::editor::fmt_speed(ed.ramp_slow)), true), "ramp_slow"));
+        if (c.speed - 1.0).abs() > 0.01 {
+            rows.push((MItem::act("Speed ramp here: back to normal (1x)", true), "ramp_normal"));
+        }
+        rows.push((MItem::act("Speed ramp here: up to 2x", true), "ramp_fast"));
+    }
+    if group.iter().any(|g| ed.clip(*g).is_some_and(|o| o.kind == TrackKind::Video)) {
+        rows.push((MItem::act(format!("Hold the last frame ({:.1} s)", ed.hold_secs), true), "hold"));
+    }
     if c.kind == TrackKind::Video && c.speed != 0.0 {
         match &ed.stab_job {
             Some(j) => rows.push((MItem::act(format!("Steadying... {}%", j.done.load(std::sync::atomic::Ordering::Relaxed) / 10), false), "")),
@@ -1087,6 +1136,12 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         v.dedup();
         v
     };
+    if group.iter().any(|g| ed.clip(*g).is_some_and(|o| o.kind == TrackKind::Audio)) {
+        rows.push((MItem::act("Mark the beats (cuts snap to them)", true), "beats"));
+        if ed.beats.iter().any(|t| *t >= gs - 1e-6 && *t <= ge + 1e-6) {
+            rows.push((MItem::act("Remove the beats", true), "unbeats"));
+        }
+    }
     if c.kind == TrackKind::Audio {
         rows.push((MItem::act("Add volume zone here", true), "duck"));
         if sel_tracks.len() > 1 {
@@ -1134,6 +1189,34 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
     let note = |m: String| Some(Action::Notify(m));
     match what {
         "split_ph" => Some(Action::Split),
+        "ramp_slow" | "ramp_normal" | "ramp_fast" => {
+            let to = match what {
+                "ramp_slow" => ed.ramp_slow,
+                "ramp_normal" => 1.0,
+                _ => 2.0,
+            };
+            let len = ed.ramp_secs;
+            note(ed.speed_ramp(cid, t, to, len))
+        }
+        "cmatch" => match ed.match_reference(cid) {
+            Some(r) => note(ed.start_color_match(cid, r)),
+            None => None,
+        },
+        "mcam" => Some(Action::MakeMulticam),
+        "reframe" => note(ed.start_reframe(cid)),
+        "track" => note(ed.start_track(cid, t)),
+        "tpl" => {
+            if !ed.selected.contains(&cid) {
+                ed.selected = group.clone();
+            }
+            Some(Action::SaveTemplate)
+        }
+        "beats" => note(ed.mark_beats(cid)),
+        "unbeats" => note(ed.clear_beats(cid)),
+        "hold" => {
+            let secs = ed.hold_secs;
+            note(ed.hold_last_frame(cid, secs))
+        }
         "split_here" => {
             let tt = ed.snap_frame(t);
             if ed.split_all(tt, Some(&group)) { note(format!("Split at {}", ed.timecode(tt))) } else { None }

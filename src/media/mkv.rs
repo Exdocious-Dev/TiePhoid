@@ -211,7 +211,7 @@ fn codec_from_id(id: &str) -> (Codec, StreamKind) {
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,
         "A_FLAC" => Codec::Flac,
-        "A_MPEG/L3" => Codec::Mp3,
+        "A_MPEG/L3" | "A_MPEG/L2" => Codec::Mp3,
         "A_AC3" => Codec::Ac3,
         "A_EAC3" => Codec::Eac3,
         _ if id.starts_with("A_AAC") => Codec::Aac,

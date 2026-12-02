@@ -1,5 +1,7 @@
 //! MPEG-1 / MPEG-2 / MPEG-2.5 Layer III audio decoder (ISO/IEC 11172-3 and
-//! 13818-3), written from the standards. Huffman tables are in `mp3_tables`.
+//! 13818-3), written from the standards, and Layer II (MP2: broadcast and
+//! camcorder transport streams, DVDs) sharing its synthesis filterbank.
+//! Huffman tables are in `mp3_tables`.
 //! The synthesis window is a Kaiser-designed pseudo-QMF prototype computed at
 //! start-up (512 taps, cut-off tuned so neighbouring bands sum flat), so the
 //! output matches other decoders closely but not bit for bit.
@@ -12,6 +14,8 @@ use std::sync::OnceLock;
 
 const BITRATE_V1: [u32; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
 const BITRATE_V2: [u32; 15] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+/// MPEG-1 Layer II bit rates (kbit/s).
+const BITRATE_V1_L2: [u32; 15] = [0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384];
 
 const SFB_LONG: [[u16; 23]; 9] = [
     [0, 4, 8, 12, 16, 20, 24, 30, 36, 44, 52, 62, 74, 90, 110, 134, 162, 196, 238, 288, 342, 418, 576],
@@ -56,12 +60,18 @@ struct Header {
     mode: u8,
     mode_ext: u8,
     len: usize,
+    /// 2 = Layer II, 3 = Layer III.
+    layer: u8,
+    /// Bit rate (bit/s).
+    bitrate: u32,
 }
 
 fn header(d: &[u8]) -> Option<Header> {
-    if d.len() < 4 || d[0] != 0xFF || d[1] & 0xE0 != 0xE0 || (d[1] >> 1) & 3 != 1 {
+    // Layer bits: 01 = Layer III, 10 = Layer II.
+    if d.len() < 4 || d[0] != 0xFF || d[1] & 0xE0 != 0xE0 || !matches!((d[1] >> 1) & 3, 1 | 2) {
         return None;
     }
+    let layer = if (d[1] >> 1) & 3 == 2 { 2 } else { 3 };
     let ver = (d[1] >> 3) & 3;
     if ver == 1 {
         return None;
@@ -79,9 +89,15 @@ fn header(d: &[u8]) -> Option<Header> {
         _ => (base / 4, 6 + sri),
     };
     let pad = ((d[2] >> 1) & 1) as usize;
-    let br = if mpeg1 { BITRATE_V1[bri] } else { BITRATE_V2[bri] } as usize * 1000;
-    let len = if mpeg1 { 144 * br / rate as usize } else { 72 * br / rate as usize } + pad;
-    Some(Header { mpeg1, sr_index, rate, crc: d[1] & 1 == 0, mode: d[3] >> 6, mode_ext: (d[3] >> 4) & 3, len })
+    let br = match (mpeg1, layer) {
+        (true, 2) => BITRATE_V1_L2[bri],
+        (true, _) => BITRATE_V1[bri],
+        _ => BITRATE_V2[bri],
+    } as usize
+        * 1000;
+    // Layer II frames are always 1152 samples; Layer III's are 576 below MPEG-1.
+    let len = if mpeg1 || layer == 2 { 144 * br / rate as usize } else { 72 * br / rate as usize } + pad;
+    Some(Header { mpeg1, sr_index, rate, crc: d[1] & 1 == 0, mode: d[3] >> 6, mode_ext: (d[3] >> 4) & 3, len, layer, bitrate: br as u32 })
 }
 
 #[derive(Clone, Copy, Default)]
@@ -269,7 +285,11 @@ pub fn probe(d: &[u8], audio_bytes: u64) -> Option<(f64, u32, u16)> {
     let p = (0..d.len().saturating_sub(4)).find(|&p| header(&d[p..]).map(|h| header(d.get(p + h.len..).unwrap_or(&[])).is_some()).unwrap_or(false))?;
     let h = header(&d[p..])?;
     let ch: u16 = if h.mode == 3 { 1 } else { 2 };
-    let spf = if h.mpeg1 { 1152 } else { 576 };
+    let spf = if h.mpeg1 || h.layer == 2 { 1152 } else { 576 };
+    if h.layer == 2 {
+        let bytes_per_sec = h.len as f64 * h.rate as f64 / spf as f64;
+        return Some((audio_bytes.saturating_sub(p as u64) as f64 / bytes_per_sec, h.rate, ch));
+    }
     let side = match (h.mpeg1, ch) {
         (true, 1) => 17,
         (true, _) => 32,
@@ -330,6 +350,11 @@ pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
         p += h.len;
         if h.rate != rate || ch != nch {
             continue; // stream changes are not supported: skip such frames
+        }
+        if h.layer == 2 {
+            first = false;
+            layer2(frame, &h, &mut chans, &mut out, tb);
+            continue;
         }
         let side_len = match (h.mpeg1, ch) {
             (true, 1) => 17,
@@ -461,6 +486,190 @@ pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
         out.drain(..(skip * nch).min(out.len()));
     }
     Ok((rate, nch as u16, out))
+}
+
+/// Layer II quantisation classes (ISO 11172-3 table B.4): (levels, bits a
+/// code; grouped classes code three samples in one).
+const L2_CLASS: [(u32, u32, bool); 17] = [
+    (3, 5, true),
+    (5, 7, true),
+    (7, 3, false),
+    (9, 10, true),
+    (15, 4, false),
+    (31, 5, false),
+    (63, 6, false),
+    (127, 7, false),
+    (255, 8, false),
+    (511, 9, false),
+    (1023, 10, false),
+    (2047, 11, false),
+    (4095, 12, false),
+    (8191, 13, false),
+    (16383, 14, false),
+    (32767, 15, false),
+    (65535, 16, false),
+];
+
+/// Layer II bit allocation: per sub-band (bits of the allocation, the class
+/// for each allocation 1.. as indices into L2_CLASS).
+type AllocRow = (u32, &'static [u8]);
+const A_HI: &[u8] = &[0, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+const A_MID: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16];
+const A_LO: &[u8] = &[0, 1, 2, 3, 4, 5, 16];
+const A_LOW2: &[u8] = &[0, 1, 16];
+const A_C0: &[u8] = &[0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const A_C1: &[u8] = &[0, 1, 3, 4, 5, 6, 7];
+const A_LSF0: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14];
+const A_LSF2: &[u8] = &[0, 1, 3];
+
+/// The allocation table of a frame (tables B.2a-d; 13818-3 B.1 below MPEG-1).
+fn l2_table(h: &Header, nch: usize) -> Vec<AllocRow> {
+    let per_ch = h.bitrate / 1000 / nch as u32;
+    let t = if !h.mpeg1 {
+        4
+    } else if (h.rate == 48000 && per_ch >= 56) || (56..=80).contains(&per_ch) {
+        0
+    } else if h.rate != 48000 && per_ch >= 96 {
+        1
+    } else if h.rate != 32000 && per_ch <= 48 {
+        2
+    } else {
+        3
+    };
+    let row = |sb: usize| -> AllocRow {
+        match t {
+            0 | 1 => match sb {
+                0..=2 => (4, A_HI),
+                3..=10 => (4, A_MID),
+                11..=22 => (3, A_LO),
+                _ => (2, A_LOW2),
+            },
+            2 | 3 => match sb {
+                0..=1 => (4, A_C0),
+                _ => (3, A_C1),
+            },
+            _ => match sb {
+                0..=3 => (4, A_LSF0),
+                4..=10 => (3, A_C1),
+                _ => (2, A_LSF2),
+            },
+        }
+    };
+    let limit = [27, 30, 8, 12, 30][t];
+    (0..limit).map(row).collect()
+}
+
+/// One Layer II frame: 36 time slots of 32 sub-band samples per channel,
+/// through the synthesis filterbank into `out` (interleaved).
+fn layer2(frame: &[u8], h: &Header, chans: &mut [Channel], out: &mut Vec<f32>, tb: &Tables) {
+    let nch = if h.mode == 3 { 1 } else { 2 };
+    let table = l2_table(h, nch);
+    let sblimit = table.len();
+    let bound = if h.mode == 1 { ((h.mode_ext as usize + 1) * 4).min(sblimit) } else { sblimit };
+    let start = 4 + if h.crc { 2 } else { 0 };
+    let Some(body) = frame.get(start..) else { return };
+    let mut br = BitReader::new(body);
+    // Bit allocation (shared above the joint-stereo bound).
+    let mut alloc = [[0u8; 32]; 2];
+    for sb in 0..sblimit {
+        let (nbal, _) = table[sb];
+        if sb < bound {
+            for a in alloc.iter_mut().take(nch) {
+                a[sb] = br.f(nbal) as u8;
+            }
+        } else {
+            let v = br.f(nbal) as u8;
+            alloc[0][sb] = v;
+            alloc[1][sb] = v;
+        }
+    }
+    let class = |sb: usize, a: u8| -> Option<(u32, u32, bool)> {
+        if a == 0 {
+            return None;
+        }
+        table[sb].1.get(a as usize - 1).map(|&c| L2_CLASS[c as usize])
+    };
+    // Scalefactor selection, then the scalefactors (three parts of 12 slots).
+    let mut scfsi = [[0u8; 32]; 2];
+    for sb in 0..sblimit {
+        for c in 0..nch {
+            if alloc[c][sb] != 0 {
+                scfsi[c][sb] = br.f(2) as u8;
+            }
+        }
+    }
+    let mut sf = [[[0f32; 3]; 32]; 2];
+    let scale = |i: u32| 2.0f32 * 2f32.powf(-(i.min(62) as f32) / 3.0);
+    for sb in 0..sblimit {
+        for c in 0..nch {
+            if alloc[c][sb] == 0 {
+                continue;
+            }
+            let idx = match scfsi[c][sb] {
+                0 => [br.f(6), br.f(6), br.f(6)],
+                1 => {
+                    let (a, b) = (br.f(6), br.f(6));
+                    [a, a, b]
+                }
+                2 => {
+                    let a = br.f(6);
+                    [a, a, a]
+                }
+                _ => {
+                    let (a, b) = (br.f(6), br.f(6));
+                    [a, b, b]
+                }
+            };
+            sf[c][sb] = [scale(idx[0]), scale(idx[1]), scale(idx[2])];
+        }
+    }
+    // Samples: 12 granules of 3 per sub-band.
+    let mut s = vec![[[0f32; 32]; 36]; nch];
+    for gr in 0..12 {
+        for sb in 0..sblimit {
+            let reads = if sb < bound { nch } else { 1 };
+            for c in 0..reads {
+                let Some((levels, bits, grouped)) = class(sb, alloc[c][sb]) else { continue };
+                let codes: [u32; 3] = if grouped {
+                    let mut v = br.f(bits);
+                    std::array::from_fn(|_| {
+                        let x = v % levels;
+                        v /= levels;
+                        x
+                    })
+                } else {
+                    [br.f(bits), br.f(bits), br.f(bits)]
+                };
+                // (2c - (levels - 1)) / levels: the fraction the code stands for.
+                let val = codes.map(|x| (2.0 * x as f32 - (levels - 1) as f32) / levels as f32);
+                let targets = if sb < bound { c..c + 1 } else { 0..nch };
+                for t in targets {
+                    let f = sf[t][sb][gr / 4];
+                    for k in 0..3 {
+                        s[t][gr * 3 + k][sb] = val[k] * f;
+                    }
+                }
+            }
+        }
+    }
+    // Synthesis in two halves of 18 slots (the Layer III layout: xr[18 * sb + slot]).
+    let mut pcm = vec![[0f32; 576]; nch];
+    for half in 0..2 {
+        for c in 0..nch {
+            let mut xr = [0f32; 576];
+            for ts in 0..18 {
+                for sb in 0..32 {
+                    xr[18 * sb + ts] = s[c][half * 18 + ts][sb];
+                }
+            }
+            synthesis(&xr, &mut chans[c], &mut pcm[c], tb);
+        }
+        for i in 0..576 {
+            for p in pcm.iter() {
+                out.push(p[i]);
+            }
+        }
+    }
 }
 
 /// LAME extension in the Xing / Info frame: (encoder delay, padding).

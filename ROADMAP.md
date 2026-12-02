@@ -11,6 +11,8 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Later
 
+- **Interlaced H.264** (1080i camcorder files) and 10-bit H.264 / more HEVC formats in Tiephoid's own decoders.
+- **Compound clips and adjustment layers**; titles that follow a subject.
 - **Faster VP9** on several cores, and E-AC-3 enhanced coupling if people ask for it.
 - **Creator art packs**: transparent ProRes 4444 video, glowing and outlined text, a 9:16 safe-zone guide
   (transparent WebM video works now).
@@ -21,6 +23,11 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Done
 
+- **Editing tools**: cut fillers, edit by text, music lowered under voices, beat markers, speed ramps, colour
+  match, hum and click removal, multicam, reframe for vertical, tracking, intro / outro templates, platform
+  export presets with loudness.
+- **More formats read by Tiephoid itself**: MP2 sound, HEVC in transport streams, more of H.264 (long-term
+  references, frame-number gaps).
 - **Working together**: saves that never overwrite each other (merged when you changed different things), who
   is on which episode, work orders and notes for the team.
 - **Libraries**: global and office libraries for music, sounds, pictures and titles, with who added each and notes.

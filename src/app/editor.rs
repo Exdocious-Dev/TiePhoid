@@ -413,6 +413,9 @@ struct Snapshot {
     areas: Vec<areas::Area>,
     invalid: Vec<areas::Area>,
     captions: Vec<super::captions::Caption>,
+    words: Vec<crate::media::speech::Word>,
+    beats: Vec<f64>,
+    multicam: Vec<u64>,
     titles: Vec<super::titles::Title>,
     highlights: Vec<super::highlights::Highlight>,
 }
@@ -532,6 +535,26 @@ pub struct Editor {
     pub view: ViewPrefs,
     /// Undo steps kept.
     pub undo_limit: usize,
+    /// How long Hold the last frame holds (seconds; Preferences > Timeline).
+    pub hold_secs: f64,
+    /// Speed ramps: how long the change takes (seconds) and the slow-motion speed.
+    pub ramp_secs: f64,
+    pub ramp_slow: f64,
+    /// Multicam: the angles' clips (angle 1 first); the cuts are on the Multicam track.
+    pub multicam: Vec<u64>,
+    /// A clip's effect shape being tracked.
+    pub tracking: Option<super::track::TrackJob>,
+    /// A clip being reframed for vertical.
+    pub reframe: Option<super::reframe::ReframeJob>,
+    /// A colour match being worked out (Match colours).
+    pub color_match: Option<super::colormatch::MatchJob>,
+    /// Media marked as favourites in the library (good takes), kept in the project.
+    pub favourites: std::collections::HashSet<u64>,
+    /// Transcript: words deleted from a line are cut from the timeline (off:
+    /// editing a line only fixes its text).
+    pub edit_by_text: bool,
+    /// Beats found in music (timeline seconds): ticks on the ruler that clips snap to.
+    pub beats: Vec<f64>,
     /// Width of the timeline lanes last frame (for keyboard zoom).
     pub lanes_w: i32,
     pub tracks: Vec<Track>,
@@ -637,6 +660,9 @@ pub struct Editor {
     pub transcript: super::transcript::TranscriptView,
     /// Closed captions (by start time).
     pub captions: Vec<super::captions::Caption>,
+    /// The recogniser's words with their times (all speakers, by time): exact
+    /// places for Cut fillers and editing by the text.
+    pub words: Vec<crate::media::speech::Word>,
     /// Titles (by start time), the one being edited in the title builder, its
     /// text field, and the builder's scroll / content height.
     pub titles: Vec<super::titles::Title>,
@@ -817,6 +843,16 @@ impl Default for Editor {
             zoom_open: false,
             view: ViewPrefs::default(),
             undo_limit: 200,
+            hold_secs: 2.0,
+            ramp_secs: 0.6,
+            ramp_slow: 0.3,
+            color_match: None,
+            reframe: None,
+            tracking: None,
+            multicam: Vec::new(),
+            favourites: Default::default(),
+            edit_by_text: false,
+            beats: Vec::new(),
             lanes_w: 800,
             reveal: None,
             tracks: Vec::new(),
@@ -884,6 +920,7 @@ impl Default for Editor {
             area_menu: None,
             fullscreen: None,
             captions: Vec::new(),
+            words: Vec::new(),
             titles: Vec::new(),
             title_sel: None,
             title_field: Default::default(),
@@ -1163,6 +1200,9 @@ impl Editor {
             areas: self.areas.clone(),
             invalid: self.invalid.clone(),
             captions: self.captions.clone(),
+            words: self.words.clone(),
+            beats: self.beats.clone(),
+            multicam: self.multicam.clone(),
             titles: self.titles.clone(),
             highlights: self.highlights.clone(),
         }
@@ -1176,6 +1216,9 @@ impl Editor {
         self.areas = s.areas;
         self.invalid = s.invalid;
         self.captions = s.captions;
+        self.words = s.words;
+        self.beats = s.beats;
+        self.multicam = s.multicam;
         self.titles = s.titles;
         self.highlights = s.highlights;
     }
@@ -1469,6 +1512,10 @@ impl Editor {
         }
     }
 
+    pub(crate) fn push_duck_pub(&mut self, track: usize, a: f64, b: f64, db: f32) {
+        self.push_duck(track, a, b, db);
+    }
+
     fn push_duck(&mut self, track: usize, a: f64, b: f64, db: f32) {
         let len = b - a;
         let d = super::audio::Duck { start: self.snap_frame(a), end: self.snap_frame(b), db, fade_in: (0.15f64).min(len / 3.0), fade_out: (0.3f64).min(len / 3.0) };
@@ -1634,6 +1681,60 @@ impl Editor {
     pub fn set_offline(&mut self, media: u64, off: bool) {
         self.video.set_offline(media, off);
         self.audio.set_offline(media, off);
+    }
+
+    /// Find moved files: every media file that is missing is looked for in
+    /// `dir` and the folders inside it (by name, the same size first) and used
+    /// from there. Returns (found, still missing).
+    pub fn relink_in(&mut self, dir: &std::path::Path) -> (usize, usize) {
+        let missing: Vec<(u64, String, u64)> = self
+            .media
+            .iter()
+            .filter(|m| !m.info.path.is_file())
+            .filter_map(|m| Some((m.id, m.info.path.file_name()?.to_string_lossy().to_lowercase(), m.info.file_size)))
+            .collect();
+        if missing.is_empty() {
+            return (0, 0);
+        }
+        // The folder's files by name (8 folders deep, 200 000 files at most).
+        let mut by_name: std::collections::HashMap<String, Vec<std::path::PathBuf>> = std::collections::HashMap::new();
+        let mut stack = vec![(dir.to_path_buf(), 0)];
+        let mut seen = 0usize;
+        while let Some((d, depth)) = stack.pop() {
+            let Ok(rd) = std::fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                seen += 1;
+                if seen > 200_000 {
+                    break;
+                }
+                let p = e.path();
+                match e.file_type() {
+                    Ok(t) if t.is_dir() && depth < 8 => stack.push((p, depth + 1)),
+                    Ok(t) if t.is_file() => {
+                        if let Some(n) = p.file_name() {
+                            by_name.entry(n.to_string_lossy().to_lowercase()).or_default().push(p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let mut found = 0;
+        for (id, name, size) in &missing {
+            let Some(cands) = by_name.get(name) else { continue };
+            let best = cands.iter().find(|p| std::fs::metadata(p).is_ok_and(|m| m.len() == *size)).or(cands.first());
+            let Some(info) = best.and_then(|p| crate::media::probe(p).ok()) else { continue };
+            if let Some(m) = self.media.iter_mut().find(|m| m.id == *id) {
+                let mut enabled = std::mem::take(&mut m.enabled);
+                enabled.resize(info.streams.len(), false);
+                m.enabled = enabled;
+                m.info = info;
+            }
+            self.set_offline(*id, false);
+            self.request_audio(*id);
+            found += 1;
+        }
+        (found, missing.len() - found)
     }
 
     /// Looks again (every 2 s) whether each media file is still there.
@@ -2813,3 +2914,115 @@ mod default_tracks_tests {
     }
 }
 
+
+#[cfg(test)]
+mod relink_tests {
+    use super::*;
+
+    /// A media file moved into another folder is found there by Find moved
+    /// files (the folders inside searched too) and plays from its new place;
+    /// the proxy switch is kept in the project.
+    #[test]
+    fn moved_files_are_found_in_a_folder() {
+        let root = std::env::temp_dir().join(format!("tie-relink-{}", std::process::id()));
+        let (old, new) = (root.join("old"), root.join("new").join("deep"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let src = old.join("song.flac");
+        std::fs::copy("tests/fixtures/codecs/flac.flac", &src).unwrap();
+        let mut ed = Editor::default();
+        let info = crate::media::probe(&src).unwrap();
+        let n = info.streams.len();
+        let id = ed.add_media(info, vec![true; n]);
+        ed.video.set_proxy_off(id, true);
+        assert_eq!(ed.relink_in(&root), (0, 0), "nothing missing yet");
+        std::fs::rename(&src, new.join("song.flac")).unwrap();
+        assert_eq!(ed.relink_in(&root.join("elsewhere")), (0, 1));
+        assert_eq!(ed.relink_in(&root), (1, 0));
+        assert_eq!(ed.media_item(id).unwrap().info.path, new.join("song.flac"));
+        // Saved and opened again: still from the original, not the proxy.
+        let text = ed.project_text(None, false);
+        let mut back = Editor::default();
+        back.load_project_text(&text, None).unwrap();
+        assert!(back.video.no_proxy.contains(&id));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[test]
+    fn holding_the_last_frame_moves_the_rest_along() {
+        let mut ed = Editor::default();
+        let a = tests_support::add(&mut ed, 1, 10.0);
+        ed.insert_media(a, 0.0, None);
+        let b = tests_support::add(&mut ed, 2, 5.0);
+        ed.insert_media(b, 10.0, None);
+        ed.push_marker(12.0, "after", MarkerKind::default());
+        ed.words = vec![crate::media::speech::Word { start: 11.0, end: 11.4, text: "hi".into(), doubt: false }];
+        let first = ed.clips.iter().find(|c| c.media == a && c.kind == TrackKind::Video).unwrap().id;
+        let n = ed.clips.len();
+        let msg = ed.hold_last_frame(first, 2.0);
+        assert!(msg.starts_with("Held"), "{msg}");
+        assert_eq!(ed.clips.len(), n + 1);
+        let hold = ed.clips.iter().find(|c| c.speed == 0.0).expect("the still");
+        assert!((hold.start - 10.0).abs() < 1e-9 && (hold.dur - 2.0).abs() < 1e-9 && hold.link == 0);
+        assert!(hold.in_point > 9.9 && hold.in_point < 10.0, "the last picture: {}", hold.in_point);
+        assert!(ed.clips.iter().filter(|c| c.media == b).all(|c| (c.start - 12.0).abs() < 1e-9), "the next clip moved along (video and sound)");
+        assert!((ed.markers.iter().find(|m| m.name == "after").unwrap().t - 14.0).abs() < 1e-9);
+        assert!((ed.words[0].start - 13.0).abs() < 1e-9, "word times follow");
+        ed.undo();
+        assert_eq!(ed.clips.len(), n);
+        assert!((ed.words[0].start - 11.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod favourite_tests {
+    use super::*;
+
+    #[test]
+    fn favourites_are_kept_in_the_project() {
+        let mut ed = Editor::default();
+        let a = tests_support::add(&mut ed, 1, 3.0);
+        let b = tests_support::add(&mut ed, 2, 3.0);
+        ed.favourites.insert(b);
+        let mut back = Editor::default();
+        back.load_project_text(&ed.project_text(None, false), None).unwrap();
+        assert!(back.favourites.contains(&b) && !back.favourites.contains(&a));
+    }
+}
+
+#[cfg(test)]
+mod beat_tests {
+    use super::*;
+
+    #[test]
+    fn beats_of_a_music_clip_become_snap_ticks() {
+        let mut ed = Editor::default();
+        let m = tests_support::add(&mut ed, 1, 8.0);
+        ed.insert_media(m, 2.0, None);
+        // A click every 0.5 s (from 0.25 s into the footage).
+        let d: Vec<i16> = (0..48_000 * 8).flat_map(|i| {
+            let since = (i as f64 / 48_000.0 + 0.25) % 0.5;
+            let v = if since < 0.02 { ((i as f64 * 0.4).sin() * 20000.0 * (1.0 - since / 0.02)) as i16 } else { ((i * 7919 % 97) as i16 - 48) * 3 };
+            [v, v]
+        }).collect();
+        ed.audio.insert_pcm(m, 1, std::sync::Arc::new(crate::media::audio::Pcm::from_samples(48_000, d)));
+        let a = ed.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().id;
+        let msg = ed.mark_beats(a);
+        assert!(msg.starts_with("Marked"), "{msg}");
+        assert!(ed.beats.len() >= 13, "{:?}", ed.beats);
+        assert!(ed.beats.iter().all(|t| *t >= 2.0 && *t <= 10.0), "over the clip (it starts at 2 s)");
+        assert!(ed.beats.windows(2).all(|w| (w[1] - w[0] - 0.5).abs() < 0.04), "{:?}", ed.beats);
+        assert!(ed.snap_targets(&Default::default()).contains(&ed.beats[3]));
+        let mut back = Editor::default();
+        back.load_project_text(&ed.project_text(None, false), None).unwrap();
+        assert_eq!(back.beats.len(), ed.beats.len());
+        assert!(ed.clear_beats(a).starts_with("Removed") && ed.beats.is_empty());
+        ed.undo();
+        assert!(!ed.beats.is_empty());
+    }
+}

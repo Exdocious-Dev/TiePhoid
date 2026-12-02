@@ -47,6 +47,98 @@ pub fn commit_line(ed: &mut super::editor::Editor, i: usize, text: String) {
     }
 }
 
+/// Editing the video by its text: line `i` retyped as `text`; the words taken
+/// out of it are cut from the timeline (neighbouring ones as one area), its
+/// text becomes `text`. One undo step for both. With the recogniser's word
+/// times the cuts are exact; without (or when the line's words don't match
+/// them one for one) they are suggestions to look at. Returns the areas
+/// added and whether they were exact (None: nothing taken out, so the line
+/// was only retyped as usual).
+pub fn cut_removed_words(ed: &mut super::editor::Editor, i: usize, text: String) -> Option<(usize, bool)> {
+    use super::editor::areas::{Area, MarkKind};
+    let c = ed.captions.get(i)?.clone();
+    let norm = |w: &str| w.chars().filter(|c| c.is_alphanumeric() || *c == '\'').collect::<String>().to_lowercase();
+    let old: Vec<&str> = c.text.split_whitespace().collect();
+    let new: Vec<String> = text.split_whitespace().map(norm).collect();
+    // The old words kept (a longest common run of words, in order).
+    let (n, m) = (old.len(), new.len());
+    let mut t = vec![0u16; (n + 1) * (m + 1)];
+    for a in (0..n).rev() {
+        for b in (0..m).rev() {
+            t[a * (m + 1) + b] = if norm(old[a]) == new[b] { t[(a + 1) * (m + 1) + b + 1] + 1 } else { t[(a + 1) * (m + 1) + b].max(t[a * (m + 1) + b + 1]) };
+        }
+    }
+    let mut pairs: Vec<(usize, usize)> = Vec::new();
+    let (mut a, mut b) = (0, 0);
+    while a < n && b < m {
+        if norm(old[a]) == new[b] {
+            pairs.push((a, b));
+            a += 1;
+            b += 1;
+        } else if t[(a + 1) * (m + 1) + b] >= t[a * (m + 1) + b + 1] {
+            a += 1;
+        } else {
+            b += 1;
+        }
+    }
+    // Between matched words: old words with nothing typed in their place were
+    // taken out; old words with new ones in their place were only retyped (a fix).
+    let mut kept = vec![true; n];
+    let mut prev = (0usize, 0usize);
+    for &(pa, pb) in pairs.iter().chain(std::iter::once(&(n, m))) {
+        if pb == prev.1 {
+            for k in kept.iter_mut().take(pa).skip(prev.0) {
+                *k = false;
+            }
+        }
+        prev = (pa + 1, pb + 1);
+    }
+    if kept.iter().all(|k| *k) {
+        return None;
+    }
+    // Each old word's time: the recogniser's words in the line, one for one, else shared out by length.
+    let rec: Vec<(f64, f64)> = ed.words.iter().filter(|w| w.start >= c.start - 0.05 && w.end <= c.end + 0.05).map(|w| (w.start, w.end)).collect();
+    let exact = rec.len() == n && n > 0;
+    let times: Vec<(f64, f64)> = if exact {
+        rec
+    } else {
+        let total: usize = old.iter().map(|w| w.chars().count() + 1).sum::<usize>().max(1);
+        let mut at = 0usize;
+        old.iter()
+            .map(|w| {
+                let a = c.start + (c.end - c.start) * at as f64 / total as f64;
+                at += w.chars().count() + 1;
+                (a, c.start + (c.end - c.start) * at as f64 / total as f64)
+            })
+            .collect()
+    };
+    let mut add = Vec::new();
+    let mut k = 0;
+    while k < n {
+        if kept[k] {
+            k += 1;
+            continue;
+        }
+        let first = k;
+        while k < n && !kept[k] {
+            k += 1;
+        }
+        let last = k - 1;
+        // A little around the words, never into the kept neighbours.
+        let lo = if first > 0 { times[first - 1].1.max(times[first].0 - 0.03) } else { (times[first].0 - 0.03).max(c.start - 0.05).max(0.0) };
+        let hi = if k < n { times[k].0.min(times[last].1 + 0.03) } else { times[last].1 + 0.03 };
+        let words = old[first..=last].join(" ");
+        add.push(Area { start: lo.min(times[first].0), end: hi.max(times[last].1), remove: exact, kind: if exact { MarkKind::Cut } else { MarkKind::Review }, label: format!("Cut by text: \"{words}\""), edited: true, tr: None });
+    }
+    let count = add.len();
+    ed.areas_edit("Cut words by text");
+    ed.areas.extend(add);
+    ed.areas.sort_by(|a, b| a.start.total_cmp(&b.start));
+    ed.captions[i].text = text;
+    ed.captions[i].check = false;
+    Some((count, exact))
+}
+
 /// The shortest a caption may be (seconds).
 pub const MIN_LEN: f64 = 0.3;
 
@@ -153,6 +245,80 @@ impl Editor {
         (n_retake, n_foul)
     }
 
+    /// Cut fillers and long pauses: filler words ("um") and gaps between words
+    /// longer than the pause setting become cut areas (one undo step). With
+    /// the recogniser's word times they are cut exactly; with only caption
+    /// lines (an imported .srt) a word's place is a guess, so they become
+    /// suggestions to look at instead. Places already marked are skipped.
+    /// Returns (fillers, pauses, exact).
+    pub fn cut_fillers(&mut self) -> (usize, usize, bool) {
+        use super::editor::areas::{Area, MarkKind};
+        let lists = word_lists();
+        let exact = !self.words.is_empty();
+        let mut add: Vec<Area> = Vec::new();
+        let mk = |a: f64, b: f64, label: String| Area { start: a, end: b, remove: exact, kind: if exact { MarkKind::Cut } else { MarkKind::Review }, label, edited: true, tr: None };
+        // Each word's time: the recogniser's, else shared out over its line by length.
+        let words: Vec<(f64, f64, String)> = if exact {
+            self.words.iter().map(|w| (w.start, w.end, w.text.clone())).collect()
+        } else {
+            let mut v = Vec::new();
+            for c in &self.captions {
+                let ws: Vec<&str> = c.text.split_whitespace().collect();
+                let total: usize = ws.iter().map(|w| w.chars().count() + 1).sum::<usize>().max(1);
+                let mut at = 0usize;
+                for w in ws {
+                    let n = w.chars().count() + 1;
+                    let a = c.start + (c.end - c.start) * at as f64 / total as f64;
+                    at += n;
+                    v.push((a, c.start + (c.end - c.start) * at as f64 / total as f64, w.to_string()));
+                }
+            }
+            v
+        };
+        let mut n_fill = 0;
+        for (i, (a, b, w)) in words.iter().enumerate() {
+            if is_filler_in(&lists, w) {
+                // A little around the word, never into its neighbours.
+                let lo = if i > 0 { words[i - 1].1.max(a - 0.04) } else { (a - 0.04).max(0.0) };
+                let hi = words.get(i + 1).map_or(b + 0.04, |n| n.0.min(b + 0.04));
+                let clean: String = w.chars().filter(|c| c.is_alphabetic()).collect::<String>().to_lowercase();
+                add.push(mk(lo.min(*a), hi.max(*b), format!("Filler: {clean}")));
+                n_fill += 1;
+            }
+        }
+        let mut n_pause = 0;
+        if lists.pause > 0.0 {
+            for pair in words.windows(2) {
+                let (end, next) = (pair[0].1, pair[1].0);
+                if next - end > lists.pause && next - end > 2.0 * PAUSE_KEEP + 0.1 {
+                    add.push(mk(end + PAUSE_KEEP, next - PAUSE_KEEP, format!("Long pause ({:.1} s)", next - end)));
+                    n_pause += 1;
+                }
+            }
+        }
+        // Not where something is marked already (a second run adds nothing).
+        add.retain(|q| !self.areas.iter().any(|o| o.start < q.end - 1e-3 && q.start < o.end - 1e-3));
+        let (n_fill, n_pause) = (n_fill.min(add.iter().filter(|q| q.label.starts_with("Filler")).count()), n_pause.min(add.iter().filter(|q| q.label.starts_with("Long pause")).count()));
+        if !add.is_empty() {
+            self.areas_edit("Cut fillers and long pauses");
+            self.areas.extend(add);
+            self.areas.sort_by(|a, b| a.start.total_cmp(&b.start));
+        }
+        (n_fill, n_pause, exact)
+    }
+
+    /// Cut fillers, in words for the status bar.
+    pub fn cut_fillers_msg(&mut self) -> String {
+        if self.words.is_empty() && self.captions.is_empty() {
+            return "No captions yet: Speech to text (Transcript panel) first, then Cut fillers".into();
+        }
+        match self.cut_fillers() {
+            (0, 0, _) => "No new fillers or long pauses found".into(),
+            (f, p, true) => format!("Cut {f} filler(s) and {p} long pause(s) (red areas: the Areas panel can keep any; one undo brings them all back)"),
+            (f, p, false) => format!("Flagged {f} filler(s) and {p} long pause(s) to look at (from the caption lines, so not exact; captions from speech give exact cuts)"),
+        }
+    }
+
     /// A new caption at `t` (2.5 s, shorter if the next one starts sooner).
     /// Returns its index.
     pub fn add_caption(&mut self, t: f64, text: &str) -> usize {
@@ -254,7 +420,7 @@ pub fn label_speakers(mut lines: Vec<(usize, Caption)>, names: &[(usize, String)
 
 /// A running "captions from speech".
 pub struct SpeechJob {
-    rx: std::sync::mpsc::Receiver<Result<Vec<Caption>, String>>,
+    rx: std::sync::mpsc::Receiver<Result<(Vec<Caption>, Vec<crate::media::speech::Word>), String>>,
     /// Share done, in thousandths.
     pub progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -309,14 +475,17 @@ impl Editor {
                     words.push((track, crate::media::speech::Word { start: w.start / speed + start, end: w.end / speed + start, text: w.text, doubt: w.doubt }));
                 }
             }
-            // Lines per speaker, then together by time.
+            // Every word with its time (Cut fillers, editing by the text), then
+            // lines per speaker, together by time.
+            let mut all: Vec<crate::media::speech::Word> = words.iter().map(|w| w.1.clone()).collect();
+            all.sort_by(|a, b| a.start.total_cmp(&b.start));
             let mut lines = Vec::new();
             for &(t, _) in &names {
                 let mut mine: Vec<crate::media::speech::Word> = words.iter().filter(|w| w.0 == t).map(|w| w.1.clone()).collect();
                 mine.sort_by(|a, b| a.start.total_cmp(&b.start));
                 lines.extend(lines_from_words(&mine).into_iter().map(|c| (t, c)));
             }
-            let _ = tx.send(Ok(label_speakers(lines, &names)));
+            let _ = tx.send(Ok((label_speakers(lines, &names), all)));
         });
         self.speech = Some(SpeechJob { rx, progress, cancel });
         Ok("Listening for speech (Tiephoid's own recogniser)...".into())
@@ -327,13 +496,17 @@ impl Editor {
         let r = self.speech.as_ref()?.rx.try_recv().ok()?;
         self.speech = None;
         Some(match r {
-            Ok(lines) => {
+            Ok((lines, words)) => {
                 let new: Vec<Caption> = lines.into_iter().filter(|l| !self.captions.iter().any(|c| c.start < l.end && l.start < c.end)).collect();
                 let n = new.len();
-                if n > 0 {
+                // The words' times are kept where there were none yet.
+                let new_words: Vec<crate::media::speech::Word> = words.into_iter().filter(|w| !self.words.iter().any(|o| o.start < w.end && w.start < o.end)).collect();
+                if n > 0 || !new_words.is_empty() {
                     self.record_edit("Captions from speech");
                     self.captions.extend(new);
                     self.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
+                    self.words.extend(new_words);
+                    self.words.sort_by(|a, b| a.start.total_cmp(&b.start));
                 }
                 format!("{n} caption line(s) from speech; check them in Captions")
             }
@@ -618,7 +791,16 @@ pub struct WordLists {
     /// Never foul, even when a foul entry matches.
     pub fine: Vec<String>,
     pub retake: Vec<String>,
+    /// Filler words ("um", "uh") cut by Cut fillers.
+    pub filler: Vec<String>,
+    /// A gap between words longer than this (seconds) is a long pause to cut; 0 = pauses stay.
+    pub pause: f64,
 }
+
+/// Fillers found by default (word* for word starts).
+pub const FILLERS: &[&str] = &["um", "umm", "uh", "uhh", "uhm", "erm", "er", "ah", "hmm", "mm", "mhm"];
+/// Kept of a long pause on each side, so it doesn't feel clipped (seconds).
+pub const PAUSE_KEEP: f64 = 0.3;
 
 impl Default for WordLists {
     fn default() -> Self {
@@ -626,6 +808,8 @@ impl Default for WordLists {
             foul: FOUL_STEMS.iter().map(|s| format!("{s}*")).chain(FOUL_EXACT.iter().map(|s| s.to_string())).collect(),
             fine: FINE_STEMS.iter().map(|s| format!("{s}*")).collect(),
             retake: RETAKE_PHRASES.iter().map(|s| s.to_string()).collect(),
+            filler: FILLERS.iter().map(|s| s.to_string()).collect(),
+            pause: 1.5,
         }
     }
 }
@@ -660,6 +844,11 @@ fn matches_entry(list: &[String], w: &str) -> bool {
 pub fn is_foul_in(lists: &WordLists, word: &str) -> bool {
     let w: String = word.chars().filter(|c| c.is_alphabetic() || *c == '\'').collect::<String>().to_lowercase();
     !w.is_empty() && !matches_entry(&lists.fine, &w) && matches_entry(&lists.foul, &w)
+}
+
+pub fn is_filler_in(lists: &WordLists, word: &str) -> bool {
+    let w: String = word.chars().filter(|c| c.is_alphabetic() || *c == '\'').collect::<String>().to_lowercase();
+    !w.is_empty() && matches_entry(&lists.filler, &w)
 }
 
 pub fn is_foul(word: &str) -> bool {
@@ -1240,6 +1429,67 @@ mod tests {
         // One speaker: no names.
         let out = label_speakers(vec![(2, c(0.0, "Hi")), (2, c(2.0, "again"))], &names);
         assert_eq!(out[0].text, "Hi");
+    }
+
+    #[test]
+    fn fillers_and_long_pauses_are_cut_exactly_with_word_times() {
+        use crate::media::speech::Word;
+        let w = |a: f64, b: f64, t: &str| Word { start: a, end: b, text: t.into(), doubt: false };
+        let mut ed = Editor::default();
+        // "so um this is it ... (3 s) ... right"
+        ed.words = vec![w(1.0, 1.3, "so"), w(1.5, 1.8, "Um,"), w(2.0, 2.3, "this"), w(2.4, 2.6, "is"), w(2.7, 3.0, "it"), w(6.0, 6.4, "right")];
+        let (f, p, exact) = ed.cut_fillers();
+        assert_eq!((f, p, exact), (1, 1, true));
+        let fill = ed.areas.iter().find(|a| a.label == "Filler: um").expect("the filler");
+        assert!(fill.remove && fill.start >= 1.3 && fill.start <= 1.5 && fill.end >= 1.8 && fill.end <= 2.0, "around the word, not into its neighbours: {fill:?}");
+        let pause = ed.areas.iter().find(|a| a.label.starts_with("Long pause")).expect("the pause");
+        assert!((pause.start - 3.3).abs() < 1e-9 && (pause.end - 5.7).abs() < 1e-9 && pause.remove);
+        assert_eq!(ed.cut_fillers(), (0, 0, true), "not twice");
+        // One undo brings them back.
+        ed.undo();
+        assert!(ed.areas.is_empty());
+        // Saved and opened again, the word times stay.
+        let text = ed.project_text(None, false);
+        let mut back = Editor::default();
+        back.load_project_text(&text, None).unwrap();
+        assert_eq!(back.words.len(), 6);
+        assert_eq!(back.words[1].text, "Um,");
+    }
+
+    #[test]
+    fn fillers_from_caption_lines_are_only_suggested() {
+        let mut ed = Editor::default();
+        ed.captions = vec![Caption { start: 0.0, end: 2.0, text: "well uh okay".into(), top: false, color: 0, check: false }];
+        let (f, _, exact) = ed.cut_fillers();
+        assert_eq!((f, exact), (1, false));
+        let a = &ed.areas[0];
+        assert!(!a.remove && a.kind == super::super::editor::areas::MarkKind::Review && a.start > 0.4 && a.end < 1.6, "{a:?}");
+    }
+
+    #[test]
+    fn deleting_words_from_a_line_cuts_them() {
+        use crate::media::speech::Word;
+        let w = |a: f64, b: f64, t: &str| Word { start: a, end: b, text: t.into(), doubt: false };
+        let mut ed = Editor::default();
+        ed.captions = vec![Caption { start: 1.0, end: 4.0, text: "so I went to teh shop yesterday".into(), top: false, color: 0, check: false }];
+        ed.words = vec![w(1.0, 1.2, "so"), w(1.3, 1.4, "I"), w(1.5, 1.8, "went"), w(1.9, 2.0, "to"), w(2.1, 2.3, "teh"), w(2.4, 2.8, "shop"), w(3.0, 3.8, "yesterday")];
+        // "teh" fixed (not cut); "so I" and "yesterday" taken out (cut).
+        let r = cut_removed_words(&mut ed, 0, "went to the shop".into());
+        assert_eq!(r, Some((2, true)));
+        assert_eq!(ed.captions[0].text, "went to the shop");
+        let cuts: Vec<(f64, f64)> = ed.areas.iter().map(|a| (a.start, a.end)).collect();
+        assert!(cuts[0].0 <= 1.0 && cuts[0].1 >= 1.4 && cuts[0].1 <= 1.5, "so I: {cuts:?}");
+        assert!(cuts[1].0 >= 2.8 && cuts[1].0 <= 3.0 && cuts[1].1 >= 3.8, "yesterday: {cuts:?}");
+        assert!(ed.areas.iter().all(|a| a.remove && a.label.starts_with("Cut by text")));
+        // A fix only: nothing cut, the caller retypes the line as usual.
+        assert_eq!(cut_removed_words(&mut ed, 0, "went to the shops".into()), None);
+        // One undo: the words and the line come back.
+        ed.undo();
+        assert!(ed.areas.is_empty() && ed.captions[0].text.starts_with("so I went"));
+        // Without word times: suggestions only.
+        ed.words.clear();
+        assert_eq!(cut_removed_words(&mut ed, 0, "so I went to the shop".into()), Some((1, false)));
+        assert!(!ed.areas[0].remove);
     }
 
     #[test]

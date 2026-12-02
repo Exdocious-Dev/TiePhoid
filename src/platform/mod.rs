@@ -158,6 +158,9 @@ pub enum WindowCmd {
     /// A small window of this size (pixels), centred on the screen (the
     /// window Tiephoid starts with); None: back to how it was.
     Compact(Option<(i32, i32)>),
+    /// Something finished: the taskbar button flashes until the window is used
+    /// (Windows), the window asks for attention (Linux).
+    Attention,
 }
 
 /// What a point of the window is, for the OS (dragging / snapping the window).

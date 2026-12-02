@@ -407,8 +407,8 @@ impl Tiephoid {
                 self.status = if !rep.missing.is_empty() {
                     let first = file_name(&rep.missing[0]);
                     match rep.missing.len() {
-                        1 => format!("Opened {} - media offline: {first}", file_name(p)),
-                        n => format!("Opened {} - {n} media files offline (first: {first})", file_name(p)),
+                        1 => format!("Opened {} - media offline: {first} (Media Library: right-click > Find moved files...)", file_name(p)),
+                        n => format!("Opened {} - {n} media files offline (first: {first}; Media Library: right-click > Find moved files...)", file_name(p)),
                     }
                 } else if rep.relinked > 0 {
                     format!("Opened {} - {} moved media file(s) found next to the project", file_name(p), rep.relinked)
@@ -671,7 +671,7 @@ impl Tiephoid {
             return;
         }
         self.team.last_check = Some(Instant::now());
-        self.editor.team_notes = if self.team.here_for.is_some() { team::notes(&p).into_iter().filter_map(|n| Some((n.t?, n.name, n.text))).collect() } else { Vec::new() };
+        self.editor.team_notes = if self.team.here_for.is_some() { team::notes(&p).into_iter().filter(|n| n.done.is_none() && n.re.is_none()).filter_map(|n| Some((n.t?, n.name, n.text))).collect() } else { Vec::new() };
         if self.team.here_for.is_some() {
             let now = team::others(&p, &user);
             let new: Vec<team::Worker> = now.iter().filter(|w| !self.team.others.iter().any(|o| o.name == w.name)).cloned().collect();

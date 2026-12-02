@@ -85,6 +85,8 @@ pub struct FileBrowser {
     pub for_designer: bool,
     /// Adding files to a library (not importing them into the project).
     pub for_library: Option<super::libstore::Scope>,
+    /// Finding moved media files (the folder of the file picked is searched).
+    pub for_relink: bool,
 }
 
 fn human_size(b: u64) -> String {
@@ -145,6 +147,7 @@ impl FileBrowser {
             save_ext: EXTENSION,
             for_designer: false,
             for_library: None,
+            for_relink: false,
         };
         b.load();
         b

@@ -12,6 +12,9 @@ use super::h264_spec::*;
 use std::collections::HashMap;
 use std::sync::Arc;
 
+#[path = "h264_field.rs"]
+mod field;
+
 pub type HResult<T> = Result<T, String>;
 
 const ZIGZAG_4X4: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
@@ -154,6 +157,11 @@ pub struct Sps {
     pub log2_max_frame_num: u32,
     pub poc_type: u32,
     pub log2_max_poc_lsb: u32,
+    /// POC type 1 (8.2.1.2): delta_pic_order_always_zero_flag, the offsets.
+    pub delta_poc_zero: bool,
+    pub offset_non_ref: i32,
+    pub offset_top_bottom: i32,
+    pub offset_ref_frame: Vec<i32>,
     pub width_mbs: usize,
     pub height_mbs: usize,
     pub frame_mbs_only: bool,
@@ -219,7 +227,16 @@ fn parse_sps(d: &[u8]) -> HResult<(u32, Sps)> {
     if s.poc_type == 0 {
         s.log2_max_poc_lsb = r.ue() + 4;
     } else if s.poc_type == 1 {
-        return Err("H.264 picture order count type 1 is not supported yet".into());
+        s.delta_poc_zero = r.flag();
+        s.offset_non_ref = se(&mut r);
+        s.offset_top_bottom = se(&mut r);
+        let n = r.ue();
+        if n > 255 {
+            return Err("H.264 sequence header out of range (damaged?)".into());
+        }
+        s.offset_ref_frame = (0..n).map(|_| se(&mut r)).collect();
+    } else if s.poc_type > 2 {
+        return Err("H.264 sequence header out of range (damaged?)".into());
     }
     s.max_num_ref_frames = r.ue();
     // The spec's ranges (7.4.2.1.1): more would overflow shifts or size the
@@ -468,6 +485,8 @@ pub struct RefPic {
     id: i32,
     poc: i32,
     frame_num: u32,
+    /// 0 a frame, 1 a top field, 2 a bottom field.
+    parity: u8,
     w_mbs: usize,
     h_mbs: usize,
     planes: [Buf<u8>; 3],
@@ -577,6 +596,8 @@ struct Slice {
     beta_off: i32,
     num_ref: [usize; 2],
     lists: [Vec<Arc<RefPic>>; 2],
+    /// Which list entries are long-term references.
+    long_term: [Vec<bool>; 2],
     direct_spatial: bool,
     direct_8x8_inference: bool,
     /// 0 default, 1 explicit, 2 implicit weighted prediction
@@ -588,6 +609,10 @@ struct Slice {
     cur_poc: i32,
     scale4: [[u8; 16]; 6],
     scale8: [[u8; 64]; 2],
+    /// constrained_intra_pred_flag: inter MBs are no neighbours for intra prediction.
+    constrained_intra: bool,
+    /// The picture: 0 a frame, 1 a top field, 2 a bottom field.
+    parity: u8,
 }
 
 struct Pic {
@@ -605,6 +630,8 @@ struct Pic {
     refid: &'static mut [[i32; 2]],
     mvd: Vec<[[u8; 2]; 2]>,
     cqo: [i32; 2],
+    /// A field picture (field scans, field CABAC contexts, field deblocking).
+    field: bool,
     /// The picture as later pictures see it (owns the buffers above).
     shared: Arc<RefPic>,
     /// Macroblocks finished in order so far.
@@ -616,12 +643,17 @@ struct Pic {
 
 impl Pic {
     fn new(sps: &Sps, pps: &Pps, id: i32) -> Pic {
-        let (w, h) = (sps.width_mbs, sps.height_mbs);
+        Pic::with_height(sps, pps, id, sps.height_mbs)
+    }
+
+    fn with_height(sps: &Sps, pps: &Pps, id: i32, h_mbs: usize) -> Pic {
+        let (w, h) = (sps.width_mbs, h_mbs);
         let n4 = w * h * 16;
         let shared = Arc::new(RefPic {
             id,
             poc: 0,
             frame_num: 0,
+            parity: 0,
             w_mbs: w,
             h_mbs: h,
             planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8]), Buf::new(vec![128; w * 8 * h * 8])],
@@ -646,6 +678,7 @@ impl Pic {
             refid,
             mvd: vec![[[0; 2]; 2]; n4],
             cqo: pps.chroma_qp_offset,
+            field: false,
             shared,
             next_mb: 0,
             par: false,
@@ -728,7 +761,16 @@ struct CurPic {
     poc: i32,
     poc_msb: i32,
     poc_lsb: i32,
-    mmco: Vec<(u32, u32)>,
+    /// Memory management operations: (op, first value, second value).
+    mmco: Vec<(u32, u32, u32)>,
+    /// IDR: long_term_reference_flag.
+    idr_long: bool,
+    /// 0 a frame, 1 a top field, 2 a bottom field; the second field of a pair.
+    field: u8,
+    second: bool,
+    /// Top and bottom field order counts.
+    top_poc: i32,
+    bot_poc: i32,
     sps: Sps,
 }
 
@@ -738,11 +780,21 @@ pub struct H264Decoder {
     pps: HashMap<u32, Pps>,
     /// Short-term reference pictures.
     dpb: Vec<Arc<RefPic>>,
+    /// Long-term reference pictures: (LongTermFrameIdx, picture).
+    ltr: Vec<(u32, Arc<RefPic>)>,
+    /// MaxLongTermFrameIdx + 1 (0: no long-term pictures allowed).
+    max_lt: u32,
+    /// Interlaced streams (frame_mbs_only_flag 0): frame stores of frames and fields.
+    stores: Vec<field::Store>,
+    /// A first field waiting for its second.
+    half: Option<field::Half>,
     cur: Option<CurPic>,
     prev_ref_poc_msb: i32,
     prev_ref_poc_lsb: i32,
     prev_frame_num: u32,
     prev_frame_num_offset: i32,
+    /// frame_num of the last reference picture (gaps in frame_num, 8.2.5.2).
+    prev_ref_frame_num: u32,
     next_id: i32,
     /// Slices of the picture being decoded.
     jobs: Vec<SliceJob>,
@@ -758,11 +810,16 @@ impl H264Decoder {
             sps: HashMap::new(),
             pps: HashMap::new(),
             dpb: Vec::new(),
+            ltr: Vec::new(),
+            max_lt: 0,
+            stores: Vec::new(),
+            half: None,
             cur: None,
             prev_ref_poc_msb: 0,
             prev_ref_poc_lsb: 0,
             prev_frame_num: 0,
             prev_frame_num_offset: 0,
+            prev_ref_frame_num: 0,
             next_id: 1,
             jobs: Vec::new(),
             active: Default::default(),
@@ -783,11 +840,16 @@ impl H264Decoder {
     /// Forget all reference pictures (call before decoding from a new random access point).
     pub fn reset(&mut self) {
         self.dpb.clear();
+        self.ltr.clear();
+        self.stores.clear();
+        self.half = None;
+        self.max_lt = 0;
         self.cur = None;
         self.prev_ref_poc_msb = 0;
         self.prev_ref_poc_lsb = 0;
         self.prev_frame_num = 0;
         self.prev_frame_num_offset = 0;
+        self.prev_ref_frame_num = 0;
     }
 
     /// Decode one access unit (an MP4/MKV sample) in decoding order.
@@ -836,35 +898,71 @@ impl H264Decoder {
         let sps = cur.sps.clone();
         // The picture joins the references now; pictures after it decode
         // alongside it, each waiting for the rows of it they need.
-        self.finish_picture(&mut pic, cur);
-        if prof::on() {
-            let frame = decode_picture(pic, jobs, &sps, light)?;
+        let (field, second, frame_num) = (cur.field, cur.second, cur.frame_num);
+        if cur.sps.frame_mbs_only {
+            self.finish_picture(&mut pic, cur);
+        } else {
+            self.finish_interlaced(&mut pic, cur);
+        }
+        // A field comes out whole in height (cropped once woven into its frame).
+        let sps_dec = if field != 0 {
+            let mut s2 = sps.clone();
+            s2.crop.2 = 0;
+            s2.crop.3 = 0;
+            s2
+        } else {
+            sps.clone()
+        };
+        let dec = if prof::on() {
+            let frame = decode_picture(pic, jobs, &sps_dec, light)?;
             prof::frame(t0.elapsed(), std::time::Duration::ZERO, std::time::Duration::ZERO);
-            return Ok(Some((Decoded::Ready(frame), poc)));
+            Decoded::Ready(frame)
+        } else {
+            // A few pictures at a time: wait for the oldest beyond that.
+            let most = super::pool::threads().clamp(2, 8);
+            self.active.retain(|p| p.ready.get() != usize::MAX);
+            while self.active.len() >= most {
+                if let Some(p) = self.active.pop_front() {
+                    p.ready.wait(usize::MAX);
+                }
+            }
+            self.active.push_back(pic.shared.clone());
+            let slot = Arc::new(std::sync::Mutex::new(Some((pic, jobs))));
+            let (job, sps2) = (slot.clone(), sps_dec.clone());
+            let spawned = std::thread::Builder::new().name("tiephoid-h264".into()).spawn(move || -> HResult<Frame> {
+                let (pic, jobs) = job.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("picture already decoded")?;
+                decode_picture(pic, jobs, &sps2, light)
+            });
+            match spawned {
+                Ok(h) => Decoded::Pending(h),
+                Err(_) => {
+                    // No thread: decoded here.
+                    let (pic, jobs) = slot.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("picture lost")?;
+                    Decoded::Ready(decode_picture(pic, jobs, &sps_dec, light)?)
+                }
+            }
+        };
+        if field == 0 {
+            // (A first field left without its second is dropped.)
+            self.half = None;
+            return Ok(Some((dec, poc)));
         }
-        // A few pictures at a time: wait for the oldest beyond that.
-        let most = super::pool::threads().clamp(2, 8);
-        self.active.retain(|p| p.ready.get() != usize::MAX);
-        while self.active.len() >= most {
-            if let Some(p) = self.active.pop_front() {
-                p.ready.wait(usize::MAX);
+        if second {
+            if let Some(h) = self.half.take() {
+                let sps3 = sps.clone();
+                let both = std::thread::Builder::new().name("tiephoid-h264-fields".into()).spawn(move || -> HResult<Frame> {
+                    let a = h.dec.wait()?;
+                    let b = dec.wait()?;
+                    Ok(field::weave_output(a, b, h.parity, &sps3))
+                });
+                return match both {
+                    Ok(j) => Ok(Some((Decoded::Pending(j), h.poc.min(poc)))),
+                    Err(_) => Err("couldn't start a decoding thread".into()),
+                };
             }
         }
-        self.active.push_back(pic.shared.clone());
-        let slot = Arc::new(std::sync::Mutex::new(Some((pic, jobs))));
-        let (job, sps2) = (slot.clone(), sps.clone());
-        let spawned = std::thread::Builder::new().name("tiephoid-h264".into()).spawn(move || -> HResult<Frame> {
-            let (pic, jobs) = job.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("picture already decoded")?;
-            decode_picture(pic, jobs, &sps2, light)
-        });
-        match spawned {
-            Ok(h) => Ok(Some((Decoded::Pending(h), poc))),
-            Err(_) => {
-                // No thread: decoded here.
-                let (pic, jobs) = slot.lock().unwrap_or_else(|e| e.into_inner()).take().ok_or("picture lost")?;
-                Ok(Some((Decoded::Ready(decode_picture(pic, jobs, &sps, light)?), poc)))
-            }
-        }
+        self.half = Some(field::Half { dec, poc, parity: field, frame_num });
+        Ok(None)
     }
 
     /// Decode an access unit that starts a new random access point (preview of key frames).
@@ -892,6 +990,66 @@ impl H264Decoder {
         Ok(())
     }
 
+    /// Gaps in frame_num (8.2.5.2): each missing number becomes a
+    /// "non-existing" short-term reference (sliding window), so the list
+    /// order and the window stay as the encoder had them.
+    fn fill_frame_num_gap(&mut self, sps: &Sps, frame_num: u32) {
+        let max_fn = 1u32 << sps.log2_max_frame_num;
+        let prev = self.prev_ref_frame_num;
+        if frame_num == prev || frame_num == (prev + 1) % max_fn {
+            return;
+        }
+        let count = (frame_num + max_fn - prev - 1) % max_fn;
+        let max = sps.max_num_ref_frames.max(1);
+        let mut f = (prev + 1) % max_fn;
+        if count > max {
+            // The earlier ones would only push each other (and every short-term picture) out.
+            self.dpb.clear();
+            let skip = count - max;
+            for _ in 0..skip {
+                if f < self.prev_frame_num {
+                    self.prev_frame_num_offset += max_fn as i32;
+                }
+                self.prev_frame_num = f;
+                f = (f + 1) % max_fn;
+            }
+        }
+        while f != frame_num {
+            let fnw = |r: &RefPic| if r.frame_num > f { r.frame_num as i32 - max_fn as i32 } else { r.frame_num as i32 };
+            while self.dpb.len() + self.ltr.len() >= max as usize && !self.dpb.is_empty() {
+                let (i, _) = self.dpb.iter().enumerate().min_by_key(|(_, r)| fnw(r)).unwrap();
+                self.dpb.remove(i);
+            }
+            let (w, h) = (sps.width_mbs, sps.height_mbs);
+            let n4 = w * h * 16;
+            let id = self.next_id;
+            self.next_id = self.next_id.wrapping_add(1).max(1);
+            let p = RefPic {
+                id,
+                poc: 0,
+                frame_num: f,
+                parity: 0,
+                w_mbs: w,
+                h_mbs: h,
+                planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8]), Buf::new(vec![128; w * 8 * h * 8])],
+                mv: Buf::new(vec![[[0; 2]; 2]; n4]),
+                refi: Buf::new(vec![[-1; 2]; n4]),
+                refid: Buf::new(vec![[-1; 2]; n4]),
+                decoded: Progress::new(),
+                ready: Progress::new(),
+            };
+            p.decoded.set(usize::MAX);
+            p.ready.set(usize::MAX);
+            self.dpb.push(Arc::new(p));
+            if f < self.prev_frame_num {
+                self.prev_frame_num_offset += max_fn as i32;
+            }
+            self.prev_frame_num = f;
+            f = (f + 1) % max_fn;
+        }
+        self.prev_ref_frame_num = (frame_num + max_fn - 1) % max_fn;
+    }
+
     /// Decoded reference picture marking (8.2.5) and POC state update.
     fn finish_picture(&mut self, pic: &mut Pic, cur: CurPic) {
         self.prev_frame_num = cur.frame_num;
@@ -899,28 +1057,58 @@ impl H264Decoder {
         if cur.nal_ref_idc == 0 {
             return;
         }
+        self.prev_ref_frame_num = cur.frame_num;
         let max_fn = 1i32 << cur.sps.log2_max_frame_num;
         let fnw = |r: &RefPic| if r.frame_num > cur.frame_num { r.frame_num as i32 - max_fn } else { r.frame_num as i32 };
         let mut mmco5 = false;
+        // The current picture becomes long-term with this index (IDR flag, MMCO 6).
+        let mut cur_long: Option<u32> = None;
         if cur.idr {
             self.dpb.clear();
+            self.ltr.clear();
+            if cur.idr_long {
+                cur_long = Some(0);
+                self.max_lt = 1;
+            } else {
+                self.max_lt = 0;
+            }
         } else if !cur.mmco.is_empty() {
-            for &(op, v) in &cur.mmco {
+            for &(op, a, b) in &cur.mmco {
                 match op {
                     1 => {
-                        let pic_num = cur.frame_num as i32 - (v as i32 + 1);
+                        let pic_num = cur.frame_num as i32 - (a as i32 + 1);
                         self.dpb.retain(|r| fnw(r) != pic_num);
+                    }
+                    2 => self.ltr.retain(|(i, _)| *i != a),
+                    3 => {
+                        let pic_num = cur.frame_num as i32 - (a as i32 + 1);
+                        if let Some(k) = self.dpb.iter().position(|r| fnw(r) == pic_num) {
+                            let p = self.dpb.remove(k);
+                            self.ltr.retain(|(i, _)| *i != b);
+                            self.ltr.push((b, p));
+                        }
+                    }
+                    4 => {
+                        self.max_lt = a;
+                        self.ltr.retain(|(i, _)| *i < a);
                     }
                     5 => {
                         self.dpb.clear();
+                        self.ltr.clear();
+                        self.max_lt = 0;
                         mmco5 = true;
+                    }
+                    6 => {
+                        self.ltr.retain(|(i, _)| *i != a);
+                        cur_long = Some(a);
                     }
                     _ => {}
                 }
             }
         } else {
+            // Sliding window: the oldest short-term picture goes when the buffer is full.
             let max = cur.sps.max_num_ref_frames.max(1) as usize;
-            while self.dpb.len() >= max {
+            while self.dpb.len() + self.ltr.len() >= max && !self.dpb.is_empty() {
                 let (i, _) = self.dpb.iter().enumerate().min_by_key(|(_, r)| fnw(r)).unwrap();
                 self.dpb.remove(i);
             }
@@ -931,6 +1119,7 @@ impl H264Decoder {
             self.prev_ref_poc_lsb = 0;
             self.prev_frame_num = 0;
             self.prev_frame_num_offset = 0;
+            self.prev_ref_frame_num = 0;
         } else {
             self.prev_ref_poc_msb = cur.poc_msb;
             self.prev_ref_poc_lsb = cur.poc_lsb;
@@ -940,11 +1129,15 @@ impl H264Decoder {
             m.poc = poc;
             m.frame_num = if mmco5 { 0 } else { cur.frame_num };
         }
-        self.dpb.push(pic.shared.clone());
+        match cur_long {
+            Some(idx) => self.ltr.push((idx, pic.shared.clone())),
+            None => self.dpb.push(pic.shared.clone()),
+        }
     }
 
-    /// Picture order count (8.2.1) for POC types 0 and 2.
-    fn picture_order(&self, sps: &Sps, idr: bool, nal_ref_idc: u8, frame_num: u32, lsb: i32, delta_bottom: i32) -> (i32, i32, i32, i32) {
+    /// Picture order count (8.2.1) for POC types 0, 1 and 2 (frames).
+    #[allow(clippy::too_many_arguments)]
+    fn picture_order(&self, sps: &Sps, idr: bool, nal_ref_idc: u8, frame_num: u32, lsb: i32, delta_bottom: i32, delta_poc: [i32; 2]) -> (i32, i32, i32, i32) {
         if sps.poc_type == 0 {
             let (pm, pl) = if idr { (0, 0) } else { (self.prev_ref_poc_msb, self.prev_ref_poc_lsb) };
             let max = 1i32 << sps.log2_max_poc_lsb;
@@ -966,6 +1159,29 @@ impl H264Decoder {
             } else {
                 self.prev_frame_num_offset
             };
+            if sps.poc_type == 1 {
+                // 8.2.1.2: the expected count from the cycle of reference offsets.
+                let n = sps.offset_ref_frame.len() as i32;
+                let mut abs = if n != 0 { off + frame_num as i32 } else { 0 };
+                if nal_ref_idc == 0 && abs > 0 {
+                    abs -= 1;
+                }
+                let mut expected = 0i32;
+                if abs > 0 {
+                    let cycle: i32 = sps.offset_ref_frame.iter().sum();
+                    let (cnt, inc) = ((abs - 1) / n, (abs - 1) % n);
+                    expected = cnt.wrapping_mul(cycle);
+                    for o in &sps.offset_ref_frame[..=inc as usize] {
+                        expected = expected.wrapping_add(*o);
+                    }
+                }
+                if nal_ref_idc == 0 {
+                    expected += sps.offset_non_ref;
+                }
+                let top = expected + delta_poc[0];
+                let bottom = top + sps.offset_top_bottom + delta_poc[1];
+                return (top.min(bottom), 0, 0, off);
+            }
             let t = if idr {
                 0
             } else if nal_ref_idc == 0 {
@@ -978,13 +1194,17 @@ impl H264Decoder {
     }
 
     /// Initial reference picture lists (8.2.4.2) plus modifications (8.2.4.3).
-    fn build_lists(&self, cur: &CurPic, slice_type: u32, num_ref: [usize; 2], mods: &[Vec<(u32, u32)>; 2]) -> HResult<[Vec<Arc<RefPic>>; 2]> {
+    fn build_lists(&self, cur: &CurPic, slice_type: u32, num_ref: [usize; 2], mods: &[Vec<(u32, u32)>; 2]) -> HResult<([Vec<Arc<RefPic>>; 2], [Vec<bool>; 2])> {
+        let mut long: Vec<(u32, Arc<RefPic>)> = self.ltr.clone();
+        long.sort_by_key(|(i, _)| *i);
+        let long: Vec<Arc<RefPic>> = long.into_iter().map(|(_, p)| p).collect();
         let max_fn = 1i32 << cur.sps.log2_max_frame_num;
         let fnw = |r: &RefPic| if r.frame_num > cur.frame_num { r.frame_num as i32 - max_fn } else { r.frame_num as i32 };
         let mut lists: [Vec<Arc<RefPic>>; 2] = [Vec::new(), Vec::new()];
         if slice_type == 0 {
             let mut l0 = self.dpb.clone();
             l0.sort_by_key(|r| std::cmp::Reverse(fnw(r)));
+            l0.extend(long.iter().cloned());
             lists[0] = l0;
         } else {
             let mut before: Vec<_> = self.dpb.iter().filter(|r| r.poc < cur.poc).cloned().collect();
@@ -993,8 +1213,10 @@ impl H264Decoder {
             after.sort_by_key(|r| r.poc);
             let mut l0 = before.clone();
             l0.extend(after.iter().cloned());
+            l0.extend(long.iter().cloned());
             let mut l1 = after;
             l1.extend(before);
+            l1.extend(long.iter().cloned());
             if l1.len() > 1 && l1.iter().zip(l0.iter()).all(|(a, b)| a.id == b.id) {
                 l1.swap(0, 1);
             }
@@ -1003,19 +1225,20 @@ impl H264Decoder {
         for list in 0..2 {
             let mut pred = cur.frame_num as i32;
             for (idx, &(op, v)) in mods[list].iter().enumerate() {
-                if op > 1 {
-                    return Err("long-term reference pictures are not supported yet".into());
-                }
-                let abs = v as i32 + 1;
-                let mut nw = if op == 0 { pred - abs } else { pred + abs };
-                if nw < 0 {
-                    nw += max_fn;
-                } else if nw >= max_fn {
-                    nw -= max_fn;
-                }
-                pred = nw;
-                let pic_num = if nw > cur.frame_num as i32 { nw - max_fn } else { nw };
-                let p = self.dpb.iter().find(|r| fnw(r) == pic_num).ok_or("reference list modification names a missing picture")?.clone();
+                let p = if op == 2 {
+                    self.ltr.iter().find(|(i, _)| *i == v).map(|(_, p)| p.clone()).ok_or("reference list modification names a missing long-term picture")?
+                } else {
+                    let abs = v as i32 + 1;
+                    let mut nw = if op == 0 { pred - abs } else { pred + abs };
+                    if nw < 0 {
+                        nw += max_fn;
+                    } else if nw >= max_fn {
+                        nw -= max_fn;
+                    }
+                    pred = nw;
+                    let pic_num = if nw > cur.frame_num as i32 { nw - max_fn } else { nw };
+                    self.dpb.iter().find(|r| fnw(r) == pic_num).ok_or("reference list modification names a missing picture")?.clone()
+                };
                 let l = &mut lists[list];
                 l.insert(idx.min(l.len()), p.clone());
                 let mut k = idx + 1;
@@ -1029,7 +1252,9 @@ impl H264Decoder {
             }
             lists[list].truncate(num_ref[list]);
         }
-        Ok(lists)
+        let is_long = |p: &Arc<RefPic>| self.ltr.iter().any(|(_, q)| q.id == p.id);
+        let lt = [lists[0].iter().map(is_long).collect(), lists[1].iter().map(is_long).collect()];
+        Ok((lists, lt))
     }
 
     fn decode_slice(&mut self, nal: &[u8], pic: &mut Option<Pic>) -> HResult<()> {
@@ -1047,15 +1272,17 @@ impl H264Decoder {
         let pps_id = r.ue();
         let pps = self.pps.get(&pps_id).cloned().ok_or("missing PPS")?;
         let sps = self.sps.get(&pps.sps_id).cloned().ok_or("missing SPS")?;
-        if pps.constrained_intra_pred && slice_type != 2 {
-            return Err("constrained intra prediction is not supported yet".into());
-        }
         let frame_num = r.f(sps.log2_max_frame_num);
+        let mut field = 0u8;
         if !sps.frame_mbs_only {
             if r.flag() {
-                return Err("interlaced H.264 (field pictures) is not supported yet".into());
-            }
-            if sps.mbaff {
+                field = if r.flag() { 2 } else { 1 };
+                // Field pictures are still being finished (field scans and CABAC
+                // contexts to come): only for testing until then.
+                if std::env::var_os("TIEPHOID_H264_FIELDS").is_none() {
+                    return Err("interlaced H.264 (field pictures) is not supported yet".into());
+                }
+            } else if sps.mbaff {
                 return Err("interlaced H.264 (MBAFF) is not supported yet".into());
             }
         }
@@ -1063,10 +1290,16 @@ impl H264Decoder {
             r.ue(); // idr_pic_id
         }
         let (mut poc_lsb, mut delta_bottom) = (0, 0);
+        let mut delta_poc = [0i32; 2];
         if sps.poc_type == 0 {
             poc_lsb = r.f(sps.log2_max_poc_lsb) as i32;
-            if pps.bottom_field_pic_order {
+            if pps.bottom_field_pic_order && field == 0 {
                 delta_bottom = se(&mut r);
+            }
+        } else if sps.poc_type == 1 && !sps.delta_poc_zero {
+            delta_poc[0] = se(&mut r);
+            if pps.bottom_field_pic_order && field == 0 {
+                delta_poc[1] = se(&mut r);
             }
         }
         if pps.redundant_pic_cnt_present && r.ue() != 0 {
@@ -1140,38 +1373,25 @@ impl H264Decoder {
         }
         // dec_ref_pic_marking (7.3.3.3)
         let mut mmco = Vec::new();
+        let mut idr_long = false;
         if nal_ref_idc != 0 {
             if idr {
                 r.flag(); // no_output_of_prior_pics
-                if r.flag() {
-                    return Err("long-term reference pictures are not supported yet".into());
-                }
+                idr_long = r.flag();
             } else if r.flag() {
                 loop {
                     let op = r.ue();
                     if op == 0 {
                         break;
                     }
-                    let mut v = 0;
-                    if op == 1 || op == 3 {
-                        v = r.ue();
-                    }
-                    if op == 2 {
-                        r.ue();
-                    }
-                    if op == 3 || op == 6 {
-                        r.ue();
-                    }
-                    if op == 4 {
-                        r.ue();
-                    }
-                    if op != 1 && op != 5 {
-                        return Err("long-term reference pictures are not supported yet".into());
-                    }
-                    if mmco.len() > 64 || r.overrun() {
+                    // (1, 3: difference_of_pic_nums_minus1; 2: long_term_pic_num;
+                    // 3, 6: long_term_frame_idx; 4: max_long_term_frame_idx_plus1.)
+                    let a = if matches!(op, 1..=4 | 6) { r.ue() } else { 0 };
+                    let b = if op == 3 { r.ue() } else { 0 };
+                    if op > 6 || mmco.len() > 64 || r.overrun() {
                         return Err("invalid reference marking".into());
                     }
-                    mmco.push((op, v));
+                    mmco.push((op, a, b));
                 }
             }
         }
@@ -1189,21 +1409,55 @@ impl H264Decoder {
             }
         }
         if pic.is_none() {
-            if idr {
+            let interlaced = !sps.frame_mbs_only;
+            // The second field of a pair: the first one (opposite parity, same frame_num) just came.
+            let second = field != 0 && self.half.as_ref().is_some_and(|h| h.frame_num == frame_num && h.parity != field);
+            if idr && !second {
                 self.dpb.clear();
+                self.stores.clear();
+                self.prev_ref_frame_num = 0;
+            } else if !idr && !second {
+                if interlaced {
+                    self.gap_interlaced(&sps, frame_num);
+                } else {
+                    self.fill_frame_num_gap(&sps, frame_num);
+                }
             }
-            let (poc, poc_msb, poc_lsb, frame_num_offset) = self.picture_order(&sps, idr, nal_ref_idc, frame_num, poc_lsb, delta_bottom);
+            let (poc, poc_msb, poc_lsb, frame_num_offset, top_poc, bot_poc) = if interlaced {
+                let (t, b, msb, lsb, off) = self.poc_interlaced(&sps, idr, nal_ref_idc, frame_num, poc_lsb, delta_bottom, delta_poc, field);
+                let poc = match field {
+                    1 => t,
+                    2 => b,
+                    _ => t.min(b),
+                };
+                (poc, msb, lsb, off, t, b)
+            } else {
+                let (poc, msb, lsb, off) = self.picture_order(&sps, idr, nal_ref_idc, frame_num, poc_lsb, delta_bottom, delta_poc);
+                (poc, msb, lsb, off, poc, poc)
+            };
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
-            self.cur = Some(CurPic { nal_ref_idc, idr, frame_num, frame_num_offset, poc, poc_msb, poc_lsb, mmco, sps: sps.clone() });
-            *pic = Some(Pic::new(&sps, &pps, id));
+            self.cur = Some(CurPic { nal_ref_idc, idr, frame_num, frame_num_offset, poc, poc_msb, poc_lsb, mmco, idr_long, field, second, top_poc, bot_poc, sps: sps.clone() });
+            let mut p = if field != 0 { Pic::with_height(&sps, &pps, id, sps.height_mbs / 2) } else { Pic::new(&sps, &pps, id) };
+            p.field = field != 0;
+            *pic = Some(p);
         }
+        let cur = self.cur.take().ok_or("slice without picture")?;
+        let built = if slice_type == 2 {
+            Ok(([Vec::new(), Vec::new()], [Vec::new(), Vec::new()]))
+        } else if cur.sps.frame_mbs_only {
+            self.build_lists(&cur, slice_type, num_ref, &mods)
+        } else {
+            self.lists_interlaced(&cur, slice_type, num_ref, &mods)
+        };
+        self.cur = Some(cur);
+        let (lists, long_term) = built?;
         let cur = self.cur.as_ref().ok_or("slice without picture")?;
-        let lists = if slice_type != 2 { self.build_lists(cur, slice_type, num_ref, &mods)? } else { [Vec::new(), Vec::new()] };
         if slice_type == 1 && lists[1].is_empty() {
             return Err("B slice without a list 1 reference".into());
         }
         let slice = Slice {
+            constrained_intra: pps.constrained_intra_pred,
             first_mb,
             slice_type,
             qp,
@@ -1212,6 +1466,7 @@ impl H264Decoder {
             beta_off: bo,
             num_ref,
             lists,
+            long_term,
             direct_spatial,
             direct_8x8_inference: sps.direct_8x8_inference,
             wmode,
@@ -1220,6 +1475,7 @@ impl H264Decoder {
             lw,
             cw,
             cur_poc: cur.poc,
+            parity: cur.field,
             scale4: pps.scale4,
             scale8: pps.scale8.0,
         };
@@ -1659,7 +1915,7 @@ fn parse_intra<E: Entropy>(
             // block position (in 4x4 units within the MB), z-order
             let (bx, by) = if mb.t8x8 { ((blk % 2) * 2, (blk / 2) * 2) } else { blk4_pos(blk) };
             let (prev, rem) = c.intra_mode();
-            let pred = pred_mode(pic, addr, slice, &mb.modes, bx, by);
+            let pred = pred_mode(pic, addr, slice, &mb.modes, bx, by, pps.constrained_intra_pred);
             let mode = if prev {
                 pred
             } else if (rem as u8) < pred {
@@ -1943,7 +2199,7 @@ fn spatial_direct(pic: &Pic, addr: usize, slice: u32, sl: &Slice) -> HResult<[([
             let (cx, cy) = if sl.direct_8x8_inference { ((bx / 2) * 3, (by / 2) * 3) } else { (bx, by) };
             let g = (mby * 4 + cy) * w4 + mbx * 4 + cx;
             let (cr, cm) = if col.refi()[g][0] >= 0 { (col.refi()[g][0], col.mv()[g][0]) } else { (col.refi()[g][1], col.mv()[g][1]) };
-            let col_zero = cr == 0 && cm[0].abs() <= 1 && cm[1].abs() <= 1;
+            let col_zero = cr == 0 && cm[0].abs() <= 1 && cm[1].abs() <= 1 && !sl.long_term[1].first().copied().unwrap_or(false);
             for list in 0..2 {
                 if refs[list] > 0 || (refs[list] == 0 && !col_zero) {
                     mv[list] = mvp[list];
@@ -1977,7 +2233,7 @@ fn temporal_direct(pic: &Pic, addr: usize, sl: &Slice) -> HResult<[([i8; 2], [[i
         let pic0 = sl.lists[0].get(r0).ok_or("reference index out of range")?;
         let tb = (sl.cur_poc - pic0.poc).clamp(-128, 127);
         let td = (col.poc - pic0.poc).clamp(-128, 127);
-        let (mv0, mv1) = if td == 0 {
+        let (mv0, mv1) = if td == 0 || sl.long_term[0].get(r0).copied().unwrap_or(false) {
             (mv_col, [0, 0])
         } else {
             let tx = (16384 + (td / 2).abs()) / td;
@@ -2280,7 +2536,7 @@ fn blk4_pos(i: usize) -> (usize, usize) {
 }
 
 /// predIntra4x4PredMode / predIntra8x8PredMode (8.3.1.1 / 8.3.2.1).
-fn pred_mode(pic: &Pic, addr: usize, slice: u32, cur: &[u8; 16], bx: usize, by: usize) -> u8 {
+fn pred_mode(pic: &Pic, addr: usize, slice: u32, cur: &[u8; 16], bx: usize, by: usize, constrained: bool) -> u8 {
     let get = |dx: isize, dy: isize| -> Option<u8> {
         let (x, y) = (bx as isize + dx, by as isize + dy);
         if (0..4).contains(&x) && (0..4).contains(&y) {
@@ -2289,6 +2545,9 @@ fn pred_mode(pic: &Pic, addr: usize, slice: u32, cur: &[u8; 16], bx: usize, by: 
         let (mdx, mdy) = (if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 });
         let a = nb(pic, addr, mdx, mdy, slice)?;
         let m = &pic.mbs[a];
+        if constrained && m.kind == MbKind::Inter {
+            return None;
+        }
         let (xx, yy) = (x.rem_euclid(4) as usize, y.rem_euclid(4) as usize);
         Some(if matches!(m.kind, MbKind::I4x4 | MbKind::I8x8) { m.modes[yy * 4 + xx] } else { 2 })
     };
@@ -3186,7 +3445,8 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
         return Ok(());
     }
     let slice = pic.mbs[addr].slice;
-    let avail = |dx: isize, dy: isize| nb(pic, addr, dx, dy, slice).is_some();
+    let ci = sl.constrained_intra;
+    let avail = |dx: isize, dy: isize| nb(pic, addr, dx, dy, slice).is_some_and(|a| !(ci && pic.mbs[a].kind == MbKind::Inter));
     let (has_l, has_t, has_tl) = (avail(-1, 0), avail(0, -1), avail(-1, -1));
     let qp = mb.qp;
     let px = mbx * 16;
@@ -3262,7 +3522,7 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
             for i in 0..16 {
                 let (bx, by) = blk4_pos(i);
                 let (x, y) = (px + bx * 4, py + by * 4);
-                let n = |dx: isize, dy: isize| block_avail(pic, addr, slice, bx as isize + dx, by as isize + dy, i, 4);
+                let n = |dx: isize, dy: isize| block_avail(pic, addr, slice, bx as isize + dx, by as isize + dy, i, ci);
                 let (al, at, atl, atr) = (n(-1, 0), n(0, -1), n(-1, -1), n(1, -1));
                 pred_nxn(&mut pic.y, ys, x, y, 4, mb.modes[by * 4 + bx], al, at, atl, atr);
                 let mut b = mb.luma[by * 4 + bx];
@@ -3277,7 +3537,7 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
             for b8 in 0..4 {
                 let (bx, by) = ((b8 % 2) * 2, (b8 / 2) * 2);
                 let (x, y) = (px + bx * 4, py + by * 4);
-                let n = |dx: isize, dy: isize| block_avail(pic, addr, slice, bx as isize + dx, by as isize + dy, b8 * 4, 8);
+                let n = |dx: isize, dy: isize| block_avail(pic, addr, slice, bx as isize + dx, by as isize + dy, b8 * 4, ci);
                 let (al, at, atl, atr) = (n(-1, 0), n(0, -1), n(-1, -1), n(2, -1));
                 pred_nxn(&mut pic.y, ys, x, y, 8, mb.modes[by * 4 + bx], al, at, atl, atr);
                 let mut b = mb.luma8[b8];
@@ -3364,7 +3624,7 @@ fn weights(sl: &Slice, refi: [i8; 2], plane: usize) -> Option<(i32, i32, i32, i3
             let (p0, p1) = (sl.lists[0][r0].poc, sl.lists[1][r1].poc);
             let tb = (sl.cur_poc - p0).clamp(-128, 127);
             let td = (p1 - p0).clamp(-128, 127);
-            if td == 0 {
+            if td == 0 || sl.long_term[0].get(r0).copied().unwrap_or(false) || sl.long_term[1].get(r1).copied().unwrap_or(false) {
                 return Some((5, 32, 32, 0, 0));
             }
             let tx = (16384 + (td / 2).abs()) / td;
@@ -3402,8 +3662,15 @@ fn mc_block(pic: &mut Pic, sl: &Slice, px: usize, py: usize, n: usize, g: usize)
         r.ready.wait(luma_rows.max(2 * chroma_rows).max(1) as usize);
         mc_luma(r, px as i32, py as i32, n, mv[list], &mut luma[list]);
         let (cw, ch) = (r.w_mbs * 8, r.h_mbs * 8);
-        mc_chroma(r.u(), cw, ch, px / 2, py / 2, cn, mv[list], &mut chroma[list][0]);
-        mc_chroma(r.v(), cw, ch, px / 2, py / 2, cn, mv[list], &mut chroma[list][1]);
+        // Fields of opposite parity: the chroma vector moves a quarter sample (Table 8-10).
+        let mut cmv = mv[list];
+        match (sl.parity, r.parity) {
+            (1, 2) => cmv[1] -= 2,
+            (2, 1) => cmv[1] += 2,
+            _ => {}
+        }
+        mc_chroma(r.u(), cw, ch, px / 2, py / 2, cn, cmv, &mut chroma[list][0]);
+        mc_chroma(r.v(), cw, ch, px / 2, py / 2, cn, cmv, &mut chroma[list][1]);
         used[list] = true;
     }
     if !used[0] && !used[1] {
@@ -3610,7 +3877,7 @@ fn add_block(dst: &mut [u8], stride: usize, x: usize, y: usize, r: &[i32], n: us
 /// Whether the 4x4 block at (bx, by) (4x4 units relative to the MB, may be
 /// outside it) has been decoded before the current block `cur` (z-index of
 /// the current 4x4 block's first 4x4) of size `n` (4 or 8).
-fn block_avail(pic: &Pic, addr: usize, slice: u32, bx: isize, by: isize, cur: usize, _n: usize) -> bool {
+fn block_avail(pic: &Pic, addr: usize, slice: u32, bx: isize, by: isize, cur: usize, constrained: bool) -> bool {
     if (0..4).contains(&bx) && (0..4).contains(&by) {
         // inside the current MB: decoded if its z-index is smaller
         let z = zindex(bx as usize, by as usize);
@@ -3630,7 +3897,7 @@ fn block_avail(pic: &Pic, addr: usize, slice: u32, bx: isize, by: isize, cur: us
     if mdy == 0 && mdx == 1 {
         return false; // MB to the right: not decoded yet
     }
-    nb(pic, addr, mdx, mdy, slice).is_some()
+    nb(pic, addr, mdx, mdy, slice).is_some_and(|a| !(constrained && pic.mbs[a].kind == MbKind::Inter))
 }
 
 fn zindex(bx: usize, by: usize) -> usize {
@@ -3928,16 +4195,19 @@ fn has_coeffs(pic: &Pic, mb: usize, g: usize) -> bool {
 }
 
 /// Boundary strength (8.7.2.1) between 4x4 blocks gp (in MB pm) and gq (in MB qm).
-fn boundary_strength(pic: &Pic, pm: usize, qm: usize, gp: usize, gq: usize, mb_edge: bool) -> i32 {
+fn boundary_strength(pic: &Pic, pm: usize, qm: usize, gp: usize, gq: usize, mb_edge: bool, vertical: bool) -> i32 {
     if is_intra(pic.mbs[pm].kind) || is_intra(pic.mbs[qm].kind) {
-        return if mb_edge { 4 } else { 3 };
+        // Field pictures: horizontal macroblock edges get 3 (8.7.2.1).
+        return if mb_edge && (!pic.field || vertical) { 4 } else { 3 };
     }
+    // Field motion: a vertical difference of 2 quarter field samples is 4 frame ones.
+    let lim = if pic.field { 2 } else { 4 };
     if has_coeffs(pic, pm, gp) || has_coeffs(pic, qm, gq) {
         return 2;
     }
     let (rp, rq) = (pic.refid[gp], pic.refid[gq]);
     let (mp, mq) = (pic.mv[gp], pic.mv[gq]);
-    let far = |a: [i16; 2], b: [i16; 2]| (a[0] as i32 - b[0] as i32).abs() >= 4 || (a[1] as i32 - b[1] as i32).abs() >= 4;
+    let far = |a: [i16; 2], b: [i16; 2]| (a[0] as i32 - b[0] as i32).abs() >= 4 || (a[1] as i32 - b[1] as i32).abs() >= lim;
     let mut v = rp[0] != rq[0];
     if !v && rp[0] != -1 {
         v = far(mp[0], mq[0]);
@@ -4009,7 +4279,7 @@ fn deblock_mb(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
             for k in 0..4 {
                 let (qx, qy) = if dir == 0 { (mbx * 4 + e, mby * 4 + k) } else { (mbx * 4 + k, mby * 4 + e) };
                 let (px, py) = if dir == 0 { (qx - 1, qy) } else { (qx, qy - 1) };
-                bs[k] = boundary_strength(pic, p_mb, addr, py * w4 + px, qy * w4 + qx, e == 0);
+                bs[k] = boundary_strength(pic, p_mb, addr, py * w4 + px, qy * w4 + qx, e == 0, dir == 0);
             }
             bss[e] = bs;
             if bs == [0; 4] {

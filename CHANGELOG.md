@@ -5,6 +5,25 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 ## [Unreleased]
 
 ## [0.1.4] (pre-release)
+- **Added:** Cut fillers (Transcript > Check, or a key you set): "um", "uh" and long pauses cut as areas in one step, exactly where the recogniser heard them (the words' times are now kept with the captions); from an .srt they're suggestions to look at. Filler words and the pause length: Preferences > Captions.
+- **Added:** Edit the video by its text (Transcript): with it on, words deleted from a line are cut from the timeline (fixing a word only retypes it); one undo puts them back.
+- **Added:** Lower under voices (an audio track's menu, or a key): the music gets volume zones wherever someone on a Voice track talks, bridged between sentences, at your volume-zone level.
+- **Added:** Mark the beats (a music clip's menu): beat ticks on the ruler that clips snap to, so cuts land on the beat.
+- **Added:** export presets per platform with their loudness: YouTube, Shorts / Reels / TikTok, Instagram feed (4:5, and square 1:1 as a size), Podcast; a Loudness row (as mixed, -14, -16 or -23 LUFS) measures the whole mix first and keeps peaks under -1 dB.
+- **Added:** a long export (over 20 s) chimes and flashes the taskbar when it's done (Preferences > Export can turn it off).
+- **Added:** Hold the last frame (clip menu, Inspector or a key): a still of the clip's last picture after it, the rest of the edit moving along; its length in Preferences > Timeline.
+- **Added:** in the Media Library: favourites (right-click, a star on the tile, a Favourites filter); Use the original / Use the proxy per file; Find moved files...: pick one missing file where it is now and the others are found in that folder and the folders inside it.
+- **Added:** templates for intros and outros: Save as template (clip menu, Edit menu or a key) keeps the selected clips and the titles over them in the office's or the global library; Library > Use puts one at the playhead of any episode.
+- **Added:** speed ramps (clip menu, Inspector or keys): from the playhead the clip eases into slow motion, back to 1x or up to 2x, the rest of the edit moving along; the ramp's length and the slow-motion speed in Preferences > Timeline.
+- **Added:** Match colours (clip menu, Inspector, Edit menu or a key): a clip's brightness, contrast, gamma, warmth, tint and saturation set so it looks like the clip before it (or the other selected clip).
+- **Added:** Hum removal (50 or 60 Hz, found from the clip, with its overtones) and Click removal in Effects > Clean-up.
+- **Added:** Team notes can be answered (Reply) and marked Done (they leave the ruler; Hide done in the Team dialog).
+- **Added:** multicam: Make multicam from the selected clips (one per camera, synced), then cut between the angles while playing with the buttons under the program monitor or keys (Preferences > Keyboard > Multicam); the cuts are ordinary clips on a Multicam track.
+- **Added:** Reframe for vertical (clip menu, Inspector, Edit menu or a key): the clip pans with keyframes to keep its subject in a 9:16 picture (a vertical sequence also scales it to fill the frame).
+- **Added:** MP2 sound (MPEG audio Layer II: TV recordings, DVDs, camcorder transport streams, .mp2 / .mpa files) is decoded by Tiephoid itself; MP2 tracks show their real rate and channels.
+- **Added:** HEVC video in transport streams (.ts / .m2ts / .mts); seeking in transport streams starts cleanly at a key frame.
+- **Added:** Tiephoid's H.264 decoder handles long-term reference pictures, every reference-marking operation, gaps in frame numbers, picture order count type 1 and constrained intra prediction (checked bit for bit against the ITU conformance streams).
+- **Added:** Track the shape (clip menu, Inspector or a key): a clip's mask, e.g. a blur over a face, follows its subject from the playhead to the clip's end, as keyframes.
 - **Added:** working together in an office: a save never overwrites someone else's newer save (it asks: keep both, replace theirs with theirs kept in Backups, or open theirs); a project with no unsaved changes opens the other person's newer save by itself; the status bar's Team pill shows who else is on the episode and opens the Team dialog, where you take the episode or a part of it (work orders, shown in the office's episode list) and leave notes for everyone, also about a moment (shown on the timeline's ruler). When you changed different things, saving offers Merge: your changes and theirs in one save (theirs kept in Backups).
 - **Changed:** speech-to-text is faster on PCs with several cores: the 30-second pieces of a recording are recognised side by side (one core left free for playback), with the same words as before and less memory per piece.
 - **Added:** Linux: Preferences lists the graphics card's video decoders (VA-API, loaded only if installed); decoding through them comes next, Tiephoid's own decoders play everything meanwhile.

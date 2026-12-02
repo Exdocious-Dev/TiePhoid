@@ -540,7 +540,30 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                 right -= bw;
                 ui.text(right, ui.m.text_y(ir), b, th.text_faint);
             }
-            if let Some(n) = &note {
+            let angles = if program && ed.multicam_track().is_some() { ed.multicam_angles() } else { Vec::new() };
+            if !angles.is_empty() {
+                // Multicam: a button per angle; the one showing at the playhead lit.
+                let t = ed.program.position;
+                let mt = ed.multicam_track();
+                let showing = ed.clips.iter().find(|c| Some(c.track) == mt && c.start <= t && t < c.end()).map(|c| (c.media, c.stream));
+                let mut x = ir.x + ui.measure(&info) + 12 * s;
+                for (k, (aid, name)) in angles.iter().enumerate() {
+                    let label = format!("{} {}", k + 1, name);
+                    let w = (ui.measure(&label) + 14 * s).min(140 * s);
+                    if x + w > right - 8 * s {
+                        break;
+                    }
+                    let br = Rect::new(x, ir.y + s, w, ir.h - 2 * s);
+                    let lit = ed.clip(*aid).is_some_and(|a| Some((a.media, a.stream)) == showing);
+                    let keys = if k < super::multicam::KEYS { " (its key: Preferences > Keyboard > Multicam)" } else { "" };
+                    ui.tip(br, &format!("Cut to angle {} ({name}) at the playhead, also while playing{keys}", k + 1));
+                    if super::timeline_popups::chip(ui, id_n("mcam-angle", k), br, &label, lit) {
+                        let t = ed.program.position;
+                        ed.notice = Some(ed.multicam_cut(k, t));
+                    }
+                    x += w + 4 * s;
+                }
+            } else if let Some(n) = &note {
                 let left = ir.x + ui.measure(&info) + 12 * s;
                 let nr = Rect::new(left, ir.y, (right - 12 * s - left).max(0), ir.h);
                 ui.text_center(nr, n, th.orange);
@@ -1691,6 +1714,15 @@ Put the file back, or use Replace media."));
                     let xx = t2x(t);
                     ui.c.vline(xx, ruler.y, lanes.bottom(), s.max(1), with_alpha(th.accent_hover, 150));
                 }
+            }
+        }
+        // Beats in music: thin ticks along the bottom of the ruler (clips snap to them).
+        if !ed.beats.is_empty() {
+            let (lo, hi) = (scroll - 1.0, scroll + visible + 1.0);
+            let from = ed.beats.partition_point(|t| *t < lo);
+            let tall = (ruler.h / 4).max(3 * s);
+            for t in ed.beats[from..].iter().take_while(|t| **t <= hi) {
+                ui.c.vline(t2x(*t), ruler.bottom() - tall, ruler.bottom(), s.max(1), with_alpha(th.accent, 170));
             }
         }
         for (t, who, text) in &ed.team_notes {
@@ -2927,6 +2959,82 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
                 x += cw + 4 * s;
             }
             y += rh + 3 * s;
+            if c.kind == TrackKind::Video {
+                let label = format!("Hold the last frame ({:.1} s)", ed.hold_secs);
+                let bw = (ui.measure(&label) + 20 * s).min(kw);
+                let br = Rect::new(kx, y, bw, rh);
+                ui.tip(br, "A still of the clip's last picture plays after it (length: Preferences > Timeline); the rest of the edit moves along");
+                if ui.button(id("insp-hold"), br, &label) {
+                    let secs = ed.hold_secs;
+                    ed.notice = Some(ed.hold_last_frame(c.id, secs));
+                }
+                y += rh + 3 * s;
+            }
+            // Tracking: the clip's shape (mask) follows its subject from the playhead.
+            if c.kind == TrackKind::Video && c.speed > 0.0 && !c.reverse && (c.vfx.mask.is_some() || c.keys.iter().any(|k| k.fx.mask.is_some())) {
+                let label = match &ed.tracking {
+                    Some(j) => format!("Tracking... {}%", j.done.load(std::sync::atomic::Ordering::Relaxed) * 100 / j.total.max(1)),
+                    None => "Track the shape".to_string(),
+                };
+                let bw = (ui.measure(&label) + 20 * s).min(kw);
+                let br = Rect::new(kx, y, bw, rh);
+                ui.tip(br, "From the playhead to the clip's end, the clip's shape (e.g. a blur over a face) follows what is under it, written as keyframes. One undo takes them back");
+                if ui.button(id("insp-track"), br, &label) && ed.tracking.is_none() {
+                    let t = ed.program.position;
+                    ed.notice = Some(ed.start_track(c.id, t));
+                }
+                y += rh + 3 * s;
+            }
+            // Reframe for vertical, and colour match (to the clip before, or another selected clip).
+            if c.kind == TrackKind::Video && c.speed > 0.0 {
+                let label = if ed.reframe.is_some() { "Reframing..." } else { "Reframe for vertical" };
+                let bw = (ui.measure(label) + 20 * s).min(kw);
+                let br = Rect::new(kx, y, bw, rh);
+                ui.tip(br, "Finds the subject (what moves and has detail) and pans the clip with keyframes to keep it in a 9:16 picture: export vertical with Fill the frame (in a vertical sequence the clip is also scaled to fill it). One undo takes it back");
+                if ui.button(id("insp-reframe"), br, label) && ed.reframe.is_none() {
+                    ed.notice = Some(ed.start_reframe(c.id));
+                }
+                y += rh + 3 * s;
+            }
+            if c.kind == TrackKind::Video {
+                let label = if ed.color_match.is_some() { "Matching colours..." } else { "Match colours" };
+                let bw = (ui.measure(label) + 20 * s).min(kw);
+                let br = Rect::new(kx, y, bw, rh);
+                ui.tip(br, "Brightness, contrast, gamma, warmth, tint and saturation set so this clip looks like the clip before it (or like the other selected clip: Ctrl+click it first). One undo takes it back");
+                if ui.button(id("insp-cmatch"), br, label) && ed.color_match.is_none() {
+                    ed.notice = Some(match ed.match_reference(c.id) {
+                        Some(r) => ed.start_color_match(c.id, r),
+                        None => "Nothing to match to: select a second video clip, or use a clip with one before it".into(),
+                    });
+                }
+                y += rh + 3 * s;
+            }
+            // Speed ramps at the playhead.
+            if c.speed > 0.0 && !c.reverse {
+                let mut x = kx;
+                let slow = format!("Ramp to {}x", super::editor::fmt_speed(ed.ramp_slow));
+                for (k, (label, to, tip)) in [
+                    (slow.as_str(), ed.ramp_slow, "From the playhead the clip slows smoothly into slow motion (speed and ramp length: Preferences > Timeline); the rest of the edit moves along"),
+                    ("Ramp to 1x", 1.0, "From the playhead the clip goes smoothly back to normal speed"),
+                    ("Ramp to 2x", 2.0, "From the playhead the clip speeds up smoothly to 2x"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let bw = ui.measure(label) + 16 * s;
+                    if x + bw > kx + kw && x > kx {
+                        break;
+                    }
+                    let br = Rect::new(x, y, bw, rh);
+                    ui.tip(br, tip);
+                    if ui.button(id_n("insp-ramp", k), br, label) {
+                        let (t, len) = (ed.program.position, ed.ramp_secs);
+                        ed.notice = Some(ed.speed_ramp(c.id, t, to, len));
+                    }
+                    x += bw + 4 * s;
+                }
+                y += rh + 3 * s;
+            }
             // Direction and pitch.
             let mut x = kx;
             for (k, (label, on, tip)) in [

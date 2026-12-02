@@ -3,7 +3,8 @@
 //! the program tables (PAT, PMT), then each stream's PES packets put back
 //! together. H.264 comes as an Annex B byte stream: it is handed on with
 //! 4-byte lengths and an avcC record built from its SPS / PPS, as MP4 and MKV
-//! give it. AAC comes in ADTS frames: their headers become the
+//! give it; HEVC (stream type 0x24) likewise, with an hvcC record from its
+//! VPS / SPS / PPS. AAC comes in ADTS frames: their headers become the
 //! AudioSpecificConfig, each frame one packet. LPCM (camcorders, Blu-ray)
 //! comes with a 4-byte header and big-endian samples: handed on as 16-bit
 //! little-endian samples, the padding channel of odd layouts left out.
@@ -36,6 +37,9 @@ pub struct TsDemuxer {
     t0: i64,
     pending: VecDeque<Packet>,
     eof: bool,
+    /// After a seek: video before the first key frame is left out (the
+    /// reading starts a little before it).
+    wait_key: bool,
 }
 
 /// The 33-bit time stamp in 5 PES header bytes.
@@ -89,6 +93,35 @@ fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     v.extend_from_slice(&(pps.len() as u16).to_be_bytes());
     v.extend_from_slice(pps);
     v
+}
+
+/// An hvcC record (ISO/IEC 14496-15 8.3.3) from the parameter sets: the
+/// profile, tier and level from the SPS's profile_tier_level, its chroma
+/// format and bit depths, 4-byte NAL lengths.
+fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
+    let r = super::hevc::rbsp(sps.get(2..)?);
+    // After the SPS's first byte (VPS id, sub-layers, nesting): 12 bytes of
+    // general profile / tier / level.
+    let ptl = r.get(1..13)?;
+    let s = super::hevc::parse_sps(&r).ok()?;
+    let mut v = vec![1];
+    v.extend_from_slice(ptl); // profile byte, 4 compatibility, 6 constraint, level
+    v.extend_from_slice(&[0xF0, 0x00, 0xFC, 0xFC | (s.chroma_format_idc as u8 & 3), 0xF8 | (s.bit_depth.saturating_sub(8) as u8 & 7), 0xF8 | (s.bit_depth_c.saturating_sub(8) as u8 & 7), 0, 0]);
+    // Not constant rate, 1 temporal layer, nested, 4-byte lengths.
+    v.push(0x0F | (1 << 3));
+    v.push(3);
+    for (ty, nal) in [(32u8, vps), (33, sps), (34, pps)] {
+        v.push(0x80 | ty);
+        v.extend_from_slice(&1u16.to_be_bytes());
+        v.extend_from_slice(&(nal.len() as u16).to_be_bytes());
+        v.extend_from_slice(nal);
+    }
+    Some(v)
+}
+
+/// The HEVC NAL type of a NAL unit.
+fn hevc_type(n: &[u8]) -> u8 {
+    (n[0] >> 1) & 0x3F
 }
 
 /// ADTS frames in `d`: (header length, frame length) at each.
@@ -176,6 +209,7 @@ impl TsDemuxer {
             t0: 0,
             pending: VecDeque::new(),
             eof: false,
+            wait_key: false,
         };
         d.read_tables()?;
         d.probe_streams(size)?;
@@ -187,6 +221,7 @@ impl TsDemuxer {
         self.f.seek(SeekFrom::Start(0))?;
         self.pending.clear();
         self.eof = false;
+        self.wait_key = false;
         for e in &mut self.es {
             e.buf.clear();
             e.next_t = 0.0;
@@ -259,6 +294,7 @@ impl TsDemuxer {
                     let il = (((sec[i + 3] & 0x0F) as usize) << 8) | sec[i + 4] as usize;
                     let codec = match st {
                         0x1B => Some(Codec::H264),
+                        0x24 => Some(Codec::Hevc),
                         0x0F => Some(Codec::Aac),
                         0x81 => Some(Codec::Ac3),
                         0x87 => Some(Codec::Eac3),
@@ -277,7 +313,7 @@ impl TsDemuxer {
             }
         }
         if self.es.is_empty() {
-            return err("no H.264 / AAC / AC-3 streams found in the transport stream");
+            return err("no H.264 / HEVC / AAC / AC-3 / MP2 streams found in the transport stream");
         }
         Ok(())
     }
@@ -288,7 +324,7 @@ impl TsDemuxer {
         let n = self.es.len();
         let mut infos: Vec<StreamInfo> = (0..n)
             .map(|i| {
-                let kind = if self.es[i].codec == Codec::H264 { StreamKind::Video } else { StreamKind::Audio };
+                let kind = if matches!(self.es[i].codec, Codec::H264 | Codec::Hevc) { StreamKind::Video } else { StreamKind::Audio };
                 let mut s = StreamInfo::new(i, self.es[i].pid as u64, kind);
                 s.codec = self.es[i].codec;
                 s.codec_tag = format!("ts:{:#x}", self.es[i].pid);
@@ -356,6 +392,25 @@ impl TsDemuxer {
                         }
                     }
                 }
+                Codec::Hevc => {
+                    if let Some(p) = pts {
+                        video_pts.push(p);
+                    }
+                    if !done[i] {
+                        let ns = nals(&data);
+                        let find = |t: u8| ns.iter().find(|x| x.len() > 2 && hevc_type(x) == t);
+                        if let (Some(vps), Some(sps), Some(pps)) = (find(32), find(33), find(34)) {
+                            if let Some(h) = hvcc(vps, sps, pps) {
+                                if let Ok(sp) = super::hevc::parse_sps(&super::hevc::rbsp(&sps[2..])) {
+                                    s.width = sp.width - sp.crop[0] - sp.crop[1];
+                                    s.height = sp.height - sp.crop[2] - sp.crop[3];
+                                }
+                                s.extradata = h;
+                                done[i] = true;
+                            }
+                        }
+                    }
+                }
                 Codec::Aac => {
                     if !done[i] {
                         if let Some(&(o, _, _)) = adts_frames(&data).first() {
@@ -366,6 +421,24 @@ impl TsDemuxer {
                             s.extradata = vec![(prof << 3) | (sfi >> 1), ((sfi & 1) << 7) | (ch << 3)];
                             s.sample_rate = RATES.get(sfi as usize).copied().unwrap_or(48000);
                             s.channels = ch.max(1) as u16;
+                            done[i] = true;
+                        }
+                    }
+                }
+                Codec::Mp3 => {
+                    // MPEG audio: rate, channels and layer from the first frame header.
+                    if !done[i] {
+                        if let Some(h) = data.windows(4).find(|w| w[0] == 0xFF && w[1] & 0xE0 == 0xE0 && (w[2] >> 2) & 3 != 3 && w[2] >> 4 != 15) {
+                            let base = [44100, 48000, 32000][((h[2] >> 2) & 3) as usize];
+                            s.sample_rate = match (h[1] >> 3) & 3 {
+                                3 => base,
+                                2 => base / 2,
+                                _ => base / 4,
+                            };
+                            s.channels = if h[3] >> 6 == 3 { 1 } else { 2 };
+                            if (h[1] >> 1) & 3 == 2 {
+                                s.codec_tag.push_str(";mp2");
+                            }
                             done[i] = true;
                         }
                     }
@@ -470,7 +543,7 @@ impl Demuxer for TsDemuxer {
             // A PES without a time stamp follows on from the one before.
             let t = pts.map(|p| self.secs(p)).unwrap_or(self.es[i].next_t);
             let step = match self.info.streams[i].codec {
-                Codec::H264 => 1.0 / self.info.streams[i].fps.max(1.0),
+                Codec::H264 | Codec::Hevc => 1.0 / self.info.streams[i].fps.max(1.0),
                 Codec::Aac => adts_frames(&data).len() as f64 * 1024.0 / self.info.streams[i].sample_rate.max(1) as f64,
                 _ => 0.0,
             };
@@ -489,7 +562,33 @@ impl Demuxer for TsDemuxer {
                         out.extend_from_slice(&(n.len() as u32).to_be_bytes());
                         out.extend_from_slice(n);
                     }
-                    if !out.is_empty() {
+                    if self.wait_key && key {
+                        self.wait_key = false;
+                    }
+                    if !out.is_empty() && !self.wait_key {
+                        self.pending.push_back(Packet { alpha: None, stream: i, pts: t, dur: 0.0, key, data: out });
+                    }
+                }
+                Codec::Hevc => {
+                    // Annex B -> 4-byte lengths (access unit delimiters left out); key: IRAP pictures (types 16-23).
+                    let mut out = Vec::with_capacity(data.len() + 16);
+                    let mut key = false;
+                    for n in nals(&data) {
+                        if n.len() < 2 {
+                            continue;
+                        }
+                        let ty = hevc_type(n);
+                        if ty == 35 {
+                            continue;
+                        }
+                        key |= (16..=23).contains(&ty);
+                        out.extend_from_slice(&(n.len() as u32).to_be_bytes());
+                        out.extend_from_slice(n);
+                    }
+                    if self.wait_key && key {
+                        self.wait_key = false;
+                    }
+                    if !out.is_empty() && !self.wait_key {
                         self.pending.push_back(Packet { alpha: None, stream: i, pts: t, dur: 0.0, key, data: out });
                     }
                 }
@@ -520,6 +619,7 @@ impl Demuxer for TsDemuxer {
         let dur = self.info.duration.max(0.001);
         let video = self.info.streams.iter().position(|s| s.kind == StreamKind::Video);
         let mut back = 1.0;
+        self.wait_key = false;
         for _ in 0..10 {
             let frac = ((t - back) / dur).clamp(0.0, 1.0);
             let mut pos = (size as f64 * frac) as u64;
@@ -540,7 +640,9 @@ impl Demuxer for TsDemuxer {
             let mut found = None;
             for _ in 0..4000 {
                 let Some((i, pts, data)) = self.next_raw()? else { break };
-                if i == v && nals(&data).iter().any(|n| n[0] & 0x1F == 5) {
+                let hevc = self.info.streams[v].codec == Codec::Hevc;
+                let key = |n: &&[u8]| if hevc { n.len() > 1 && (16..=23).contains(&hevc_type(n)) } else { n[0] & 0x1F == 5 };
+                if i == v && nals(&data).iter().any(key) {
                     found = pts.map(|p| self.secs(p));
                     break;
                 }
@@ -549,6 +651,7 @@ impl Demuxer for TsDemuxer {
                 Some(kt) if kt <= t + 1e-3 => {
                     // Start again from where this run began: the key frame comes in order.
                     self.f.seek(SeekFrom::Start(start))?;
+                    self.wait_key = true;
                     self.pending.clear();
                     for e in &mut self.es {
                         e.buf.clear();

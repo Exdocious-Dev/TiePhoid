@@ -1120,6 +1120,14 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                     }
                     _ => {}
                 }
+                if let Some(super::WindowCmd::Attention) = out.window {
+                    // EWMH: _NET_WM_STATE_DEMANDS_ATTENTION (the window manager marks the window).
+                    let state = XInternAtom(d, c"_NET_WM_STATE".as_ptr(), 0);
+                    let att = XInternAtom(d, c"_NET_WM_STATE_DEMANDS_ATTENTION".as_ptr(), 0);
+                    let mut ev: XEvent = std::mem::zeroed();
+                    ev.client = XClientMessageEvent { type_: ClientMessage, serial: 0, send_event: 1, display: d, window: win, message_type: state, format: 32, data: [1, att as c_long, 0, 1, 0] };
+                    XSendEvent(d, XRootWindow(d, screen), 0, 0x0018_0000, &mut ev);
+                }
                 if let Some(super::WindowCmd::Fullscreen(on)) = out.window {
                     // Ask the window manager (EWMH _NET_WM_STATE_FULLSCREEN).
                     let state = XInternAtom(d, c"_NET_WM_STATE".as_ptr(), 0);

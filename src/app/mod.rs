@@ -2,11 +2,15 @@
 
 pub mod audio;
 pub mod audiofx;
+pub mod audiorepair;
+pub mod beats;
 pub mod captions;
 pub mod chapters;
+pub mod colormatch;
 pub mod loudness;
 pub mod lut;
 pub mod titles_tab;
+pub mod track;
 pub mod areas_panel;
 pub mod compose;
 pub mod denoise;
@@ -27,17 +31,20 @@ pub mod highlights;
 pub mod import_dialog;
 pub mod library;
 pub mod menu;
+pub mod multicam;
 pub mod panels;
 pub mod prefs;
 pub mod prefs_dialog;
 pub mod proxy;
 mod project_ops;
 pub mod quiet;
+pub mod reframe;
 pub mod install_dialog;
 pub mod libstore;
 pub mod merge;
 pub mod team;
 pub mod team_dialog;
+pub mod templates;
 pub mod safe_write;
 pub mod gpu_fx;
 pub mod scenes;
@@ -94,6 +101,8 @@ pub struct Tiephoid {
     pop_windows: bool,
     /// "Save layout as workstation": the name being typed, and an error.
     ws_prompt: Option<(crate::ui::textfield::TextField, String)>,
+    /// The name box is for a template (the selection's text, the library it goes in).
+    tpl_prompt: Option<(String, libstore::Scope)>,
     /// Help > Install Tiephoid...: the licence and the choices.
     install_dialog: Option<install_dialog::InstallDialog>,
     /// Music just imported: which to keep in a library (ticked), and which one.
@@ -123,6 +132,8 @@ pub struct Tiephoid {
     prefs_dialog: Option<PrefsDialog>,
     /// An export running with its dialog hidden.
     export_bg: Option<export_dialog::Batch>,
+    /// When the exports now running started (for the done notice).
+    export_since: Option<std::time::Instant>,
     /// A tooltip is waiting to show (keep drawing frames).
     tip_wait: bool,
     /// The window is full screen (follows `editor.fullscreen`), and since when.
@@ -210,6 +221,7 @@ impl Tiephoid {
             cc_win: None,
             pop_windows: crate::platform::popup_windows() && !cfg!(test),
             ws_prompt: None,
+            tpl_prompt: None,
             install_dialog: None,
             lib_prompt: None,
             held_start: None,
@@ -223,6 +235,7 @@ impl Tiephoid {
             home: None,
             fx_dirty: false,
             export_bg: None,
+            export_since: None,
             tip_wait: false,
             fullscreen_window: false,
             fullscreen_since: std::time::Instant::now(),
@@ -433,11 +446,14 @@ impl Tiephoid {
         ed.smooth = quiet::SmoothCuts { enabled: p.smooth_cuts, kind: p.smooth_kind.clone(), dur: p.smooth_dur, sound: p.smooth_sound.clone(), sound_db: p.tr_sound_db };
         ed.fav_fx = p.fav_fx.clone();
         ed.tr_dur = p.tr_dur;
+        ed.hold_secs = p.hold_secs;
+        ed.ramp_secs = p.ramp_secs;
+        ed.ramp_slow = p.ramp_slow;
         ed.zone_db = p.zone_db;
         ed.video.use_proxies = p.use_proxies;
         ed.proxy_hw = p.hw_encode;
         ed.lib.zoom = p.lib_zoom;
-        captions::set_word_lists(captions::WordLists { foul: p.foul_words.clone(), fine: p.fine_words.clone(), retake: p.retake_phrases.clone() });
+        captions::set_word_lists(captions::WordLists { foul: p.foul_words.clone(), fine: p.fine_words.clone(), retake: p.retake_phrases.clone(), filler: p.filler_words.clone(), pause: p.filler_pause });
         if startup {
             ed.cap_show = p.cap_show;
             ed.cap_timeline = p.cap_timeline;
@@ -581,6 +597,64 @@ impl Tiephoid {
             Cmd::ToolArea => tool(self, Tool::Area),
             Cmd::ToolSuggest => tool(self, Tool::Suggest),
             Cmd::QuietTimes => actions.push(Action::OpenQuiet),
+            Cmd::CutFillers => self.status = self.editor.cut_fillers_msg(),
+            Cmd::DuckUnderVoices => self.status = self.editor.duck_under_voices(),
+            Cmd::SaveTemplate => actions.push(Action::SaveTemplate),
+            Cmd::MatchColours => actions.push(Action::MatchColours),
+            Cmd::MakeMulticam => actions.push(Action::MakeMulticam),
+            Cmd::ReframeVertical => actions.push(Action::ReframeVertical),
+            Cmd::TrackShape => actions.push(Action::TrackShape),
+            Cmd::Angle1 => actions.push(Action::MulticamAngle(0)),
+            Cmd::Angle2 => actions.push(Action::MulticamAngle(1)),
+            Cmd::Angle3 => actions.push(Action::MulticamAngle(2)),
+            Cmd::Angle4 => actions.push(Action::MulticamAngle(3)),
+            Cmd::RampSlow | Cmd::RampNormal | Cmd::RampFast => {
+                // The selected clip under the playhead, else the top video clip there, else any.
+                let ed = &self.editor;
+                let t = ed.program.position;
+                let under = |c: &&crate::app::editor::Clip| c.start < t && t < c.end();
+                let pick = ed
+                    .clips
+                    .iter()
+                    .filter(under)
+                    .find(|c| ed.selected.contains(&c.id))
+                    .or_else(|| ed.clips.iter().filter(under).filter(|c| c.kind == crate::app::editor::TrackKind::Video).min_by_key(|c| c.track))
+                    .or_else(|| ed.clips.iter().find(under))
+                    .map(|c| c.id);
+                let to = match cmd {
+                    Cmd::RampSlow => ed.ramp_slow,
+                    Cmd::RampNormal => 1.0,
+                    _ => 2.0,
+                };
+                let len = ed.ramp_secs;
+                self.status = match pick {
+                    Some(id) => self.editor.speed_ramp(id, t, to, len),
+                    None => "Put the playhead inside the clip where the speed ramp should start".into(),
+                };
+            }
+            Cmd::MarkBeats => {
+                let ed = &self.editor;
+                let pick = ed.clips.iter().find(|c| c.kind == crate::app::editor::TrackKind::Audio && ed.selected.contains(&c.id)).map(|c| c.id);
+                self.status = match pick {
+                    Some(id) => self.editor.mark_beats(id),
+                    None => "Select a music clip to mark its beats".into(),
+                };
+            }
+            Cmd::HoldLastFrame => {
+                // The selected video clip, else the top one under the playhead.
+                let ed = &self.editor;
+                let pick = ed.clips.iter().filter(|c| c.kind == crate::app::editor::TrackKind::Video && ed.selected.contains(&c.id)).max_by(|a, b| a.end().total_cmp(&b.end())).map(|c| c.id).or_else(|| {
+                    let t = ed.program.position;
+                    ed.clips.iter().filter(|c| c.kind == crate::app::editor::TrackKind::Video && c.start <= t && t < c.end()).min_by_key(|c| c.track).map(|c| c.id)
+                });
+                self.status = match pick {
+                    Some(id) => {
+                        let secs = self.editor.hold_secs;
+                        self.editor.hold_last_frame(id, secs)
+                    }
+                    None => "Select a video clip (or put the playhead over one) to hold its last frame".into(),
+                };
+            }
             Cmd::ZoomIn => self.zoom_by(1.5),
             Cmd::ZoomOut => self.zoom_by(1.0 / 1.5),
             Cmd::ZoomFit => {
@@ -610,6 +684,19 @@ impl Tiephoid {
     /// selection dialog, others are added straight away. `drop_at` places
     /// the result on the timeline at that window position.
     fn import_paths(&mut self, paths: &[PathBuf], drop_at: Option<(i32, i32)>) {
+        // Templates go onto the timeline at the playhead (not into the media pool).
+        let (tpls, paths): (Vec<PathBuf>, Vec<PathBuf>) = paths.iter().cloned().partition(|p| templates::is_template(p));
+        for p in &tpls {
+            let at = self.editor.program.position;
+            self.status = match crate::app::safe_write::read_text_limited(p, crate::app::safe_write::MAX_PROJECT_BYTES) {
+                Ok(text) => self.editor.insert_template(&text, at).unwrap_or_else(|e| e),
+                Err(e) => format!("Couldn't read the template: {e}"),
+            };
+        }
+        if paths.is_empty() {
+            return;
+        }
+        let paths = &paths[..];
         let mut infos = Vec::new();
         let mut errors = Vec::new();
         // Folders bring in every media file inside them (sub-folders too) and
@@ -737,6 +824,15 @@ impl Tiephoid {
             self.status = m;
         }
         if let Some(m) = self.editor.poll_quiet() {
+            self.status = m;
+        }
+        if let Some(m) = self.editor.poll_track() {
+            self.status = m;
+        }
+        if let Some(m) = self.editor.poll_reframe() {
+            self.status = m;
+        }
+        if let Some(m) = self.editor.poll_color_match() {
             self.status = m;
         }
         if let Some(m) = self.editor.poll_scenes() {
@@ -928,12 +1024,75 @@ impl Tiephoid {
                 self.replace_target = Some(cid);
                 self.apply(Action::ImportMedia);
             }
+            Action::RelinkMedia => {
+                let mut b = FileBrowser::new(self.last_dir.clone());
+                b.for_relink = true;
+                self.browser = Some(b);
+                self.status = "Pick one of the missing files where it is now: the others are looked for in its folder and the folders inside it".into();
+            }
             Action::LibraryAdd(scope) => {
                 let mut b = FileBrowser::new(self.last_dir.clone());
                 b.for_library = Some(scope);
                 self.browser = Some(b);
             }
             Action::UseFiles(paths) => self.import_paths(&paths, None),
+            Action::TrackShape => {
+                self.menu.close();
+                let ed = &self.editor;
+                let t = ed.program.position;
+                let pick = ed
+                    .clips
+                    .iter()
+                    .filter(|c| c.kind == crate::app::editor::TrackKind::Video)
+                    .find(|c| ed.selected.contains(&c.id))
+                    .or_else(|| ed.clips.iter().filter(|c| c.kind == crate::app::editor::TrackKind::Video && c.start <= t && t < c.end()).min_by_key(|c| c.track))
+                    .map(|c| c.id);
+                self.status = match pick {
+                    Some(id) => self.editor.start_track(id, t),
+                    None => "Select the video clip whose shape should follow its subject".into(),
+                };
+            }
+            Action::ReframeVertical => {
+                self.menu.close();
+                let ed = &self.editor;
+                let t = ed.program.position;
+                let pick = ed
+                    .clips
+                    .iter()
+                    .filter(|c| c.kind == crate::app::editor::TrackKind::Video)
+                    .find(|c| ed.selected.contains(&c.id))
+                    .or_else(|| ed.clips.iter().filter(|c| c.kind == crate::app::editor::TrackKind::Video && c.start <= t && t < c.end()).min_by_key(|c| c.track))
+                    .map(|c| c.id);
+                self.status = match pick {
+                    Some(id) => self.editor.start_reframe(id),
+                    None => "Select the video clip to reframe (or put the playhead over it)".into(),
+                };
+            }
+            Action::MakeMulticam => {
+                self.menu.close();
+                let sel = self.editor.selected.clone();
+                self.status = self.editor.make_multicam(&sel);
+            }
+            Action::MulticamAngle(k) => {
+                let t = self.editor.program.position;
+                self.status = self.editor.multicam_cut(k, t);
+            }
+            Action::MatchColours => {
+                self.menu.close();
+                self.status = self.editor.match_colours_cmd();
+            }
+            Action::SaveTemplate => {
+                self.menu.close();
+                let sel = self.editor.selected.clone();
+                match self.editor.template_text(&sel) {
+                    None => self.status = "Select the clips of the intro / outro first (the titles over them come along)".into(),
+                    Some(text) => {
+                        let scope = if self.project_path.as_deref().and_then(office::office_dir_of).is_some() { libstore::Scope::Local } else { libstore::Scope::Global };
+                        self.tpl_prompt = Some((text, scope));
+                        self.ws_prompt = Some((crate::ui::textfield::TextField { focused: true, ..Default::default() }, String::new()));
+                    }
+                }
+            }
             Action::ImportMedia => {
                 self.menu.close();
                 let mut start = self.last_dir.clone();
@@ -1195,6 +1354,7 @@ impl Tiephoid {
                 let mut f = crate::ui::textfield::TextField { focused: true, ..Default::default() };
                 f.set(&dock::current_name(&self.dock).filter(|n| !dock::BUILTIN.contains(&n.as_str())).unwrap_or_default());
                 self.ws_prompt = Some((f, String::new()));
+                self.tpl_prompt = None;
             }
             Action::DeleteWorkstation(name) => {
                 self.status = match dock::delete_workstation(&name) {
@@ -1422,6 +1582,7 @@ impl Tiephoid {
             if self.ws_prompt.is_some() {
                 if k == Key::Escape {
                     self.ws_prompt = None;
+                    self.tpl_prompt = None;
                 }
                 continue; // the name box reads its own keys
             }
@@ -2059,11 +2220,31 @@ impl Tiephoid {
             let pr = Rect::new(full.cx() - pw / 2, full.cy() - ph / 2, pw, ph);
             ui.popup_box(pr);
             let inner = pr.shrink(14 * s);
-            ui.text_left(Rect::new(inner.x, inner.y, inner.w, rh), "Save this layout as a workstation", ui.th.text);
-            ui.text_left(Rect::new(inner.x, inner.y + rh + 4 * s, inner.w, rh), "Which panels show, where they are and how big. View > Workstations switches.", ui.th.text_faint);
-            let ev = f.ui(&mut ui, Rect::new(inner.x, inner.y + 2 * rh + 12 * s, inner.w, rh), "Name, e.g. Colour grading");
+            let tpl = self.tpl_prompt.is_some();
+            let (head, sub, hint) = if tpl {
+                ("Save the selection as a template", "Library > Use puts it at the playhead of any episode (its files are referenced).", "Name, e.g. Intro")
+            } else {
+                ("Save this layout as a workstation", "Which panels show, where they are and how big. View > Workstations switches.", "Name, e.g. Colour grading")
+            };
+            ui.text_left(Rect::new(inner.x, inner.y, inner.w, rh), head, ui.th.text);
+            ui.text_left(Rect::new(inner.x, inner.y + rh + 4 * s, inner.w, rh), sub, ui.th.text_faint);
+            let ev = f.ui(&mut ui, Rect::new(inner.x, inner.y + 2 * rh + 12 * s, inner.w, rh), hint);
+            // Which library (templates): global, or this office's (everyone in it sees it).
+            if let Some((_, scope)) = self.tpl_prompt.as_mut() {
+                let local_ok = libstore::local_dir(self.project_path.as_deref()).is_some();
+                let mut cx = inner.x;
+                let cy = inner.y + 3 * rh + 16 * s;
+                for (k, sc, label) in [(0usize, libstore::Scope::Local, "This office / project"), (1, libstore::Scope::Global, "Every project")] {
+                    let w = timeline_popups::chip_w(&mut ui, label);
+                    let cr = Rect::new(cx, cy, w, rh);
+                    if (sc == libstore::Scope::Global || local_ok) && timeline_popups::chip(&mut ui, id_n("tpl-scope", k), cr, label, *scope == sc) {
+                        *scope = sc;
+                    }
+                    cx += w + 6 * s;
+                }
+            }
             if !err.is_empty() {
-                ui.text_left(Rect::new(inner.x, inner.y + 3 * rh + 16 * s, inner.w, rh), err, ui.th.offline);
+                ui.text_left(Rect::new(inner.x, inner.y + if tpl { 4 * rh + 20 * s } else { 3 * rh + 16 * s }, inner.w, rh), err, ui.th.offline);
             }
             let by = pr.bottom() - 14 * s - rh - 4 * s;
             let ok = "Save";
@@ -2072,15 +2253,27 @@ impl Tiephoid {
             let save = ui.accent_button(crate::ui::id("ws-ok"), Rect::new(pr.right() - 14 * s - ow, by, ow, rh + 4 * s), ok) || ev.enter;
             if save {
                 let name = f.text.trim().to_string();
-                match dock::save_workstation(&name, &self.dock) {
+                if let Some((text, scope)) = self.tpl_prompt.clone() {
+                    let user = self.editor.user_name.clone();
+                    match templates::save(scope, self.project_path.as_deref(), &name, &text, &user) {
+                        Ok(msg) => {
+                            self.status = msg;
+                            self.ws_prompt = None;
+                            self.tpl_prompt = None;
+                            self.editor.lib.shelf_cache = None;
+                        }
+                        Err(e) => *err = e,
+                    }
+                } else { match dock::save_workstation(&name, &self.dock) {
                     Ok(()) => {
                         self.status = format!("Saved the workstation \"{name}\" (View > Workstations)");
                         self.ws_prompt = None;
                     }
                     Err(e) => *err = e,
-                }
+                } }
             } else if cancel {
                 self.ws_prompt = None;
+                self.tpl_prompt = None;
             }
         }
         // --- modal dialogs -------------------------------------------------------
@@ -2142,6 +2335,7 @@ impl Tiephoid {
             let for_srt = b.save_ext == "srt";
             let for_png = b.save_ext == "png";
             let for_lib = b.for_library;
+            let for_relink = b.for_relink;
             let for_sound = b.save_ext == "sound";
             let for_cube = b.save_ext == "cube";
             match b.draw(&mut ui) {
@@ -2187,6 +2381,19 @@ impl Tiephoid {
                     self.browser = None;
                     self.after_save = None;
                     self.replace_target = None;
+                }
+                BrowserResult::Import(paths) if for_relink => {
+                    self.browser = None;
+                    if let Some(dir) = paths.first().and_then(|p| p.parent()) {
+                        let (found, left) = self.editor.relink_in(dir);
+                        self.engine = None;
+                        self.status = match (found, left) {
+                            (0, 0) => "No media files are missing".into(),
+                            (0, l) => format!("None of the {l} missing file(s) are in {} or the folders inside it", dir.display()),
+                            (f, 0) => format!("Found all {f} moved file(s): they play from their new place (save to keep it)"),
+                            (f, l) => format!("Found {f} moved file(s); {l} still missing (Find moved files... again in another folder)"),
+                        };
+                    }
                 }
                 BrowserResult::Import(paths) if for_lib.is_some() => {
                     self.browser = None;
@@ -2264,6 +2471,21 @@ impl Tiephoid {
                 self.ask = None;
                 answer = Some((q, i));
             }
+        }
+        // A long export done (in the Export window or hidden): a chime and the taskbar.
+        let exporting = self.export_bg.is_some() || self.export_dialog.as_ref().is_some_and(|d| d.is_running());
+        match (exporting, self.export_since) {
+            (true, None) => self.export_since = Some(std::time::Instant::now()),
+            (false, Some(t)) => {
+                self.export_since = None;
+                if self.prefs.export_notice && t.elapsed().as_secs() >= EXPORT_NOTICE_SECS {
+                    self.window_cmd = Some(crate::platform::WindowCmd::Attention);
+                    if !cfg!(test) {
+                        play_chime();
+                    }
+                }
+            }
+            _ => {}
         }
         // Hidden exports: progress in the status bar, message when done.
         let finished = self.export_bg.as_mut().and_then(|b| b.poll());
@@ -2508,6 +2730,30 @@ fn draw_lib_prompt(ui: &mut Ui, prompt: &mut Option<(Vec<(PathBuf, bool)>, libst
 
 const POP_DESIGNER: u64 = 5;
 
+/// Exports at least this long (seconds) are announced when they finish.
+const EXPORT_NOTICE_SECS: u64 = 20;
+
+/// A short two-note chime (Tiephoid's own sound, on its own thread).
+fn play_chime() {
+    std::thread::spawn(|| {
+        let Ok(mut out) = crate::platform::audio_out::AudioOut::open(48_000) else { return };
+        let mut pcm = Vec::with_capacity(48_000 * 2);
+        for (hz, len) in [(880.0f64, 0.16f64), (1318.5, 0.34)] {
+            let n = (48_000.0 * len) as usize;
+            for i in 0..n {
+                let t = i as f64 / 48_000.0;
+                // Soft start, ringing fade.
+                let env = (t / 0.01).min(1.0) * (-t * 9.0).exp();
+                let v = ((2.0 * std::f64::consts::PI * hz * t).sin() * env * 9000.0) as i16;
+                pcm.extend_from_slice(&[v, v]);
+            }
+        }
+        pcm.extend(std::iter::repeat_n(0i16, 48_000 / 5 * 2));
+        let _ = out.write(&pcm);
+        std::thread::sleep(std::time::Duration::from_millis(900));
+    });
+}
+
 impl Tiephoid {
     /// Brings popup `id`'s window to the front (it was opened again).
     fn raise_popup(&mut self, id: u64) {
@@ -2597,6 +2843,8 @@ impl Tiephoid {
                 Some(t) => format!("Note added at {} for everyone on this episode", team_dialog::tc(t)),
                 None => "Note added for everyone on this episode".to_string(),
             }),
+            TeamOut::Reply(text, re) => team::add_reply(&p, &user, &re, &text).map(|_| "Reply added".to_string()),
+            TeamOut::Done(id, done) => team::set_done(&p, &user, &id, done).map(|_| if done { "Marked done for everyone (it leaves the ruler)".to_string() } else { "Open again".to_string() }),
             TeamOut::Seek(t) => {
                 self.editor.program.playing = false;
                 self.editor.program.position = t.clamp(0.0, self.editor.duration.max(t));
@@ -4388,6 +4636,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(office::dir_of("Merge Test").unwrap());
     }
 
+    /// A long export finishing flashes the taskbar (and chimes); a short one,
+    /// or with the notice turned off in Preferences, doesn't.
+    #[test]
+    fn a_long_export_finishing_asks_for_attention() {
+        let mut c = Canvas::new(1200, 800);
+        let mut app = app_with_edit();
+        app.home = None;
+        for (secs, on, want) in [(30, true, true), (5, true, false), (30, false, false)] {
+            app.prefs.export_notice = on;
+            app.export_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(secs));
+            let out = app.frame(&mut c);
+            assert_eq!(matches!(out.window, Some(crate::platform::WindowCmd::Attention)), want, "{secs} s, notice {on}");
+            assert!(app.export_since.is_none());
+        }
+    }
+
     #[test]
     fn new_episode_opens_saved_in_its_office() {
         let mut app = Tiephoid::new(Vec::new());
@@ -4943,6 +5207,25 @@ mod tests {
             if std::env::var_os("TIEPHOID_SHOT_CONFLICT").is_some() {
                 app.ask = Some(Ask::Conflict { path: PathBuf::from("S1E003 - Getting happy.tieproj"), by: Some(("Sam".into(), 0)), then: None, merged: Ok(String::new()) });
             }
+            // TIEPHOID_SHOT_MULTICAM=1: two angles cut between, the first selected (the Inspector's tools).
+            if std::env::var_os("TIEPHOID_SHOT_MULTICAM").is_some() {
+                let b = crate::app::editor::tests_support::add(&mut app.editor, 1, 10.0);
+                let v2 = app.editor.add_track(crate::app::editor::TrackKind::Video, "Cam B");
+                let at = app.editor.content_end();
+                app.editor.insert_media(b, at, None);
+                for c in app.editor.clips.iter_mut().filter(|c| c.media == b) {
+                    c.start = 0.0;
+                    if c.kind == crate::app::editor::TrackKind::Video {
+                        c.track = v2;
+                    }
+                }
+                app.editor.clips.retain(|c| c.media != b || c.kind == crate::app::editor::TrackKind::Video);
+                let ids: Vec<u64> = app.editor.clips.iter().filter(|c| c.kind == crate::app::editor::TrackKind::Video).map(|c| c.id).collect();
+                app.editor.make_multicam(&ids);
+                app.editor.multicam_cut(1, 4.0);
+                app.editor.program.position = 5.0;
+                app.editor.selected = vec![ids[0]];
+            }
             // TIEPHOID_SHOT_TEAM=1: the Team dialog on an office episode.
             if std::env::var_os("TIEPHOID_SHOT_TEAM").is_some() {
                 let mut o = office::Office { name: "Dog Walking Daily".into(), seasons: true, ..Default::default() };
@@ -4955,6 +5238,13 @@ mod tests {
                 let _ = team::take(&p, "Jo", "");
                 let _ = team::add_note(&p, "Sam", "Music at 1:10 is from the global library");
                 let _ = team::add_note(&p, "Jo", "Colour still to do after the intro");
+                let _ = team::add_note_at(&p, "Sam", "Cut this cough", Some(70.0));
+                if let Some(n) = team::notes(&p).into_iter().find(|n| n.text == "Cut this cough") {
+                    let _ = team::add_reply(&p, "Jo", &n.id(), "Cut, and the breath after it");
+                }
+                if let Some(n) = team::notes(&p).into_iter().find(|n| n.text.starts_with("Music")) {
+                    let _ = team::set_done(&p, "Jo", &n.id(), true);
+                }
                 app.project_path = Some(p.clone());
                 app.team.here_for = Some(p.clone());
                 app.team.others = team::others(&p, "Jo");
