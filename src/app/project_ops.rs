@@ -720,18 +720,27 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
     }
 }
 
-/// One form of a path for comparing: canonical (8.3 names resolved, no verbatim prefix),
-/// or, for a file that's gone (deleted, renamed away), its canonical folder plus its name.
+/// One form of a path for comparing: canonical (8.3 names resolved, no verbatim prefix).
+/// For a path that's gone (deleted, renamed away, its folder renamed too): the nearest
+/// folder above it that still exists, canonical, with the rest of the path after it.
 pub(crate) fn canon_path(p: &Path) -> PathBuf {
-    if let Ok(c) = std::fs::canonicalize(p) {
-        return strip_verbatim(c);
-    }
-    match (p.parent(), p.file_name()) {
-        (Some(d), Some(n)) if !d.as_os_str().is_empty() => match std::fs::canonicalize(d) {
-            Ok(c) => strip_verbatim(c).join(n),
-            Err(_) => p.to_path_buf(),
-        },
-        _ => p.to_path_buf(),
+    let mut rest: Vec<&std::ffi::OsStr> = Vec::new();
+    let mut at = p;
+    loop {
+        if let Ok(c) = std::fs::canonicalize(at) {
+            let mut out = strip_verbatim(c);
+            for n in rest.iter().rev() {
+                out.push(n);
+            }
+            return out;
+        }
+        match (at.parent(), at.file_name()) {
+            (Some(d), Some(n)) if !d.as_os_str().is_empty() => {
+                rest.push(n);
+                at = d;
+            }
+            _ => return p.to_path_buf(),
+        }
     }
 }
 
@@ -967,6 +976,10 @@ mod tests {
         let gone = dir.join("gone.tieproj");
         assert!(same_path(&canon_path(&gone), &dir.join("sub").join("..").join("gone.tieproj")));
         assert!(!same_path(&file, &gone));
+        // A file whose folder was renamed away too (an episode renamed from Home).
+        let moved = dir.join("old folder").join("e.tieproj");
+        assert!(same_path(&canon_path(&moved), &dir.join("sub").join("..").join("old folder").join("e.tieproj")));
+        assert_eq!(canon_path(&moved), canon_path(&dir).join("old folder").join("e.tieproj"));
         if cfg!(windows) {
             let upper = PathBuf::from(file.to_string_lossy().to_uppercase());
             assert!(same_path(&file, &upper));
