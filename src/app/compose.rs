@@ -864,7 +864,7 @@ mod tests {
     use super::*;
 
     fn clip(id: u64, track: usize, xf: Transform) -> Clip {
-        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None,
+        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None, ramp: Vec::new(),
             id,
             media: id,
             stream: 0,

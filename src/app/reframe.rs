@@ -21,7 +21,11 @@ const TH: usize = 54;
 const STEP: f64 = 0.25;
 const KEY_EVERY: usize = 2;
 /// The path is averaged over this long (seconds) either side.
-const SMOOTH: f64 = 0.75;
+const SMOOTH: f64 = 1.5;
+/// The "camera" stays put while the subject is within this much of where it
+/// looks (share of the width), and pans at most this fast (widths a second).
+const DEAD: f32 = 0.09;
+const PAN_SPEED: f32 = 0.2;
 /// The vertical picture's shape (width / height).
 pub const VERTICAL: f32 = 9.0 / 16.0;
 
@@ -71,9 +75,29 @@ pub fn subject_x(prev: Option<&[f32]>, cur: &[f32], w: usize, h: usize) -> (f32,
     (at / sum, ((peak - mean) / peak).clamp(0.0, 1.0))
 }
 
-/// The subject's path smoothed: unsure moments count less, and each point
-/// is the weighted mean of the looks within SMOOTH seconds.
+/// Where the "camera" looks over time: the subject's path averaged (unsure
+/// moments count less, the looks within SMOOTH seconds), then followed like
+/// a calm camera operator would: still while the subject stays near the
+/// middle (DEAD), panning no faster than PAN_SPEED when it moves away.
 pub fn smooth_path(looks: &[(f64, f32, f32)]) -> Vec<(f64, f32)> {
+    let avg = average_path(looks);
+    let mut out = Vec::with_capacity(avg.len());
+    let mut cam = avg.first().map_or(0.5, |p| p.1);
+    let mut last_t = avg.first().map_or(0.0, |p| p.0);
+    for &(t, u) in &avg {
+        let step = PAN_SPEED * (t - last_t).max(0.0) as f32;
+        last_t = t;
+        let d = u - cam;
+        if d.abs() > DEAD {
+            cam += d.signum() * (d.abs() - DEAD).min(step);
+        }
+        out.push((t, cam));
+    }
+    out
+}
+
+/// The subject's path averaged over SMOOTH seconds (unsure looks count less).
+fn average_path(looks: &[(f64, f32, f32)]) -> Vec<(f64, f32)> {
     looks
         .iter()
         .map(|&(t, _, _)| {
@@ -139,7 +163,7 @@ impl Editor {
         if room <= 0.001 && seq <= VERTICAL + 0.01 && ca <= seq + 0.01 {
             return "The clip already fills a vertical picture".into();
         }
-        let (path, from, to) = (m.info.path.clone(), c.in_point, c.in_point + c.dur * c.speed);
+        let (path, from, to) = (m.info.path.clone(), c.in_point, c.src_end());
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel();
         let cc = cancel.clone();
@@ -220,6 +244,34 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Real footage: TIEPHOID_REFRAME_FILE=<video> [TIEPHOID_REFRAME_SECS=n]: the
+    /// subject's path (raw and smoothed), and how much of the time it is sure.
+    #[test]
+    fn reframe_real_footage() {
+        let Ok(f) = std::env::var("TIEPHOID_REFRAME_FILE") else { return };
+        let secs: f64 = std::env::var("TIEPHOID_REFRAME_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(10.0);
+        let p = std::path::Path::new(&f);
+        let info = crate::media::probe(p).unwrap();
+        let v = info.video().unwrap().clone();
+        let mut r = super::super::export::FrameReader::open(p, v.index, v.codec).unwrap();
+        let (mut looks, mut prev) = (Vec::new(), None::<Vec<f32>>);
+        let mut t = 0.0;
+        while t < secs {
+            let Some(fr) = r.frame_at(t).unwrap() else { break };
+            let th = thumb(fr);
+            let (u, sure) = subject_x(prev.as_deref(), &th, TW, TH);
+            looks.push((t, u, sure));
+            prev = Some(th);
+            t += STEP;
+        }
+        let path = smooth_path(&looks);
+        for (l, p) in looks.iter().zip(&path).step_by(4) {
+            eprintln!("{:5.2}s  raw {:.2} (sure {:.2})  smooth {:.2}", l.0, l.1, l.2, p.1);
+        }
+        let jumps = path.windows(2).map(|w| (w[1].1 - w[0].1).abs()).fold(0f32, f32::max);
+        eprintln!("largest step between looks: {jumps:.3}");
+    }
 
     /// A bright moving block over a busy but steady background: the subject
     /// is found where the block is.

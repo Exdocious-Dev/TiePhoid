@@ -38,6 +38,7 @@ pub mod prefs_dialog;
 pub mod proxy;
 mod project_ops;
 pub mod quiet;
+pub mod ramp;
 pub mod reframe;
 pub mod install_dialog;
 pub mod libstore;
@@ -160,7 +161,6 @@ pub struct Tiephoid {
     was_playing: (bool, bool),
     last_dir: PathBuf,
     status: String,
-    status_bar: bool,
     quit: bool,
     /// The open project's file (None = not saved yet).
     project_path: Option<PathBuf>,
@@ -189,6 +189,8 @@ pub struct Tiephoid {
     autosave_seq: u64,
     /// Replace media > Choose a file: the clip that gets the next imported file.
     replace_target: Option<u64>,
+    /// An import being read in the background (folders, many files).
+    import_job: Option<ImportJob>,
     /// Recent projects / autosaves window.
     list_window: Option<ListWindow>,
     /// Track options popup: its name field, the track it was opened for, delete armed.
@@ -251,7 +253,6 @@ impl Tiephoid {
             was_playing: (false, false),
             last_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             status: "Ready".into(),
-            status_bar: true,
             quit: false,
             project_path: None,
             saved_text: String::new(),
@@ -268,6 +269,7 @@ impl Tiephoid {
             autosave_file: None,
             autosave_seq: 0,
             replace_target: None,
+            import_job: None,
             list_window: None,
             track_field: Default::default(),
             track_menu_for: None,
@@ -419,7 +421,6 @@ impl Tiephoid {
             self.auto_scale = false;
             self.scale = p.ui_scale as i32;
         }
-        self.status_bar = p.status_bar;
         let ed = &mut self.editor;
         ed.undo_limit = p.undo_steps;
         ed.view = editor::ViewPrefs {
@@ -453,7 +454,7 @@ impl Tiephoid {
         ed.video.use_proxies = p.use_proxies;
         ed.proxy_hw = p.hw_encode;
         ed.lib.zoom = p.lib_zoom;
-        captions::set_word_lists(captions::WordLists { foul: p.foul_words.clone(), fine: p.fine_words.clone(), retake: p.retake_phrases.clone(), filler: p.filler_words.clone(), pause: p.filler_pause });
+        captions::set_word_lists(captions::WordLists { foul: p.foul_words.clone(), fine: p.fine_words.clone(), retake: p.retake_phrases.clone(), filler: p.filler_words.clone() });
         if startup {
             ed.cap_show = p.cap_show;
             ed.cap_timeline = p.cap_timeline;
@@ -603,12 +604,18 @@ impl Tiephoid {
             Cmd::MatchColours => actions.push(Action::MatchColours),
             Cmd::MakeMulticam => actions.push(Action::MakeMulticam),
             Cmd::ReframeVertical => actions.push(Action::ReframeVertical),
+            Cmd::AdjustmentLayer => actions.push(Action::AdjustmentLayer),
             Cmd::TrackShape => actions.push(Action::TrackShape),
+            Cmd::FollowUnder => actions.push(Action::FollowUnder),
             Cmd::Angle1 => actions.push(Action::MulticamAngle(0)),
             Cmd::Angle2 => actions.push(Action::MulticamAngle(1)),
             Cmd::Angle3 => actions.push(Action::MulticamAngle(2)),
             Cmd::Angle4 => actions.push(Action::MulticamAngle(3)),
-            Cmd::RampSlow | Cmd::RampNormal | Cmd::RampFast => {
+            Cmd::MulticamView => {
+                self.editor.multicam_view = !self.editor.multicam_view;
+                self.status = if self.editor.multicam_view { "Multicam view: every angle at once".into() } else { "Multicam view off: the cut as it plays".into() };
+            }
+            Cmd::RampSlow | Cmd::RampNormal | Cmd::RampFast | Cmd::SpeedZone => {
                 // The selected clip under the playhead, else the top video clip there, else any.
                 let ed = &self.editor;
                 let t = ed.program.position;
@@ -628,6 +635,7 @@ impl Tiephoid {
                 };
                 let len = ed.ramp_secs;
                 self.status = match pick {
+                    Some(id) if cmd == Cmd::SpeedZone => self.editor.add_speed_zone(id, t),
                     Some(id) => self.editor.speed_ramp(id, t, to, len),
                     None => "Put the playhead inside the clip where the speed ramp should start".into(),
                 };
@@ -696,47 +704,35 @@ impl Tiephoid {
         if paths.is_empty() {
             return;
         }
-        let paths = &paths[..];
-        let mut infos = Vec::new();
-        let mut errors = Vec::new();
-        // Folders bring in every media file inside them (sub-folders too) and
-        // keep their structure in the library ("Root/Sub").
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut folder_of: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
-        for p in paths {
-            if p.is_dir() {
-                let start = files.len();
-                collect_media(p, &mut files, 0);
-                let base = p.parent().map(|b| b.to_path_buf()).unwrap_or_default();
-                for f in &files[start..] {
-                    if let Some(rel) = f.parent().and_then(|d| d.strip_prefix(&base).ok()) {
-                        let s = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
-                        if !s.is_empty() {
-                            folder_of.insert(f.clone(), s);
-                        }
-                    }
-                }
-            } else {
-                files.push(p.clone());
-            }
+        // Folders and many files are read in the background (a progress line in the
+        // status bar); a few files straight away. Either way a damaged file that
+        // crashes its reader is only reported.
+        if paths.len() > IMPORT_NOW_MAX || paths.iter().any(|p| p.is_dir()) {
+            self.import_job = Some(ImportJob::start(paths, drop_at));
+            self.status = "Reading the files to import...".into();
+            return;
         }
-        if files.len() > 2000 {
-            files.truncate(2000);
-            self.status = "Only the first 2000 files were imported".into();
+        let read = read_import(&paths, &ImportProgress::default());
+        self.import_read(read, drop_at);
+    }
+
+    /// The files of an import read: into the library (or the errors reported).
+    fn import_read(&mut self, read: ImportRead, drop_at: Option<(i32, i32)>) {
+        let ImportRead { infos, errors, truncated, last_dir } = read;
+        if let Some(d) = last_dir {
+            self.last_dir = d;
         }
-        for p in &files {
-            match crate::media::probe(p) {
-                Ok(info) => infos.push((info, folder_of.get(p).cloned())),
-                Err(e) => errors.push(format!("{}: {e}", p.file_name().map(|f| f.to_string_lossy()).unwrap_or_default())),
-            }
-            if let Some(d) = p.parent() {
-                self.last_dir = d.to_path_buf();
-            }
-        }
-        if let Some(e) = errors.first() {
-            self.status = format!("Import failed - {e}");
-        }
+        // What didn't come in, said after what did.
+        let note = match errors.first() {
+            Some(e) if errors.len() > 1 => Some(format!("{} files couldn't be read - {e}", errors.len())),
+            Some(e) => Some(format!("couldn't read {e}")),
+            None if truncated => Some(format!("only the first {IMPORT_MAX} files were imported")),
+            None => None,
+        };
         if infos.is_empty() {
+            if let Some(n) = note {
+                self.status = format!("Import failed - {n}");
+            }
             return;
         }
         let all = self.prefs.import_all_audio;
@@ -747,6 +743,9 @@ impl Tiephoid {
             .map(|(info, folder)| import_dialog::Pending { enabled: default_enabled_list(&info, all, &self.prefs.import_tracks), info, folder })
             .collect();
         self.finish_import(items, drop_at);
+        if let Some(n) = note {
+            self.status = format!("{} - {n}", self.status);
+        }
     }
 
     fn finish_import(&mut self, items: Vec<import_dialog::Pending>, drop_at: Option<(i32, i32)>) {
@@ -832,6 +831,17 @@ impl Tiephoid {
         if let Some(m) = self.editor.poll_reframe() {
             self.status = m;
         }
+        // A background import read: into the library.
+        if let Some(job) = self.import_job.as_mut() {
+            if job.handle.as_ref().is_none_or(|h| h.is_finished()) {
+                let read = job.handle.take().and_then(|h| h.join().ok()).unwrap_or_default();
+                let drop_at = job.drop_at;
+                self.import_job = None;
+                self.import_read(read, drop_at);
+            } else {
+                self.status = job.line();
+            }
+        }
         if let Some(m) = self.editor.poll_color_match() {
             self.status = m;
         }
@@ -852,10 +862,8 @@ impl Tiephoid {
         }
         if let Some(d) = self.prefs_dialog.as_mut().filter(|d| d.proxies_cleared) {
             d.proxies_cleared = false;
-            for j in &self.editor.proxy_jobs {
-                j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            self.editor.video.clear_proxies();
+            let n = proxy::usage().0;
+            self.ask = Some(project_ops::Ask::Delete { what: format!("all {n} proxy file(s) on this PC (they can be made again, which takes a while)"), then: Box::new(Action::DeleteAllProxies) });
         }
         // A listened-to sound stops (and its output closes) when it's over.
         if self.sound_preview.as_ref().is_some_and(|(_, end)| std::time::Instant::now() >= *end) {
@@ -980,12 +988,13 @@ impl Tiephoid {
             }
             Action::OpenPath(p) => self.guard(Then::OpenPath(p)),
             Action::RemoveRecent(p) => {
-                self.prefs.recent.retain(|r| *r != p);
+                self.prefs.recent.retain(|r| !project_ops::same_path(r, &p));
                 self.save_prefs();
             }
             Action::RenameRecent(old, new) => {
+                let new = project_ops::canon_path(&new);
                 for r in self.prefs.recent.iter_mut() {
-                    if *r == old {
+                    if project_ops::same_path(r, &old) {
                         *r = new.clone();
                     }
                 }
@@ -1004,11 +1013,8 @@ impl Tiephoid {
             }
             Action::Uninstall => {
                 self.menu.close();
-                let r = crate::platform::install::request_uninstall();
-                self.status = match r {
-                    Ok(m) => m.lines().next().unwrap_or("").to_string(),
-                    Err(e) => format!("Could not do that: {e}"),
-                };
+                // Never straight away: a page asks first (it can't be undone).
+                self.install_dialog = Some(install_dialog::InstallDialog::uninstall());
             }
             Action::ShowRecent => {
                 self.menu.close();
@@ -1036,6 +1042,20 @@ impl Tiephoid {
                 self.browser = Some(b);
             }
             Action::UseFiles(paths) => self.import_paths(&paths, None),
+            Action::FollowUnder => {
+                self.menu.close();
+                let ed = &self.editor;
+                let t = ed.program.position;
+                let pick = ed.clips.iter().filter(|c| c.kind == crate::app::editor::TrackKind::Video && ed.selected.contains(&c.id)).min_by_key(|c| c.track).map(|c| c.id);
+                self.status = match pick {
+                    Some(id) => self.editor.start_follow(id, t, false),
+                    None => "Select the clip that should follow (a sticker, picture or title clip over another clip)".into(),
+                };
+            }
+            Action::AdjustmentLayer => {
+                self.menu.close();
+                self.status = self.editor.add_adjustment_layer();
+            }
             Action::TrackShape => {
                 self.menu.close();
                 let ed = &self.editor;
@@ -1356,13 +1376,51 @@ impl Tiephoid {
                 self.ws_prompt = Some((f, String::new()));
                 self.tpl_prompt = None;
             }
+            Action::ConfirmDelete(what, then) => {
+                self.menu.close();
+                self.ask = Some(project_ops::Ask::Delete { what, then });
+            }
+            Action::DeleteAutosave(f) => {
+                if let Some(a) = project_ops::list_autosaves().into_iter().find(|a| a.file == f) {
+                    let _ = std::fs::remove_file(&a.file);
+                    let _ = std::fs::remove_file(a.file.with_extension("info"));
+                    self.status = format!("Deleted the autosave of {}", a.title());
+                }
+            }
+            Action::DeleteTitlePreset(p) => {
+                self.status = match std::fs::remove_file(&p) {
+                    Ok(()) => format!("Deleted the preset {}", design::file_name(&p.to_string_lossy())),
+                    Err(e) => format!("Couldn't delete the preset: {e}"),
+                };
+            }
+            Action::DeleteQuietPreset(name) => {
+                self.status = match quiet::delete_profile(&name) {
+                    Ok(()) => format!("Deleted the preset \"{name}\""),
+                    Err(e) => e,
+                };
+            }
+            Action::DeleteAllProxies => {
+                let (n, _) = proxy::usage();
+                proxy::delete_all();
+                for j in &self.editor.proxy_jobs {
+                    j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                self.editor.video.clear_proxies();
+                self.status = format!("Deleted {n} proxy file(s)");
+                if let Some(d) = self.prefs_dialog.as_mut() {
+                    d.note = Some(self.status.clone());
+                }
+            }
+            Action::DeleteProxies(ids) => {
+                let n = ids.iter().filter(|id| self.editor.delete_proxy(**id)).count();
+                self.status = format!("Deleted {n} proxy file(s): the preview plays the original again");
+            }
             Action::DeleteWorkstation(name) => {
                 self.status = match dock::delete_workstation(&name) {
                     Ok(()) => format!("Deleted the workstation \"{name}\" (the layout stays as it is)"),
                     Err(e) => format!("Couldn't delete it: {e}"),
                 };
             }
-            Action::ToggleStatusBar => self.status_bar = !self.status_bar,
             Action::About => self.modal = Some(Modal::About),
             Action::Shortcuts => {
                 // The key map lives in Preferences > Keyboard.
@@ -1465,7 +1523,7 @@ impl Tiephoid {
                 let pcm = sounds::demo_pcm();
                 let frames = pcm.frames() as i64;
                 let len = pcm.duration();
-                let src = audio::Source { speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm, start: 0, src_in: 0, len: frames, track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None };
+                let src = audio::Source { ramp: None, speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm, start: 0, src_in: 0, len: frames, track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None };
                 let gain = if self.editor.muted { 0.0 } else { self.editor.volume };
                 let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(len + 0.3);
                 self.sound_preview = Some((audio::Engine::start(vec![src], 0.0, gain, 0), end));
@@ -1476,7 +1534,7 @@ impl Tiephoid {
                     let len = pcm.duration();
                     let frames = pcm.frames() as i64;
                     let fx = audiofx::AudioFx { gain_db: db, ..Default::default() };
-                    let src = audio::Source { speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm, start: 0, src_in: 0, len: frames, track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None };
+                    let src = audio::Source { ramp: None, speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm, start: 0, src_in: 0, len: frames, track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None };
                     let gain = if self.editor.muted { 0.0 } else { self.editor.volume };
                     let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(len + 0.3);
                     self.sound_preview = Some((audio::Engine::start(vec![src], 0.0, gain, 0), end));
@@ -1488,7 +1546,7 @@ impl Tiephoid {
                     Some(pcm) => {
                         let len = pcm.duration();
                         let frames = pcm.frames() as i64;
-                        let src = audio::Source { speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm, start: 0, src_in: 0, len: frames, track: usize::MAX, fx: Default::default(), st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None };
+                        let src = audio::Source { ramp: None, speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm, start: 0, src_in: 0, len: frames, track: usize::MAX, fx: Default::default(), st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None };
                         let gain = if self.editor.muted { 0.0 } else { self.editor.volume };
                         let end = std::time::Instant::now() + std::time::Duration::from_secs_f64(len + 0.3);
                         self.sound_preview = Some((audio::Engine::start(vec![src], 0.0, gain, 0), end));
@@ -1703,7 +1761,8 @@ impl Tiephoid {
 
         let full = canvas.bounds();
         let (menu_r, rest) = full.take_top(m.menu_h);
-        let (status_r, ws_outer) = if self.status_bar { rest.take_bottom(m.status_h) } else { (Rect::default(), rest) };
+        // The status bar is always there (never hidden), like the title bar.
+        let (status_r, ws_outer) = rest.take_bottom(m.status_h);
         let ws = ws_outer.shrink(m.splitter);
 
         let tab_dragging = self.dock.drag.is_some_and(|d| d.active);
@@ -1906,7 +1965,7 @@ impl Tiephoid {
                     let w = ui.measure(&name) + 16 * s;
                     let g = Rect::new(mx + 12 * s, my + 10 * s, w, m.tab_h);
                     ui.c.fill_round_rect(Rect::new(g.x + 2 * s, g.y + 2 * s, g.w, g.h), 3 * s, with_alpha(0, 100));
-                    ui.c.fill_round_rect(g, 3 * s, with_alpha(rgb(150, 110, 230), 235));
+                    ui.c.fill_round_rect(g, 3 * s, with_alpha(th.title_clip, 235));
                     ui.text_center(g, &name, th.text);
                 }
             }
@@ -1968,6 +2027,14 @@ impl Tiephoid {
             let was = ui.blocked;
             ui.blocked = false;
             timeline_popups::draw_zone_menu(&mut ui, &mut self.editor);
+            ui.blocked = was;
+        }
+        if self.editor.ramp_menu.is_some() {
+            let was = ui.blocked;
+            ui.blocked = false;
+            if let Some(a) = timeline_popups::draw_ramp_menu(&mut ui, &mut self.editor) {
+                actions.push(a);
+            }
             ui.blocked = was;
         }
         if self.editor.fx_menu.is_some() {
@@ -2122,7 +2189,7 @@ impl Tiephoid {
         }
 
         // --- status bar --------------------------------------------------------
-        if self.status_bar {
+        {
             // An outlined strip along the bottom, like the fields above it.
             ui.c.fill_rect(status_r, th.menu_bar);
             let strip = Rect::new(status_r.x + m.splitter, status_r.y, status_r.w - 2 * m.splitter, status_r.h - m.splitter / 2);
@@ -2197,7 +2264,6 @@ impl Tiephoid {
                 editor: &self.editor,
                 scale: self.scale,
                 auto_scale: self.auto_scale,
-                status_bar: self.status_bar,
                 keys: &self.prefs.keys,
                 recent: &self.prefs.recent,
             };
@@ -2498,7 +2564,7 @@ impl Tiephoid {
             self.export_bg = None;
         }
         if let Some((frac, index, total)) = self.export_bg.as_ref().map(|b| (b.fraction(), b.index, b.total)) {
-            if self.status_bar {
+            {
                 let pct = frac * 100.0;
                 let bw = 176 * s;
                 let bar = Rect::new(status_r.right() - bw - 8 * s, status_r.y + 3 * s, bw, (status_r.h - 6 * s).max(4));
@@ -2571,10 +2637,8 @@ impl Tiephoid {
                 self.guard(Then::OpenAutosave(f));
             }
             ListResult::DeleteAutosave(f) => {
-                if let Some(a) = project_ops::list_autosaves().into_iter().find(|a| a.file == f) {
-                    let _ = std::fs::remove_file(&a.file);
-                    let _ = std::fs::remove_file(a.file.with_extension("info"));
-                }
+                let what = project_ops::list_autosaves().into_iter().find(|a| a.file == f).map_or_else(|| "this autosave".to_string(), |a| format!("the autosave of {}", a.title()));
+                self.ask = Some(project_ops::Ask::Delete { what, then: Box::new(Action::DeleteAutosave(f)) });
             }
         }
 
@@ -2623,10 +2687,11 @@ impl Tiephoid {
                 || self.ui.animating
                 || self.designer.as_ref().is_some_and(|d| d.wants_frames())
                 || !self.editor.proxy_jobs.is_empty()
+                || self.import_job.is_some()
                 || self.editor.fx_drag.is_some(),
             // The caret's blink, and the support reminder's next glow.
             wake_ms: {
-                let support = (self.status_bar && !self.support_hidden).then(|| support_wake_ms(crate::ui::anim_time()));
+                let support = (!self.support_hidden).then(|| support_wake_ms(crate::ui::anim_time()));
                 match (crate::ui::textfield::caret_wake(&self.ui), support) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (a, b) => a.or(b),
@@ -2895,6 +2960,10 @@ impl Tiephoid {
                 self.status = "Title left as it was".into();
             }
             designer::DesignerUi::Notify(m) => self.status = m,
+            designer::DesignerUi::Delete(p) => {
+                let what = format!("the title preset {}", design::file_name(&p.to_string_lossy()));
+                self.ask = Some(project_ops::Ask::Delete { what, then: Box::new(Action::DeleteTitlePreset(p)) });
+            }
             designer::DesignerUi::PickPicture | designer::DesignerUi::PickSound => {
                 let kind = if matches!(res, designer::DesignerUi::PickSound) { "sound" } else { "png" };
                 let mut b = FileBrowser::open_with_ext(self.last_dir.clone(), kind);
@@ -3064,9 +3133,114 @@ fn feed_input(inp: &mut Input, e: &Event) {
     }
 }
 
+/// The most files one import brings in, and the most read without a background job.
+const IMPORT_MAX: usize = 2000;
+const IMPORT_NOW_MAX: usize = 16;
+
+/// What reading an import found.
+#[derive(Default)]
+struct ImportRead {
+    /// Each file's info and its folder in the library ("Root/Sub").
+    infos: Vec<(crate::media::MediaInfo, Option<String>)>,
+    errors: Vec<String>,
+    /// More than IMPORT_MAX files: the rest were left out.
+    truncated: bool,
+    last_dir: Option<PathBuf>,
+}
+
+/// How far a background import is (files read / found; found is 0 while folders
+/// are still being listed), and its stop flag.
+#[derive(Default)]
+struct ImportProgress {
+    done: std::sync::atomic::AtomicUsize,
+    total: std::sync::atomic::AtomicUsize,
+    cancel: std::sync::atomic::AtomicBool,
+}
+
+/// An import being read in the background. Dropped = stopped.
+struct ImportJob {
+    progress: std::sync::Arc<ImportProgress>,
+    handle: Option<std::thread::JoinHandle<ImportRead>>,
+    drop_at: Option<(i32, i32)>,
+}
+
+impl ImportJob {
+    fn start(paths: Vec<PathBuf>, drop_at: Option<(i32, i32)>) -> ImportJob {
+        let progress = std::sync::Arc::new(ImportProgress::default());
+        let p = progress.clone();
+        let handle = std::thread::Builder::new().name("import".into()).spawn(move || read_import(&paths, &p)).ok();
+        ImportJob { progress, handle, drop_at }
+    }
+    /// The status line while it reads.
+    fn line(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        match self.progress.total.load(Relaxed) {
+            0 => "Import: looking through the folders...".into(),
+            n => format!("Import: reading {} of {n} files...", self.progress.done.load(Relaxed).min(n)),
+        }
+    }
+}
+
+impl Drop for ImportJob {
+    fn drop(&mut self) {
+        self.progress.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Lists the files of an import (folders opened, sub-folders kept as library
+/// folders) and reads each one's headers. A reader that crashes on a damaged
+/// file only marks that file as failed.
+fn read_import(paths: &[PathBuf], progress: &ImportProgress) -> ImportRead {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut out = ImportRead::default();
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut folder_of: std::collections::HashMap<PathBuf, String> = std::collections::HashMap::new();
+    for p in paths {
+        if p.is_dir() {
+            let start = files.len();
+            collect_media(p, &mut files, 0);
+            let base = p.parent().map(|b| b.to_path_buf()).unwrap_or_default();
+            for f in &files[start..] {
+                if let Some(rel) = f.parent().and_then(|d| d.strip_prefix(&base).ok()) {
+                    let s = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect::<Vec<_>>().join("/");
+                    if !s.is_empty() {
+                        folder_of.insert(f.clone(), s);
+                    }
+                }
+            }
+        } else {
+            files.push(p.clone());
+        }
+        if progress.cancel.load(Relaxed) {
+            return out;
+        }
+    }
+    if files.len() > IMPORT_MAX {
+        files.truncate(IMPORT_MAX);
+        out.truncated = true;
+    }
+    progress.total.store(files.len().max(1), Relaxed);
+    for p in &files {
+        if progress.cancel.load(Relaxed) {
+            break;
+        }
+        let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        match std::panic::catch_unwind(|| crate::media::probe(p)) {
+            Ok(Ok(info)) => out.infos.push((info, folder_of.get(p).cloned())),
+            Ok(Err(e)) => out.errors.push(format!("{name}: {e}")),
+            Err(_) => out.errors.push(format!("{name}: the file is damaged (reading it failed)")),
+        }
+        if let Some(d) = p.parent() {
+            out.last_dir = Some(d.to_path_buf());
+        }
+        progress.done.fetch_add(1, Relaxed);
+    }
+    out
+}
+
 /// Media files under `dir` (sorted by name, sub-folders included).
 fn collect_media(dir: &std::path::Path, out: &mut Vec<PathBuf>, depth: usize) {
-    if depth > 8 || out.len() > 2000 {
+    if depth > 8 || out.len() > IMPORT_MAX {
         return;
     }
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -4652,6 +4826,62 @@ mod tests {
         }
     }
 
+    /// A folder imports in the background: the window carries on, the
+    /// files land in the library with their folder, and a damaged file is
+    /// only reported.
+    #[test]
+    fn folder_import_reads_in_the_background() {
+        let mut app = Tiephoid::new(Vec::new());
+        let dir = std::env::temp_dir().join(format!("tiephoid-import-bg-{}", std::process::id()));
+        let sub = dir.join("Clips");
+        std::fs::create_dir_all(&sub).unwrap();
+        // One second of 8 kHz mono silence.
+        let n: u32 = 8000;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + n * 2).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&8000u32.to_le_bytes());
+        w.extend_from_slice(&16000u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(n * 2).to_le_bytes());
+        w.resize(w.len() + n as usize * 2, 0);
+        std::fs::write(sub.join("tone.wav"), &w).unwrap();
+        std::fs::write(sub.join("broken.mp4"), b"   ftypisom-not-really-a-movie").unwrap();
+        app.import_paths(&[sub.clone()], None);
+        assert!(app.import_job.is_some(), "a folder reads in the background");
+        let t = std::time::Instant::now();
+        while app.import_job.is_some() && t.elapsed().as_secs() < 30 {
+            app.update_audio();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(app.import_job.is_none());
+        let m = app.editor.media.iter().find(|m| m.info.file_name() == "tone.wav").expect("imported");
+        assert_eq!(m.folder.as_deref(), Some("Clips"));
+        assert!(app.status.contains("broken.mp4"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deleting what can't be undone asks first; Cancel leaves it, Delete does it.
+    #[test]
+    fn deletions_ask_first() {
+        let mut app = Tiephoid::new(Vec::new());
+        let p = prefs::config_dir().unwrap().join("ask-delete-test.tietitle");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "x").unwrap();
+        app.apply(Action::ConfirmDelete("the test preset".into(), Box::new(Action::DeleteTitlePreset(p.clone()))));
+        let q = app.ask.take().expect("asked");
+        app.answer(q.clone(), 1);
+        assert!(p.exists(), "Cancel keeps it");
+        app.answer(q, 0);
+        assert!(!p.exists(), "Delete deletes it");
+    }
+
     #[test]
     fn new_episode_opens_saved_in_its_office() {
         let mut app = Tiephoid::new(Vec::new());
@@ -4681,7 +4911,8 @@ mod tests {
         let np = office::rename_episode(&mut o2, &entry, "Renamed").unwrap();
         assert_eq!(np.file_name().unwrap(), "E001 - Renamed.tieproj");
         app.apply(Action::RenameRecent(p.clone(), np.clone()));
-        assert!(app.prefs.recent.contains(&np) && !app.prefs.recent.contains(&p));
+        let has = |x: &std::path::Path| app.prefs.recent.iter().any(|r| project_ops::same_path(r, x));
+        assert!(has(&np) && !has(&p), "recent list follows the rename");
         app.open_path(&np);
         assert_eq!(app.editor.episode.as_ref().map(|e| e.title.as_str()), Some("Renamed"));
         assert_eq!(office::office_of(&np).as_deref(), Some("Flow Test"));
@@ -5225,6 +5456,26 @@ mod tests {
                 app.editor.multicam_cut(1, 4.0);
                 app.editor.program.position = 5.0;
                 app.editor.selected = vec![ids[0]];
+                app.editor.multicam_view = true;
+            }
+            // TIEPHOID_SHOT_SPEED=1: the first video clip with a speed zone (fast,
+            // a step into slow motion, back to normal), selected (the Inspector's rows).
+            if std::env::var_os("TIEPHOID_SHOT_SPEED").is_some() {
+                use crate::app::ramp::RampKey;
+                if let Some(c) = app.editor.clips.iter().find(|c| c.kind == crate::app::editor::TrackKind::Video).cloned() {
+                    let u = c.in_point;
+                    let keys = vec![
+                        RampKey { at: u + 1.0, speed: 1.0 },
+                        RampKey { at: u + 1.5, speed: 4.0 },
+                        RampKey { at: u + 5.5, speed: 4.0 },
+                        RampKey { at: u + 5.5, speed: 0.25 },
+                        RampKey { at: u + 6.5, speed: 0.25 },
+                        RampKey { at: u + 7.5, speed: 1.0 },
+                    ];
+                    let _ = app.editor.set_ramp(c.id, keys, "Speed zone");
+                    app.editor.selected = app.editor.group_of(c.id);
+                    app.editor.program.position = c.start + 3.0;
+                }
             }
             // TIEPHOID_SHOT_TEAM=1: the Team dialog on an office episode.
             if std::env::var_os("TIEPHOID_SHOT_TEAM").is_some() {

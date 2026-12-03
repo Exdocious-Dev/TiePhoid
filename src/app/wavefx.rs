@@ -134,7 +134,7 @@ mod tests {
             let v = ((std::f64::consts::TAU * 1000.0 * i as f64 / RATE as f64).sin() * 16000.0) as i16;
             [v, v]
         }).collect();
-        Source { pcm: Arc::new(Pcm::from_samples(RATE, d)), start: 0, src_in: 0, len: n as i64, track: 0, fx, st: Default::default(), speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), regions: Vec::new(), env: Vec::new(), noise: None }
+        Source { ramp: None, pcm: Arc::new(Pcm::from_samples(RATE, d)), start: 0, src_in: 0, len: n as i64, track: 0, fx, st: Default::default(), speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), regions: Vec::new(), env: Vec::new(), noise: None }
     }
 
     /// The rendered waveform is the sound after the effects: a high cut well

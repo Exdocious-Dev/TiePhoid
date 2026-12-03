@@ -162,6 +162,9 @@ struct VoiceClip {
     speed: f64,
     /// Played backwards: the levels turn round to the timeline's order.
     reverse: bool,
+    /// The clip's speed zone, if it has one: each 20 ms of timeline reads the
+    /// footage the zone plays there.
+    map: Option<super::ramp::SpeedMap>,
 }
 
 /// Speech levels of one clip: mono, 200-3800 Hz, dB per 20 ms.
@@ -170,6 +173,9 @@ fn levels_of(c: &VoiceClip, cancel: &AtomicBool) -> Vec<f32> {
     if c.speed <= 0.0 {
         // A freeze frame is silent.
         return vec![-120.0; (c.dur / FRAME_SECS).ceil() as usize];
+    }
+    if let Some(m) = &c.map {
+        return levels_zoned(c, m, cancel);
     }
     // Source samples per 20 ms of timeline, over the footage the clip shows.
     let frame = ((rate as f64 * FRAME_SECS * c.speed) as usize).max(1);
@@ -206,6 +212,35 @@ fn levels_of(c: &VoiceClip, cancel: &AtomicBool) -> Vec<f32> {
     }
     if c.reverse {
         out.reverse();
+    }
+    out
+}
+
+/// `levels_of` for a clip with a speed zone: each 20 ms of timeline over the
+/// footage the zone plays in it.
+fn levels_zoned(c: &VoiceClip, m: &super::ramp::SpeedMap, cancel: &AtomicBool) -> Vec<f32> {
+    let rate = c.pcm.rate.max(1) as f64;
+    let mut hp = super::audiofx::Biquad::new(true, 200.0, rate as f32);
+    let mut lp = super::audiofx::Biquad::new(false, 3800.0, rate as f32);
+    let frames = (c.dur / FRAME_SECS).ceil() as usize;
+    let mut out = Vec::with_capacity(frames);
+    let mut buf = Vec::new();
+    let mut a = (m.src_at(0.0) * rate).round() as i64;
+    for k in 0..frames {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let b = (m.src_at(((k + 1) as f64 * FRAME_SECS).min(c.dur)) * rate).round() as i64;
+        let n = (b - a).max(1) as usize;
+        buf.resize(n * 2, 0);
+        c.pcm.read(a, &mut buf);
+        let mut acc = 0f64;
+        for i in 0..n {
+            let v = lp.run(hp.run((buf[i * 2] as f32 + buf[i * 2 + 1] as f32) * (0.5 / 32768.0))) as f64;
+            acc += v * v;
+        }
+        out.push((10.0 * (acc / n as f64 + 1e-18).log10()) as f32);
+        a = b;
     }
     out
 }
@@ -450,7 +485,8 @@ impl Editor {
         let (tracks, _) = self.voice_tracks();
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         for c in clips.iter().filter(|c| tracks.contains(&c.track)) {
-            for v in [c.media, c.stream as u64, c.track as u64, c.start.to_bits(), c.in_point.to_bits(), c.dur.to_bits(), c.speed.to_bits(), c.reverse as u64] {
+            let zone = c.ramp.iter().flat_map(|k| [k.at.to_bits(), k.speed.to_bits()]);
+            for v in [c.media, c.stream as u64, c.track as u64, c.start.to_bits(), c.in_point.to_bits(), c.dur.to_bits(), c.speed.to_bits(), c.reverse as u64].into_iter().chain(zone) {
                 h ^= v;
                 h = h.wrapping_mul(0x0100_0000_01b3);
             }
@@ -471,7 +507,7 @@ impl Editor {
         let mut voice = Vec::new();
         for c in clips {
             match self.audio.pcm(c.media, c.stream) {
-                Some(pcm) => voice.push(VoiceClip { pcm, start: c.start, src_in: c.in_point, dur: c.dur, speed: c.speed, reverse: c.reverse }),
+                Some(pcm) => voice.push(VoiceClip { pcm, start: c.start, src_in: c.in_point, dur: c.dur, speed: c.mean_speed(), reverse: c.reverse, map: c.has_ramp().then(|| c.speed_map()) }),
                 None => return Err("The audio is still being read - try again in a moment.".into()),
             }
         }
@@ -781,7 +817,7 @@ impl QuietWindow {
                     res = QuietUi::OpenPrefs;
                 }
                 if !ed.quiet_levels_current() && ed.quiet.levels.is_some() {
-                    ui.text_left(Rect::new(r.right() + 126 * s, y, inner.right() - r.right() - 126 * s, rh), "clips changed", rgb(240, 180, 40));
+                    ui.text_left(Rect::new(r.right() + 126 * s, y, inner.right() - r.right() - 126 * s, rh), "clips changed", th.caution_text);
                 }
             }
         }
@@ -828,7 +864,7 @@ impl QuietWindow {
                     ed.program.position = (q.start - 2.0).max(0.0);
                     ed.program.playing = true;
                 }
-                let (label, col) = if q.remove { ("remove", rgb(240, 120, 60)) } else { ("keep", rgb(90, 200, 120)) };
+                let (label, col) = if q.remove { ("remove", th.mark_quiet) } else { ("keep", th.tag_voice) };
                 let bb = ui.behave(id_n("quiet-tog", i), tr);
                 ui.c.fill_round_rect(tr, 3 * s, if bb.hovered { th.button_hover } else { th.button });
                 ui.c.stroke_rect(tr, 1, col);
@@ -1065,7 +1101,7 @@ mod tests {
             d.push(v);
         }
         let pcm = Arc::new(Pcm::from_samples(48000, d));
-        let c = VoiceClip { pcm, start: 10.0, src_in: 0.0, dur: 4.0, speed: 1.0, reverse: false };
+        let c = VoiceClip { pcm, start: 10.0, src_in: 0.0, dur: 4.0, speed: 1.0, reverse: false, map: None };
         let lv = levels_of(&c, &AtomicBool::new(false));
         assert_eq!(lv.len(), 200);
         let set = QuietSettings { min_quiet: 0.5, ..Default::default() };
@@ -1074,6 +1110,20 @@ mod tests {
         // Before the clip (0-10 s minus 0.6 s) and the 2 s pause minus 0.6 s each side.
         assert_eq!(v.len(), 2, "{v:?}");
         assert!((v[1].0 - 11.6).abs() < 0.05 && (v[1].1 - 12.4).abs() < 0.05, "{v:?}");
+        // Through a speed zone at 1x: the same levels. At 2x from 0.5 s of
+        // footage on: the pause (1-3 s of footage) is 0.75-1.75 s of timeline.
+        use super::super::ramp::{RampKey, SpeedMap};
+        let with = |dur: f64, map: Option<SpeedMap>| VoiceClip { pcm: c.pcm.clone(), start: 10.0, src_in: 0.0, dur, speed: 1.0, reverse: false, map };
+        let flat = with(4.0, Some(SpeedMap::new(&[], 1.0, 0.0)));
+        let lz = levels_of(&flat, &AtomicBool::new(false));
+        assert_eq!(lz.len(), 200);
+        assert!(lz.iter().zip(&levels_of(&with(4.0, None), &AtomicBool::new(false))).all(|(a, b)| (a - b).abs() < 0.5));
+        let keys = [RampKey { at: 0.5, speed: 2.0 }, RampKey { at: 4.0, speed: 2.0 }];
+        let m = SpeedMap::new(&keys, 1.0, 0.0);
+        let fast = with(m.tau_at(4.0), Some(m));
+        let lf = levels_of(&fast, &AtomicBool::new(false));
+        assert_eq!(lf.len(), 113, "2.25 s of timeline");
+        assert!(lf[45] < -60.0 && lf[30] > -40.0 && lf[95] > -40.0, "{:?}", &lf[30..100]);
     }
 }
 

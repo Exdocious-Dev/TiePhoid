@@ -300,7 +300,12 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
             use super::transitions::Shot;
             // While playing, what plays (closed flags left out, with their transitions).
             let pc;
-            let (clips, tp): (&[Clip], f64) = if ed.program.playing && !ed.areas.is_empty() {
+            let grid_clips;
+            let (clips, tp): (&[Clip], f64) = if let Some(g) = ed.multicam_grid() {
+                // Multicam view: every angle at once, a quarter of the picture each.
+                grid_clips = g;
+                (&grid_clips, position)
+            } else if ed.program.playing && !ed.areas.is_empty() {
                 pc = ed.played_clips();
                 (&pc, ed.to_play(position))
             } else {
@@ -313,6 +318,13 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                 ed.played_regions()
             } else {
                 ed.tracks.iter().map(|t| t.fx.clone()).collect()
+            };
+            // Adjustment tracks grade every clip below them.
+            let regs = if ed.tracks.iter().any(|t| t.adjust && t.enabled) {
+                let adj: Vec<bool> = ed.tracks.iter().map(|t| t.adjust && t.enabled && t.kind == TrackKind::Video).collect();
+                crate::app::fxregion::with_adjustments(&regs, &adj)
+            } else {
+                regs
             };
             let bypass = ed.grade_bypass;
             let grade = |c: &Clip| if bypass { crate::app::videofx::VideoFx::default() } else { crate::app::fxregion::grade_at(&crate::app::compose::keyed_fx(c, tp), regs.get(c.track).map_or(&[][..], |v| v), tp).into_owned() };
@@ -542,6 +554,15 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
             }
             let angles = if program && ed.multicam_track().is_some() { ed.multicam_angles() } else { Vec::new() };
             if !angles.is_empty() {
+                // The grid of angles on / off.
+                let gl = "Grid";
+                let gw = ui.measure(gl) + 14 * s;
+                right -= gw + 6 * s;
+                let gr = Rect::new(right + 6 * s, ir.y + s, gw, ir.h - 2 * s);
+                ui.tip(gr, "Multicam view: every angle at once (up to four), to choose the next cut while playing");
+                if super::timeline_popups::chip(ui, id("mcam-grid"), gr, gl, ed.multicam_view) {
+                    ed.multicam_view = !ed.multicam_view;
+                }
                 // Multicam: a button per angle; the one showing at the playhead lit.
                 let t = ed.program.position;
                 let mt = ed.multicam_track();
@@ -1092,12 +1113,14 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let n_flags = ed.areas.len();
     let finish_label = if n_flags > 0 { format!("Finish ({n_flags})") } else { "Finish".to_string() };
     // (label, enabled, what it does)
-    let buttons: [(&str, bool, u8); 12] = [
+    // One Link / Unlink toggle: links clips from different groups, unlinks a linked group.
+    let link_state = ed.link_toggle_state(&ed.selected);
+    let link_label = if link_state == Some(false) { "Unlink" } else { "Link" };
+    let buttons: [(&str, bool, u8); 11] = [
         ("Split", true, 0),
         ("Delete", has_sel, 1),
         ("Ripple Delete", has_sel, 2),
-        ("Link", ed.selected.len() > 1, 3),
-        ("Unlink", has_sel, 4),
+        (link_label, link_state.is_some(), 3),
         ("Sync", true, 5),
         (&quiet_label, true, 6),
         (&finish_label, n_flags > 0, 7),
@@ -1117,8 +1140,11 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
             0 => "Split (S): cut the clips under the playhead (the selected ones, if any are there)",
             1 => "Delete the selected clips, leaving a gap (Delete)",
             2 => "Ripple Delete: delete the selected clips and close the gap (Shift+Delete)",
-            3 => "Link the selected clips so they move and cut together (Ctrl+L)",
-            4 => "Unlink the selected clips (Ctrl+Shift+L)",
+            3 => match link_state {
+                Some(false) => "Unlink: the selected clips stop moving and cutting together (Ctrl+Shift+L)",
+                Some(true) => "Link: the selected clips move and cut together (Ctrl+L)",
+                None => "Link / Unlink: select clips from two groups to link them, or a linked clip to unlink it",
+            },
             5 => "Sync: select the video and the audio you recorded separately, then click: the audio is moved to match by its sound, and linked",
             6 => "Quiet times (Q): find where nobody on a Voice track is talking and flag it to cut",
             7 => "Finish: cut every closed flag for good, dismiss open ones (one undo step)",
@@ -1134,8 +1160,7 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                 0 => out.push(Action::Split),
                 1 => out.push(Action::Delete),
                 2 => out.push(Action::RippleDelete),
-                3 => out.push(Action::Link),
-                4 => out.push(Action::Unlink),
+                3 => out.push(if link_state == Some(false) { Action::Unlink } else { Action::Link }),
                 5 => out.push(Action::Sync),
                 6 => out.push(Action::OpenQuiet),
                 7 => out.push(Action::Finish),
@@ -1147,7 +1172,7 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
             }
         }
         x += w + 4 * s;
-        if what == 4 || what == 7 {
+        if what == 3 || what == 7 {
             ui.c.vline(x + 2 * s, row.y + 3 * s, row.bottom() - 3 * s, 1, th.border);
             x += 8 * s;
         }
@@ -1247,7 +1272,7 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     if max_scroll > 0.0 {
         // Playhead tick on the time bar.
         let px = htrack.x + ((ed.program.position / (max_scroll + visible)).clamp(0.0, 1.0) * htrack.w as f64) as i32;
-        ui.c.vline(px, htrack.y, htrack.bottom(), 2 * s, rgb(255, 150, 40));
+        ui.c.vline(px, htrack.y, htrack.bottom(), 2 * s, th.orange);
     }
     geo = Geo::new(ed, lanes, s, hv, ha, ed.vscroll);
 
@@ -1399,7 +1424,7 @@ Put the file back, or use Replace media."));
         ui.tip(bar, "Track colour: click to change it");
         ui.c.fill_rect(bar, trk.color);
         if bb.hovered {
-            ui.c.stroke_rect(bar, 1, rgb(255, 255, 255));
+            ui.c.stroke_rect(bar, 1, th.clip_ink);
             ui.st.cursor = Cursor::Hand;
         }
         if bb.clicked {
@@ -1447,16 +1472,16 @@ Put the file back, or use Replace media."));
                 };
                 if trk.kind == TrackKind::Audio {
                     if trk.voice {
-                        tag(ui, Icon::Mic, "Voice: someone speaks on this channel (Quiet times listens to it)", rgb(90, 200, 120));
+                        tag(ui, Icon::Mic, "Voice: someone speaks on this channel (Quiet times listens to it)", th.tag_voice);
                     }
                     if trk.cc {
-                        tag(ui, Icon::Captions, "Captions are made from this channel's speech", rgb(110, 160, 240));
+                        tag(ui, Icon::Captions, "Captions are made from this channel's speech", th.tag_captions);
                     }
                 }
                 if linked {
-                    tag(ui, Icon::Link, "Linked: cut with the video (stays in sync). Right-click the header to change.", rgb(150, 150, 160));
+                    tag(ui, Icon::Link, "Linked: cut with the video (stays in sync). Right-click the header to change.", th.tag_linked);
                 } else {
-                    tag(ui, Icon::Unlink, "Independent: keeps running when the video is cut (music, ambience). Right-click the header to change.", rgb(230, 170, 60));
+                    tag(ui, Icon::Unlink, "Independent: keeps running when the video is cut (music, ambience). Right-click the header to change.", th.tag_free);
                 }
                 if trk.kind == TrackKind::Audio {
                     let r = Rect::new(hr.right() - 4 * s - fx_w, fy, fx_w, fh);
@@ -1491,11 +1516,11 @@ Put the file back, or use Replace media."));
             ui.tip(r0, "Solo: hear only the soloed tracks");
             // Solo: solid yellow when on, else a plain button.
             if trk.solo {
-                ui.c.fill_round_rect(r0, 4 * s, rgb(240, 180, 40));
+                ui.c.fill_round_rect(r0, 4 * s, th.solo);
             } else {
                 ui.button_face(r0, 4 * s, &sb, true);
             }
-            ui.text_center(r0, "S", if trk.solo { rgb(20, 20, 20) } else { th.text_dim });
+            ui.text_center(r0, "S", if trk.solo { th.dark_ink } else { th.text_dim });
             if sb.clicked {
                 trk.solo = !trk.solo;
             }
@@ -1527,7 +1552,7 @@ Put the file back, or use Replace media."));
         let t = ed.snap_frame(x2t(ui.inp.mx).max(0.0));
         let xx = t2x(t);
         ui.c.push_clip(lanes_all);
-        ui.c.vline(xx, ruler.y, lanes.bottom(), 1, with_alpha(rgb(255, 255, 255), 90));
+        ui.c.vline(xx, ruler.y, lanes.bottom(), 1, with_alpha(th.clip_ink, 90));
         let tc = short_tc(t, fps);
         let tw = ui.measure(&tc) + 8 * s;
         let tr = Rect::new((xx + 4 * s).min(lanes.right() - tw), ruler.y + ruler.h - 14 * s, tw, 12 * s);
@@ -1584,8 +1609,8 @@ Put the file back, or use Replace media."));
             let x0 = t2x(t);
             let row = ed.tracks.iter().position(|t| t.titles).and_then(|tt| geo.row(tt)).map(|(lr, _)| lr).unwrap_or(lanes);
             ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, row.y, ((len * pxps) as i32).max(2), row.h), with_alpha(rgb(150, 110, 230), 120));
-            ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, rgb(190, 160, 255));
+            ui.c.fill_rect(Rect::new(x0, row.y, ((len * pxps) as i32).max(2), row.h), with_alpha(th.title_clip, 120));
+            ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.title_clip);
             ui.c.pop_clip();
             if ui.inp.released[0] {
                 let place = super::editor::Place { new_track: ui.inp.mods.ctrl, split_insert: ui.inp.mods.alt };
@@ -1604,8 +1629,8 @@ Put the file back, or use Replace media."));
             let t = if ui.inp.mods.shift { x2t(mx).max(0.0) } else { snap_time(ed, x2t(mx).max(0.0), pxps, ed.view.snap_px * s as f64) };
             let x0 = t2x(t);
             ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, lanes.y, ((len * pxps) as i32).max(2), lanes.h), with_alpha(rgb(250, 210, 60), 50));
-            ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, rgb(250, 210, 60));
+            ui.c.fill_rect(Rect::new(x0, lanes.y, ((len * pxps) as i32).max(2), lanes.h), with_alpha(th.mark_highlight, 50));
+            ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.mark_highlight);
             ui.c.pop_clip();
             ui.st.cursor = Cursor::Move;
             if ui.inp.released[0] {
@@ -1789,6 +1814,7 @@ Put the file back, or use Replace media."));
     // ---- level points on audio tracks (the mixer follows them)
     let level_rclick = draw_levels(ui, ed, lanes, &geo, &t2x, &x2t);
     let level_rclick = draw_ducks(ui, ed, lanes, &geo, &t2x, &x2t) || level_rclick;
+    let level_rclick = draw_speed_zones(ui, ed, lanes, &geo, &t2x, &x2t, out) || level_rclick;
     let level_rclick = draw_fx_regions(ui, ed, lanes, &geo, &t2x, &x2t) || level_rclick;
     draw_fade_bumpers(ui, ed, lanes, &geo, &t2x, &x2t);
     // ---- titles on the Titles row: like clips (click selects, drag moves, edges trim,
@@ -1857,14 +1883,14 @@ Put the file back, or use Replace media."));
                             ed.title_sel = Some(i);
                         }
                     }
-                    let col = rgb(150, 110, 230);
+                    let col = th.title_clip;
                     ui.c.fill_round_rect(r, 3 * s, with_alpha(col, if sel { 250 } else { 205 }));
-                    ui.c.stroke_rect(r, if sel { 2 * s } else { 1 }, if sel { rgb(255, 255, 255) } else { with_alpha(0, 170) });
+                    ui.c.stroke_rect(r, if sel { 2 * s } else { 1 }, if sel { th.clip_ink } else { with_alpha(0, 170) });
                     ui.c.fill_rect(Rect::new(r.x + 2 * s, r.y + r.h / 3, s.max(1), r.h / 3), with_alpha(0xFF_FFFF, 160));
                     ui.c.fill_rect(Rect::new(r.right() - 3 * s, r.y + r.h / 3, s.max(1), r.h / 3), with_alpha(0xFF_FFFF, 160));
                     if r.w > 24 * s {
                         ui.c.push_clip(r.shrink(grab).intersect(&band));
-                        ui.text_left(Rect::new(r.x + grab + 2 * s, r.y, r.w - 2 * grab, r.h), &format!("T  {}", ed.titles[i].label()), rgb(255, 255, 255));
+                        ui.text_left(Rect::new(r.x + grab + 2 * s, r.y, r.w - 2 * grab, r.h), &format!("T  {}", ed.titles[i].label()), th.clip_ink);
                         ui.c.pop_clip();
                     }
                     ui.tip_hot(r, &format!("Title: {} - drag to move, edges to trim, double-click to change it in the Title designer, right-click for more, Delete removes it", ed.titles[i].label()));
@@ -1921,7 +1947,7 @@ Put the file back, or use Replace media."));
                     go = Some(i);
                 }
             }
-            let base = if now { rgb(255, 236, 160) } else { rgb(235, 235, 245) };
+            let base = if now { th.caption_now } else { th.caption_clip };
             ui.c.fill_round_rect(r, 3 * s, with_alpha(base, if hovered || dragging { 245 } else { 205 }));
             ui.c.stroke_rect(r, if dragging { 2 * s } else { 1 }, if dragging { th.accent } else { with_alpha(0, 160) });
             // Handles.
@@ -1929,7 +1955,7 @@ Put the file back, or use Replace media."));
             ui.c.fill_rect(Rect::new(r.right() - 3 * s, r.y + r.h / 4, s.max(1) * 2, r.h / 2), with_alpha(0, 120));
             if r.w > 20 * s {
                 ui.c.push_clip(r.shrink_xy(4 * s, 0).intersect(&lane));
-                ui.text_left(r.shrink_xy(5 * s, 0), &c.text.replace('\n', " "), rgb(20, 20, 24));
+                ui.text_left(r.shrink_xy(5 * s, 0), &c.text.replace('\n', " "), th.dark_ink);
                 ui.c.pop_clip();
             }
             ui.tip_hot(r, &format!("{}  ({:.1} s) - drag the sides to time it, the middle to move it; click: Transcript", c.text, c.end - c.start));
@@ -1965,7 +1991,7 @@ Put the file back, or use Replace media."));
                 let edge = if part == 1 { nb } else { na };
                 let ex = t2x(edge);
                 ui.c.push_clip(lanes);
-                ui.c.vline(ex, lanes.y, lanes.bottom(), s.max(1), with_alpha(rgb(255, 236, 160), 220));
+                ui.c.vline(ex, lanes.y, lanes.bottom(), s.max(1), with_alpha(th.caption_now, 220));
                 ui.c.pop_clip();
                 ui.st.cursor = if part == 2 { Cursor::Move } else { Cursor::ResizeH };
             }
@@ -2027,7 +2053,7 @@ Put the file back, or use Replace media."));
             let (cx, cy) = ((xa + xb) / 2, lr.y + lr.h / 2);
             let xr = Rect::new(cx - size / 2, cy - size / 2, size, size);
             let hot = lane_hover && Rect::new(xr.x - 2 * s, xr.y - 2 * s, xr.w + 4 * s, xr.h + 4 * s).contains(mx, my);
-            let col = if hot { rgb(255, 90, 90) } else { with_alpha(rgb(230, 60, 60), 200) };
+            let col = if hot { th.mark_area_hot } else { with_alpha(th.mark_area, 200) };
             let w = if hot { 3 * s } else { 2 * s };
             ui.c.line(xr.x, xr.y, xr.right(), xr.bottom(), w, col);
             ui.c.line(xr.x, xr.bottom(), xr.right(), xr.y, w, col);
@@ -2099,9 +2125,9 @@ Put the file back, or use Replace media."));
                 let t1 = snapped(ed, mx);
                 let (a, b) = (t0.min(t1), t0.max(t1));
                 let col = match ed.tool {
-                    Tool::Area => rgb(230, 70, 80),
-                    Tool::Highlight => rgb(250, 210, 60),
-                    _ => rgb(80, 150, 240),
+                    Tool::Area => th.mark_area,
+                    Tool::Highlight => th.mark_highlight,
+                    _ => th.mark_suggest,
                 };
                 ui.c.push_clip(lanes);
                 ui.c.fill_rect(Rect::new(t2x(a), lanes.y, (t2x(b) - t2x(a)).max(1), lanes.h), with_alpha(col, 50));
@@ -2111,7 +2137,7 @@ Put the file back, or use Replace media."));
                 let lw = ui.measure(&label) + 10 * s;
                 let lr = Rect::new(t2x(b) + 4 * s, (my - 10 * s).max(lanes.y), lw, ui.m.text_h() + 6 * s);
                 ui.c.fill_round_rect(lr, 3 * s, with_alpha(0, 180));
-                ui.text_center(lr, &label, rgb(255, 255, 255));
+                ui.text_center(lr, &label, th.clip_ink);
                 ui.c.pop_clip();
                 if !ui.inp.down[0] && ed.tool == Tool::Highlight {
                     ed.area_new = None;
@@ -2148,7 +2174,7 @@ Put the file back, or use Replace media."));
                 let t1 = at(ed, mx);
                 let (a, b) = (t0.min(t1), t0.max(t1));
                 if let Some((lr, _)) = geo.row(tr) {
-                    let col = rgb(255, 210, 80);
+                    let col = th.keyframe;
                     ui.c.push_clip(lanes);
                     ui.c.fill_rect(Rect::new(t2x(a), lr.y, (t2x(b) - t2x(a)).max(1), lr.h), with_alpha(col, 45));
                     ui.c.vline(t2x(a), lr.y, lr.bottom(), s.max(1), col);
@@ -2180,7 +2206,7 @@ Put the file back, or use Replace media."));
                     for g in ed.group_of(cid) {
                         if let Some(c) = ed.clip(g) {
                             if let Some((lr, _)) = geo.row(c.track) {
-                                ui.c.vline(xx, lr.y + 2 * s, lr.bottom() - 2 * s, s.max(1), rgb(255, 255, 255));
+                                ui.c.vline(xx, lr.y + 2 * s, lr.bottom() - 2 * s, s.max(1), th.clip_ink);
                             }
                         }
                     }
@@ -2606,10 +2632,10 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
                 let bpp = pcm.rate as f64 / PEAK_BLOCK as f64 / pxps; // peak blocks per pixel
                 let half = (body.h / 2 - s).max(1) as f32;
                 let a = if enabled { 255 } else { 110 };
-                let fill = with_alpha(mix(color, rgb(255, 255, 255), 90), a);
-                let core = with_alpha(mix(color, rgb(255, 255, 255), 200), a);
-                let edge = with_alpha(rgb(255, 255, 255), if enabled { 230 } else { 90 });
-                ui.c.hline(body.x, body.right(), cy, 1, with_alpha(mix(color, rgb(255, 255, 255), 60), a));
+                let fill = with_alpha(mix(color, ui.th.clip_ink, 90), a);
+                let core = with_alpha(mix(color, ui.th.clip_ink, 200), a);
+                let edge = with_alpha(ui.th.clip_ink, if enabled { 230 } else { 90 });
+                ui.c.hline(body.x, body.right(), cy, 1, with_alpha(mix(color, ui.th.clip_ink, 60), a));
                 let mut prev_h = 0;
                 let env = if wave.is_some() { super::compose::sound_envelope(c) } else { Vec::new() };
                 let rbpp = super::audio::RATE as f64 / PEAK_BLOCK as f64 / pxps;
@@ -2649,7 +2675,7 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
                 }
             }
             Some(AudioState::Loading(p)) => {
-                ui.c.hline(r.x + 2 * s, r.right() - 2 * s, cy, 1, with_alpha(rgb(255, 255, 255), 70));
+                ui.c.hline(r.x + 2 * s, r.right() - 2 * s, cy, 1, with_alpha(ui.th.clip_ink, 70));
                 let pct = p.load(std::sync::atomic::Ordering::Relaxed) / 10;
                 if body.w > 90 * s {
                     ui.text(body.x + 4 * s, cy - 3 * s, &format!("decoding {pct}%"), CLIP_TEXT_DIM);
@@ -2666,7 +2692,7 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
                     ui.tip(body, &full);
                 }
             }
-            None => ui.c.hline(r.x + 2 * s, r.right() - 2 * s, cy, 1, with_alpha(rgb(255, 255, 255), 70)),
+            None => ui.c.hline(r.x + 2 * s, r.right() - 2 * s, cy, 1, with_alpha(ui.th.clip_ink, 70)),
         }
     } else if !strip.is_empty() {
         // Film strip of thumbnails (dimmed when the track is hidden).
@@ -2682,7 +2708,7 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
         }
         ui.c.pop_clip();
     } else if r.w > 30 * s {
-        ui.icon(Rect::new(r.x + 3 * s, r.y + hh + 2 * s, r.h - hh - 4 * s, r.h - hh - 4 * s), Icon::Film, with_alpha(rgb(255, 255, 255), 80));
+        ui.icon(Rect::new(r.x + 3 * s, r.y + hh + 2 * s, r.h - hh - 4 * s, r.h - hh - 4 * s), Icon::Film, with_alpha(ui.th.clip_ink, 80));
     }
     if offline {
         cross_hatch(ui, r, ui.th.offline);
@@ -2697,6 +2723,8 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
         let mut tags = Vec::new();
         if c.speed == 0.0 {
             tags.push("Freeze".to_string());
+        } else if c.has_ramp() {
+            tags.push("Speed zone".to_string());
         } else if c.speed != 1.0 {
             tags.push(format!("{}x", super::editor::fmt_speed(c.speed)));
         }
@@ -2720,7 +2748,7 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
         ui.c.pop_clip();
     }
     if selected {
-        ui.c.stroke_rect(r, (2 * s).max(2), rgb(255, 255, 255));
+        ui.c.stroke_rect(r, (2 * s).max(2), ui.th.clip_ink);
     } else {
         ui.c.stroke_rect(r, 1, with_alpha(rgb(0, 0, 0), 120));
     }
@@ -2985,6 +3013,18 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
                 }
                 y += rh + 3 * s;
             }
+            // An overlay over another clip: follow something in it (from the playhead on).
+            if c.kind == TrackKind::Video && ed.tracking.is_none() && ed.clips.iter().any(|o| o.kind == TrackKind::Video && o.track > c.track && o.start < c.end() && c.start < o.end()) {
+                let label = "Follow what's under it";
+                let bw = (ui.measure(label) + 20 * s).min(kw);
+                let br = Rect::new(kx, y, bw, rh);
+                ui.tip(br, "From the playhead on, this clip moves with whatever is under its middle in the clip below (a sticker on a face, a title on a car), as keyframes. Back to the start: the clip menu. One undo takes it back");
+                if ui.button(id("insp-follow"), br, label) {
+                    let t = ed.program.position;
+                    ed.notice = Some(ed.start_follow(c.id, t, false));
+                }
+                y += rh + 3 * s;
+            }
             // Reframe for vertical, and colour match (to the clip before, or another selected clip).
             if c.kind == TrackKind::Video && c.speed > 0.0 {
                 let label = if ed.reframe.is_some() { "Reframing..." } else { "Reframe for vertical" };
@@ -3009,8 +3049,23 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
                 }
                 y += rh + 3 * s;
             }
+            // Speed zone: every point's moment and speed, exactly (fine control).
+            if c.has_ramp() {
+                y = speed_zone_rows(ui, ed, c, kx, kw, y);
+            }
             // Speed ramps at the playhead.
             if c.speed > 0.0 && !c.reverse {
+                if !c.has_ramp() {
+                    let label = "Add a speed zone here";
+                    let bw = (ui.measure(label) + 20 * s).min(kw);
+                    let br = Rect::new(kx, y, bw, rh);
+                    ui.tip(br, "A speed zone at the playhead, like a volume zone: drag its middle up for faster, down for slower; add points (right-click it) for fast, slow motion and back in one zone. The clip gets shorter or longer to fit");
+                    if ui.button(id("insp-szone"), br, label) {
+                        let t = ed.program.position;
+                        ed.notice = Some(ed.add_speed_zone(c.id, t));
+                    }
+                    y += rh + 3 * s;
+                }
                 let mut x = kx;
                 let slow = format!("Ramp to {}x", super::editor::fmt_speed(ed.ramp_slow));
                 for (k, (label, to, tip)) in [
@@ -3172,7 +3227,7 @@ fn tool_tile(ui: &mut Ui, wid: u64, r: Rect, icon: Icon, label: &str, key: &str,
     // plain buttons with the fade outline.
     let rad = ui.radius();
     if on {
-        ui.c.fill_round_rect(r, rad, if b.hovered { crate::gfx::mix(accent, rgb(255, 255, 255), 50) } else { accent });
+        ui.c.fill_round_rect(r, rad, if b.hovered { crate::gfx::mix(accent, th.clip_ink, 50) } else { accent });
     } else {
         ui.button_face(r, rad, &b, true);
     }
@@ -3221,8 +3276,8 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let n_flags = ed.areas.len();
     let groups: [(&[Result<Tool, u8>], u32); 4] = [
         (&[Ok(Tool::Select), Ok(Tool::Razor), Ok(Tool::Ripple), Ok(Tool::Slip)], th.accent),
-        (&[Ok(Tool::Area), Ok(Tool::Suggest), Ok(Tool::Highlight)], rgb(230, 90, 90)),
-        (&[Ok(Tool::Duck)], rgb(255, 200, 70)),
+        (&[Ok(Tool::Area), Ok(Tool::Suggest), Ok(Tool::Highlight)], th.mark_area),
+        (&[Ok(Tool::Duck)], th.mark_duck),
         (&[Err(0), Err(1)], th.accent),
     ];
     // Columns on a fixed grid.
@@ -3270,7 +3325,7 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
         match t {
             Ok(tool) => {
-                let accent = if tool == Tool::Suggest { rgb(80, 150, 240) } else { accent };
+                let accent = if tool == Tool::Suggest { th.mark_suggest } else { accent };
                 let key = ed.tool_key(tool);
                 let (clicked, hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), tool.short(), &key, ed.tool == tool, accent);
                 if clicked {
@@ -3461,16 +3516,16 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
     };
     let mb = ui.behave(id_n("mx-mute", key), mr);
     ui.tip(mr, "Mute");
-    let bg = if v.muted { rgb(210, 70, 60) } else if mb.hovered { th.button_hover } else { th.button };
+    let bg = if v.muted { th.mute } else if mb.hovered { th.button_hover } else { th.button };
     ui.c.fill_round_rect(mr, 2 * s, bg);
-    ui.text_center(mr, "M", if v.muted { rgb(255, 255, 255) } else { th.text_dim });
+    ui.text_center(mr, "M", if v.muted { th.clip_ink } else { th.text_dim });
     out.toggle_mute = mb.clicked;
     if let (Some(solo), Some(r)) = (v.solo, sr2) {
         let sb = ui.behave(id_n("mx-solo", key), r);
         ui.tip(r, "Solo: hear only the soloed tracks");
-        let bg = if solo { rgb(240, 180, 40) } else if sb.hovered { th.button_hover } else { th.button };
+        let bg = if solo { th.solo } else if sb.hovered { th.button_hover } else { th.button };
         ui.c.fill_round_rect(r, 2 * s, bg);
-        ui.text_center(r, "S", if solo { rgb(20, 20, 20) } else { th.text_dim });
+        ui.text_center(r, "S", if solo { th.dark_ink } else { th.text_dim });
         out.toggle_solo = sb.clicked;
     }
     let dbl = db_label(*v.volume);
@@ -4730,7 +4785,7 @@ mod tests {
 /// Returns true when a right-click was used here.
 fn draw_levels(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64) -> bool {
     let s = ui.s();
-    let col = rgb(255, 210, 80);
+    let col = ui.th.keyframe;
     let mut used = false;
     if !ui.inp.down[0] {
         ed.level_drag = None;
@@ -4805,8 +4860,8 @@ fn draw_levels(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &dyn F
             }
             let hot = b.hovered || b.held;
             let d = if hot { 6 * s } else { 4 * s };
-            ui.c.fill_triangle([(hx, hy - d), (hx + d, hy), (hx - d, hy)], if hot { rgb(255, 255, 255) } else { col });
-            ui.c.fill_triangle([(hx, hy + d), (hx + d, hy), (hx - d, hy)], if hot { rgb(255, 255, 255) } else { col });
+            ui.c.fill_triangle([(hx, hy - d), (hx + d, hy), (hx - d, hy)], if hot { ui.th.clip_ink } else { col });
+            ui.c.fill_triangle([(hx, hy + d), (hx + d, hy), (hx - d, hy)], if hot { ui.th.clip_ink } else { col });
         }
     }
     used
@@ -4850,7 +4905,7 @@ fn draw_fx_regions(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &d
             if bar.intersect(&band).h < 4 * s {
                 continue;
             }
-            let col = if g.is_audio() { rgb(255, 165, 60) } else { rgb(200, 120, 255) };
+            let col = if g.is_audio() { ui.th.group_audio } else { ui.th.group_video };
             let sel = ed.fx_sel == Some(g.id);
             let (fi, fo) = (t2x(g.start + g.fade_in).clamp(xa, xb), t2x(g.end - g.fade_out).clamp(xa, xb));
             ui.c.push_clip(band);
@@ -4861,13 +4916,13 @@ fn draw_fx_regions(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &d
             ui.c.fill_triangle([(xa, bot), (fi, top), (fi, bot)], with_alpha(col, 150));
             ui.c.fill_triangle([(fo, top), (xb, bot), (fo, bot)], with_alpha(col, 150));
             if sel {
-                ui.c.stroke_rect(bar, 2 * s, rgb(255, 255, 255));
+                ui.c.stroke_rect(bar, 2 * s, ui.th.clip_ink);
             } else {
                 ui.c.stroke_rect(bar, 1, col);
             }
             let vis = bar.intersect(&lanes);
             if vis.w > 30 * s {
-                ui.text_left(vis.shrink_xy(5 * s, 0), &g.label, rgb(20, 20, 24));
+                ui.text_left(vis.shrink_xy(5 * s, 0), &g.label, ui.th.dark_ink);
             }
             ui.c.pop_clip();
             // Parts: ends, fade triangles (wide enough, or selected), the body.
@@ -4942,14 +4997,14 @@ fn draw_fx_regions(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &d
                 }
                 if part >= 3 {
                     let x = pr.x + pr.w / 2;
-                    let fill = if b.hovered || b.held { rgb(255, 255, 255) } else { col };
+                    let fill = if b.hovered || b.held { ui.th.clip_ink } else { col };
                     ui.c.push_clip(band);
                     ui.c.fill_triangle([(x - tri / 2 - s, bar.y - tri + s), (x + tri / 2 + s, bar.y - tri + s), (x, bar.y + s)], fill);
                     ui.c.pop_clip();
                 } else if part < 2 && (b.hovered || b.held || sel) {
                     ui.c.push_clip(band);
                     let x = if part == 0 { xa } else { xb - 3 * s };
-                    ui.c.fill_rect(Rect::new(x, bar.y, 3 * s, bar.h), rgb(255, 255, 255));
+                    ui.c.fill_rect(Rect::new(x, bar.y, 3 * s, bar.h), ui.th.clip_ink);
                     ui.c.pop_clip();
                 }
             }
@@ -5017,7 +5072,7 @@ fn draw_fade_bumpers(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: 
                 ed.open_fade_box(cid, hx, hr.bottom());
             }
             let hot = b.hovered || b.held;
-            let col = if hot { rgb(255, 255, 255) } else { rgb(255, 210, 80) };
+            let col = if hot { ui.th.clip_ink } else { ui.th.keyframe };
             ui.c.fill_round_rect(hr, 2 * s, col);
             ui.c.stroke_rect(hr, 1, with_alpha(0, 200));
         }
@@ -5029,7 +5084,7 @@ fn draw_fade_bumpers(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: 
 /// removes it. Before the ruler takes its clicks.
 fn highlight_strips(ui: &mut Ui, ed: &mut Editor, ruler: Rect, lanes: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, out: &mut Vec<Action>) {
     let s = ui.s();
-    let col = rgb(250, 210, 60);
+    let col = ui.th.mark_highlight;
     if !ui.inp.down[0] {
         if let Some((id, _)) = ed.hl_edge.take() {
             ed.retake_highlight(id);
@@ -5079,10 +5134,10 @@ fn highlight_strips(ui: &mut Ui, ed: &mut Editor, ruler: Rect, lanes: Rect, t2x:
         ui.c.fill_rect(Rect::new(strip.x, strip.y, 2 * s, strip.h), rgb(120, 90, 0));
         ui.c.fill_rect(Rect::new(strip.right() - 2 * s, strip.y, 2 * s, strip.h), rgb(120, 90, 0));
         if has_x {
-            ui.c.fill_round_rect(xr, xs / 2, if xb.hovered { rgb(220, 60, 50) } else { rgb(90, 60, 10) });
+            ui.c.fill_round_rect(xr, xs / 2, if xb.hovered { ui.th.danger } else { rgb(90, 60, 10) });
             let (p, q) = (xr.shrink(3 * s), s.max(1));
-            ui.c.line(p.x, p.y, p.right(), p.bottom(), q, rgb(255, 255, 255));
-            ui.c.line(p.x, p.bottom(), p.right(), p.y, q, rgb(255, 255, 255));
+            ui.c.line(p.x, p.y, p.right(), p.bottom(), q, ui.th.clip_ink);
+            ui.c.line(p.x, p.bottom(), p.right(), p.y, q, ui.th.clip_ink);
             ui.tip(xr, "Remove this highlight (its clips stay; Ctrl+Z brings it back)");
             if xb.clicked {
                 remove = Some(hid);
@@ -5107,7 +5162,7 @@ fn highlight_tint(ui: &mut Ui, ed: &Editor, lanes: Rect, t2x: &dyn Fn(f64) -> i3
     for h in &ed.highlights {
         let (xa, xb) = (t2x(h.start), t2x(h.end));
         if xb >= lanes.x && xa <= lanes.right() {
-            ui.c.fill_rect(Rect::new(xa, lanes.y, (xb - xa).max(1), lanes.h), with_alpha(rgb(250, 210, 60), 26));
+            ui.c.fill_rect(Rect::new(xa, lanes.y, (xb - xa).max(1), lanes.h), with_alpha(ui.th.mark_highlight, 26));
         }
     }
     ui.c.pop_clip();
@@ -5186,12 +5241,259 @@ fn transition_marks(ui: &mut Ui, ed: &mut Editor, geo: &Geo, lanes: Rect, t2x: &
                 }
             }
             if sel {
-                ui.c.stroke_rect(mark.shrink(-s), 2 * s, rgb(255, 255, 255));
-                ui.c.fill_rect(Rect::new(mark.x - s, mark.y, 2 * s, mark.h), rgb(255, 255, 255));
-                ui.c.fill_rect(Rect::new(mark.right() - s, mark.y, 2 * s, mark.h), rgb(255, 255, 255));
+                ui.c.stroke_rect(mark.shrink(-s), 2 * s, ui.th.clip_ink);
+                ui.c.fill_rect(Rect::new(mark.x - s, mark.y, 2 * s, mark.h), ui.th.clip_ink);
+                ui.c.fill_rect(Rect::new(mark.right() - s, mark.y, 2 * s, mark.h), ui.th.clip_ink);
             }
         }
     }
+}
+
+/// The Inspector's speed zone: a row per point (its place on the timeline,
+/// nudged a frame at a time, and its speed, stepped), then Add a point at the
+/// playhead and Remove the zone. Returns the y below it.
+fn speed_zone_rows(ui: &mut Ui, ed: &mut Editor, c: &Clip, kx: i32, kw: i32, mut y: i32) -> i32 {
+    use crate::app::ramp::{is_edge, snap_speed, MAX, MIN};
+    let th = ui.th;
+    let s = ui.s();
+    let rh = ui.m.row_h;
+    ui.text_left(Rect::new(kx, y + 2 * s, kw, rh), &format!("Speed zone ({} points)", c.ramp.len()), th.text_faint);
+    y += rh + 2 * s;
+    let bw = 20 * s;
+    let mut change: Option<(usize, f64, f64)> = None;
+    let mut remove = None;
+    let f = ed.frame();
+    for (k, p) in c.ramp.iter().enumerate() {
+        let t = c.t_at(p.at);
+        let edge = is_edge(&c.ramp, k, c.speed);
+        // [x] [-] time [+]   [-] speed [+]   (from the right: speed, then time)
+        let xr = Rect::new(kx + kw - bw, y, bw, rh);
+        let sp_plus = Rect::new(xr.x - bw - 6 * s, y, bw, rh);
+        let sp_val = Rect::new(sp_plus.x - 46 * s, y, 46 * s, rh);
+        let sp_minus = Rect::new(sp_val.x - bw, y, bw, rh);
+        let t_plus = Rect::new(sp_minus.x - bw - 6 * s, y, bw, rh);
+        let t_minus = Rect::new(kx, y, bw, rh);
+        let t_val = Rect::new(t_minus.right(), y, (t_plus.x - t_minus.right()).max(0), rh);
+        ui.text_center(t_val, &ed.timecode(t), th.text);
+        ui.tip(t_val, "Where the point is on the timeline (the moment of the footage it is on stays with it)");
+        if ui.button(id_n("sz-tm", k), t_minus, "<") {
+            change = Some((k, c.src_at(t - f), p.speed));
+        }
+        ui.tip(t_minus, "A frame earlier");
+        if ui.button(id_n("sz-tp", k), t_plus, ">") {
+            change = Some((k, c.src_at(t + f), p.speed));
+        }
+        ui.tip(t_plus, "A frame later");
+        if edge {
+            ui.text_center(Rect::new(sp_minus.x, y, sp_plus.right() - sp_minus.x, rh), &format!("{}x", super::editor::fmt_speed(p.speed)), th.text_faint);
+            ui.tip(Rect::new(sp_minus.x, y, sp_plus.right() - sp_minus.x, rh), "The zone starts / ends here at the clip's own speed");
+        } else {
+            ui.text_center(sp_val, &format!("{}x", super::editor::fmt_speed(p.speed)), th.text);
+            if ui.button(id_n("sz-sm", k), sp_minus, "-") {
+                change = Some((k, p.at, snap_speed((p.speed / 1.1).max(MIN))));
+            }
+            ui.tip(sp_minus, "Slower");
+            if ui.button(id_n("sz-sp", k), sp_plus, "+") {
+                change = Some((k, p.at, snap_speed((p.speed * 1.1).min(MAX))));
+            }
+            ui.tip(sp_plus, "Faster");
+        }
+        if ui.button(id_n("sz-x", k), xr, "x") {
+            remove = Some(k);
+        }
+        ui.tip(xr, "Remove this point (with two left, the whole zone)");
+        y += rh + 2 * s;
+    }
+    if let Some((k, at, sp)) = change {
+        let mut keys = c.ramp.clone();
+        let lo = if k > 0 { keys[k - 1].at } else { f64::NEG_INFINITY };
+        let hi = keys.get(k + 1).map_or(f64::INFINITY, |n| n.at);
+        keys[k].at = at.clamp(lo, hi);
+        keys[k].speed = sp;
+        ed.notice = Some(ed.set_ramp(c.id, keys, "Adjust speed zone"));
+    }
+    if let Some(k) = remove {
+        ed.notice = Some(ed.ramp_remove_point(c.id, k));
+    }
+    let mut x = kx;
+    for (k, label) in [(0, "Add a point at the playhead"), (1, "Remove the zone")] {
+        let w = (ui.measure(label) + 16 * s).min(kw);
+        if x + w > kx + kw && x > kx {
+            x = kx;
+            y += rh + 3 * s;
+        }
+        let br = Rect::new(x, y, w, rh);
+        if ui.button(id_n("sz-act", k), br, label) {
+            let t = ed.program.position;
+            ed.notice = Some(if k == 0 { ed.ramp_add_point(c.id, t) } else { ed.remove_speed_zone(c.id) });
+        }
+        x += w + 4 * s;
+    }
+    y + rh + 6 * s
+}
+
+/// Speed zones on clips, drawn like volume zones: the speed as a line over
+/// the clip (1x across the middle, faster higher, slower lower: each step up
+/// doubles it), with a handle on every point and on the middle of every part.
+/// Ticks along the clip's top mark each second of footage (closer together
+/// where it plays faster). Drag a point: its moment and speed (Ctrl: only
+/// its speed, Shift: only its moment; the zone's end points only move, with
+/// Ctrl their ramp moves along). Drag a part's middle: that part faster /
+/// slower (Ctrl: the part moves along the footage). Alt+click: the
+/// Inspector's fine control. Right-click: the zone's menu.
+fn draw_speed_zones(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, out: &mut Vec<Action>) -> bool {
+    use crate::app::ramp::{dragged, is_edge, snap_speed, RampDrag, MAX, MIN};
+    let s = ui.s();
+    let col = ui.th.zone_speed;
+    let mut used = false;
+    if !ui.inp.down[0] {
+        ed.ramp_drag = None;
+    }
+    let (ctrl, shift, alt) = (ui.inp.mods.ctrl, ui.inp.mods.shift, ui.inp.mods.alt);
+    // On the video clip of a group (its sound has the same zone), else on the clip.
+    let ids: Vec<u64> = ed
+        .clips
+        .iter()
+        .filter(|c| c.has_ramp() && (c.kind == TrackKind::Video || !ed.clips.iter().any(|o| c.link != 0 && o.link == c.link && o.kind == TrackKind::Video)))
+        .map(|c| c.id)
+        .collect();
+    for id in ids {
+        let Some(c) = ed.clip(id).cloned() else { continue };
+        let Some((lr, sec)) = geo.row(c.track) else { continue };
+        let (x0, x1) = (t2x(c.start), t2x(c.end()));
+        let area = Rect::new(x0, lr.y, (x1 - x0).max(1), lr.h).intersect(&sec).intersect(&lanes);
+        if area.w <= 0 || area.h <= 12 * s {
+            continue;
+        }
+        let top = lr.y + 8 * s;
+        let h = (lr.h - 16 * s).max(8);
+        let mid = top + h / 2;
+        let half = h as f64 / 2.0;
+        let y_of = |sp: f64| (mid - (sp.max(1e-3).log2() / 4.0 * half) as i32).clamp(top, top + h);
+        let sp_of = |y: i32| snap_speed(2f64.powf((mid - y) as f64 / half * 4.0).clamp(MIN, MAX));
+        let map = c.speed_map();
+        ui.c.push_clip(area);
+        // Each second of footage: a tick along the top.
+        let (ua, ub) = (c.in_point, c.src_end());
+        let mut u = ua.ceil();
+        let mut ticks = 0;
+        while u < ub && ticks < 4000 {
+            let x = t2x(c.start + map.tau_at(u));
+            if x >= area.x && x <= area.right() {
+                ui.c.vline(x, lr.y + 2 * s, lr.y + 6 * s, 1, with_alpha(col, 200));
+            }
+            u += 1.0;
+            ticks += 1;
+        }
+        // The clip's own speed, and the zone's speed along it.
+        let yb = y_of(c.speed);
+        ui.c.hline(area.x, area.right(), yb, 1, with_alpha(col, 80));
+        let step = (2 * s).max(1);
+        let mut prev: Option<(i32, i32)> = None;
+        let mut x = area.x;
+        while x <= area.right() {
+            let y = y_of(map.speed_at(map.src_at(x2t(x) - c.start)));
+            ui.c.fill_rect(Rect::new(x, y.min(yb), step, (y - yb).abs().max(1)), with_alpha(col, 40));
+            if let Some((px, py)) = prev {
+                ui.c.line(px, py, x, y, s.max(1), col);
+            }
+            prev = Some((x, y));
+            x += step;
+        }
+        ui.c.pop_clip();
+        // Handles: the parts' middles, then the points (on top).
+        let keys = c.ramp.clone();
+        let n = keys.len();
+        let kx = |k: usize| t2x(c.start + map.tau_at(keys[k].at));
+        let mut spots: Vec<(u8, usize, i32, i32)> = Vec::new();
+        for k in 0..n.saturating_sub(1) {
+            let (xa, xb) = (kx(k), kx(k + 1));
+            if xb - xa >= 28 * s {
+                spots.push((1, k, (xa + xb) / 2, y_of(map.speed_at((keys[k].at + keys[k + 1].at) / 2.0))));
+            }
+        }
+        for k in 0..n {
+            // A step (two points on one moment): side by side, the speed
+            // before it on the left, after it on the right.
+            let same = |a: usize, b: usize| b < n && (keys[a].at - keys[b].at).abs() < 1e-9;
+            let nudge = if k > 0 && same(k - 1, k) { 6 * s } else if same(k, k + 1) { -6 * s } else { 0 };
+            spots.push((0, k, kx(k) + nudge, y_of(keys[k].speed)));
+        }
+        for (part, k, hx, hy) in spots {
+            let hr = Rect::new(hx - 6 * s, hy - 6 * s, 12 * s, 12 * s);
+            if !area.contains(hx.clamp(area.x, area.right() - 1), hy) || hx < area.x - 6 * s || hx > area.right() + 6 * s {
+                continue;
+            }
+            let b = ui.behave(id_n(&format!("rz-{id}-{part}"), k), hr);
+            let edge = part == 0 && is_edge(&keys, k, c.speed);
+            let tip = match part {
+                0 if edge => format!("Speed zone {}: drag to move it (Ctrl: its ramp moves along). Right-click for options, Alt+click for fine control", if k == 0 { "start" } else { "end" }),
+                0 => format!("Speed point {}x: drag (Ctrl: only the speed, Shift: only the moment). Right-click for options, Alt+click for fine control", super::editor::fmt_speed(keys[k].speed)),
+                _ => "This part of the speed zone: drag up = faster, down = slower (Ctrl: move it along). Right-click for options, Alt+click for fine control".to_string(),
+            };
+            ui.tip(hr, &tip);
+            if b.hovered && ui.inp.pressed[0] && alt {
+                // Fine control: the clip in the Inspector.
+                ed.selected = ed.group_of(id);
+                ed.ramp_drag = None;
+                ui.st.active = 0;
+                out.push(Action::ShowPanel(PanelId::Inspector));
+                out.push(Action::Notify("The speed zone's points are in the Inspector: exact moments and speeds".into()));
+                used = true;
+                break;
+            }
+            if b.held && ui.inp.pressed[0] {
+                ed.record_edit("Adjust speed zone");
+                ed.ramp_drag = Some(RampDrag { clip: id, part, idx: k, ctrl, shift, keys: keys.clone(), before: c.clone(), t0: x2t(ui.inp.mx) });
+            }
+            if b.held && ed.ramp_drag.as_ref().is_some_and(|d| d.clip == id && d.part == part && d.idx == k) {
+                if let Some(d) = ed.ramp_drag.clone() {
+                    // A point keeps where it was grabbed (a step's halves sit beside their moment).
+                    let t = match d.keys.get(d.idx) {
+                        Some(k) if d.part == 0 => d.before.t_at(k.at) + x2t(ui.inp.mx) - d.t0,
+                        _ if d.shift => x2t(ui.inp.mx),
+                        _ => ed.snap_frame(x2t(ui.inp.mx)),
+                    };
+                    let nk = dragged(&d, t, sp_of(ui.inp.my));
+                    if nk != c.ramp {
+                        let _ = ed.set_ramp_now(id, nk);
+                    }
+                }
+                ui.st.cursor = if part == 1 && !ctrl { Cursor::ResizeV } else { Cursor::Move };
+            }
+            if b.hovered && ui.inp.pressed[1] {
+                ed.ramp_menu = Some((ui.inp.mx, ui.inp.my, id, k, part, x2t(ui.inp.mx)));
+                used = true;
+                break;
+            }
+            let hot = b.hovered || b.held;
+            let fill = if hot { ui.th.clip_ink } else { col };
+            if part == 1 {
+                ui.c.fill_round_rect(Rect::new(hx - 7 * s, hy - 3 * s, 14 * s, 6 * s), 2 * s, fill);
+            } else {
+                let d = 5 * s;
+                ui.c.fill_triangle([(hx, hy - d), (hx + d, hy), (hx - d, hy)], fill);
+                ui.c.fill_triangle([(hx - d, hy), (hx + d, hy), (hx, hy + d)], fill);
+            }
+            // The speed, while dragging or pointing, and on parts with room.
+            let label_it = hot || (part == 1 && keys.get(k).zip(keys.get(k + 1)).is_some_and(|(a, b)| (a.speed - b.speed).abs() < 1e-6));
+            if label_it {
+                let sp = if part == 0 { keys[k].speed } else { map.speed_at((keys[k].at + keys.get(k + 1).map_or(keys[k].at, |n| n.at)) / 2.0) };
+                let label = format!("{}x", super::editor::fmt_speed(sp));
+                let lw = ui.measure(&label) + 8 * s;
+                let ly = if hy + 8 * s + ui.m.text_h() < area.bottom() { hy + 7 * s } else { hy - 9 * s - ui.m.text_h() };
+                let lrr = Rect::new(hx - lw / 2, ly, lw, ui.m.text_h() + 2 * s);
+                ui.c.push_clip(area);
+                ui.c.fill_round_rect(lrr, 2 * s, with_alpha(0, 170));
+                ui.text_center(lrr, &label, col);
+                ui.c.pop_clip();
+            }
+        }
+        if used {
+            break;
+        }
+    }
+    used
 }
 
 /// Ducks on audio tracks: a shaded dip with three handles - its start and end
@@ -5200,7 +5502,7 @@ fn transition_marks(ui: &mut Ui, ed: &mut Editor, geo: &Geo, lanes: Rect, t2x: &
 fn draw_ducks(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64) -> bool {
     use crate::app::audio::LEVEL_RAMP;
     let s = ui.s();
-    let col = rgb(110, 200, 255);
+    let col = ui.th.zone_volume;
     let mut used = false;
     if !ui.inp.down[0] {
         ed.duck_drag = None;
@@ -5289,7 +5591,7 @@ fn draw_ducks(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &dyn Fn
                     break;
                 }
                 let hot = b.hovered || b.held;
-                let fill = if hot { rgb(255, 255, 255) } else { col };
+                let fill = if hot { ui.th.clip_ink } else { col };
                 if part == 2 {
                     ui.c.fill_round_rect(hr.shrink(s), 2 * s, fill);
                     if hot || xb - xa > 90 * s {
@@ -5321,7 +5623,7 @@ fn draw_ducks(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &dyn Fn
 fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, pxps: f64) {
     let s = ui.s();
     let half = 0.5 / ed.fps.max(1.0);
-    let tcol = rgb(250, 210, 90);
+    let tcol = ui.th.mark_highlight;
     // A solid block over the cut (or at a lone edge) the height of the clip,
     // showing the transition itself half way through (between two stand-in
     // shots), labelled when there's room.
@@ -5371,8 +5673,8 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, pxps: f64) {
                 continue;
             }
             let xk = x0 + ((t - c.start) * pxps) as i32;
-            ui.c.fill_triangle([(xk, yk - d), (xk + d, yk), (xk - d, yk)], rgb(255, 220, 90));
-            ui.c.fill_triangle([(xk - d, yk), (xk + d, yk), (xk, yk + d)], rgb(255, 220, 90));
+            ui.c.fill_triangle([(xk, yk - d), (xk + d, yk), (xk - d, yk)], ui.th.keyframe);
+            ui.c.fill_triangle([(xk - d, yk), (xk + d, yk), (xk, yk + d)], ui.th.keyframe);
         }
     }
     if c.kind == TrackKind::Video && (!c.vfx.is_empty() || !c.xf.is_identity() || !c.keys.is_empty()) {
@@ -5381,7 +5683,7 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, pxps: f64) {
         if cr.w > tw + 10 * s {
             let tr = Rect::new(x1 - tw - 3 * s, cr.y + 2 * s, tw, ui.m.text_h() + 2 * s);
             ui.c.fill_round_rect(tr, 2 * s, rgb(40, 150, 200));
-            ui.text_center(tr, tag, rgb(255, 255, 255));
+            ui.text_center(tr, tag, ui.th.clip_ink);
             ui.tip(tr, &c.vfx.summary().into_iter().chain(c.xf.summary()).collect::<Vec<_>>().join(", "));
         }
     }
@@ -5391,19 +5693,19 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, pxps: f64) {
         let fi = (c.afx.fade_in * pxps) as i32;
         if fi > 1 {
             ui.c.fill_triangle([(x0, cr.y), (x0 + fi, cr.y), (x0, cr.bottom())], shade);
-            ui.c.line(x0, cr.bottom(), x0 + fi, cr.y, 1, rgb(255, 255, 255));
+            ui.c.line(x0, cr.bottom(), x0 + fi, cr.y, 1, ui.th.clip_ink);
         }
         let fo = (c.afx.fade_out * pxps) as i32;
         if fo > 1 {
             ui.c.fill_triangle([(x1 - fo, cr.y), (x1, cr.y), (x1, cr.bottom())], shade);
-            ui.c.line(x1 - fo, cr.y, x1, cr.bottom(), 1, rgb(255, 255, 255));
+            ui.c.line(x1 - fo, cr.y, x1, cr.bottom(), 1, ui.th.clip_ink);
         }
         let tag = "fx";
         let tw = ui.measure(tag) + 8 * s;
         if cr.w > tw + 10 * s {
             let tr = Rect::new(x1 - tw - 3 * s, cr.y + 2 * s, tw, ui.m.text_h() + 2 * s);
             ui.c.fill_round_rect(tr, 2 * s, rgb(150, 90, 220));
-            ui.text_center(tr, tag, rgb(255, 255, 255));
+            ui.text_center(tr, tag, ui.th.clip_ink);
         }
     }
 }
@@ -5414,9 +5716,9 @@ fn area_col(q: &super::editor::areas::Area) -> u32 {
     // Orange: found automatically (quiet times). Blue: a recommendation (open);
     // purple: an area that will be cut (closed). Highlights are yellow (their own strip).
     match (q.kind, q.remove) {
-        (MarkKind::Quiet, _) => rgb(245, 140, 50),
-        (_, true) => rgb(160, 90, 235),
-        (_, false) => rgb(70, 145, 240),
+        (MarkKind::Quiet, _) => crate::ui::theme::current().mark_quiet,
+        (_, true) => crate::ui::theme::current().mark_should_cut,
+        (_, false) => crate::ui::theme::current().mark_suggest,
     }
 }
 
@@ -5623,22 +5925,22 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
         if pen_room > 0 {
             // A pencil: a slanted stroke with a tip.
             let pr = Rect::new(strip.right() - grab - 31 * s, strip.y, 14 * s, strip.h);
-            let ink = with_alpha(rgb(230, 230, 230), 220);
+            let ink = with_alpha(ui.th.clip_ink, 220);
             ui.c.line(pr.x + 3 * s, pr.bottom() - 4 * s, pr.right() - 4 * s, pr.y + 3 * s, (s + s / 2).max(1), ink);
             ui.c.fill_rect(Rect::new(pr.x + 2 * s, pr.bottom() - 4 * s, 2 * s, 2 * s), ink);
         }
         if strip.w > 50 * s {
             let room = Rect::new(strip.x + 8 * s, strip.y, strip.w - 30 * s - pen_room, strip.h);
             ui.c.push_clip(room.intersect(&lanes));
-            ui.text_center(room, &label, rgb(255, 255, 255));
+            ui.text_center(room, &label, ui.th.clip_ink);
             ui.c.pop_clip();
         }
         if strip.w >= 40 * s {
             let bin = Rect::new(strip.right() - grab - 15 * s, strip.y, 14 * s, strip.h);
             if bin_hot == Some(i) {
-                ui.c.fill_round_rect(bin.shrink_xy(0, s), 2 * s, rgb(255, 60, 60));
+                ui.c.fill_round_rect(bin.shrink_xy(0, s), 2 * s, ui.th.mark_area_hot);
             }
-            let ink = if bin_hot == Some(i) { rgb(255, 255, 255) } else { with_alpha(rgb(230, 230, 230), 220) };
+            let ink = if bin_hot == Some(i) { ui.th.clip_ink } else { with_alpha(ui.th.clip_ink, 220) };
             // A little bin: lid and body.
             let (cx, cy) = (bin.cx(), bin.cy());
             ui.c.fill_rect(Rect::new(cx - 4 * s, cy - 4 * s, 8 * s, s.max(1)), ink);
@@ -5648,7 +5950,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
         if let Some(t) = &q.tr {
             let bx = Rect::new(sa.max(lanes.x) + 2 * s, strip.y - 15 * s, 18 * s, 13 * s);
             if bx.y > lanes.y {
-                let ink = if q.remove { rgb(250, 210, 90) } else { with_alpha(rgb(250, 210, 90), 110) };
+                let ink = if q.remove { ui.th.mark_highlight } else { with_alpha(ui.th.mark_highlight, 110) };
                 ui.c.fill_round_rect(bx, 3 * s, with_alpha(0, 190));
                 ui.c.line(bx.x + 3 * s, bx.y + 3 * s, bx.right() - 3 * s, bx.bottom() - 3 * s, 1, ink);
                 ui.c.line(bx.x + 3 * s, bx.bottom() - 3 * s, bx.right() - 3 * s, bx.y + 3 * s, 1, ink);
@@ -5664,7 +5966,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
             }
         }
         if sel_area == Some(i) {
-            ui.c.stroke_rect(strip.shrink(-s), 2 * s, rgb(255, 255, 255));
+            ui.c.stroke_rect(strip.shrink(-s), 2 * s, ui.th.clip_ink);
         }
         // The handles, with their times, only while Ctrl is held.
         if resizing {
@@ -5672,7 +5974,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
                 let h = hot == Some((i, part)) || active == Some((i, part));
                 let w = if h { 7 * s } else { 5 * s };
                 let gr = Rect::new(x - w / 2, strip.y - s, w, strip.h + 2 * s);
-                ui.c.fill_rect(gr, if h { rgb(255, 255, 255) } else { col });
+                ui.c.fill_rect(gr, if h { ui.th.clip_ink } else { col });
                 ui.c.stroke_rect(gr, 1, with_alpha(0, 220));
                 let tc = short_tc(t, ed.fps);
                 let tw = ui.measure(&tc) + 8 * s;
@@ -5680,7 +5982,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
                 let tr = Rect::new(tx, strip.y - ui.m.text_h() - 4 * s, tw, ui.m.text_h() + 2 * s);
                 if tr.y > lanes.y {
                     ui.c.fill_round_rect(tr, 2 * s, with_alpha(0, 190));
-                    ui.text_center(tr, &tc, rgb(255, 255, 255));
+                    ui.text_center(tr, &tc, ui.th.clip_ink);
                 }
             }
         }
@@ -5820,14 +6122,14 @@ fn path_mask_handles(ui: &mut Ui, ed: &mut Editor, frame: Rect) {
     let pts: Vec<(i32, i32)> = m.points().iter().map(|p| to_screen(*p)).collect();
     for i in 0..pts.len() {
         let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
-        ui.c.line(a.0, a.1, b.0, b.1, s.max(1), rgb(255, 220, 90));
+        ui.c.line(a.0, a.1, b.0, b.1, s.max(1), ui.th.keyframe);
     }
     let r = (5 * s).max(4);
     let mut moved = None;
     for (k, p) in pts.iter().enumerate() {
         let hr = Rect::new(p.0 - r, p.1 - r, 2 * r, 2 * r);
         let b = ui.behave(id_n("mask-pt", k), hr);
-        ui.c.fill_rect(hr.shrink(s), if b.hovered || b.held { rgb(255, 255, 255) } else { rgb(255, 220, 90) });
+        ui.c.fill_rect(hr.shrink(s), if b.hovered || b.held { ui.th.clip_ink } else { ui.th.keyframe });
         ui.c.stroke_rect(hr.shrink(s), 1, rgb(0, 0, 0));
         ui.tip(hr, "Drag this point of the path mask");
         if b.held {

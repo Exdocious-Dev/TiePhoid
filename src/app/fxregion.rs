@@ -163,6 +163,23 @@ pub fn grade_at<'a>(base: &'a VideoFx, regions: &[FxRegion], t: f64) -> Cow<'a, 
     out
 }
 
+/// Each track's placed effects with those of the adjustment tracks above it
+/// (`adjust[t]`: track t is an enabled adjustment video track; tracks with a
+/// smaller index are drawn above). Indexed like `regs`.
+pub fn with_adjustments(regs: &[Vec<FxRegion>], adjust: &[bool]) -> Vec<Vec<FxRegion>> {
+    (0..regs.len())
+        .map(|t| {
+            let mut v = regs[t].clone();
+            for (j, r) in regs.iter().enumerate().take(t) {
+                if adjust.get(j).copied().unwrap_or(false) {
+                    v.extend(r.iter().filter(|g| !g.is_audio()).cloned());
+                }
+            }
+            v
+        })
+        .collect()
+}
+
 /// A sound region as the mixer runs it: its effect's state and a scratch buffer.
 #[derive(Clone, Debug)]
 pub struct AudioRegion {
@@ -208,6 +225,43 @@ impl AudioRegion {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod adjustment_tests {
+    use crate::app::editor::{tests_support, Editor, TrackKind};
+
+    /// An adjustment layer grades the clips under it (not those on tracks
+    /// above it), kept in the project, one undo step.
+    #[test]
+    fn an_adjustment_layer_grades_what_is_under_it() {
+        let mut e = Editor::default();
+        let m = tests_support::add(&mut e, 1, 10.0);
+        e.insert_media(m, 0.0, None);
+        let n = e.tracks.len();
+        let msg = e.add_adjustment_layer();
+        assert!(msg.starts_with("Adjustment layer"), "{msg}");
+        let at = e.tracks.iter().position(|t| t.adjust).unwrap();
+        let id = e.fx_sel.unwrap();
+        if let super::RegionFx::Video(v) = &mut e.tracks[at].fx.iter_mut().find(|g| g.id == id).unwrap().fx {
+            v.saturation = 0.0;
+        }
+        let clip = e.clips.iter().find(|c| c.kind == TrackKind::Video).unwrap().clone();
+        assert!(clip.track > at, "the clip is under the layer");
+        let regs: Vec<Vec<super::FxRegion>> = e.tracks.iter().map(|t| t.fx.clone()).collect();
+        let adj: Vec<bool> = e.tracks.iter().map(|t| t.adjust).collect();
+        let all = super::with_adjustments(&regs, &adj);
+        assert_eq!(super::grade_at(&clip.vfx, &all[clip.track], 5.0).saturation, 0.0, "under it: black and white");
+        // A track above the layer is untouched.
+        let above = super::with_adjustments(&regs, &adj);
+        assert!(at == 0 || above[0].is_empty());
+        // Saved and read back.
+        let mut back = Editor::default();
+        back.load_project_text(&e.project_text(None, false), None).unwrap();
+        assert!(back.tracks.iter().any(|t| t.adjust && t.fx.len() == 1));
+        e.undo();
+        assert_eq!(e.tracks.len(), n);
     }
 }
 

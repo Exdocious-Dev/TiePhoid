@@ -70,16 +70,20 @@ pub enum Cmd {
     MarkBeats,
     SaveTemplate,
     RampSlow,
+    SpeedZone,
     RampNormal,
     RampFast,
     MatchColours,
     MakeMulticam,
     ReframeVertical,
+    AdjustmentLayer,
     TrackShape,
+    FollowUnder,
     Angle1,
     Angle2,
     Angle3,
     Angle4,
+    MulticamView,
     ZoomIn,
     ZoomOut,
     ZoomFit,
@@ -162,20 +166,24 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::ToolArea, "tool_area", "Cut area tool", "Tools", &["A"]),
     c(Cmd::ToolSuggest, "tool_suggest", "Suggest cut tool", "Tools", &["R"]),
     c(Cmd::QuietTimes, "quiet_times", "Quiet times window", "Editing", &["Q"]),
-    c(Cmd::CutFillers, "cut_fillers", "Cut fillers and long pauses (from the captions)", "Editing", &[]),
+    c(Cmd::CutFillers, "cut_fillers", "Cut filler words (from the captions)", "Editing", &[]),
     c(Cmd::HoldLastFrame, "hold_last_frame", "Hold the last frame of the selected video clip", "Editing", &[]),
     c(Cmd::DuckUnderVoices, "duck_under_voices", "Lower the music under the voices", "Editing", &[]),
     c(Cmd::MarkBeats, "mark_beats", "Mark the beats of the selected music clip", "Editing", &[]),
+    c(Cmd::SpeedZone, "speed_zone", "Add a speed zone at the playhead (drag it up for faster, down for slower)", "Editing", &[]),
     c(Cmd::RampSlow, "ramp_slow", "Speed ramp into slow motion at the playhead", "Editing", &[]),
     c(Cmd::RampNormal, "ramp_normal", "Speed ramp back to normal speed at the playhead", "Editing", &[]),
     c(Cmd::RampFast, "ramp_fast", "Speed ramp up to 2x at the playhead", "Editing", &[]),
+    c(Cmd::FollowUnder, "follow_under", "The selected clip follows what is under it (from the playhead)", "Editing", &[]),
     c(Cmd::TrackShape, "track_shape", "Track the selected clip's shape (its blur / mask follows the subject)", "Editing", &[]),
+    c(Cmd::AdjustmentLayer, "adjustment_layer", "Add an adjustment layer (its look grades every clip under it)", "Editing", &[]),
     c(Cmd::ReframeVertical, "reframe_vertical", "Reframe the selected clip for vertical (follow the subject)", "Editing", &[]),
     c(Cmd::MakeMulticam, "make_multicam", "Make a multicam from the selected clips (one per camera)", "Multicam", &[]),
     c(Cmd::Angle1, "angle_1", "Multicam: cut to angle 1 at the playhead", "Multicam", &[]),
     c(Cmd::Angle2, "angle_2", "Multicam: cut to angle 2 at the playhead", "Multicam", &[]),
     c(Cmd::Angle3, "angle_3", "Multicam: cut to angle 3 at the playhead", "Multicam", &[]),
     c(Cmd::Angle4, "angle_4", "Multicam: cut to angle 4 at the playhead", "Multicam", &[]),
+    c(Cmd::MulticamView, "multicam_view", "Multicam: every angle at once in the program monitor (on / off)", "Multicam", &[]),
     c(Cmd::MatchColours, "match_colours", "Match the selected clip's colours to the clip before (or the other selected one)", "Editing", &[]),
     c(Cmd::SaveTemplate, "save_template", "Save the selected clips as a template (intro / outro)", "Editing", &[]),
     c(Cmd::ZoomIn, "zoom_in", "Zoom the timeline in", "Timeline", &["Plus"]),
@@ -435,7 +443,6 @@ pub struct Prefs {
     pub ui_scale: u8,
     /// Smooth interface text (the system font, anti-aliased) or the pixel font.
     pub smooth_text: bool,
-    pub status_bar: bool,
     pub undo_steps: usize,
     /// Autosave interval in minutes (0 = off).
     pub autosave_min: u8,
@@ -542,8 +549,6 @@ pub struct Prefs {
     pub fine_words: Vec<String>,
     pub retake_phrases: Vec<String>,
     pub filler_words: Vec<String>,
-    /// Long pauses cut by Cut fillers: longer than this (seconds); 0 = none.
-    pub filler_pause: f64,
     // Keyboard
     pub keys: Keymap,
 }
@@ -557,7 +562,6 @@ impl Default for Prefs {
             licence_accepted: String::new(),
             ui_scale: 0,
             smooth_text: true,
-            status_bar: true,
             undo_steps: 200,
             autosave_min: 2,
             recent: Vec::new(),
@@ -617,7 +621,6 @@ impl Default for Prefs {
             fine_words: super::captions::WordLists::default().fine,
             retake_phrases: super::captions::WordLists::default().retake,
             filler_words: super::captions::WordLists::default().filler,
-            filler_pause: super::captions::WordLists::default().pause,
             keys: Keymap::default(),
         }
     }
@@ -725,7 +728,8 @@ impl Prefs {
                 "general.user_name" => p.user_name = v.to_string(),
                 "general.licence_accepted" => p.licence_accepted = v.to_string(),
                 "general.ui_scale" => p.ui_scale = num(4).map(|n| n as u8).unwrap_or(p.ui_scale),
-                "general.status_bar" => p.status_bar = b(v),
+                // (The status bar can't be hidden any more: an old setting is ignored.)
+                "general.status_bar" => {}
                 "general.smooth_text" => p.smooth_text = b(v),
                 "general.undo_steps" => p.undo_steps = num(10_000).map(|n| (n as usize).max(10)).unwrap_or(p.undo_steps),
                 "general.autosave_min" => p.autosave_min = num(60).map(|n| n as u8).unwrap_or(p.autosave_min),
@@ -796,7 +800,8 @@ impl Prefs {
                 "words.fine" => p.fine_words = word_list(v),
                 "words.retake" => p.retake_phrases = word_list(v),
                 "words.filler" => p.filler_words = word_list(v),
-                "words.pause" => p.filler_pause = v.parse::<f64>().ok().filter(|x| (0.0..=10.0).contains(x)).unwrap_or(p.filler_pause),
+                // (Cut fillers no longer cuts pauses: an old setting is ignored.)
+                "words.pause" => {}
                 _ => {
                     if let Some(id) = k.strip_prefix("keys.") {
                         if let Some(ci) = CMDS.iter().find(|i| i.id == id) {
@@ -825,7 +830,6 @@ impl Prefs {
         kv("general.user_name", self.user_name.clone());
         kv("general.licence_accepted", self.licence_accepted.clone());
         kv("general.ui_scale", self.ui_scale.to_string());
-        kv("general.status_bar", self.status_bar.to_string());
         kv("general.smooth_text", self.smooth_text.to_string());
         kv("general.undo_steps", self.undo_steps.to_string());
         kv("general.autosave_min", self.autosave_min.to_string());
@@ -890,7 +894,6 @@ impl Prefs {
         kv("words.fine", self.fine_words.join(", "));
         kv("words.retake", self.retake_phrases.join(", "));
         kv("words.filler", self.filler_words.join(", "));
-        kv("words.pause", self.filler_pause.to_string());
         for (cmd, combos) in &self.keys.binds {
             let list: Vec<String> = combos.iter().map(|c| c.file_label()).collect();
             kv(&format!("keys.{}", info(*cmd).id), list.join(", "));

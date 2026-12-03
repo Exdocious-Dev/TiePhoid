@@ -55,6 +55,61 @@ pub struct Theme {
     pub drop_zone: u32,
     /// Strength (alpha) of drop shadows under menus and windows.
     pub shadow: u8,
+    // Timeline marks and messages. On clips they keep the same colour in both
+    // themes (clips look alike); text on panels gets deeper tones on white.
+    /// Messages that something failed (on a panel).
+    pub warn_text: u32,
+    /// Messages to take care (unsaved changes, already used).
+    pub caution_text: u32,
+    /// Messages that something worked.
+    pub ok_text: u32,
+    /// Hovered buttons that close or delete (window close, x).
+    pub danger: u32,
+    /// Dark text on light marks (captions, solo).
+    pub dark_ink: u32,
+    /// Light ink over clips and marks: hot handles, selected outlines.
+    pub clip_ink: u32,
+    /// Volume zone line and points.
+    pub zone_volume: u32,
+    /// Speed zone line and points.
+    pub zone_speed: u32,
+    /// Keyframe diamonds and fade handles.
+    pub keyframe: u32,
+    /// Areas to cut.
+    pub mark_area: u32,
+    /// An area mark under the pointer.
+    pub mark_area_hot: u32,
+    /// Highlights.
+    pub mark_highlight: u32,
+    /// Ducking.
+    pub mark_duck: u32,
+    /// Recommendations.
+    pub mark_suggest: u32,
+    /// Recommendations marked to cut.
+    pub mark_should_cut: u32,
+    /// Quiet times.
+    pub mark_quiet: u32,
+    /// Title clips.
+    pub title_clip: u32,
+    /// Caption blocks (the one playing: caption_now).
+    pub caption_clip: u32,
+    pub caption_now: u32,
+    /// Solo on.
+    pub solo: u32,
+    /// Mute on.
+    pub mute: u32,
+    /// Track header tags: voice, captions, linked, independent.
+    pub tag_voice: u32,
+    pub tag_captions: u32,
+    pub tag_linked: u32,
+    pub tag_free: u32,
+    /// Multicam / sync groups: sound and picture.
+    pub group_audio: u32,
+    pub group_video: u32,
+    /// Ruler markers: editor notes, fouls, chapters.
+    pub marker_editor: u32,
+    pub marker_foul: u32,
+    pub marker_chapter: u32,
 }
 
 pub static NEON_DARK: Theme = Theme {
@@ -94,6 +149,36 @@ pub static NEON_DARK: Theme = Theme {
     offline: rgb(0xff, 0x30, 0x30),
     drop_zone: rgb(0x39, 0xff, 0x6a),
     shadow: 160,
+    warn_text: rgb(240, 110, 110),
+    caution_text: rgb(240, 170, 80),
+    ok_text: rgb(120, 220, 140),
+    danger: rgb(196, 43, 28),
+    dark_ink: rgb(20, 20, 24),
+    clip_ink: rgb(255, 255, 255),
+    zone_volume: rgb(110, 200, 255),
+    zone_speed: rgb(255, 170, 60),
+    keyframe: rgb(255, 210, 80),
+    mark_area: rgb(230, 70, 80),
+    mark_area_hot: rgb(255, 90, 90),
+    mark_highlight: rgb(250, 210, 60),
+    mark_duck: rgb(255, 200, 70),
+    mark_suggest: rgb(80, 150, 240),
+    mark_should_cut: rgb(160, 90, 235),
+    mark_quiet: rgb(245, 140, 50),
+    title_clip: rgb(150, 110, 230),
+    caption_clip: rgb(235, 235, 245),
+    caption_now: rgb(255, 236, 160),
+    solo: rgb(240, 180, 40),
+    mute: rgb(210, 70, 60),
+    tag_voice: rgb(90, 200, 120),
+    tag_captions: rgb(110, 160, 240),
+    tag_linked: rgb(150, 150, 160),
+    tag_free: rgb(230, 170, 60),
+    group_audio: rgb(255, 165, 60),
+    group_video: rgb(200, 120, 255),
+    marker_editor: rgb(240, 180, 40),
+    marker_foul: rgb(235, 70, 70),
+    marker_chapter: rgb(90, 200, 120),
 };
 
 /// Deeper tones so the green and orange still stand out on white.
@@ -134,6 +219,36 @@ pub static NEON_LIGHT: Theme = Theme {
     offline: rgb(0xe0, 0x18, 0x18),
     drop_zone: rgb(0x00, 0xa8, 0x3a),
     shadow: 60,
+    warn_text: rgb(200, 42, 42),
+    caution_text: rgb(176, 98, 0),
+    ok_text: rgb(26, 138, 60),
+    danger: rgb(196, 43, 28),
+    dark_ink: rgb(20, 20, 24),
+    clip_ink: rgb(255, 255, 255),
+    zone_volume: rgb(110, 200, 255),
+    zone_speed: rgb(255, 170, 60),
+    keyframe: rgb(255, 210, 80),
+    mark_area: rgb(230, 70, 80),
+    mark_area_hot: rgb(255, 90, 90),
+    mark_highlight: rgb(250, 210, 60),
+    mark_duck: rgb(255, 200, 70),
+    mark_suggest: rgb(80, 150, 240),
+    mark_should_cut: rgb(160, 90, 235),
+    mark_quiet: rgb(245, 140, 50),
+    title_clip: rgb(150, 110, 230),
+    caption_clip: rgb(235, 235, 245),
+    caption_now: rgb(255, 236, 160),
+    solo: rgb(240, 180, 40),
+    mute: rgb(210, 70, 60),
+    tag_voice: rgb(31, 154, 74),
+    tag_captions: rgb(42, 106, 208),
+    tag_linked: rgb(112, 116, 128),
+    tag_free: rgb(192, 122, 0),
+    group_audio: rgb(255, 165, 60),
+    group_video: rgb(200, 120, 255),
+    marker_editor: rgb(240, 180, 40),
+    marker_foul: rgb(235, 70, 70),
+    marker_chapter: rgb(90, 200, 120),
 };
 
 pub static THEMES: [&Theme; 2] = [&NEON_DARK, &NEON_LIGHT];

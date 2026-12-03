@@ -1360,6 +1360,29 @@ impl Editor {
     }
 
     /// Selects a placed effect (and nothing else).
+    /// A new adjustment layer: an "Adjustment" video track on top whose
+    /// picture effect (a colour floater to start with) grades every clip
+    /// under it, from In to Out, else over the selected clips, else the
+    /// whole edit. Selected for editing in the Effects panel. One undo step.
+    pub fn add_adjustment_layer(&mut self) -> String {
+        let sel: Vec<&Clip> = self.clips.iter().filter(|c| self.selected.contains(&c.id)).collect();
+        let (a, b) = match (self.mark_in, self.mark_out) {
+            (Some(a), Some(b)) if b > a => (a, b),
+            _ if !sel.is_empty() => sel.iter().fold((f64::MAX, f64::MIN), |(a, b), c| (a.min(c.start), b.max(c.end()))),
+            _ => (0.0, self.content_end().max(super::fxregion::DEFAULT_LEN)),
+        };
+        self.record_edit("Add adjustment layer");
+        let t = self.add_track(TrackKind::Video, "Adjustment");
+        self.tracks[t].adjust = true;
+        let mut g = super::fxregion::FxRegion::new("Adjustment layer", a, b - a, super::fxregion::RegionFx::Video(super::videofx::VideoFx::default()));
+        g.fade_in = 0.0;
+        g.fade_out = 0.0;
+        let id = g.id;
+        self.tracks[t].fx.push(g);
+        self.select_region(id);
+        format!("Adjustment layer from {} to {}: its look (Effects panel) grades every clip under it; drag its ends to change where", self.timecode(a), self.timecode(b))
+    }
+
     pub fn select_region(&mut self, id: u64) {
         self.fx_sel = Some(id);
         self.selected.clear();

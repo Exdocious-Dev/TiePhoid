@@ -4,7 +4,7 @@
 
 use super::editor::{timecode, Editor};
 use super::export::{ExportJob, ExportProgress, Quality};
-use crate::gfx::{font, rgb, with_alpha, Rect};
+use crate::gfx::{font, with_alpha, Rect};
 use crate::ui::textfield::TextField;
 use crate::ui::{id, id_n, Ui};
 use std::collections::VecDeque;
@@ -499,8 +499,8 @@ impl ExportDialog {
 
         if let Some(done) = &self.done {
             let (msg, col) = match done {
-                Ok(m) => (m.clone(), rgb(120, 220, 140)),
-                Err(e) => (format!("Export failed: {e}"), rgb(240, 110, 110)),
+                Ok(m) => (m.clone(), th.ok_text),
+                Err(e) => (format!("Export failed: {e}"), th.warn_text),
             };
             wrap_text(ui, Rect::new(body.x, body.y + 10 * s, body.w, body.h - 10 * s), &msg, col);
             if ui.accent_button(id("exp-close"), right, "Close") {
@@ -845,11 +845,11 @@ impl ExportDialog {
                 if need_mb > free_mb {
                     y += rh;
                     let msg = format!("The drive has only {:.1} GB free; this export may need about {:.1} GB", free_mb / 1000.0, need_mb / 1000.0);
-                    ui.text_left(Rect::new(body.x, y, body.w, rh), &msg, rgb(240, 170, 80));
+                    ui.text_left(Rect::new(body.x, y, body.w, rh), &msg, th.caution_text);
                 }
             }
             if let Some(e) = &self.error {
-                ui.text_left(Rect::new(body.x, y + rh, body.w, rh), e, rgb(240, 110, 110));
+                ui.text_left(Rect::new(body.x, y + rh, body.w, rh), e, th.warn_text);
             }
             if ui.button(id("exp-cancel0"), far_left, "Cancel") {
                 result = ExportUi::Close;

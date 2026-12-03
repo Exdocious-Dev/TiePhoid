@@ -153,7 +153,7 @@ impl super::editor::Editor {
         let pcm = self.audio.pcm(c.media, c.stream)?;
         let rate = pcm.rate.max(1);
         let first = (c.in_point * rate as f64).round() as i64;
-        let total = ((c.dur * c.speed.max(0.0) * rate as f64).round().max(0.0) as usize).min(rate as usize * 10);
+        let total = ((c.src_span(c.dur).max(0.0) * rate as f64).round().max(0.0) as usize).min(rate as usize * 10);
         let mut buf = vec![0i16; total * 2];
         pcm.read(first, &mut buf);
         let mono: Vec<f32> = buf.chunks(2).map(|f| (f[0] as f32 + f[1] as f32) / 65536.0).collect();

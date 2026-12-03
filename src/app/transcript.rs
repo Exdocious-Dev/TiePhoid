@@ -20,10 +20,6 @@ use crate::ui::{id, id_n, Ui};
 
 #[derive(Default)]
 pub struct TranscriptView {
-    /// Caption style: the sample magnified under the pointer (off = false).
-    no_zoom: bool,
-    /// The sample drawn 3x as big, for the magnifier: (style, width, height, pixels).
-    zoom_cache: Option<(super::captions::CaptionStyle, usize, usize, Vec<u32>)>,
     /// The caption close up (drawn on a full-size frame, cut to it): (style, w, h, pixels).
     closeup_cache: Option<(super::captions::CaptionStyle, usize, usize, Vec<u32>)>,
     /// Caption style: the settings' scroll under the pinned sample, and how tall they were.
@@ -251,7 +247,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let foul_label = format!("Foul words ({})", foul.len());
     let unsure: Vec<usize> = ed.captions.iter().enumerate().filter(|(_, c)| super::captions::needs_check(c)).map(|(i, _)| i).collect();
     let unsure_label = format!("Check words ({})", unsure.len());
-    let speech_tip = "Listens to the tracks marked CC (all audio tracks when none is) with Tiephoid's own recogniser and adds lines where there are none.";
+    let speech_tip = "Listens only to the audio tracks marked CC Captions (right-click a track's name to mark it) with Tiephoid's own recogniser and adds lines where there are none. With no track marked, it doesn't run.";
     let (hit, mut y) = grouped_rows(
         ui,
         "tr-act",
@@ -266,7 +262,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                     (4, &foul_label, "Go to the next line with a foul word (they're marked red in the list), to keep the video within YouTube's rules", false),
                     (5, "Censor", "Mask foul words in the lines (\"f***\") and mute them on the CC tracks (one undo step)", false),
                     (6, "Find retakes", "Flag lines said again soon after (the earlier take, to cut) and lines with foul words, as suggestions on the timeline (one undo step)", false),
-                    (8, "Cut fillers", "Cut \"um\", \"uh\" and long pauses as areas (one undo step; the Areas panel can keep any). Exact with captions from speech; from an .srt they're suggestions to look at. Words and pause length: Preferences > Captions", false),
+                    (8, "Cut fillers", "Cut filler words (\"um\", \"uh\") as areas; silences are left to Quiet times (one undo step; the Areas panel can keep any). Exact with captions from speech; from an .srt they're suggestions to look at. The word list: Preferences > Captions", false),
                 ],
             ),
         ],
@@ -376,6 +372,19 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         tv.start_edit(ed, i);
     }
     ui.tip(pr, "A new line at the playhead, ready to type");
+    // All the way to the left: clear every line (one undo brings them back).
+    let cl = if ui.measure("Clear all") + 22 * s <= pr.x - r.x { "Clear all" } else { "Clear" };
+    let cw = ui.measure(cl) + 16 * s;
+    if n > 0 && r.x + cw + 6 * s <= pr.x {
+        let cr = Rect::new(r.x, y, cw, rh);
+        ui.tip(cr, "Remove every transcript line (and the word times from speech). One undo brings them all back");
+        if ui.button(id("tr-clear"), cr, cl) {
+            tv.selected = None;
+            tv.editing = None;
+            let k = ed.clear_captions();
+            out.push(Action::Notify(format!("Cleared {k} line(s) from the transcript (Undo brings them back)")));
+        }
+    }
     ui.text_right(Rect::new(pr.right(), y, r.right() - pr.right(), rh), &txt, th.text_dim);
     y += rh + 2 * s;
 
@@ -423,9 +432,9 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             ui.c.stroke_rect(rr.shrink(s), s.max(1) + 1, th.accent);
         }
         if foul.contains(&i) {
-            ui.c.fill_rect(Rect::new(rr.x, rr.y + s, 3 * s, rr.h - 2 * s), crate::gfx::rgb(230, 60, 60));
+            ui.c.fill_rect(Rect::new(rr.x, rr.y + s, 3 * s, rr.h - 2 * s), th.mark_area);
         } else if unsure.contains(&i) {
-            ui.c.fill_rect(Rect::new(rr.x, rr.y + s, 3 * s, rr.h - 2 * s), crate::gfx::rgb(240, 150, 40));
+            ui.c.fill_rect(Rect::new(rr.x, rr.y + s, 3 * s, rr.h - 2 * s), th.mark_quiet);
         }
         ui.c.hline(rr.x, rr.right(), rr.bottom() - 1, 1, th.border);
         // Top row: time, length, buttons.
@@ -507,8 +516,8 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     if let Some((i, text, next)) = commit {
         let cut = if ed.edit_by_text { super::captions::cut_removed_words(ed, i, text.clone()) } else { None };
         match cut {
-            Some((n, true)) => out.push(Action::Notify(format!("Cut {n} stretch(es) of words from the timeline (red areas; one undo puts the words back)"))),
-            Some((n, false)) => out.push(Action::Notify(format!("Flagged {n} stretch(es) of words to cut (this line's word times aren't known exactly, so they're suggestions: check them on the timeline)"))),
+            Some((n, true)) => out.push(Action::Notify(format!("Cut {n} stretch(es) of words from the timeline (the clips closed up; one undo puts the words back)"))),
+            Some((n, false)) => out.push(Action::Notify(format!("Flagged {n} stretch(es) of words to cut (where they were said isn't known exactly, so they're blue suggestions: check them on the timeline, then close them to cut)"))),
             None => super::captions::commit_line(ed, i, text),
         }
         tv.editing = None;
@@ -547,10 +556,22 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                 }
             }
             5 => {
-                ed.record_edit("Delete caption");
-                ed.captions.remove(i);
                 tv.editing = None;
                 tv.selected = None;
+                // Editing by the text: the line's speech goes from the timeline too.
+                if ed.edit_by_text && !ed.captions[i].text.trim().is_empty() {
+                    let before = ed.captions.len();
+                    if super::captions::cut_removed_words(ed, i, String::new()).is_some() {
+                        // The cut line has (almost) no time left and was dropped; else drop it now.
+                        if ed.captions.len() == before {
+                            ed.captions.remove(i);
+                        }
+                        out.push(Action::Notify("Deleted the line and cut its speech from the timeline (one undo puts it back)".into()));
+                    }
+                } else {
+                    ed.record_edit("Delete caption");
+                    ed.captions.remove(i);
+                }
             }
             6 => {
                 ed.record_edit("Caption at the top");
@@ -730,10 +751,7 @@ fn quiet_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
                 let dr = Rect::new(sr.right() + 6 * s, y, dw, rh);
                 if ui.button(id("tq-del"), dr, dl) {
                     let name = mine[i].0.clone();
-                    out.push(Action::Notify(match super::quiet::delete_profile(&name) {
-                        Ok(()) => format!("Deleted the preset \"{name}\""),
-                        Err(e) => e,
-                    }));
+                    out.push(Action::ConfirmDelete(format!("the Quiet times preset \"{name}\""), Box::new(Action::DeleteQuietPreset(name))));
                 }
                 ui.tip(dr, &format!("Delete your preset \"{}\" (the settings stay as they are)", mine[i].0));
             }
@@ -829,7 +847,7 @@ fn swatch_row(ui: &mut Ui, r: Rect, key: &str, cur: u32, none: bool) -> Option<u
         let b = ui.behave(id_n(key, i), br);
         if *c == 0 {
             ui.c.fill_round_rect(br, 3 * s, th.button);
-            ui.c.line(br.x + 2 * s, br.bottom() - 2 * s, br.right() - 2 * s, br.y + 2 * s, s.max(1), crate::gfx::rgb(220, 80, 80));
+            ui.c.line(br.x + 2 * s, br.bottom() - 2 * s, br.right() - 2 * s, br.y + 2 * s, s.max(1), th.warn_text);
         } else {
             ui.c.fill_round_rect(br, 3 * s, *c);
         }
@@ -866,17 +884,6 @@ fn dusk(c: &mut crate::gfx::Canvas, y0: usize, h: usize) {
     }
 }
 
-/// The caption style sample at w x h: a dusk-coloured frame with a caption
-/// drawn by the export's own caption drawing.
-fn caption_sample(w: usize, h: usize, st: &super::captions::CaptionStyle) -> Vec<u32> {
-    let mut c = crate::gfx::Canvas::new(w as i32, h as i32);
-    dusk(&mut c, 0, h);
-    for p in super::captions::caption_patches(w, h, &sample_caption(), 1.0, st, false) {
-        c.blit_argb_rect(p.x, p.y, p.w, p.h, &p.px);
-    }
-    c.pixels().to_vec()
-}
-
 /// The caption close up: drawn on a full-size (1920 x 1080) frame as an export
 /// draws it, then cut to the caption and a little around it. (w, h, pixels).
 fn caption_closeup(st: &super::captions::CaptionStyle) -> (usize, usize, Vec<u32>) {
@@ -905,21 +912,9 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
     let mut st = ed.cap_style.clone();
     let panel = r;
     // Pinned at the top (it stays in view while the settings below scroll):
-    // the whole frame as an export draws it, and the caption close up.
+    // the caption close up, as large as the box allows (the text shows best).
     let gap = 6 * s;
-    let (sample, close) = if r.w >= 460 * s {
-        let fh = (r.h * 2 / 5).clamp(80 * s, 240 * s);
-        let fw = (fh * 16 / 9).min(r.w * 45 / 100);
-        let fh = fw * 9 / 16;
-        (Rect::new(r.x, r.y, fw, fh), Rect::new(r.x + fw + gap, r.y, r.w - fw - gap, fh))
-    } else {
-        let fh = (r.w * 9 / 16).min((r.h / 3).max(60 * s));
-        let fw = fh * 16 / 9;
-        (Rect::new(r.x, r.y, fw, fh), Rect::new(r.x, r.y + fh + gap, r.w, (fh * 3 / 4).max(48 * s)))
-    };
-    let sample_px = caption_sample(sample.w.max(16) as usize, sample.h.max(9) as usize, &st);
-    ui.c.blit_scaled(sample, &sample_px, sample.w.max(16) as usize, sample.h.max(9) as usize);
-    ui.c.stroke_rect(sample, 1, with_alpha(0, 160));
+    let close = Rect::new(r.x, r.y, r.w, (r.w * 9 / 32).clamp(48 * s, (r.h * 2 / 5).max(48 * s)));
     // The close-up: the caption alone, as large as the box allows.
     if !matches!(&tv.closeup_cache, Some((cs, ..)) if *cs == st) {
         let (w, h, px) = caption_closeup(&st);
@@ -943,17 +938,7 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
         ui.c.stroke_rect(dr, 1, with_alpha(0, 160));
     }
     ui.tip(close, "The caption close up, as it is drawn on a 1080p export: its letters, outline, box and shadows");
-    let mut y = sample.bottom().max(close.bottom()) + gap;
-    // Zoom on hover: a magnifier under the pointer, the caption drawn 3x as big.
-    let zl = "Zoom on hover";
-    let zw = chip_w(ui, zl);
-    let zr = Rect::new(r.x, y, zw, rh);
-    if chip(ui, id("ts-zoom"), zr, zl, !tv.no_zoom) {
-        tv.no_zoom = !tv.no_zoom;
-    }
-    ui.tip(zr, "Hover the sample to see the caption under the pointer magnified (its letters, outline and shadows up close)");
-    y += rh + 6 * s;
-    let loupe = (!tv.no_zoom && ui.hover(sample) && !ui.blocked).then_some((ui.inp.mx, ui.inp.my));
+    let y = close.bottom() + gap + 3 * s;
     // The settings: a scroll box under the pinned part.
     ui.c.hline(r.x, r.right(), y - 3 * s, 1, th.border);
     let view = ui.vscroll(id("cs-scroll"), Rect::new(r.x, y, r.w, (r.bottom() - y).max(0)), &mut tv.style_scroll, tv.style_h, rh * 3);
@@ -1084,38 +1069,6 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
     tv.style_h = y + rh + 6 * s + 3 * rh - r.y;
     ui.c.pop_clip();
     let r = panel;
-    // The magnifier, over everything else in the tab.
-    if let Some((mx, my)) = loupe {
-        const K: usize = 3;
-        let (bw, bh) = (sample.w.max(16) as usize * K, sample.h.max(9) as usize * K);
-        let fresh = !matches!(&tv.zoom_cache, Some((cs, w, h, _)) if *cs == st && *w == bw && *h == bh);
-        if fresh {
-            tv.zoom_cache = Some((st.clone(), bw, bh, caption_sample(bw, bh, &st)));
-        }
-        if let Some((_, _, _, big)) = &tv.zoom_cache {
-            // A box of the sample around the pointer, shown K times as big.
-            let lw = (sample.w * 2 / 3).clamp(160 * s, 420 * s);
-            let lh = lw * 9 / 16;
-            let (cw, ch) = (lw as usize, lh as usize);
-            let cx = ((mx - sample.x) as usize * K).saturating_sub(cw / 2).min(bw.saturating_sub(cw));
-            let cy = ((my - sample.y) as usize * K).saturating_sub(ch / 2).min(bh.saturating_sub(ch));
-            let mut crop = vec![0u32; cw * ch];
-            for yy in 0..ch.min(bh) {
-                let row = &big[(cy + yy) * bw + cx..(cy + yy) * bw + (cx + cw).min(bw)];
-                crop[yy * cw..yy * cw + row.len()].copy_from_slice(row);
-            }
-            let full = ui.c.bounds();
-            let lx = (mx - lw / 2).clamp(full.x + 4 * s, full.right() - lw - 4 * s);
-            let ly = if my - lh - 16 * s >= full.y { my - lh - 16 * s } else { my + 20 * s };
-            let lr = Rect::new(lx, ly, lw, lh);
-            ui.c.push_clip(full);
-            ui.c.fill_rect(lr.shrink(-3 * s), th.panel);
-            ui.c.blit_scaled(lr, &crop, cw, ch);
-            ui.outline(lr.shrink(-3 * s), 4 * s, true);
-            ui.c.pop_clip();
-            ui.st.cursor = crate::platform::Cursor::Arrow;
-        }
-    }
     // The font list, over the settings.
     if tv.fonts_open {
         // (Within the settings' box, from the Font row down.)

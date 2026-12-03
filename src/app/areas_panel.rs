@@ -5,16 +5,16 @@
 
 use super::editor::areas::MarkKind;
 use super::editor::Editor;
-use crate::gfx::{rgb, Rect};
+use crate::gfx::Rect;
 use crate::ui::{id, id_n, Ui};
 
 /// Type name and colour of an area (the same colours as on the timeline).
 pub fn area_type(q: &super::editor::areas::Area) -> (&'static str, u32) {
     match (q.kind, q.remove) {
-        (MarkKind::Quiet, true) => ("Quiet time (cut)", rgb(245, 140, 50)),
-        (MarkKind::Quiet, false) => ("Quiet time (kept)", rgb(245, 140, 50)),
-        (_, true) => ("Should cut", rgb(160, 90, 235)),
-        (_, false) => ("Recommendation", rgb(70, 145, 240)),
+        (MarkKind::Quiet, true) => ("Quiet time (cut)", crate::ui::theme::current().mark_quiet),
+        (MarkKind::Quiet, false) => ("Quiet time (kept)", crate::ui::theme::current().mark_quiet),
+        (_, true) => ("Should cut", crate::ui::theme::current().mark_should_cut),
+        (_, false) => ("Recommendation", crate::ui::theme::current().mark_suggest),
     }
 }
 
@@ -114,7 +114,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<crate::app::me
         let name = if q.label.is_empty() { t.to_string() } else { format!("{t}: {}", q.label) };
         (q.start, q.end - q.start, name, c, Some(i))
     }).collect();
-    rows.extend(ed.highlights.iter().map(|h| (h.start, h.end - h.start, "Highlight".to_string(), rgb(250, 210, 60), None)));
+    rows.extend(ed.highlights.iter().map(|h| (h.start, h.end - h.start, "Highlight".to_string(), crate::ui::theme::current().mark_highlight, None)));
     rows.sort_by(|a, b| a.0.total_cmp(&b.0));
     if rows.is_empty() {
         ui.text_wrap(Rect::new(list.x + pad, list.y + 4 * s, list.w - 2 * pad, 3 * rh), "No areas yet. Quiet times finds them, or drag one out on the timeline with the area tools.", th.text_faint);

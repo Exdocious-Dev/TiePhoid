@@ -115,6 +115,9 @@ pub struct Track {
     pub follow: Follow,
     /// The Titles track: only titles go here (media dropped on it goes to Main).
     pub titles: bool,
+    /// An adjustment track (video): its placed picture effects grade every
+    /// clip on the video tracks below it.
+    pub adjust: bool,
     /// Level points (audio): (timeline time, level; negative = back to the
     /// fader), by time. The mixer follows them while playing.
     pub levels: Vec<(f64, f32)>,
@@ -341,9 +344,45 @@ pub struct Clip {
     pub hl: (u64, u64, f64, usize),
     /// Stabilization (video): the steadying shift per moment and its zoom.
     pub stab: Option<std::sync::Arc<super::stabilize::Stab>>,
+    /// Speed zone: the speed over moments of the footage (empty = `speed`
+    /// all the way). Only on clips playing forwards.
+    pub ramp: Vec<super::ramp::RampKey>,
 }
 
 impl Clip {
+    /// The clip has a speed zone in effect.
+    pub fn has_ramp(&self) -> bool {
+        !self.ramp.is_empty() && self.speed > 0.0 && !self.reverse
+    }
+    /// The speed map from the in-point on (with or without a zone).
+    pub fn speed_map(&self) -> super::ramp::SpeedMap {
+        if self.has_ramp() {
+            super::ramp::SpeedMap::new(&self.ramp, self.speed, self.in_point)
+        } else {
+            super::ramp::SpeedMap::new(&[], self.speed.max(1e-6), self.in_point)
+        }
+    }
+    /// The speed at timeline time `t` (the zone's, or the clip's own).
+    pub fn speed_at(&self, t: f64) -> f64 {
+        if self.has_ramp() {
+            self.speed_map().speed_at(self.src_at(t))
+        } else {
+            self.speed
+        }
+    }
+    /// The end of the footage the clip uses (source seconds).
+    pub fn src_end(&self) -> f64 {
+        self.in_point + self.src_span(self.dur)
+    }
+    /// Footage per timeline second over the whole clip (its speed, or the
+    /// zone's average).
+    pub fn mean_speed(&self) -> f64 {
+        if self.has_ramp() && self.dur > 0.0 {
+            self.src_span(self.dur) / self.dur
+        } else {
+            self.speed
+        }
+    }
     pub fn end(&self) -> f64 {
         self.start + self.dur
     }
@@ -351,7 +390,9 @@ impl Clip {
     /// transitions). Reversed: from the footage's end back to `in_point`, a
     /// hair early so the first moment shows the last picture inside it.
     pub fn src_at(&self, t: f64) -> f64 {
-        if self.reverse {
+        if self.has_ramp() {
+            self.speed_map().src_at(t - self.start)
+        } else if self.reverse {
             self.in_point + (self.end() - t) * self.speed - 1e-4
         } else {
             self.in_point + (t - self.start) * self.speed
@@ -359,6 +400,9 @@ impl Clip {
     }
     /// Timeline time showing source time `src` (the inverse of `src_at`).
     pub fn t_at(&self, src: f64) -> f64 {
+        if self.has_ramp() {
+            return self.start + self.speed_map().tau_at(src);
+        }
         let sp = self.speed.max(1e-6);
         if self.reverse {
             self.end() - (src + 1e-4 - self.in_point) / sp
@@ -375,7 +419,11 @@ impl Clip {
     }
     /// Footage (seconds) behind `d` seconds of timeline.
     pub fn src_span(&self, d: f64) -> f64 {
-        d * self.speed
+        if self.has_ramp() {
+            self.speed_map().src_at(d) - self.in_point
+        } else {
+            d * self.speed
+        }
     }
     /// Timeline seconds the clip could grow at its start before running out of footage.
     pub fn room_before(&self) -> f64 {
@@ -384,12 +432,12 @@ impl Clip {
         } else if self.reverse {
             self.footage_after() / self.speed
         } else {
-            self.in_point / self.speed
+            self.in_point / self.speed_map().speed_at(self.in_point)
         }
     }
     /// Footage (seconds) after the part the clip uses.
     fn footage_after(&self) -> f64 {
-        (self.src_len - self.in_point - self.dur * self.speed).max(0.0)
+        (self.src_len - self.src_end()).max(0.0)
     }
     /// Timeline seconds the clip could grow at its end before running out of footage.
     pub fn room_after(&self) -> f64 {
@@ -398,7 +446,7 @@ impl Clip {
         } else if self.reverse {
             self.in_point / self.speed
         } else {
-            self.footage_after() / self.speed
+            self.footage_after() / self.speed_map().speed_at(self.src_end())
         }
     }
 }
@@ -542,6 +590,8 @@ pub struct Editor {
     pub ramp_slow: f64,
     /// Multicam: the angles' clips (angle 1 first); the cuts are on the Multicam track.
     pub multicam: Vec<u64>,
+    /// The program monitor shows every angle at once.
+    pub multicam_view: bool,
     /// A clip's effect shape being tracked.
     pub tracking: Option<super::track::TrackJob>,
     /// A clip being reframed for vertical.
@@ -752,6 +802,10 @@ pub struct Editor {
     pub fx_menu: Option<(i32, i32, u64)>,
     /// A volume zone's right-click menu: (x, y, track, index).
     pub zone_menu: Option<(i32, i32, usize, usize)>,
+    /// A speed zone handle being dragged.
+    pub ramp_drag: Option<super::ramp::RampDrag>,
+    /// A speed zone's right-click menu: (x, y, clip, point or part, 0 point / 1 part, timeline time).
+    pub ramp_menu: Option<(i32, i32, u64, usize, u8, f64)>,
     pub tr_drag: Option<u8>,
     /// The clip menu's open group (Edit, Transitions, ...).
     pub clip_sub: Option<u8>,
@@ -850,6 +904,7 @@ impl Default for Editor {
             reframe: None,
             tracking: None,
             multicam: Vec::new(),
+            multicam_view: false,
             favourites: Default::default(),
             edit_by_text: false,
             beats: Vec::new(),
@@ -967,6 +1022,8 @@ impl Default for Editor {
             fx_rdrag: None,
             fx_menu: None,
             zone_menu: None,
+            ramp_drag: None,
+            ramp_menu: None,
             tr_drag: None,
             clip_sub: None,
             quiet_dd: None,
@@ -1030,6 +1087,7 @@ impl Editor {
             || self.tr_menu.is_some()
             || self.fx_menu.is_some()
             || self.zone_menu.is_some()
+            || self.ramp_menu.is_some()
             || self.cuts_dd.is_some()
             || self.lib.menu.is_some()
             || self.lib.hl_menu.is_some()
@@ -1334,6 +1392,9 @@ impl Editor {
             mix(c.start.to_bits());
             mix(c.in_point.to_bits());
             mix(c.speed.to_bits());
+            for k in &c.ramp {
+                mix(k.at.to_bits() ^ k.speed.to_bits().rotate_left(17));
+            }
             mix(c.reverse as u64 | (c.keep_pitch as u64) << 1);
             mix(c.dur.to_bits());
             mix(c.track as u64);
@@ -1572,6 +1633,7 @@ impl Editor {
             .filter(|c| c.kind == TrackKind::Audio && self.tracks[c.track].enabled && (!any_solo || self.tracks[c.track].solo))
             .filter_map(|c| {
                 Some(super::audio::Source {
+                    ramp: c.has_ramp().then(|| std::sync::Arc::new(c.speed_map())),
                     pcm: self.audio.pcm(c.media, c.stream)?,
                     start: (c.start * r).round() as i64,
                     src_in: (c.in_point * r).round() as i64,
@@ -1615,7 +1677,7 @@ impl Editor {
         }
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
-        format!("{own:?}|{:?}|{}|{}|{}|{}|{}|{}|{}", tr.cfx, c.media, c.stream, c.start, c.in_point, c.dur, c.speed, c.reverse as u8 | (c.keep_pitch as u8) << 1).hash(&mut h);
+        format!("{own:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}", tr.cfx, c.media, c.stream, c.start, c.in_point, c.dur, c.speed, c.reverse as u8 | (c.keep_pitch as u8) << 1, c.ramp).hash(&mut h);
         for g in placed {
             format!("{}|{}|{}|{}|{:?}", g.start, g.end, g.fade_in, g.fade_out, g.fx).hash(&mut h);
         }
@@ -1634,6 +1696,7 @@ impl Editor {
             regions.extend(super::fxregion::AudioRegion::new(&g));
         }
         Some(super::audio::Source {
+            ramp: c.has_ramp().then(|| std::sync::Arc::new(c.speed_map())),
             pcm: self.audio.pcm(c.media, c.stream)?,
             start: (c.start * r).round() as i64,
             src_in: (c.in_point * r).round() as i64,
@@ -1661,7 +1724,7 @@ impl Editor {
             .filter_map(|s| {
                 let pcm = self.audio.pcm(media, s.index)?;
                 let len = pcm.frames() as i64;
-                Some(super::audio::Source { speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm, start: 0, src_in: 0, len, track: usize::MAX, fx: Default::default(), st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None })
+                Some(super::audio::Source { ramp: None, speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm, start: 0, src_in: 0, len, track: usize::MAX, fx: Default::default(), st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None })
             })
             .collect()
     }
@@ -1793,6 +1856,7 @@ impl Editor {
             cc_skip_quiet: true,
             follow: Follow::Auto,
             titles: false,
+            adjust: false,
             levels: Vec::new(),
             ducks: Vec::new(),
             fx: Vec::new(),
@@ -2046,7 +2110,7 @@ impl Editor {
 
         let link = self.new_id();
         let mut new_ids = Vec::new();
-        let base = Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None,
+        let base = Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None, ramp: Vec::new(),
             id: 0,
             media,
             stream: 0,

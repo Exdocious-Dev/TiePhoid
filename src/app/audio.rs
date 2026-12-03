@@ -138,6 +138,9 @@ pub struct Source {
     pub reverse: bool,
     /// Time-stretched instead of tape speed: the pitch stays.
     pub keep_pitch: bool,
+    /// The clip's speed zone (seconds from its in-point), if it has one: the
+    /// speed then changes along the clip instead of `speed` all the way.
+    pub ramp: Option<std::sync::Arc<super::ramp::SpeedMap>>,
     /// Time-stretch grain shifts found so far: (grain, shift).
     pub grains: Vec<(i64, i64)>,
     /// Sound effects placed over part of the clip's track (timeline time).
@@ -219,7 +222,13 @@ impl Source {
     /// Frames [lo, ..) of the clip's sound at its speed / direction, before effects.
     fn read_raw(&mut self, lo: i64, tmp: &mut [i16], out: &mut [f32]) {
         let n = out.len() / 2;
-        if self.keep_pitch && self.speed > 0.0 && (self.speed - 1.0).abs() > 1e-9 {
+        if self.ramp.is_some() {
+            if self.keep_pitch {
+                self.stretch(lo - self.start, out);
+            } else {
+                self.varispeed(lo - self.start, out);
+            }
+        } else if self.keep_pitch && self.speed > 0.0 && (self.speed - 1.0).abs() > 1e-9 {
             self.stretch(lo - self.start, out);
         } else if self.reverse && self.speed > 0.0 {
             self.varispeed(lo - self.start, out);
@@ -245,7 +254,22 @@ const SHIFT: i64 = 480;
 impl Source {
     /// Footage frames the clip plays (`len * speed`).
     fn span(&self) -> i64 {
+        if self.ramp.is_some() {
+            return self.ramp_pos(self.len as f64).round() as i64;
+        }
         (self.len as f64 * self.speed).round() as i64
+    }
+
+    /// With a speed zone: the footage frame (from `src_in`) played at clip frame `u`.
+    fn ramp_pos(&self, u: f64) -> f64 {
+        match &self.ramp {
+            Some(m) => {
+                let r = RATE as f64;
+                let in_point = self.src_in as f64 / r;
+                (m.src_at(u / r) - in_point) * r
+            }
+            None => u * self.speed,
+        }
     }
 
     /// The clip's sound in playing order: frames from `v` (0 = what plays
@@ -272,6 +296,25 @@ impl Source {
     fn varispeed(&self, u0: i64, out: &mut [f32]) {
         let n = out.len() / 2;
         let sp = self.speed;
+        if self.ramp.is_some() {
+            // The speed changes along the clip: each frame's own footage place.
+            let p0 = self.ramp_pos(u0 as f64);
+            let p1 = self.ramp_pos((u0 + n as i64) as f64);
+            let first = p0.floor() as i64;
+            let need = ((p1 - first as f64).ceil().max(0.0) as usize + 3).min(n * 32 + 3);
+            let mut raw = vec![0i16; need * 2];
+            self.read_virtual(first, &mut raw);
+            for i in 0..n {
+                let p = (self.ramp_pos((u0 + i as i64) as f64) - first as f64).max(0.0);
+                let k = (p.floor() as usize).min(need - 2);
+                let f = (p - k as f64).min(1.0) as f32;
+                for ch in 0..2 {
+                    let (a, b) = (raw[k * 2 + ch] as f32, raw[(k + 1) * 2 + ch] as f32);
+                    out[i * 2 + ch] = (a + (b - a) * f) * (1.0 / 32768.0);
+                }
+            }
+            return;
+        }
         let p0 = u0 as f64 * sp;
         let first = p0.floor() as i64;
         let need = ((n as f64) * sp).ceil() as usize + 2;
@@ -290,7 +333,7 @@ impl Source {
 
     /// Where grain `k` reads (virtual frames, before its shift).
     fn grain_at(&self, k: i64) -> i64 {
-        ((k * HOP) as f64 * self.speed).round() as i64
+        self.ramp_pos((k * HOP) as f64).round() as i64
     }
 
     /// Grain `k`'s shift: the one (within SHIFT) whose start sounds most like
@@ -732,6 +775,7 @@ mod tests {
 
     fn source(d: Vec<i16>, len: i64, speed: f64, reverse: bool, keep_pitch: bool) -> Source {
         Source {
+            ramp: None,
             pcm: Arc::new(Pcm::from_samples(RATE, d)),
             start: 0,
             src_in: 0,
@@ -747,6 +791,35 @@ mod tests {
             env: Vec::new(),
             noise: None,
         }
+    }
+
+    /// A speed zone: the sound reads its footage where the zone says (1x for
+    /// 0.05 s, then a step to 2x), sample for sample.
+    #[test]
+    fn a_speed_zone_reads_the_right_footage() {
+        use crate::app::ramp::{RampKey, SpeedMap};
+        // Left channel = the frame number / 4 (a ramp the reading can be checked against).
+        let n = 20_000usize;
+        let d: Vec<i16> = (0..n).flat_map(|i| [(i / 4) as i16, 0]).collect();
+        let mut src = source(d, 6000, 1.0, false, false);
+        let keys = [RampKey { at: 0.05, speed: 1.0 }, RampKey { at: 0.05, speed: 2.0 }, RampKey { at: 1.0, speed: 2.0 }];
+        src.ramp = Some(Arc::new(SpeedMap::new(&keys, 1.0, 0.0)));
+        let mut tmp = vec![0i16; 8192];
+        let mut out = vec![0f32; 2 * 4000];
+        src.read_raw(0, &mut tmp, &mut out);
+        let at = |i: usize| out[i * 2] * 32768.0 * 4.0;
+        // 0.05 s = 2400 frames at 1x; frame 3000 plays footage 2400 + 600 * 2 = 3600.
+        assert!((at(1000) - 1000.0).abs() <= 4.0, "{}", at(1000));
+        assert!((at(3000) - 3600.0).abs() <= 4.0, "{}", at(3000));
+        assert!((at(3999) - (2400.0 + 1599.0 * 2.0)).abs() <= 6.0, "{}", at(3999));
+        // Read in two parts: the same.
+        let mut part = vec![0f32; 2 * 1000];
+        src.read_raw(3000, &mut tmp, &mut part);
+        assert!((part[0] - out[3000 * 2]).abs() < 1e-6);
+        // Keep pitch: grains follow the zone too (no panic, sound comes out).
+        src.keep_pitch = true;
+        src.read_raw(0, &mut tmp, &mut out);
+        assert!(out.iter().any(|v| v.abs() > 0.01));
     }
 
     /// Noise reduction placed over part of a clip works there (and only

@@ -655,6 +655,15 @@ impl Editor {
         f
     }
 
+    /// Adds `add` (closed areas) and cuts them for good at once, closing the
+    /// gaps on the tracks that follow cuts (no undo step of its own: the
+    /// caller records one first).
+    pub fn cut_areas_now(&mut self, add: Vec<Area>) -> Finished {
+        let keys: Vec<(f64, f64, String)> = add.iter().map(|q| (q.start, q.end, q.label.clone())).collect();
+        self.areas.extend(add);
+        self.cut_marks(|q| q.remove && keys.iter().any(|(a, b, l)| q.start == *a && q.end == *b && q.label == *l))
+    }
+
     /// Cuts every area `pick` accepts (no undo step of its own).
     fn cut_marks(&mut self, pick: impl Fn(&Area) -> bool) -> Finished {
         let n = self.areas.iter().filter(|q| pick(q)).count();
@@ -683,6 +692,13 @@ impl Editor {
             c.end = shift(c.end);
         }
         self.captions.retain(|c| c.end - c.start >= super::super::captions::MIN_LEN * 0.5);
+        // The recogniser's word times too (editing by the text and Cut fillers
+        // stay exact after a cut); words that were cut go.
+        self.words.retain(|w| !ranges.iter().any(|(a, b)| (w.start + w.end) / 2.0 > *a && (w.start + w.end) / 2.0 < *b));
+        for w in &mut self.words {
+            w.start = shift(w.start);
+            w.end = shift(w.end);
+        }
         for t in &mut self.titles {
             t.start = shift(t.start);
             t.end = shift(t.end);
@@ -762,7 +778,7 @@ mod tests {
     use crate::app::editor::TrackKind;
 
     fn clip(id: u64, track: usize, start: f64, dur: f64, link: u64) -> Clip {
-        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None,
+        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None, ramp: Vec::new(),
             id,
             media: 1,
             stream: 0,

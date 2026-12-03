@@ -3,7 +3,7 @@
 //! and the markers list.
 
 use super::editor::{Editor, Follow, TrackKind};
-use crate::gfx::{rgb, with_alpha, Rect};
+use crate::gfx::{with_alpha, Rect};
 use crate::platform::Key;
 use crate::ui::{id, id_n, Ui};
 
@@ -151,7 +151,7 @@ pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, ask_again: &mut bool) -> Picker
         let blk = Rect::new(cols[0], y + 2 * s, 48 * s, rh - 6 * s);
         let bb = ui.behave(id_n("pick-on", i), blk);
         ui.c.fill_round_rect(blk, 3 * s, if on { th.meter_low } else if bb.hovered { th.button_hover } else { with_alpha(th.meter_mid, 60) });
-        ui.text_center(blk, &format!("A{}", i + 1), if on { rgb(10, 20, 10) } else { th.text_dim });
+        ui.text_center(blk, &format!("A{}", i + 1), if on { th.on_accent } else { th.text_dim });
         if bb.clicked {
             p.plan.audio[i].chosen = !on;
         }
@@ -487,6 +487,9 @@ pub fn draw_track_menu(ui: &mut Ui, ed: &mut Editor, field: &mut crate::ui::text
             row_chips.push(("Mute", id("tm-mute"), !t.enabled));
         } else {
             row_chips.push(("Hide", id("tm-hide"), !t.enabled));
+            if !t.titles {
+                row_chips.push(("Adjustment", id("tm-adjust"), t.adjust));
+            }
         }
         row_chips.push(("Lock", id("tm-lock"), t.locked));
     }
@@ -503,6 +506,8 @@ pub fn draw_track_menu(ui: &mut Ui, ed: &mut Editor, field: &mut crate::ui::text
                 "Solo" => t.solo = !t.solo,
                 "CC Captions" => t.cc = !t.cc,
                 "Mute" | "Hide" => t.enabled = !t.enabled,
+                // Adjustment track: its placed picture effects grade every clip under it.
+                "Adjustment" => t.adjust = !t.adjust,
                 _ => t.locked = !t.locked,
             }
         }
@@ -1092,7 +1097,21 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
     if c.kind == TrackKind::Video && c.speed > 0.0 && !c.reverse && (c.vfx.mask.is_some() || c.keys.iter().any(|k| k.fx.mask.is_some())) {
         match &ed.tracking {
             Some(j) if j.clip == cid => rows.push((MItem::act(format!("Tracking... {}%", j.done.load(std::sync::atomic::Ordering::Relaxed) * 100 / j.total.max(1)), false), "")),
-            _ => rows.push((MItem::act("Track the shape from here (it follows the subject)", ed.tracking.is_none()), "track")),
+            _ => {
+                rows.push((MItem::act("Track the shape from here (it follows the subject)", ed.tracking.is_none()), "track"));
+                rows.push((MItem::act("Track the shape back to the clip's start", ed.tracking.is_none()), "track_back"));
+            }
+        }
+    }
+    // An overlay over another video clip: follow something in it.
+    let over = c.kind == TrackKind::Video && ed.clips.iter().any(|o| o.kind == TrackKind::Video && o.track > c.track && o.start < c.end() && c.start < o.end());
+    if over {
+        match &ed.tracking {
+            Some(j) if j.clip == cid => {}
+            _ => {
+                rows.push((MItem::act("Follow what's under it (from here)", ed.tracking.is_none()), "follow"));
+                rows.push((MItem::act("Follow what's under it (back to its start)", ed.tracking.is_none()), "follow_back"));
+            }
         }
     }
     if c.kind == TrackKind::Video && c.speed > 0.0 {
@@ -1111,6 +1130,12 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         }
     }
     if c.speed > 0.0 && !c.reverse {
+        if c.has_ramp() || ed.clips.iter().any(|o| o.link == c.link && c.link != 0 && o.has_ramp()) {
+            rows.push((MItem::act("Speed zone: add a point here", true), "sz_point"));
+            rows.push((MItem::act("Remove the speed zone", true), "sz_remove"));
+        } else {
+            rows.push((MItem::act("Add a speed zone here (drag up: faster, down: slower)", true), "sz_add"));
+        }
         rows.push((MItem::act(format!("Speed ramp here: into slow motion ({}x)", super::editor::fmt_speed(ed.ramp_slow)), true), "ramp_slow"));
         if (c.speed - 1.0).abs() > 0.01 {
             rows.push((MItem::act("Speed ramp here: back to normal (1x)", true), "ramp_normal"));
@@ -1189,6 +1214,9 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
     let note = |m: String| Some(Action::Notify(m));
     match what {
         "split_ph" => Some(Action::Split),
+        "sz_add" => note(ed.add_speed_zone(cid, t)),
+        "sz_point" => note(ed.ramp_add_point(cid, t)),
+        "sz_remove" => note(ed.remove_speed_zone(cid)),
         "ramp_slow" | "ramp_normal" | "ramp_fast" => {
             let to = match what {
                 "ramp_slow" => ed.ramp_slow,
@@ -1205,6 +1233,9 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         "mcam" => Some(Action::MakeMulticam),
         "reframe" => note(ed.start_reframe(cid)),
         "track" => note(ed.start_track(cid, t)),
+        "track_back" => note(ed.start_track_dir(cid, t, true)),
+        "follow" => note(ed.start_follow(cid, t, false)),
+        "follow_back" => note(ed.start_follow(cid, t, true)),
         "tpl" => {
             if !ed.selected.contains(&cid) {
                 ed.selected = group.clone();
@@ -1819,6 +1850,54 @@ pub fn draw_fx_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Action>
 }
 
 /// A volume zone's right-click menu: what it is, how to change it, Delete.
+/// A speed zone's right-click menu: add a point or a step where it was
+/// clicked, remove the point or the zone, fine control in the Inspector.
+pub fn draw_ramp_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Action> {
+    let (ax, ay, id, k, part, t) = ed.ramp_menu?;
+    let Some(c) = ed.clip(id).cloned().filter(|c| c.has_ramp()) else {
+        ed.ramp_menu = None;
+        return None;
+    };
+    let slow = ed.ramp_slow;
+    let here = c.speed_at(t);
+    let point = part == 0 && k < c.ramp.len();
+    let items: Vec<(String, bool)> = vec![
+        (format!("Speed zone: {} points, {}x here", c.ramp.len(), super::editor::fmt_speed(here)), false),
+        (String::new(), false),
+        ("Add a point here (then drag it)".into(), true),
+        (format!("Step into slow motion here ({}x)", super::editor::fmt_speed(slow)), true),
+        ("Step up to 2x here".into(), true),
+        (format!("Step back to {}x here", super::editor::fmt_speed(c.speed)), true),
+        (String::new(), false),
+        ("Remove this point".into(), point),
+        ("Remove the speed zone".into(), true),
+        ("Fine control (Inspector)...".into(), true),
+        (String::new(), false),
+        ("Drag a point: moment and speed (Ctrl: speed only, Shift: moment only)".into(), false),
+        ("Drag a part's middle: faster up / slower down (Ctrl: move it)".into(), false),
+    ];
+    let (picked, close) = menu_list(ui, "ramp-menu", ax, ay, &items);
+    if close {
+        ed.ramp_menu = None;
+    }
+    let msg = match picked? {
+        2 => ed.ramp_add_point(id, t),
+        3 => ed.ramp_add_step(id, t, slow),
+        4 => ed.ramp_add_step(id, t, 2.0),
+        5 => ed.ramp_add_step(id, t, c.speed),
+        7 => ed.ramp_remove_point(id, k),
+        8 => ed.remove_speed_zone(id),
+        9 => {
+            ed.ramp_menu = None;
+            ed.selected = ed.group_of(id);
+            return Some(super::menu::Action::ShowPanel(super::panels::PanelId::Inspector));
+        }
+        _ => return None,
+    };
+    ed.ramp_menu = None;
+    Some(super::menu::Action::Notify(msg))
+}
+
 pub fn draw_zone_menu(ui: &mut Ui, ed: &mut Editor) {
     let Some((ax, ay, ti, k)) = ed.zone_menu else { return };
     let Some(d) = ed.tracks.get(ti).and_then(|t| t.ducks.get(k)).copied() else {

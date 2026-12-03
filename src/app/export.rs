@@ -510,6 +510,14 @@ impl ExportJob {
                     let fx_of = |c: &Clip| {
                         let base = super::compose::keyed_fx(c, t);
                         match self.tracks.get(c.track) {
+                            Some(tr) if self.tracks.iter().take(c.track).any(|a| a.adjust && a.enabled) => {
+                                // Adjustment tracks above add their placed effects.
+                                let mut regs = tr.fx.clone();
+                                for a in self.tracks.iter().take(c.track).filter(|a| a.adjust && a.enabled) {
+                                    regs.extend(a.fx.iter().filter(|g| !g.is_audio()).cloned());
+                                }
+                                super::fxregion::grade_at(&base, &regs, t).into_owned()
+                            }
                             Some(tr) => super::fxregion::grade_at(&base, &tr.fx, t).into_owned(),
                             None => base,
                         }

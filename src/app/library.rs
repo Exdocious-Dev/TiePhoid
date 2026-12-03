@@ -1209,9 +1209,23 @@ fn shelf_view(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         let mut ry = view.y + items.len() as i32 * row_h - ed.lib.shelf_scroll + 4 * s;
         ui.text_left(Rect::new(view.x + 6 * s, ry, view.w, rh), "Taken out:", th.text_faint);
         ry += rh;
-        for rmv in removed.iter().rev().take(5) {
-            ui.text_left(Rect::new(view.x + 12 * s, ry, view.w - 12 * s, rh), &format!("{} - by {} {}", rmv.name, if rmv.by.is_empty() { "someone" } else { &rmv.by }, super::project_ops::ago(rmv.at)), th.text_faint);
+        let mut back = None;
+        for (k, rmv) in removed.iter().rev().take(5).enumerate() {
+            let bl = "Put back";
+            let bw = ui.measure(bl) + 16 * s;
+            let br = Rect::new(view.right() - bw - 4 * s, ry + 1, bw, rh - 2);
+            ui.text_left(Rect::new(view.x + 12 * s, ry, br.x - view.x - 16 * s, rh), &format!("{} - by {} {}", rmv.name, if rmv.by.is_empty() { "someone" } else { &rmv.by }, super::project_ops::ago(rmv.at)), th.text_faint);
+            ui.tip(br, "Put it back in the library (taking out only recorded it as removed)");
+            if ui.button(id_n("lib-back", k), br, bl) {
+                back = Some(rmv.clone());
+            }
             ry += rh;
+        }
+        if let Some(r) = back {
+            if libstore::put_back(scope, &dir, &r.id, &user).is_ok() {
+                ed.lib.shelf_cache = None;
+                out.push(Action::Notify(format!("{} put back in the library", r.name)));
+            }
         }
     }
     ui.c.pop_clip();
@@ -1220,7 +1234,7 @@ fn shelf_view(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         Some((1, i)) => {
             if libstore::remove(scope, &dir, &items[i].id, &user).is_ok() {
                 ed.lib.shelf_cache = None;
-                out.push(Action::Notify(format!("{} taken out of the library", items[i].name)));
+                out.push(Action::Notify(format!("{} taken out of the library (Put back, under Taken out, returns it)", items[i].name)));
             }
         }
         _ => {}
@@ -1853,8 +1867,8 @@ pub fn draw_menus(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
                     let n = vids.iter().filter(|(id, _)| ed.make_proxy(*id)).count();
                     out.push(Action::Notify(format!("Making {n} proxy file(s) in the background: a small copy for smooth previews (exports always use the original)")));
                 } else {
-                    let n = vids.iter().filter(|(id, _)| ed.delete_proxy(*id)).count();
-                    out.push(Action::Notify(format!("Deleted {n} proxy file(s): the preview plays the original again")));
+                    let ids: Vec<u64> = vids.iter().map(|(id, _)| *id).collect();
+                    out.push(Action::ConfirmDelete(format!("{} proxy file(s) (they can be made again, which takes a while)", ids.len()), Box::new(Action::DeleteProxies(ids))));
                 }
                 ed.lib.menu = None;
             }
@@ -1933,7 +1947,7 @@ fn lib_menu(ui: &mut Ui, px: i32, py: i32, entries: &[String], danger: Option<us
         if b.hovered {
             ui.c.fill_round_rect(ir, 3 * s, th.menu_hover);
         }
-        ui.text_left(ir.shrink_xy(8 * s, 0), e, if danger == Some(i) { rgb(240, 120, 110) } else { th.text });
+        ui.text_left(ir.shrink_xy(8 * s, 0), e, if danger == Some(i) { th.warn_text } else { th.text });
         if b.clicked {
             choice = Some(i);
         }

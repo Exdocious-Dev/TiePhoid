@@ -441,7 +441,7 @@ impl Editor {
         let m = self.media.iter().find(|m| m.id == c.media).ok_or("The clip's media is missing")?;
         let v = m.info.video().ok_or("The clip has no picture")?;
         let (path, stream, codec) = (m.info.path.clone(), v.index, v.codec);
-        let (from, to) = (c.in_point, c.in_point + c.dur * c.speed);
+        let (from, to) = (c.in_point, c.src_end());
         let step = 1.0 / if v.fps > 0.0 { v.fps } else { self.fps.max(1.0) };
         let done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));

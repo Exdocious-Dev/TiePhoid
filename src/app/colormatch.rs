@@ -203,6 +203,14 @@ impl Editor {
                 let ref_im = get(&b)?;
                 let im = get(&a)?;
                 let target = stats(&apply_rgb(&rfx, &small(&ref_im), W).0);
+                // A black (or flat) picture there is nothing to match to.
+                if target.hi < 0.06 || target.hi - target.lo < 0.03 {
+                    return Err("the clip to match is black or flat in its middle (pick another clip, or move it)".to_string());
+                }
+                let own = stats(&small(&im).px);
+                if own.hi < 0.06 || own.hi - own.lo < 0.03 {
+                    return Err("this clip is black or flat in its middle".to_string());
+                }
                 Ok(matched(&base, &im, &target))
             })();
             let _ = tx.send(res);
@@ -216,7 +224,7 @@ impl Editor {
         let res = self.color_match.as_ref()?.poll()?;
         let job = self.color_match.take()?;
         Some(match res {
-            Err(e) => format!("Couldn't read a picture to match: {e}"),
+            Err(e) => format!("Couldn't match the colours: {e}"),
             Ok(fx) => match self.clips.iter().position(|c| c.id == job.clip) {
                 None => "The clip went while its colours were being matched".into(),
                 Some(i) => {
@@ -245,6 +253,47 @@ mod tests {
             })
             .collect();
         Image { w, h, px }
+    }
+
+    /// Real footage: TIEPHOID_CM_A=<file>@<secs> TIEPHOID_CM_B=<file>@<secs>
+    /// TIEPHOID_CM_OUT=<raw RGBA> (3 x 320 wide: A, A matched to B, B).
+    #[test]
+    fn match_real_footage() {
+        let (Ok(a), Ok(b), Ok(out)) = (std::env::var("TIEPHOID_CM_A"), std::env::var("TIEPHOID_CM_B"), std::env::var("TIEPHOID_CM_OUT")) else { return };
+        let grab = |v: &str| {
+            let (f, t) = v.rsplit_once('@').unwrap();
+            let p = std::path::Path::new(f);
+            let info = crate::media::probe(p).unwrap();
+            let st = info.video().unwrap().index;
+            let fr = crate::media::video::poster_frame(p, st, t.parse().unwrap()).unwrap();
+            let i = fr.rgb();
+            Image { w: i.w, h: i.h, px: i.px.clone() }
+        };
+        let (ia, ib) = (grab(&a), grab(&b));
+        let target = stats(&small(&ib).px);
+        let t0 = std::time::Instant::now();
+        let fx = matched(&VideoFx::default(), &ia, &target);
+        eprintln!("matched in {:?}: {fx:?}", t0.elapsed());
+        eprintln!("A {:?}
+B {:?}
+A matched {:?}", stats(&small(&ia).px), target, stats(&apply_rgb(&fx, &small(&ia), W).0));
+        let w = 320;
+        let (pa, wa, ha) = apply_rgb(&VideoFx::default(), &ia, w);
+        let (pm, _, _) = apply_rgb(&fx, &ia, w);
+        let (pb, wb, hb) = apply_rgb(&VideoFx::default(), &ib, w);
+        let h = ha.max(hb);
+        let mut img = vec![0u8; 3 * w * h * 4];
+        for (k, (px, pw, ph)) in [(&pa, wa, ha), (&pm, wa, ha), (&pb, wb, hb)].into_iter().enumerate() {
+            for y in 0..ph {
+                for x in 0..pw {
+                    let v = px[y * pw + x];
+                    let o = (y * 3 * w + k * w + x) * 4;
+                    img[o..o + 4].copy_from_slice(&[(v >> 16) as u8, (v >> 8) as u8, v as u8, 255]);
+                }
+            }
+        }
+        std::fs::write(&out, &img).unwrap();
+        eprintln!("{} x {h}", 3 * w);
     }
 
     /// A scene, and the same scene darker, flatter and bluer: matching the

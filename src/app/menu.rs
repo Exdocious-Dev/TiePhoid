@@ -46,7 +46,9 @@ pub enum Action {
     MatchColours,
     MakeMulticam,
     ReframeVertical,
+    AdjustmentLayer,
     TrackShape,
+    FollowUnder,
     /// Cut the multicam to angle k (0 = angle 1) at the playhead.
     MulticamAngle(usize),
     /// Import a file, then clip (id) plays it instead (Replace media > Choose a file).
@@ -94,7 +96,18 @@ pub enum Action {
     /// Ask for a name and save the layout as a workstation.
     SaveWorkstation,
     DeleteWorkstation(String),
-    ToggleStatusBar,
+    /// Asks "Delete <what>? This can't be undone." first; the action runs on Delete.
+    ConfirmDelete(String, Box<Action>),
+    /// Deletes an autosave file (crash-recovery data).
+    DeleteAutosave(std::path::PathBuf),
+    /// Deletes a custom title preset file.
+    DeleteTitlePreset(std::path::PathBuf),
+    /// Deletes a Quiet times preset of the user's own.
+    DeleteQuietPreset(String),
+    /// Deletes every proxy file on this PC.
+    DeleteAllProxies,
+    /// Deletes these media files' proxies.
+    DeleteProxies(Vec<u64>),
     About,
     Shortcuts,
     /// The Quiet times window.
@@ -155,7 +168,6 @@ pub struct MenuCtx<'a> {
     pub editor: &'a Editor,
     pub scale: i32,
     pub auto_scale: bool,
-    pub status_bar: bool,
     pub keys: &'a super::prefs::Keymap,
     pub recent: &'a [std::path::PathBuf],
 }
@@ -229,8 +241,10 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             item("Save Selection as Template...", k(Cmd::SaveTemplate), Action::SaveTemplate),
             item("Match Colours (to the clip before, or the other selected one)", k(Cmd::MatchColours), Action::MatchColours),
             item("Make Multicam from the Selected Clips", k(Cmd::MakeMulticam), Action::MakeMulticam),
+            item("Add Adjustment Layer (grades everything under it)", k(Cmd::AdjustmentLayer), Action::AdjustmentLayer),
             item("Reframe for Vertical (follow the subject)", k(Cmd::ReframeVertical), Action::ReframeVertical),
             item("Track the Clip's Shape (blur / mask follows the subject)", k(Cmd::TrackShape), Action::TrackShape),
+            item("Follow What's Under the Clip (stickers, titles)", k(Cmd::FollowUnder), Action::FollowUnder),
             Entry::Item { label: format!("Finish Flags ({})", cx.editor.areas.len()), shortcut: String::new(), action: Action::Finish, check: None, enabled: !cx.editor.areas.is_empty() },
             Entry::Separator,
             item("Select All", k(Cmd::SelectAll), Action::SelectAll),
@@ -264,10 +278,8 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             }
             v.push(item("Save Layout as Workstation...", "", Action::SaveWorkstation));
             if let Some(c) = cur.filter(|c| !super::dock::BUILTIN.contains(&c.as_str())) {
-                v.push(item(&format!("Delete Workstation \"{c}\""), "", Action::DeleteWorkstation(c)));
+                v.push(item(&format!("Delete Workstation \"{c}\""), "", Action::ConfirmDelete(format!("the workstation \"{c}\""), Box::new(Action::DeleteWorkstation(c)))));
             }
-            v.push(Entry::Separator);
-            v.push(check("Status Bar", "", Action::ToggleStatusBar, cx.status_bar));
             v
         }
         _ => {
@@ -378,7 +390,7 @@ pub fn bar(
             let b = ui.behave(crate::ui::id_n("win-btn", k as usize), r);
             ui.tip(r, ["Minimise", if maximized { "Restore" } else { "Maximise" }, "Close"][k as usize]);
             if b.hovered {
-                ui.c.fill_rect(r, if k == 2 { crate::gfx::rgb(196, 43, 28) } else { th.tab_hover });
+                ui.c.fill_rect(r, if k == 2 { th.danger } else { th.tab_hover });
             }
             let bg_now = if b.hovered { th.tab_hover } else { th.menu_bar };
             let col = if b.hovered && k == 2 { crate::gfx::rgb(255, 255, 255) } else { th.text_dim };

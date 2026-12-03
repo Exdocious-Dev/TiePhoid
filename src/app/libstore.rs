@@ -145,6 +145,7 @@ fn now() -> u64 {
 /// A removal: who and when (shown, so a shared library says what went).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Removed {
+    pub id: String,
     pub name: String,
     pub by: String,
     pub at: u64,
@@ -155,6 +156,7 @@ pub fn list(scope: Scope, dir: &Path) -> (Vec<Item>, Vec<Removed>) {
     let mut items: Vec<Item> = Vec::new();
     let mut removes: Vec<(String, String, u64)> = Vec::new();
     let mut notes: Vec<(String, String, u64)> = Vec::new();
+    let mut backs: Vec<(String, u64)> = Vec::new();
     for f in record_files(scope, dir) {
         let Ok(text) = super::safe_write::read_text_limited(&f, 16 << 20) else { continue };
         for line in text.lines() {
@@ -167,6 +169,7 @@ pub fn list(scope: Scope, dir: &Path) -> (Vec<Item>, Vec<Removed>) {
                 "add" => items.push(Item { id: get("id"), name: get("name"), kind: get("kind"), copied: get("copied") == "1", stored: get("file"), by: get("by"), at, notes: get("notes") }),
                 "remove" => removes.push((get("id"), get("by"), at)),
                 "notes" => notes.push((get("id"), get("text"), at)),
+                "putback" => backs.push((get("id"), at)),
                 _ => {}
             }
         }
@@ -178,13 +181,17 @@ pub fn list(scope: Scope, dir: &Path) -> (Vec<Item>, Vec<Removed>) {
             i.notes = text;
         }
     }
+    // An entry is out when its latest removal is newer than its latest putting back.
     let mut removed = Vec::new();
-    items.retain(|i| match removes.iter().find(|r| r.0 == i.id) {
+    items.retain(|i| {
+        let back = backs.iter().filter(|b| b.0 == i.id).map(|b| b.1).max();
+        match removes.iter().filter(|r| r.0 == i.id).max_by_key(|r| r.2).filter(|r| back.is_none_or(|b| r.2 > b)) {
         Some(r) => {
-            removed.push(Removed { name: i.name.clone(), by: r.1.clone(), at: r.2 });
+            removed.push(Removed { id: i.id.clone(), name: i.name.clone(), by: r.1.clone(), at: r.2 });
             false
         }
         None => true,
+    }
     });
     items.sort_by_key(|i| i.at);
     (items, removed)
@@ -247,6 +254,11 @@ pub fn remove(scope: Scope, dir: &Path, id: &str, user: &str) -> Result<(), Stri
     append(scope, dir, user, format!("remove\tid={}\tby={}\tat={}", esc(id), esc(user), now()))
 }
 
+/// Puts a taken-out entry back (it was only recorded as removed, never deleted).
+pub fn put_back(scope: Scope, dir: &Path, id: &str, user: &str) -> Result<(), String> {
+    append(scope, dir, user, format!("putback	id={}	by={}	at={}", esc(id), esc(user), now()))
+}
+
 /// An entry's notes (e.g. where it came from).
 pub fn set_notes(scope: Scope, dir: &Path, id: &str, text: &str, user: &str) -> Result<(), String> {
     append(scope, dir, user, format!("notes\tid={}\ttext={}\tby={}\tat={}", esc(id), esc(text), esc(user), now()))
@@ -284,7 +296,11 @@ mod tests {
         remove(Scope::Local, &lib, &b.id, "Alex").unwrap();
         let (items, removed) = list(Scope::Local, &lib);
         assert_eq!(items.len(), 1);
-        assert_eq!(removed, vec![Removed { name: "Big.mp4".into(), by: "Alex".into(), at: removed[0].at }]);
+        assert_eq!(removed, vec![Removed { id: b.id.clone(), name: "Big.mp4".into(), by: "Alex".into(), at: removed[0].at }]);
+        // Taken out is never gone: putting it back lists it again.
+        put_back(Scope::Local, &lib, &b.id, "Sam").unwrap();
+        let (items, removed) = list(Scope::Local, &lib);
+        assert_eq!((items.len(), removed.len()), (2, 0));
         let _ = std::fs::remove_dir_all(&d);
     }
 

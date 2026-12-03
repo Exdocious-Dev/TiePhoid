@@ -108,6 +108,10 @@ enum Page {
     Working(std::path::PathBuf),
     /// How it went (and the installed program, to start).
     Done(Result<String, String>, Option<std::path::PathBuf>),
+    /// Help > Uninstall: asks first (it can't be undone); `sure` is the tick.
+    Uninstall { sure: bool },
+    /// How the uninstall went.
+    Removed(Result<String, String>),
 }
 
 pub struct InstallDialog {
@@ -167,6 +171,11 @@ impl InstallDialog {
         InstallDialog { page: Page::Options, accepted: true, in_app: true, ..InstallDialog::welcome() }
     }
 
+    /// Help > Uninstall Tiephoid...: a page that asks before anything is removed.
+    pub fn uninstall() -> InstallDialog {
+        InstallDialog { page: Page::Uninstall { sure: false }, accepted: true, in_app: true, ..InstallDialog::welcome() }
+    }
+
     /// The licence page (the usability audit looks at it).
     #[cfg(test)]
     pub fn on_licence(mut self) -> InstallDialog {
@@ -201,7 +210,8 @@ impl InstallDialog {
     /// window is only this dialog (and its title bar).
     pub fn wanted_size(&self, s: i32, bar_h: i32) -> (i32, i32) {
         let (w, h) = match self.page {
-            Page::Welcome | Page::Working(_) | Page::Done(..) => (560, 300),
+            Page::Welcome | Page::Working(_) | Page::Done(..) | Page::Removed(_) => (560, 300),
+            Page::Uninstall { .. } => (640, 400),
             Page::Existing { .. } => (640, 400),
             _ => (780, 640),
         };
@@ -260,7 +270,7 @@ impl InstallDialog {
         let b = if self.in_app {
             // Over the editor (Help > Install).
             ui.c.fill_rect(full, with_alpha(0, 140));
-            let small = matches!(self.page, Page::Welcome | Page::Working(_) | Page::Done(..));
+            let small = matches!(self.page, Page::Welcome | Page::Working(_) | Page::Done(..) | Page::Removed(_) | Page::Uninstall { .. });
             let w = (if small { 560 } else { 760 } * s).min(full.w - 30 * s);
             let h = (if small { 300 } else { 620 } * s).min(full.h - 30 * s);
             full.center_sized(w, h)
@@ -283,7 +293,7 @@ impl InstallDialog {
                     let bt = ui.behave(id_n("inst-winbtn", k), r);
                     ui.tip(r, if k == 0 { "Minimise" } else { "Close (Tiephoid doesn't start)" });
                     if bt.hovered {
-                        ui.c.fill_rect(r, if k == 1 { rgb(196, 43, 28) } else { th.tab_hover });
+                        ui.c.fill_rect(r, if k == 1 { th.danger } else { th.tab_hover });
                     }
                     let col = if bt.hovered && k == 1 { rgb(255, 255, 255) } else { th.text_dim };
                     let (cx, cy, g) = (r.cx(), r.cy(), 5 * s);
@@ -395,7 +405,7 @@ impl InstallDialog {
                     }
                 }
                 if let Some(e) = &self.error {
-                    ui.text_left(Rect::new(left.right() + 10 * s, row_y, right(0).x - left.right() - 20 * s, bh), e, rgb(240, 110, 110));
+                    ui.text_left(Rect::new(left.right() + 10 * s, row_y, right(0).x - left.right() - 20 * s, bh), e, th.warn_text);
                 }
             }
             Page::Existing { keep } => {
@@ -572,8 +582,8 @@ impl InstallDialog {
                     }
                 }
                 let hint = match (&self.error, &plan) {
-                    (Some(e), _) => (e.clone(), rgb(240, 110, 110)),
-                    (None, Err(e)) => (e.clone(), rgb(240, 170, 80)),
+                    (Some(e), _) => (e.clone(), th.warn_text),
+                    (None, Err(e)) => (e.clone(), th.caution_text),
                     (None, Ok(p)) => (format!("Installs in {}", p.dir.display()), th.text_faint),
                 };
                 ui.text_left(Rect::new(inner.x, row_y - rh - 6 * s, inner.w, rh), &hint.0, hint.1);
@@ -592,13 +602,55 @@ impl InstallDialog {
                     self.page = Page::Done(r, exe.filter(|_| ok));
                 }
             }
+            Page::Uninstall { sure } => {
+                let mut y = inner.y;
+                ui.c.text(inner.x, y, "Uninstall Tiephoid?", 2 * s, th.text);
+                y += font::line_height(2 * s) + 10 * s;
+                let what = match &self.installed {
+                    Some(i) => format!("Tiephoid {} in {} is removed from this computer, with its shortcuts and its file registration. This can't be undone (you would have to install it again). Your settings and projects are kept.", i.version, i.plan.dir.display()),
+                    None => "No installed Tiephoid was found on this computer: there may be nothing to remove. This can't be undone. Your settings and projects are kept.".to_string(),
+                };
+                ui.text_wrap(Rect::new(inner.x, y, inner.w, 4 * rh), &what, th.text_dim);
+                y += 4 * rh + 8 * s;
+                let mut tick = sure;
+                ui.checkbox(id("unin-sure"), Rect::new(inner.x, y, inner.w, rh), "Yes, I want to uninstall Tiephoid", &mut tick);
+                if tick != sure {
+                    self.page = Page::Uninstall { sure: tick };
+                }
+                // Cancel is the main (safe) button; Uninstall only works once ticked.
+                if ui.accent_button(id("unin-cancel"), right(0), "Cancel") {
+                    out = quit;
+                }
+                ui.tip(right(1), if sure { "Remove Tiephoid from this computer now" } else { "Tick \"Yes, I want to uninstall\" first" });
+                if ui.button(id("unin-go"), right(1), "Uninstall") {
+                    if sure {
+                        self.page = Page::Removed(install::request_uninstall());
+                    } else {
+                        self.error = Some("Tick the box first to confirm".into());
+                    }
+                }
+                if let Some(e) = &self.error {
+                    ui.text_left(Rect::new(inner.x, row_y, right(1).x - inner.x - 10 * s, bh), e, th.warn_text);
+                }
+            }
+            Page::Removed(ref r) => {
+                let (title, msg, ok) = match r {
+                    Ok(m) => ("Uninstalled", m.clone(), true),
+                    Err(e) => ("Tiephoid wasn't uninstalled", e.clone(), false),
+                };
+                ui.c.text(inner.x, inner.y, title, 2 * s, th.text);
+                ui.text_wrap(Rect::new(inner.x, inner.y + 50 * s, inner.w, 5 * rh), &msg, if ok { th.text_dim } else { th.warn_text });
+                if ui.accent_button(id("unin-close"), right(0), "Close") {
+                    out = quit;
+                }
+            }
             Page::Done(ref r, ref exe) => {
                 let (title, msg, ok) = match r {
                     Ok(m) => ("Tiephoid is installed", m.clone(), true),
                     Err(e) => ("Tiephoid wasn't installed", e.clone(), false),
                 };
                 ui.c.text(inner.x, inner.y, title, 2 * s, th.text);
-                ui.text_wrap(Rect::new(inner.x, inner.y + 50 * s, inner.w, 5 * rh), &msg, if ok { th.text_dim } else { rgb(240, 110, 110) });
+                ui.text_wrap(Rect::new(inner.x, inner.y + 50 * s, inner.w, 5 * rh), &msg, if ok { th.text_dim } else { th.warn_text });
                 let exe = exe.clone();
                 if ok {
                     if let Some(e) = exe.filter(|e| e.is_file()) {
@@ -768,7 +820,7 @@ impl InstallDialog {
         }
         ui.c.pop_clip();
         if let Some(e) = err {
-            ui.text_left(Rect::new(inner.x, row_y - rh - 6 * s, inner.w, rh), &e, rgb(240, 110, 110));
+            ui.text_left(Rect::new(inner.x, row_y - rh - 6 * s, inner.w, rh), &e, th.warn_text);
         } else {
             ui.text_left(Rect::new(inner.x, row_y - rh - 6 * s, inner.w, rh), "Click a folder to open it; New folder makes one inside the folder shown.", th.text_faint);
         }

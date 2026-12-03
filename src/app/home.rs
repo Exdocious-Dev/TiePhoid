@@ -747,7 +747,7 @@ impl Home {
                         enter |= f.phrase2.ui(ui, rr, "The same phrase again").enter;
                 }
                 if !f.error.is_empty() {
-                    ui.text_left(Rect::new(inner.x, pr.bottom() - 14 * s - 2 * rh - 8 * s, inner.w, rh), &f.error, crate::gfx::rgb(240, 110, 110));
+                    ui.text_left(Rect::new(inner.x, pr.bottom() - 14 * s - 2 * rh - 8 * s, inner.w, rh), &f.error, th.warn_text);
                 }
                 let by = pr.bottom() - 14 * s - rh - 6 * s;
                 let ok_label = if f.original.is_some() { "Save" } else { "Make the office" };
@@ -820,7 +820,7 @@ impl Home {
                 }
                 let taken = office::episode_taken(&f.office, f.season, f.episode);
                 if taken {
-                    ui.text_left(Rect::new(rr.x + 104 * s, rr.y, rr.w - 104 * s, rh), "already used in this office", crate::gfx::rgb(240, 170, 90));
+                    ui.text_left(Rect::new(rr.x + 104 * s, rr.y, rr.w - 104 * s, rh), "already used in this office", th.caution_text);
                 }
                 y += rh + 6 * s;
                 let ep = EpisodeInfo { office: f.office.name.clone(), season: f.season, episode: f.episode, title: f.title.text.trim().to_string() };
@@ -829,7 +829,7 @@ impl Home {
                 ui.text_left(Rect::new(inner.x, y, inner.w, rh), &format!("Saved as Projects\\{name}\\{name}.tieproj"), th.text_faint);
                 ui.c.pop_clip();
                 if !f.error.is_empty() {
-                    ui.text_left(Rect::new(inner.x, y + rh + 4 * s, inner.w, rh), &f.error, crate::gfx::rgb(240, 110, 110));
+                    ui.text_left(Rect::new(inner.x, y + rh + 4 * s, inner.w, rh), &f.error, th.warn_text);
                 }
                 let by = pr.bottom() - 14 * s - rh - 6 * s;
                 let ok = "Start the episode";

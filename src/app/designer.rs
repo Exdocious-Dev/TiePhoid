@@ -182,6 +182,8 @@ fn hook(pts: &[(f32, f32)], hooks: &[(f32, f32)], range: f32) -> Option<((f32, f
 
 pub enum DesignerUi {
     None,
+    /// Delete this custom title preset (after asking).
+    Delete(std::path::PathBuf),
     Close,
     /// Put the design on the timeline (new) or back into its title.
     Apply,
@@ -482,8 +484,7 @@ impl Designer {
             self.load_text();
         }
         if let Some(p) = del {
-            let _ = std::fs::remove_file(&p);
-            res = DesignerUi::Notify(format!("Deleted the preset {}", design::file_name(&p.to_string_lossy())));
+            res = DesignerUi::Delete(p); // the app asks first
         }
         // Saving as a custom title: only when asked, the name confirmed each time.
         let fy = list.bottom() + 8 * s + rh + 4 * s;
@@ -856,7 +857,7 @@ impl Designer {
         } else {
             "A new name: saved as a custom title of its own".to_string()
         };
-        ui.text_left(Rect::new(inner.x, fr.bottom() + 4 * s, inner.w, rh), &note, if exists { rgb(240, 170, 80) } else { th.text_faint });
+        ui.text_left(Rect::new(inner.x, fr.bottom() + 4 * s, inner.w, rh), &note, if exists { th.caution_text } else { th.text_faint });
         let bw = 110 * s;
         let ok = Rect::new(inner.right() - bw, inner.bottom() - rh, bw, rh);
         let cancel = Rect::new(ok.x - bw - 8 * s, ok.y, bw, rh);
@@ -1350,7 +1351,7 @@ impl Designer {
                     ui.text_left(Rect::new(r.x, y, r.w, rh), &format!("Picture: {}", design::file_name(path)), th.text_dim);
                     y += rh;
                     if design::picture(path).is_none() {
-                        ui.text_left(Rect::new(r.x, y, r.w, rh), "Could not read it (PNG or JPEG pictures)", rgb(240, 110, 110));
+                        ui.text_left(Rect::new(r.x, y, r.w, rh), "Could not read it (PNG or JPEG pictures)", th.warn_text);
                         y += rh;
                     }
                     let d = stepper(ui, r, y, 12, "Picture size", &format!("{:.0}%", *size * 100.0));
@@ -1992,7 +1993,7 @@ fn swatches(ui: &mut Ui, r: Rect, key: &str, cur: u32, none: bool) -> Option<u32
         let b = ui.behave(id_n(key, i), br);
         if *c == 0 {
             ui.c.fill_round_rect(br, 3 * s, th.button);
-            ui.c.line(br.x + 2 * s, br.bottom() - 2 * s, br.right() - 2 * s, br.y + 2 * s, s.max(1), rgb(220, 80, 80));
+            ui.c.line(br.x + 2 * s, br.bottom() - 2 * s, br.right() - 2 * s, br.y + 2 * s, s.max(1), th.warn_text);
         } else {
             ui.c.fill_round_rect(br, 3 * s, *c);
         }

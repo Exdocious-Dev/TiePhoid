@@ -155,7 +155,7 @@ pub fn title_sources(titles: &[super::titles::Title]) -> Vec<Source> {
             let cut = p.duration() > left;
             let len = if cut { (left * r) as i64 } else { (p.duration() * r) as i64 } - skip;
             let fx = super::audiofx::AudioFx { gain_db: snd.db, fade_out: if cut { left.clamp(0.0, 0.5) } else { 0.0 }, ..Default::default() };
-            out.push(Source { speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm: p.clone(), start: start + skip, src_in: skip, len: len.max(0), track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None });
+            out.push(Source { ramp: None, speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm: p.clone(), start: start + skip, src_in: skip, len: len.max(0), track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None });
         }
     }
     out
@@ -193,7 +193,7 @@ pub fn sources(clips: &[Clip], fps: f64) -> Vec<Source> {
             let fx = super::audiofx::AudioFx { gain_db: tr.sound_db, ..Default::default() };
             // A sound starting before 0 is cut at the start of the timeline.
             let skip = (-start).max(0);
-            out.push(Source { speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm: p.clone(), start: start + skip, src_in: skip, len: (len * r) as i64 - skip, track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None });
+            out.push(Source { ramp: None, speed: 1.0, reverse: false, keep_pitch: false, grains: Vec::new(), pcm: p.clone(), start: start + skip, src_in: skip, len: (len * r) as i64 - skip, track: usize::MAX, fx, st: Default::default(), regions: Vec::new(), env: Vec::new(), noise: None });
         }
     }
     out
@@ -595,7 +595,7 @@ mod tests {
         }
         std::fs::write(&path, wav).unwrap();
         assert!(list().contains(&"hit.wav".to_string()));
-        let mk = |id: u64, start: f64| Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None,
+        let mk = |id: u64, start: f64| Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None, ramp: Vec::new(),
             id,
             media: 1,
             stream: 0,

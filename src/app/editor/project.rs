@@ -492,6 +492,7 @@ impl Editor {
                 .f("cc", t.cc as u8)
                 .f("ccquiet", t.cc_skip_quiet as u8)
                 .f("titles", t.titles as u8)
+                .f("adjust", t.adjust as u8)
                 .s("levels", &t.levels.iter().map(|(a, g)| format!("{a}:{g}")).collect::<Vec<_>>().join(";"))
                 .s("ducks", &t.ducks.iter().map(|d| format!("{}:{}:{}:{}:{}", d.start, d.end, d.db, d.fade_in, d.fade_out)).collect::<Vec<_>>().join(";"))
                 .s("fx", &t.fx.iter().map(|g| g.to_text(afx_text, vfx_text)).collect::<Vec<_>>().join(";"))
@@ -565,6 +566,9 @@ impl Editor {
             }
             if c.reverse {
                 r = r.s("reverse", "1");
+            }
+            if !c.ramp.is_empty() {
+                r = r.s("ramp", &c.ramp.iter().map(|k| format!("{}:{}", k.at, k.speed)).collect::<Vec<_>>().join(";"));
             }
             if c.keep_pitch {
                 r = r.s("keeppitch", "1");
@@ -780,6 +784,7 @@ impl Editor {
                         cc: f.b("cc", false),
                         cc_skip_quiet: f.b("ccquiet", true),
                         titles: f.b("titles", false),
+                        adjust: f.b("adjust", false),
                         levels: f
                             .get("levels")
                             .map(unesc)
@@ -831,6 +836,18 @@ impl Editor {
                         reverse: f.s("reverse") == "1",
                         keep_pitch: f.s("keeppitch") == "1",
                         stab: super::super::stabilize::Stab::from_text(&f.s("stab")).map(std::sync::Arc::new),
+                        ramp: {
+                            // Speed zone: "at:speed;at:speed..." (source seconds).
+                            let mut v: Vec<super::super::ramp::RampKey> = f
+                                .s("ramp")
+                                .split(';')
+                                .filter_map(|p| p.split_once(':'))
+                                .filter_map(|(a, s)| Some(super::super::ramp::RampKey { at: a.parse().ok()?, speed: s.parse().ok()? }))
+                                .filter(|k| k.at.is_finite() && k.speed.is_finite())
+                                .collect();
+                            super::super::ramp::tidy(&mut v);
+                            v
+                        },
                         keys: parse_keys(&f.s("keys"), &f.get("vfx").map(|v| parse_vfx(&unesc(v))).unwrap_or_default()),
                         hl: {
                             let hs = f.s("hlcopy");

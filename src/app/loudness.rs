@@ -60,7 +60,7 @@ impl Editor {
                 return Err("The audio is still being read - try again in a moment.".into());
             };
             // The footage the clip plays (a freeze frame is silent: nothing to measure).
-            work.push((c.id, pcm, c.in_point, c.dur * c.speed));
+            work.push((c.id, pcm, c.in_point, c.src_span(c.dur)));
         }
         let (tx, rx) = channel();
         let cancel = Arc::new(AtomicBool::new(false));

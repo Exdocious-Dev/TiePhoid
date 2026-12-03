@@ -3,7 +3,7 @@
 //! Apply / OK store it, Cancel throws it away.
 
 use super::prefs::{info, Cmd, Combo, Keymap, Prefs, CMDS};
-use crate::gfx::{font, rgb, with_alpha, Rect};
+use crate::gfx::{font, with_alpha, Rect};
 use crate::platform::Key;
 use crate::ui::{id, id_n, Ui};
 
@@ -29,7 +29,7 @@ pub struct PrefsDialog {
     tracks_field: crate::ui::textfield::TextField,
     /// The offices folder being typed.
     offices_field: crate::ui::textfield::TextField,
-    note: Option<String>,
+    pub note: Option<String>,
     /// Your name (General > Offices).
     name_field: crate::ui::textfield::TextField,
     /// The offices folder typed, whether it is on another computer, and who works there.
@@ -148,7 +148,7 @@ impl PrefsDialog {
         if let Some(n) = &self.note {
             ui.text_left(Rect::new(reset_r.right() + 10 * s, ok_r.y, cancel_r.x - reset_r.right() - 20 * s, rh), n, th.text_faint);
         } else if dirty {
-            ui.text_left(Rect::new(reset_r.right() + 10 * s, ok_r.y, cancel_r.x - reset_r.right() - 20 * s, rh), "Unsaved changes", rgb(240, 180, 40));
+            ui.text_left(Rect::new(reset_r.right() + 10 * s, ok_r.y, cancel_r.x - reset_r.right() - 20 * s, rh), "Unsaved changes", th.caution_text);
         }
         if ui.button(id("pref-cancel"), cancel_r, "Cancel") {
             result = PrefsResult::Cancel;
@@ -185,7 +185,6 @@ impl PrefsDialog {
                 self.offices_field.set(&d.offices_dir);
                 p.ui_scale = d.ui_scale;
                 p.smooth_text = d.smooth_text;
-                p.status_bar = d.status_bar;
                 p.undo_steps = d.undo_steps;
                 p.autosave_min = d.autosave_min;
                 p.lib_zoom = d.lib_zoom;
@@ -243,7 +242,6 @@ impl PrefsDialog {
                 p.fine_words = d.fine_words.clone();
                 p.retake_phrases = d.retake_phrases.clone();
                 p.filler_words = d.filler_words.clone();
-                p.filler_pause = d.filler_pause;
             }
             _ => {
                 p.keys = Keymap::default();
@@ -273,7 +271,6 @@ impl PrefsDialog {
                 p.smooth_text = t == 0;
             }
         }
-        toggle(ui, r, y, "Status bar", "The strip at the bottom with messages and sequence info.", "p-status", &mut p.status_bar);
         let steps = [50usize, 100, 200, 500, 1000];
         let mut i = steps.iter().position(|v| *v == p.undo_steps).unwrap_or(2) as u8;
         if choice(ui, r, y, "Undo steps", "How many edits Undo can go back.", "p-undo", &["50", "100", "200", "500", "1000"], &mut i) {
@@ -323,7 +320,7 @@ impl PrefsDialog {
             let th = ui.th;
             let rh = ui.m.row_h;
             let line = if self.draft.user_name.is_empty() {
-                ("This offices folder is on another computer: type your name so the others see who did what.".to_string(), rgb(240, 170, 80))
+                ("This offices folder is on another computer: type your name so the others see who did what.".to_string(), th.caution_text)
             } else if people.is_empty() {
                 ("A shared folder: you'll be the first one listed in it.".to_string(), th.text_faint)
             } else {
@@ -514,9 +511,7 @@ impl PrefsDialog {
         let s = ui.s();
         let cr = row_rects(ui, r, y, &format!("Proxies on this PC: {n} ({:.0} MB)", bytes as f64 / 1e6), "Made only when you ask. Deleting them frees the space; the preview then plays the originals.", 100 * s);
         if ui.button(id("p-proxy-del"), cr, "Delete all") && n > 0 {
-            super::proxy::delete_all();
-            self.proxies_cleared = true;
-            self.note = Some(format!("Deleted {n} proxy file(s)"));
+            self.proxies_cleared = true; // the app asks first
         }
         // What this PC has.
         let th = ui.th;
@@ -596,7 +591,7 @@ impl PrefsDialog {
                     let bg = if changing {
                         th.accent_dim
                     } else if clash {
-                        rgb(150, 50, 50)
+                        th.danger
                     } else if bh.hovered || picked {
                         th.button_hover
                     } else {
@@ -623,7 +618,7 @@ impl PrefsDialog {
                     if picked {
                         let xr = Rect::new(x, cr.y, cr.h, cr.h);
                         let xb = ui.behave(id_n("key-x", (ci.cmd as usize) * 16 + j), xr);
-                        ui.c.fill_round_rect(xr, 4 * s, if xb.hovered { rgb(170, 60, 60) } else { th.button });
+                        ui.c.fill_round_rect(xr, 4 * s, if xb.hovered { th.danger } else { th.button });
                         ui.text_center(xr, "x", th.text);
                         ui.tip(xr, "Remove this shortcut");
                         if xb.clicked {
@@ -698,7 +693,7 @@ fn word_table(ui: &mut Ui, r: Rect, y: &mut i32, key: &str, words: &[String]) ->
         ui.text_left(Rect::new(cr.x + 8 * s, cr.y, cr.w - rh - 8 * s, rh), t, th.text);
         ui.c.pop_clip();
         let b = ui.behave(id_n(key, i), xr);
-        ui.c.fill_round_rect(xr, 3 * s, if b.hovered { rgb(170, 60, 60) } else { th.button });
+        ui.c.fill_round_rect(xr, 3 * s, if b.hovered { th.danger } else { th.button });
         ui.text_center(xr, "x", th.text);
         ui.tip(xr, "Remove it from the list");
         if b.clicked {
@@ -851,9 +846,6 @@ impl PrefsDialog {
                 self.list(k).remove(i);
             }
             *y += 8 * s;
-        }
-        if let Some(v) = slider_row(ui, r, y, "Long pauses", "Cut fillers also cuts gaps between words longer than this (keeping 0.3 s each side); 0 keeps every pause.", "p-fpause", self.draft.filler_pause as f32, 0.0, 5.0, 0.1, "s") {
-            self.draft.filler_pause = v as f64;
         }
     }
 

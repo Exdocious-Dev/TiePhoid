@@ -36,11 +36,16 @@ struct ClipSpan {
     src_dur: f64,
     speed: f64,
     reverse: bool,
+    /// The clip's speed zone, if it has one (exact times inside it).
+    map: Option<super::ramp::SpeedMap>,
 }
 
 impl ClipSpan {
     /// Source time -> timeline time.
     fn program(&self, ts: f64) -> f64 {
+        if let Some(m) = &self.map {
+            return self.start + m.tau_at(ts);
+        }
         let off = if self.reverse { self.in_point + self.src_dur - ts } else { ts - self.in_point };
         self.start + off / self.speed.max(1e-6)
     }
@@ -131,7 +136,7 @@ impl Editor {
         for c in self.clips.iter().filter(|c| picked(c)) {
             let Some(m) = self.media.iter().find(|m| m.id == c.media) else { continue };
             let Some(v) = m.info.video() else { continue };
-            spans.push(ClipSpan { path: m.info.path.clone(), stream: v.index, codec: v.codec, start: c.start, in_point: c.in_point, src_dur: c.dur * c.speed, speed: c.speed, reverse: c.reverse });
+            spans.push(ClipSpan { path: m.info.path.clone(), stream: v.index, codec: v.codec, start: c.start, in_point: c.in_point, src_dur: c.src_span(c.dur), speed: c.mean_speed(), reverse: c.reverse, map: c.has_ramp().then(|| c.speed_map()) });
         }
         if spans.is_empty() {
             return Err("No video clip to look through: put a video on the timeline (or select one).".into());

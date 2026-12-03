@@ -3,6 +3,23 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Added:** adjustment layers (Edit menu, a key, or a video track's menu > Adjustment): their look grades every clip under them.
+- **Added:** a clip over another one can follow what's under it (stickers, logos, picture in picture), and tracking can run back from the playhead to the clip's start.
+- **Added:** multicam view: every angle at once in the program monitor (Grid, or a key) while cutting.
+- **Added:** speed zones, like volume zones: drag the zone's middle up for faster or down for slower, add points (right-click) for fast, a step into slow motion and back in one zone; the clip gets shorter or longer to fit and the edit after it moves along. Alt+click a point (or the clip's Inspector) for exact moments and speeds. Speed ramps now make zones instead of cutting the clip into pieces.
+- **Added:** Transcript: a Clear all button, all the way left of +.
+- **Changed:** Help > Uninstall asks first (a tick box and its own button; Cancel is the main one); before, it uninstalled straight away.
+- **Changed:** Edit the video by its text cuts the words from the timeline at once (the clips close up), deleting a line (x) cuts its speech too, and it keeps working after cuts (the word times now move with every cut).
+- **Changed:** Transcribe listens only to tracks marked CC Captions, and doesn't run when none is (no more transcribing game sound or music); Censor mutes only CC tracks.
+- **Changed:** Cut fillers cuts only filler words (Quiet times finds the silences).
+- **Changed:** one Link / Unlink button above the timeline (it links clips from different groups, or unlinks a linked group).
+- **Changed:** the status bar is always shown (its hide switch is gone). Caption style shows only the large close-up (no frame preview, no magnifier).
+- **Changed:** deleting something that can't be undone asks first: an autosave, a title or Quiet times preset, a workstation, proxies (one or all). A file taken out of a library can be put back (Taken out > Put back).
+- **Changed:** importing a folder or many files reads them in the background with a progress line; a damaged file is named and skipped instead of closing the program.
+- **Changed:** timeline marks, tags and warning text take their colours from the theme (deeper on Neon Light).
+- **Fixed:** renaming or removing a recent project missed it when its path came in another form (short names, letter case); this also failed the tests on GitHub's Windows machines.
+- **Fixed:** with a speed zone, changing the clip's speed scales the zone (right length, no jump at its edges); Reverse removes the zone (it says so, Undo brings it back); Hold the last frame, Replace media and Mark the beats follow the zone; B-roll and titles over the clip stay on their footage; a dragged point stays under the pointer; Quiet times and scene detection follow the zone exactly; a ramp to the end keeps its speed when the clip is lengthened.
+- **Changed:** Reframe for vertical pans calmly (it holds still while the subject stays near the middle); Match colours refuses a black or flat picture instead of guessing.
 
 ## [0.1.4] (pre-release)
 - **Added:** Cut fillers (Transcript > Check, or a key you set): "um", "uh" and long pauses cut as areas in one step, exactly where the recogniser heard them (the words' times are now kept with the captions); from an .srt they're suggestions to look at. Filler words and the pause length: Preferences > Captions.
@@ -123,3 +140,4 @@ Release notes: [changelogs/v0.1.1.md](changelogs/v0.1.1.md).
 
 ## [0.1.0] (pre-release)
 - The first public preview: see the [release notes](changelogs/v0.1.0.md) for everything it does.
+- Also in it (noted later): karaoke captions; older PCs: OpenGL 2.1 or CPU drawing, Light preview, hardware H.264 previews, Windows 7-era system calls.

@@ -44,6 +44,9 @@ pub enum Ask {
     /// keep both, replace theirs (kept in Backups), or open theirs.
     /// `merged`: both saves in one, when they can be merged (else why not).
     Conflict { path: PathBuf, by: Option<(String, u64)>, then: Option<Then>, merged: Result<String, String> },
+    /// "Delete <what>?" before something that can't be undone; `then` runs on Delete.
+    /// Enter and Escape both cancel.
+    Delete { what: String, then: Box<super::menu::Action> },
 }
 
 /// A list window: every recent project, or every autosave.
@@ -417,7 +420,7 @@ impl Tiephoid {
                 };
             }
             Err(e) => {
-                self.prefs.recent.retain(|r| r != p);
+                self.prefs.recent.retain(|r| !same_path(r, p));
                 self.save_prefs();
                 self.status = format!("Could not open {}: {e}", file_name(p));
             }
@@ -492,8 +495,8 @@ impl Tiephoid {
     }
 
     fn remember_recent(&mut self, p: &Path) {
-        let p = std::fs::canonicalize(p).map(strip_verbatim).unwrap_or_else(|_| p.to_path_buf());
-        self.prefs.recent.retain(|r| *r != p);
+        let p = canon_path(p);
+        self.prefs.recent.retain(|r| !same_path(r, &p));
         self.prefs.recent.insert(0, p.clone());
         self.prefs.recent.truncate(RECENT_KEEP);
         if let Some(d) = p.parent() {
@@ -571,6 +574,11 @@ impl Tiephoid {
                 }
                 _ => self.status = "Kept for now - File > Recover Autosaves lists it".into(),
             },
+            Ask::Delete { then, .. } => {
+                if choice == 0 {
+                    self.apply(*then);
+                }
+            }
             Ask::Conflict { path, by, then, merged } => {
                 self.sync_user_name();
                 let who = by.map(|b| b.0).unwrap_or_default();
@@ -712,6 +720,35 @@ fn strip_verbatim(p: PathBuf) -> PathBuf {
     }
 }
 
+/// One form of a path for comparing: canonical (8.3 names resolved, no verbatim prefix),
+/// or, for a file that's gone (deleted, renamed away), its canonical folder plus its name.
+pub(crate) fn canon_path(p: &Path) -> PathBuf {
+    if let Ok(c) = std::fs::canonicalize(p) {
+        return strip_verbatim(c);
+    }
+    match (p.parent(), p.file_name()) {
+        (Some(d), Some(n)) if !d.as_os_str().is_empty() => match std::fs::canonicalize(d) {
+            Ok(c) => strip_verbatim(c).join(n),
+            Err(_) => p.to_path_buf(),
+        },
+        _ => p.to_path_buf(),
+    }
+}
+
+/// Whether two paths name the same file, whatever form each came in (short or long
+/// names, verbatim prefix, letter case on Windows).
+pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let (a, b) = (canon_path(a), canon_path(b));
+    if cfg!(windows) {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    } else {
+        a == b
+    }
+}
+
 /// Title, message lines and buttons of a question.
 fn ask_text(ask: &Ask, title: &str) -> (String, Vec<String>, Vec<&'static str>) {
     match ask {
@@ -753,6 +790,13 @@ fn ask_text(ask: &Ask, title: &str) -> (String, Vec<String>, Vec<&'static str>) 
             lines.push("Replace: theirs is kept in Backups first. Open theirs: your changes are let go.".into());
             ("Someone else saved this".into(), lines, buttons)
         }
+        Ask::Delete { what, .. } => {
+            let mut head = format!("Delete {what}?");
+            if let Some(c) = head.get(..1) {
+                head = c.to_uppercase() + &head[1..];
+            }
+            (head, vec!["This can't be undone.".into()], vec!["Delete", "Cancel"])
+        }
     }
 }
 
@@ -761,6 +805,8 @@ pub fn draw_ask(ui: &mut Ui, ask: &Ask, title: &str) -> Option<usize> {
     let th = ui.th;
     let s = ui.s();
     let (head, lines, buttons) = ask_text(ask, title);
+    // A deletion: Cancel is the highlighted (Enter) button, never Delete.
+    let safe = if matches!(ask, Ask::Delete { .. }) { buttons.len() - 1 } else { 0 };
     let full = ui.c.bounds();
     ui.c.fill_rect(full, with_alpha(0, 140));
     let rh = ui.m.row_h;
@@ -784,7 +830,7 @@ pub fn draw_ask(ui: &mut Ui, ask: &Ask, title: &str) -> Option<usize> {
     for (i, label) in buttons.iter().enumerate().rev() {
         x -= bw;
         let r = Rect::new(x, by, bw, rh);
-        let clicked = if i == 0 { ui.accent_button(id_n("ask-btn", i), r, label) } else { ui.button(id_n("ask-btn", i), r, label) };
+        let clicked = if i == safe { ui.accent_button(id_n("ask-btn", i), r, label) } else { ui.button(id_n("ask-btn", i), r, label) };
         if clicked {
             out = Some(i);
         }
@@ -793,7 +839,7 @@ pub fn draw_ask(ui: &mut Ui, ask: &Ask, title: &str) -> Option<usize> {
     ui.c.pop_clip();
     for (k, _) in &ui.inp.keys {
         match k {
-            Key::Enter => out = Some(0),
+            Key::Enter => out = Some(safe),
             // Escape cancels / "not now"; it never discards anything.
             Key::Escape => out = Some(buttons.len() - 1),
             _ => {}
@@ -904,6 +950,27 @@ mod tests {
         assert_eq!(a.title(), "a b.tieproj");
         a.delete();
         assert!(!file.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paths_match_in_any_form() {
+        let dir = std::env::temp_dir().join(format!("tiephoid-samepath-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let file = dir.join("a.tieproj");
+        std::fs::write(&file, "x").unwrap();
+        // A detour through "sub\.." is a different spelling of the same file.
+        let other = dir.join("sub").join("..").join("a.tieproj");
+        assert!(same_path(&file, &other));
+        assert!(same_path(&canon_path(&file), &other));
+        // A file that's gone still matches through its folder.
+        let gone = dir.join("gone.tieproj");
+        assert!(same_path(&canon_path(&gone), &dir.join("sub").join("..").join("gone.tieproj")));
+        assert!(!same_path(&file, &gone));
+        if cfg!(windows) {
+            let upper = PathBuf::from(file.to_string_lossy().to_uppercase());
+            assert!(same_path(&file, &upper));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

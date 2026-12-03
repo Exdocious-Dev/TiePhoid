@@ -348,7 +348,7 @@ mod tests {
     fn highlights_keep_their_footage_and_place_or_insert() {
         let mut ed = Editor::default();
         let v = ed.tracks.iter().position(|t| t.kind == TrackKind::Video && !t.titles).unwrap();
-        let c = Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None,
+        let c = Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None, ramp: Vec::new(),
             id: 1,
             media: 7,
             stream: 0,

@@ -34,6 +34,33 @@ impl Editor {
             .collect()
     }
 
+    /// Multicam view: the angles (up to four) as clips placed in the four
+    /// quarters of the picture, for the program monitor. None when it's off.
+    pub fn multicam_grid(&self) -> Option<Vec<Clip>> {
+        if !self.multicam_view || self.multicam_track().is_none() {
+            return None;
+        }
+        let angles = self.multicam_angles();
+        if angles.is_empty() {
+            return None;
+        }
+        Some(
+            angles
+                .iter()
+                .take(KEYS)
+                .enumerate()
+                .filter_map(|(k, (id, _))| {
+                    let mut c = self.clip(*id)?.clone();
+                    c.xf = super::compose::Transform { scale: 0.5, x: if k % 2 == 0 { -0.25 } else { 0.25 }, y: if k < 2 { -0.25 } else { 0.25 }, ..Default::default() };
+                    c.keys.clear();
+                    c.tin = None;
+                    c.tout = None;
+                    Some(c)
+                })
+                .collect(),
+        )
+    }
+
     /// The selected video clips (2 or more) become a multicam's angles, in
     /// track order (V1 first). Their sound: only angle 1's tracks stay on.
     pub fn make_multicam(&mut self, ids: &[u64]) -> String {
@@ -158,7 +185,7 @@ impl Editor {
         let mut k = 1;
         while k < ids.len() {
             let (Some(a), Some(b)) = (self.clip(ids[k - 1].1).cloned(), self.clip(ids[k].1).cloned()) else { break };
-            let joined = a.media == b.media && a.stream == b.stream && (a.end() - b.start).abs() < EPS && (a.src_at(b.start) - b.in_point).abs() < 1e-3 && a.speed == b.speed && !a.reverse && !b.reverse;
+            let joined = a.media == b.media && a.stream == b.stream && (a.end() - b.start).abs() < EPS && (a.src_at(b.start) - b.in_point).abs() < 1e-3 && a.speed == b.speed && a.ramp.is_empty() && b.ramp.is_empty() && !a.reverse && !b.reverse;
             if joined {
                 if let Some(c) = self.clips.iter_mut().find(|c| c.id == a.id) {
                     c.dur += b.dur;
@@ -232,6 +259,13 @@ mod tests {
         assert_eq!(on(&e).len(), 2);
         // Angle 2 before it starts (camera B began at 2 s).
         assert!(e.multicam_cut(1, 1.0).contains("no footage"));
+        // Multicam view: the angles in the quarters of the picture.
+        assert!(e.multicam_grid().is_none());
+        e.multicam_view = true;
+        let g = e.multicam_grid().unwrap();
+        assert_eq!(g.len(), 2);
+        assert!((g[0].xf.scale - 0.5).abs() < 1e-6 && g[0].xf.x < 0.0 && g[1].xf.x > 0.0 && g[0].xf.y < 0.0);
+        assert!(g.iter().all(|c| e.multicam_track() != Some(c.track)));
         // Kept in the project.
         let mut back = Editor::default();
         back.load_project_text(&e.project_text(None, false), None).unwrap();
