@@ -28,3 +28,30 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
         run: cargo test --profile fast --locked
+
+  # A Linux release build made on Ubuntu 20.04 (glibc 2.31), so it starts on 2020-and-newer systems;
+  # downloadable from the run's artifacts.
+  linux-release-old:
+    runs-on: ubuntu-latest
+    container: ubuntu:20.04
+    timeout-minutes: 60
+    steps:
+      - name: Build tools
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends build-essential curl ca-certificates git libx11-dev
+      - uses: actions/checkout@v4
+      - name: Rust (stable)
+        run: |
+          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Release build
+        run: cargo build --release --locked
+      - name: glibc needed
+        run: objdump -T target/release/tiephoid | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tiephoid-linux-x86_64
+          path: target/release/tiephoid
