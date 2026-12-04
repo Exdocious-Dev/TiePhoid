@@ -3979,6 +3979,15 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
         nb(pic, addr, dx, dy, slice).is_some_and(ok)
     };
     let (has_l, has_t, has_tl) = (avail(-1, 0), avail(0, -1), avail(-1, -1));
+    // MBAFF: the left chroma rows 0-3 and 4-7 can come from different
+    // macroblocks (a field macroblock beside a frame pair), and chroma DC
+    // prediction asks per 4x4 block (8.3.4.1-3), so each half counts alone.
+    let has_l_c = if pic.mbaff && mb.kind != MbKind::Inter {
+        let half = |y0: isize| (y0..y0 + 4).all(|y| nb_loc(pic, addr, slice, -1, y, 8, 8).is_some_and(|(a, _, _)| ok(a)));
+        [half(0), half(4)]
+    } else {
+        [has_l, has_l]
+    };
     // Scaling uses QP' = QP + QpBdOffset (6 per bit above 8).
     let qp = mb.qp + 6 * bd_shift();
     // scaling matrices for this MB: intra lists 0..2 / 6, inter lists 3..5 / 7
@@ -4085,7 +4094,7 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
         let qpc = chroma_qp(mb.qp, pic.cqo[pl]) + 6 * bd_shift();
         let dst = if pl == 0 { &mut pic.u[co..] } else { &mut pic.v[co..] };
         if mb.kind != MbKind::Inter {
-            pred_chroma(dst, cs, cx, cy, mb.chroma_pred, has_l, has_t, has_tl);
+            pred_chroma(dst, cs, cx, cy, mb.chroma_pred, has_l_c, has_t, has_tl);
         }
         let c = &mb.chroma_dc[pl];
         let f = [c[0] + c[1] + c[2] + c[3], c[0] - c[1] + c[2] - c[3], c[0] + c[1] - c[2] - c[3], c[0] - c[1] - c[2] + c[3]];
@@ -4651,7 +4660,10 @@ fn pred16(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, has_l: bo
     }
 }
 
-fn pred_chroma(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, has_l: bool, has_t: bool, has_tl: bool) {
+/// `has_lh`: the left samples of chroma rows 0-3 / 4-7 can be used (they differ
+/// only in MBAFF); DC prediction asks per 4x4 block (the other modes are only
+/// coded where their neighbours exist).
+fn pred_chroma(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, has_lh: [bool; 2], has_t: bool, has_tl: bool) {
     let mx = maxv();
     let t = |i: usize| dst[(y - 1) * stride + x + i] as i32;
     let l = |i: usize| dst[(y + i) * stride + x - 1] as i32;
@@ -4660,6 +4672,7 @@ fn pred_chroma(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, has_
         0 => {
             for b in 0..4 {
                 let (xo, yo) = ((b % 2) * 4, (b / 2) * 4);
+                let has_l = has_lh[b / 2];
                 let st: i32 = if has_t { (0..4).map(|i| t(xo + i)).sum() } else { 0 };
                 let sl: i32 = if has_l { (0..4).map(|i| l(yo + i)).sum() } else { 0 };
                 let v = if (xo == 0 && yo == 0) || (xo > 0 && yo > 0) {

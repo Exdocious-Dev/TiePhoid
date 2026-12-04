@@ -3,6 +3,7 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Fixed:** interlaced H.264 (MBAFF) with constrained intra prediction could show wrong colour in a few blocks; every ITU conformance stream in the set now decodes bit for bit (44 of 44).
 - **Added:** AV1 film grain (the grain an encoder took out is put back, as the stream asks) and AV1 superres (frames coded narrower and widened on decode), bit for bit against ffmpeg. Every other AV1 tool was checked the same way with streams that force it on.
 - **Fixed:** monochrome AV1 video could stop the preview.
 - **Added:** HEVC in 4:2:2, 4:4:4, 12-bit and monochrome (the range extension formats, as x265, cameras and screen recorders write them) is decoded by Tiephoid itself, bit for bit against ffmpeg. Streams using the rarer range-extension coding tools say which tool is missing.
