@@ -510,20 +510,14 @@ impl ExportJob {
                     let fx_of = |c: &Clip| {
                         let base = super::compose::keyed_fx(c, t);
                         match self.tracks.get(c.track) {
-                            Some(tr) if self.tracks.iter().take(c.track).any(|a| a.adjust && a.enabled) => {
-                                // Adjustment tracks above add their placed effects.
-                                let mut regs = tr.fx.clone();
-                                for a in self.tracks.iter().take(c.track).filter(|a| a.adjust && a.enabled) {
-                                    regs.extend(a.fx.iter().filter(|g| !g.is_audio()).cloned());
-                                }
-                                super::fxregion::grade_at(&base, &regs, t).into_owned()
-                            }
                             Some(tr) => super::fxregion::grade_at(&base, &tr.fx, t).into_owned(),
                             None => base,
                         }
                     };
+                    // Adjustment layers: each grades the picture of everything below it, once.
+                    let adj = super::fxregion::adjustment_grades(&self.tracks, t);
                     // Anything beyond one plain picture goes to the card.
-                    let busy = !any_alpha && (gpu_always || layers.len() > 1 || layers.iter().any(|(shot, xf)| !xf.is_identity() || match shot { Shot::One(c, _) => !fx_of(c).is_empty(), Shot::None => false, _ => true }));
+                    let busy = !any_alpha && (gpu_always || !adj.is_empty() || layers.len() > 1 || layers.iter().any(|(shot, xf)| !xf.is_identity() || match shot { Shot::One(c, _) => !fx_of(c).is_empty(), Shot::None => false, _ => true }));
                     if busy && gpu.is_none() && !gpu_failed {
                         match super::gpu_fx::GpuFx::new(w, h) {
                             Ok(g) => {
@@ -583,7 +577,16 @@ impl ExportJob {
                                 }
                             }
                         };
+                        let mut pending = adj.clone();
                         for (i, (shot, xf)) in layers.iter().enumerate() {
+                            // An adjustment layer between the ones below and this one: on what's drawn so far.
+                            let ti = super::fxregion::shot_track(shot).unwrap_or(usize::MAX);
+                            while pending.first().is_some_and(|(j, _)| *j > ti) {
+                                let (_, gfx) = pending.remove(0);
+                                if drawn {
+                                    g.fx(&gfx, Slot::Out);
+                                }
+                            }
                             if i == 0 && xf.is_identity() {
                                 drawn = render(g, shot, Slot::Out);
                                 continue;
@@ -598,6 +601,10 @@ impl ExportJob {
                         }
                         if !drawn {
                             g.black(Slot::Out);
+                        }
+                        // Adjustment layers above every clip: on the whole picture.
+                        for (_, gfx) in &pending {
+                            g.fx(gfx, Slot::Out);
                         }
                         for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
                             for pt in super::design::render(&ti.design, t - ti.start, w as i32, h as i32) {
@@ -661,8 +668,16 @@ impl ExportJob {
                                 }
                             }
                         };
+                        let mut pending = adj.clone();
                         for (i, (shot, xf)) in layers.iter().enumerate() {
                             has_alpha.set(false);
+                            let ti = super::fxregion::shot_track(shot).unwrap_or(usize::MAX);
+                            while pending.first().is_some_and(|(j, _)| *j > ti) {
+                                let (_, gfx) = pending.remove(0);
+                                if drawn {
+                                    super::videofx::apply_i420(&gfx, &mut out, w, h);
+                                }
+                            }
                             if i == 0 && xf.is_identity() {
                                 drawn = render(shot, &mut out, &mut incoming);
                                 // Transparent at the bottom: over black.
@@ -680,6 +695,11 @@ impl ExportJob {
                             if render(shot, &mut layer, &mut incoming) {
                                 let a = has_alpha.get().then(|| alpha_buf.borrow());
                                 super::compose::composite_i420_alpha(&mut out, &layer, a.as_deref().map(|v| v.as_slice()), xf, w, h);
+                            }
+                        }
+                        if drawn {
+                            for (_, gfx) in &pending {
+                                super::videofx::apply_i420(gfx, &mut out, w, h);
                             }
                         }
                         for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {

@@ -3,6 +3,7 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Changed:** an adjustment layer grades everything under it as one picture (overlays, picture-in-picture and the black around them together), in the preview and in exports, instead of each clip on its own.
 - **Added:** titles can follow a subject: in the Subject / tracking panel choose Title, select the subject's clip and track; the title at the playhead moves with the subject, each layer keeping its place relative to it (its keyframes over the tracked stretch).
 - **Added:** the **Subject / tracking** panel (a tab beside the previews; Window > Show All Panels brings it into an older layout): the subject's clip at the playhead, drag a box around the subject, then track forward, back or both ways. Its path shows over the picture (green where the tracker was sure, orange where it wasn't); it drives an overlay's place, the clip's mask or the vertical reframe. Smoothness, a still zone and the search reach set how it follows: eased, without jitter or snapping.
 - **Added:** three tools: **Speed** (G: drag across a clip for a speed ramp, click for one or for a point on it), **Keyframe** (E: click a clip to keyframe its picture there; click a diamond to go there, Alt+click removes it) and **Crop / position** (C: on the program preview, drag the selected clip to move it, a corner to resize, a side to crop, Alt+drag to turn; a keyframed clip changes its keyframe at the playhead).

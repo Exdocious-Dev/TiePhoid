@@ -163,9 +163,36 @@ pub fn grade_at<'a>(base: &'a VideoFx, regions: &[FxRegion], t: f64) -> Cow<'a, 
     out
 }
 
+/// The adjustment layers' grades at `t`: (track, grade) for each enabled video
+/// track marked Adjustment whose placed picture effects change anything there,
+/// lowest track first (tracks with a larger index are drawn lower). Each grades
+/// the picture made of everything below it, as one picture.
+pub fn adjustment_grades(tracks: &[super::editor::Track], t: f64) -> Vec<(usize, VideoFx)> {
+    let mut v: Vec<(usize, VideoFx)> = tracks
+        .iter()
+        .enumerate()
+        .filter(|(_, tr)| tr.adjust && tr.enabled && tr.kind == super::editor::TrackKind::Video)
+        .map(|(j, tr)| (j, grade_at(&VideoFx::default(), &tr.fx, t).into_owned()))
+        .filter(|(_, g)| !g.is_empty())
+        .collect();
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v
+}
+
+/// The track a shot's picture comes from (a transition: its outgoing clip's).
+pub fn shot_track(shot: &super::transitions::Shot) -> Option<usize> {
+    use super::transitions::Shot;
+    match shot {
+        Shot::None => None,
+        Shot::One(c, _) | Shot::Fade { clip: (c, _), .. } => Some(c.track),
+        Shot::Mix { a, .. } => Some(a.0.track),
+    }
+}
+
 /// Each track's placed effects with those of the adjustment tracks above it
 /// (`adjust[t]`: track t is an enabled adjustment video track; tracks with a
 /// smaller index are drawn above). Indexed like `regs`.
+#[cfg(test)]
 pub fn with_adjustments(regs: &[Vec<FxRegion>], adjust: &[bool]) -> Vec<Vec<FxRegion>> {
     (0..regs.len())
         .map(|t| {
@@ -256,6 +283,14 @@ mod adjustment_tests {
         // A track above the layer is untouched.
         let above = super::with_adjustments(&regs, &adj);
         assert!(at == 0 || above[0].is_empty());
+        // As one picture: the layer's grade at its place in the stack, for the compositor.
+        let g = super::adjustment_grades(&e.tracks, 5.0);
+        assert_eq!(g.len(), 1);
+        assert_eq!((g[0].0, g[0].1.saturation), (at, 0.0));
+        assert!(super::adjustment_grades(&e.tracks, 50.0).is_empty(), "nothing where the layer doesn't reach");
+        e.tracks[at].enabled = false;
+        assert!(super::adjustment_grades(&e.tracks, 5.0).is_empty(), "a hidden layer grades nothing");
+        e.tracks[at].enabled = true;
         // Saved and read back.
         let mut back = Editor::default();
         back.load_project_text(&e.project_text(None, false), None).unwrap();

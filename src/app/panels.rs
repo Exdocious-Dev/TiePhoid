@@ -299,7 +299,8 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
         // A transition at the playhead: both sides, to blend exactly when both frames are here.
         let mut mix_pair: Option<((u64, usize, f64), (u64, usize, f64), String, f32)> = None;
         // Layers to composite (bottom first): (media, stream, source time, effects, placement, black).
-        let mut layers_v: Vec<(u64, usize, f64, crate::app::videofx::VideoFx, crate::app::compose::Transform, f32)> = Vec::new();
+        let mut layers_v: Vec<(u64, usize, f64, crate::app::videofx::VideoFx, crate::app::compose::Transform, f32, usize)> = Vec::new();
+        let mut adj_grades: Vec<(usize, crate::app::videofx::VideoFx)> = Vec::new();
         // Video effects of the clip(s) shown (the preview applies them on the CPU).
         let mut shown_fx = crate::app::videofx::VideoFx::default();
         let mut pair_fx = (crate::app::videofx::VideoFx::default(), crate::app::videofx::VideoFx::default());
@@ -326,18 +327,15 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
             } else {
                 ed.tracks.iter().map(|t| t.fx.clone()).collect()
             };
-            // Adjustment tracks grade every clip below them.
-            let regs = if ed.tracks.iter().any(|t| t.adjust && t.enabled) {
-                let adj: Vec<bool> = ed.tracks.iter().map(|t| t.adjust && t.enabled && t.kind == TrackKind::Video).collect();
-                crate::app::fxregion::with_adjustments(&regs, &adj)
-            } else {
-                regs
-            };
+            // Adjustment layers: each grades the picture of everything below it, once
+            // (composited on the CPU here, as the export does).
+            let adj = if ed.grade_bypass { Vec::new() } else { crate::app::fxregion::adjustment_grades(&ed.tracks, tp) };
+            adj_grades = adj.clone();
             let bypass = ed.grade_bypass;
             let grade = |c: &Clip| if bypass { crate::app::videofx::VideoFx::default() } else { crate::app::fxregion::grade_at(&crate::app::compose::keyed_fx(c, tp), regs.get(c.track).map_or(&[][..], |v| v), tp).into_owned() };
             let shot = super::transitions::shot_at(clips, |c| ed.tracks.get(c.track).is_some_and(|t| t.enabled), tp, fps);
             let ls = crate::app::compose::layers_at(clips, |c| ed.tracks.get(c.track).is_some_and(|t| t.enabled), |c| !ed.media_item(c.media).is_some_and(|m| m.info.streams.get(c.stream).is_some_and(|s| s.alpha)), tp, fps);
-            if ls.len() > 1 || ls.first().is_some_and(|(_, xf)| !xf.is_identity()) {
+            if ls.len() > 1 || !adj.is_empty() || ls.first().is_some_and(|(_, xf)| !xf.is_identity()) {
                 for (sh, xf) in &ls {
                     let pick = match sh {
                         Shot::None => None,
@@ -346,7 +344,7 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                         Shot::Mix { a, b, p, .. } => Some(if *p < 0.5 { (a.0, a.1, 0.0) } else { (b.0, b.1, 0.0) }),
                     };
                     if let Some((c, st, k)) = pick {
-                        layers_v.push((c.media, c.stream, st, grade(c), *xf, k));
+                        layers_v.push((c.media, c.stream, st, grade(c), *xf, k, c.track));
                     }
                 }
             }
@@ -417,7 +415,20 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
             let mut buf = vec![0xFF00_0000u32; dw * dh];
             let mut any = false;
             let mut used: Vec<(u64, usize)> = Vec::new();
-            for (m, st_i, src_t, vfx, xf, black) in layers_v.clone() {
+            let mut pending = adj_grades.clone();
+            let grade_buf = |buf: &mut Vec<u32>, g: &crate::app::videofx::VideoFx| {
+                let im = crate::media::video::Image { w: dw, h: dh, px: std::mem::take(buf) };
+                let (px, _, _) = crate::app::videofx::apply_rgb(g, &im, dw);
+                *buf = if px.len() == dw * dh { px } else { im.px };
+            };
+            for (m, st_i, src_t, vfx, xf, black, ti) in layers_v.clone() {
+                // An adjustment layer between the layers below and this one: on what's drawn so far.
+                while pending.first().is_some_and(|(j, _)| *j > ti) {
+                    let (_, g) = pending.remove(0);
+                    if any {
+                        grade_buf(&mut buf, &g);
+                    }
+                }
                 let path = ed.media_item(m).map(|mi| mi.info.path.clone()).unwrap_or_default();
                 // A file already shown by a layer below: its second decoder.
                 let f = if used.contains(&(m, st_i)) {
@@ -450,6 +461,9 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                 any = true;
             }
             if any {
+                for (_, g) in &pending {
+                    grade_buf(&mut buf, g);
+                }
                 ui.c.blit_scaled(frame, &buf, dw, dh);
                 blended = true;
                 lines.clear();
