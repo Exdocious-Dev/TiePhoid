@@ -711,6 +711,32 @@ pub static SIG_CTX_8X8: [u8; 64] = [
 ];
 
 /// ctxIdxInc for last_significant_coeff_flag in 8x8 blocks by levelListIdx (Table 9-43, frame coded).
+/// ctxIdxInc of significant_coeff_flag in 8x8 blocks of field pictures and
+/// field macroblocks (Table 9-43, field coded column). last_coeff_flag uses
+/// LAST_CTX_8X8 in both.
+pub static SIG_CTX_8X8_FIELD: [u8; 64] = [
+    0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 7, 7, 7, 8, 4, 5, // 0-15
+    6, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 11, 12, 11, // 16-31
+    9, 9, 10, 10, 8, 11, 12, 11, 9, 9, 10, 10, 8, 13, 13, 9, // 32-47
+    9, 10, 10, 8, 13, 13, 9, 9, 10, 10, 14, 14, 14, 14, 14, 14, // 48-63
+];
+
+/// 4x4 field scan (Table 8-12, field pictures and field macroblocks): raster
+/// positions in scan order (down the columns first).
+pub static FIELD_SCAN_4X4: [usize; 16] = [0, 4, 1, 8, 12, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15];
+
+/// 8x8 field scan (Table 8-13, field coded): raster positions (x + 8 y) in scan order.
+pub static FIELD_SCAN_8X8: [u8; 64] = [
+    0, 8, 16, 1, 9, 24, 32, 17, //
+    2, 25, 40, 48, 56, 33, 10, 3, //
+    18, 41, 49, 57, 26, 11, 4, 19, //
+    34, 42, 50, 58, 27, 12, 5, 20, //
+    35, 43, 51, 59, 28, 13, 6, 21, //
+    36, 44, 52, 60, 29, 14, 22, 37, //
+    45, 53, 61, 30, 7, 15, 38, 46, //
+    54, 62, 23, 31, 39, 47, 55, 63, //
+];
+
 pub static LAST_CTX_8X8: [u8; 64] = [
     0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, // 0-15
     2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, // 16-31

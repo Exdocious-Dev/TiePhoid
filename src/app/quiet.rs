@@ -1118,7 +1118,7 @@ mod tests {
         let lz = levels_of(&flat, &AtomicBool::new(false));
         assert_eq!(lz.len(), 200);
         assert!(lz.iter().zip(&levels_of(&with(4.0, None), &AtomicBool::new(false))).all(|(a, b)| (a - b).abs() < 0.5));
-        let keys = [RampKey { at: 0.5, speed: 2.0 }, RampKey { at: 4.0, speed: 2.0 }];
+        let keys = [RampKey { at: 0.5, speed: 1.0 }, RampKey { at: 0.5, speed: 2.0 }, RampKey { at: 4.0, speed: 2.0 }];
         let m = SpeedMap::new(&keys, 1.0, 0.0);
         let fast = with(m.tau_at(4.0), Some(m));
         let lf = levels_of(&fast, &AtomicBool::new(false));

@@ -96,6 +96,10 @@ pub enum Action {
     /// Ask for a name and save the layout as a workstation.
     SaveWorkstation,
     DeleteWorkstation(String),
+    /// Finish with these ticks: cut the areas, cut music past the end.
+    FinishRun(bool, bool),
+    /// Start the just installed / repaired Tiephoid and close this window (asks to save first).
+    LaunchInstalled(std::path::PathBuf),
     /// Asks "Delete <what>? This can't be undone." first; the action runs on Delete.
     ConfirmDelete(String, Box<Action>),
     /// Deletes an autosave file (crash-recovery data).
@@ -239,12 +243,8 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             item("Highlight the Selected Clips", "", Action::HighlightSelected),
             item("Transitions on Every Cut (or the selected clips)", "", Action::TransitionCuts),
             item("Save Selection as Template...", k(Cmd::SaveTemplate), Action::SaveTemplate),
-            item("Match Colours (to the clip before, or the other selected one)", k(Cmd::MatchColours), Action::MatchColours),
             item("Make Multicam from the Selected Clips", k(Cmd::MakeMulticam), Action::MakeMulticam),
             item("Add Adjustment Layer (grades everything under it)", k(Cmd::AdjustmentLayer), Action::AdjustmentLayer),
-            item("Reframe for Vertical (follow the subject)", k(Cmd::ReframeVertical), Action::ReframeVertical),
-            item("Track the Clip's Shape (blur / mask follows the subject)", k(Cmd::TrackShape), Action::TrackShape),
-            item("Follow What's Under the Clip (stickers, titles)", k(Cmd::FollowUnder), Action::FollowUnder),
             Entry::Item { label: format!("Finish Flags ({})", cx.editor.areas.len()), shortcut: String::new(), action: Action::Finish, check: None, enabled: !cx.editor.areas.is_empty() },
             Entry::Separator,
             item("Select All", k(Cmd::SelectAll), Action::SelectAll),

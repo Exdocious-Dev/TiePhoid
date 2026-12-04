@@ -170,6 +170,8 @@ pub struct Tiephoid {
     dirty: (bool, Option<std::time::Instant>),
     /// Question dialog (save changes? / recover?).
     ask: Option<Ask>,
+    /// The Finish dialog, open: its ticks (cut the areas, cut music past the end).
+    finish_dlg: Option<[bool; 2]>,
     /// Working together: the project file as we know it, who else is on it.
     team: team::TeamState,
     /// The Team dialog (who is on the episode, work orders, notes).
@@ -258,6 +260,7 @@ impl Tiephoid {
             saved_text: String::new(),
             dirty: (false, None),
             ask: None,
+            finish_dlg: None,
             team: team::TeamState::default(),
             team_dialog: None,
             after_save: None,
@@ -397,6 +400,9 @@ impl Tiephoid {
             (Tool::Suggest, Cmd::ToolSuggest),
             (Tool::Duck, Cmd::ToolDuck),
             (Tool::Highlight, Cmd::ToolHighlight),
+            (Tool::Speed, Cmd::ToolSpeed),
+            (Tool::Keyframe, Cmd::ToolKeyframe),
+            (Tool::Crop, Cmd::ToolCrop),
         ]
         .into_iter()
         .map(|(t, c)| (t, p.keys.hint(c)))
@@ -586,7 +592,8 @@ impl Tiephoid {
             Cmd::AddMarker => actions.push(Action::AddMarker),
             Cmd::ToolSelect => tool(self, Tool::Select),
             Cmd::ToolRazor => tool(self, Tool::Razor),
-            Cmd::ToolRipple => tool(self, Tool::Ripple),
+            // (The Ripple trim and Suggest tools are gone: Alt+drag ripples, Ctrl+Cut area suggests.)
+            Cmd::ToolRipple => tool(self, Tool::Select),
             Cmd::ToolSlip => tool(self, Tool::Slip),
             Cmd::ToolDuck => tool(self, Tool::Duck),
             Cmd::ToolHighlight => tool(self, Tool::Highlight),
@@ -596,7 +603,10 @@ impl Tiephoid {
                 self.editor.fullscreen = if self.editor.fullscreen.is_some() { None } else { Some(!src) };
             }
             Cmd::ToolArea => tool(self, Tool::Area),
-            Cmd::ToolSuggest => tool(self, Tool::Suggest),
+            Cmd::ToolSuggest => tool(self, Tool::Area),
+            Cmd::ToolSpeed => tool(self, Tool::Speed),
+            Cmd::ToolKeyframe => tool(self, Tool::Keyframe),
+            Cmd::ToolCrop => tool(self, Tool::Crop),
             Cmd::QuietTimes => actions.push(Action::OpenQuiet),
             Cmd::CutFillers => self.status = self.editor.cut_fillers_msg(),
             Cmd::DuckUnderVoices => self.status = self.editor.duck_under_voices(),
@@ -667,7 +677,8 @@ impl Tiephoid {
             Cmd::ZoomOut => self.zoom_by(1.0 / 1.5),
             Cmd::ZoomFit => {
                 let ed = &mut self.editor;
-                let end = ed.content_end().max(1.0);
+                // (In view time: the timeline is stretched where speed zones play.)
+                let end = ed.time_warp().d(ed.content_end()).max(1.0);
                 ed.zoom = (ed.lanes_w.max(1) as f64 / (end * 1.03) / self.scale.max(1) as f64).clamp(0.5, 4000.0);
                 ed.scroll = 0.0;
             }
@@ -1376,6 +1387,7 @@ impl Tiephoid {
                 self.ws_prompt = Some((f, String::new()));
                 self.tpl_prompt = None;
             }
+            Action::LaunchInstalled(exe) => self.guard(Then::Launch(exe)),
             Action::ConfirmDelete(what, then) => {
                 self.menu.close();
                 self.ask = Some(project_ops::Ask::Delete { what, then });
@@ -1502,9 +1514,21 @@ impl Tiephoid {
                 }
             }
             Action::Finish => {
-                let f = self.editor.finish_areas(None);
-                let tr = if f.transitions > 0 { format!(", {} transition(s)", f.transitions) } else { String::new() };
-                self.status = format!("Finished: {} cut ({} shorter{tr}), {} open flag(s) dismissed. Ctrl+Z to undo.", f.cuts, quiet::fmt_secs(f.secs), f.dismissed);
+                self.menu.close();
+                self.finish_dlg = Some([true, true]);
+            }
+            Action::FinishRun(areas, music) => {
+                let mut parts = Vec::new();
+                if areas {
+                    let f = self.editor.finish_areas(None);
+                    let tr = if f.transitions > 0 { format!(", {} transition(s)", f.transitions) } else { String::new() };
+                    parts.push(format!("{} cut ({} shorter{tr}), {} open flag(s) dismissed", f.cuts, quiet::fmt_secs(f.secs), f.dismissed));
+                }
+                if music {
+                    let (n, secs) = self.editor.trim_past_end();
+                    parts.push(if n > 0 { format!("{n} music / ambience clip(s) ended with the picture ({} less)", quiet::fmt_secs(secs)) } else { "no music past the end".into() });
+                }
+                self.status = if parts.is_empty() { "Finish: nothing ticked".into() } else { format!("Finished: {}. Ctrl+Z to undo.", parts.join("; ")) };
             }
             Action::ApplyFx(fid) if fid == "a_loudness" => {
                 self.status = match self.editor.start_loudness() {
@@ -2383,9 +2407,9 @@ impl Tiephoid {
             match d.draw(&mut ui) {
                 install_dialog::InstallUi::None => {}
                 install_dialog::InstallUi::StartInstalled(exe) => {
+                    // The installed copy starts and this window closes (unsaved work asked about first).
                     self.install_dialog = None;
-                    let _ = std::process::Command::new(&exe).spawn(); // the installed copy starts; this one stays open
-                    self.status = "Tiephoid is installed and started".into();
+                    actions.push(Action::LaunchInstalled(exe));
                 }
                 // (Quit and Run portable only come from the first window, handled there.)
                 _ => self.install_dialog = None,
@@ -2531,6 +2555,17 @@ impl Tiephoid {
             list_res = project_ops::draw_list(&mut ui, lw, &self.prefs.recent);
         }
         let mut answer = None;
+        if let Some(mut o) = self.finish_dlg {
+            ui.blocked = false;
+            match draw_finish(&mut ui, &mut o, self.editor.areas.len()) {
+                Some(true) => {
+                    self.finish_dlg = None;
+                    actions.push(Action::FinishRun(o[0], o[1]));
+                }
+                Some(false) => self.finish_dlg = None,
+                None => self.finish_dlg = Some(o),
+            }
+        }
         if let Some(q) = self.ask.clone() {
             ui.blocked = false;
             if let Some(i) = project_ops::draw_ask(&mut ui, &q, &title) {
@@ -3131,6 +3166,57 @@ fn feed_input(inp: &mut Input, e: &Event) {
         Event::Mods(m) => inp.mods = m,
         _ => {}
     }
+}
+
+/// The Finish dialog: what Finish does (ticks), then Finish or Cancel
+/// (Enter finishes, Escape cancels). Some(true): finish; Some(false): cancel.
+fn draw_finish(ui: &mut Ui, o: &mut [bool; 2], n_flags: usize) -> Option<bool> {
+    let th = ui.th;
+    let s = ui.s();
+    let full = ui.c.bounds();
+    ui.c.fill_rect(full, with_alpha(0, 140));
+    let rh = ui.m.row_h;
+    let w = (560 * s).min(full.w - 20 * s);
+    let h = (24 * s + font::line_height(2 * s) + 14 * s + 4 * (rh + 6 * s) + rh + 30 * s).min(full.h - 20 * s);
+    let b = full.center_sized(w, h);
+    ui.popup_box(b);
+    ui.c.push_clip(b);
+    let mut y = b.y + 20 * s;
+    ui.c.text(b.x + 24 * s, y, "Finish the edit", 2 * s, th.text);
+    y += font::line_height(2 * s) + 14 * s;
+    let rows = [
+        (format!("Cut the flagged areas for good ({n_flags}): closed flags are cut, open ones dismissed"), "Areas flagged to cut (closed) are cut from the timeline; open flags and suggestions are dismissed. Transitions from Quiet times > Add transitions to the cuts."),
+        ("Cut music and ambience running past the end".to_string(), "Independent audio tracks (music, ambience) end where the last video clip or title ends, with a short fade-out: no black screen with sound at the end."),
+    ];
+    for (i, (label, tip)) in rows.iter().enumerate() {
+        let r = Rect::new(b.x + 24 * s, y, b.w - 48 * s, rh);
+        let cw = 18 * s;
+        let cr = Rect::new(r.x, r.y + (rh - cw) / 2, cw, cw);
+        if timeline_popups::chip(ui, id_n("fin-tick", i), cr, if o[i] { "x" } else { "" }, o[i]) {
+            o[i] = !o[i];
+        }
+        ui.text_left(Rect::new(cr.right() + 8 * s, r.y, r.w - cw - 8 * s, rh), label, th.text);
+        ui.tip(r, tip);
+        y += rh + 6 * s;
+    }
+    let bw = 104 * s;
+    let by = b.bottom() - rh - 16 * s;
+    let mut out = None;
+    if ui.accent_button(id("fin-go"), Rect::new(b.right() - 20 * s - bw, by, bw, rh), "Finish") {
+        out = Some(true);
+    }
+    if ui.button(id("fin-cancel"), Rect::new(b.right() - 28 * s - 2 * bw, by, bw, rh), "Cancel") {
+        out = Some(false);
+    }
+    ui.c.pop_clip();
+    for (k, _) in &ui.inp.keys {
+        match k {
+            Key::Enter => out = Some(true),
+            Key::Escape => out = Some(false),
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The most files one import brings in, and the most read without a background job.
@@ -4519,15 +4605,15 @@ mod tests {
         let mut app = app_with_edit();
         app.home = None;
         app.apply_prefs(false);
-        assert_eq!(app.editor.tool_key(Tool::Highlight), "D");
+        assert_eq!(app.editor.tool_key(Tool::Highlight), "H");
         let mut p = app.prefs.clone();
-        p.keys.remove(Cmd::ToolHighlight, &prefs::Combo::parse("D").unwrap());
-        p.keys.add(Cmd::ToolHighlight, prefs::Combo::parse("H").unwrap());
+        p.keys.remove(Cmd::ToolHighlight, &prefs::Combo::parse("H").unwrap());
+        p.keys.add(Cmd::ToolHighlight, prefs::Combo::parse("D").unwrap());
         app.prefs = p;
         app.apply_prefs(false);
-        assert_eq!(app.editor.tool_key(Tool::Highlight), "H");
-        // And H now picks it.
-        app.input.keys = vec![(Key::Char('h'), Mods::default())];
+        assert_eq!(app.editor.tool_key(Tool::Highlight), "D");
+        // And D now picks it.
+        app.input.keys = vec![(Key::Char('d'), Mods::default())];
         app.frame(&mut c);
         assert_eq!(app.editor.tool, Tool::Highlight);
     }
@@ -4865,6 +4951,22 @@ mod tests {
         assert_eq!(m.folder.as_deref(), Some("Clips"));
         assert!(app.status.contains("broken.mp4"), "{}", app.status);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Launch after installing: a program that can't start leaves this window
+    /// open (and says so); one that starts closes it.
+    #[test]
+    fn launching_the_installed_copy_closes_this_window() {
+        let mut app = Tiephoid::new(Vec::new());
+        app.apply(Action::LaunchInstalled(std::env::temp_dir().join("no-such-tiephoid.exe")));
+        assert!(!app.quit, "nothing started: this window stays");
+        assert!(app.status.starts_with("Couldn't start"), "{}", app.status);
+        // Any program that exists stands in for the installed copy.
+        let exe = if cfg!(windows) { std::path::PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into())).join("System32").join("where.exe") } else { std::path::PathBuf::from("/bin/true") };
+        if exe.is_file() {
+            app.apply(Action::LaunchInstalled(exe));
+            assert!(app.quit, "it started: this window closes");
+        }
     }
 
     /// Deleting what can't be undone asks first; Cancel leaves it, Delete does it.

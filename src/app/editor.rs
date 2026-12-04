@@ -25,32 +25,44 @@ pub enum Tool {
     Duck,
     /// Drag across the timeline to highlight that stretch.
     Highlight,
+    /// Drag across a clip for a speed ramp there; click to add one or a point on it.
+    Speed,
+    /// Click a clip to keyframe its picture as it is at that moment.
+    Keyframe,
+    /// Move, resize, crop and turn the selected clip on the program preview.
+    Crop,
 }
 
 impl Tool {
     pub fn name(self) -> &'static str {
         match self {
             Tool::Select => "Select",
-            Tool::Razor => "Split",
+            Tool::Razor => "Razor",
             Tool::Ripple => "Ripple trim",
             Tool::Slip => "Slip",
             Tool::Area => "Cut area",
             Tool::Suggest => "Suggest cut",
             Tool::Duck => "Volume zone",
             Tool::Highlight => "Highlight",
+            Tool::Speed => "Speed ramp",
+            Tool::Keyframe => "Keyframe",
+            Tool::Crop => "Crop / position",
         }
     }
     /// The short name under its icon.
     pub fn short(self) -> &'static str {
         match self {
             Tool::Select => "Select",
-            Tool::Razor => "Split",
+            Tool::Razor => "Razor",
             Tool::Ripple => "Ripple",
             Tool::Slip => "Slip",
             Tool::Area => "Cut area",
             Tool::Suggest => "Suggest",
             Tool::Duck => "Volume",
             Tool::Highlight => "Highlight",
+            Tool::Speed => "Speed",
+            Tool::Keyframe => "Keyframe",
+            Tool::Crop => "Crop",
         }
     }
     /// What it does, for its tooltip.
@@ -64,19 +76,26 @@ impl Tool {
             Tool::Suggest => "Drag across the timeline to suggest a cut (open: nothing changes until someone closes its flag).",
             Tool::Duck => "Drag across an audio track for a volume zone there (-12 dB to start; drag its middle up to +12 dB); click for a level point.",
             Tool::Highlight => "Drag across the timeline to highlight that stretch (kept for previews and replays; it shows in the Media Library).",
+            Tool::Speed => "Drag across a clip for a speed ramp there; click a clip for one around that moment, or click its ramp's line to add a point. Drag the points and the middles; Alt+click a point for its exact moment and speed in the Inspector.",
+            Tool::Keyframe => "Click a clip to keyframe its picture as it is at that moment (position, size, crop, turn, opacity), then change it with the Crop tool or the Inspector. Click a keyframe's diamond to go there; Alt+click removes it.",
+            Tool::Crop => "On the program preview, the selected clip: drag inside to move it, a corner to resize (Shift: free shape), a side to crop it, Alt+drag to turn it. A keyframed clip changes its keyframe at the playhead. On the timeline it selects like Select.",
         }
     }
     /// The default key (before Preferences are read; tests).
     pub fn key(self) -> char {
         match self {
-            Tool::Select => 'v',
-            Tool::Razor => 'c',
-            Tool::Ripple => 'b',
-            Tool::Slip => 'y',
-            Tool::Area => 'a',
-            Tool::Suggest => 'r',
-            Tool::Duck => 'u',
-            Tool::Highlight => 'd',
+            // Left hand on the keys, right hand on the mouse.
+            Tool::Select => 'a',
+            Tool::Razor => 'r',
+            Tool::Ripple => ' ',
+            Tool::Slip => 'w',
+            Tool::Area => 'f',
+            Tool::Suggest => ' ',
+            Tool::Duck => 'v',
+            Tool::Highlight => 'h',
+            Tool::Speed => 'g',
+            Tool::Keyframe => 'e',
+            Tool::Crop => 'c',
         }
     }
 }
@@ -700,6 +719,12 @@ pub struct Editor {
     pub area_new: Option<f64>,
     /// Duck tool: the audio track being ducked.
     pub duck_track: Option<usize>,
+    /// The Speed tool: the clip a press started on (the drag's start is `area_new`).
+    pub speed_clip: Option<u64>,
+    /// The program picture's place on screen (x, y, w, h), for the Crop tool.
+    pub pgm_frame: Option<(i32, i32, i32, i32)>,
+    /// The Crop tool's drag: part (0 move, 1-4 corners, 5-8 sides), where it began, the placement then.
+    pub crop_drag: Option<(u8, (i32, i32), super::compose::Transform)>,
     /// Clip right-click menu: (x, y, clip, timeline time).
     pub clip_menu: Option<(i32, i32, u64, f64)>,
     /// Track right-click menu (empty part of a lane): (x, y, track, timeline time).
@@ -804,6 +829,8 @@ pub struct Editor {
     pub zone_menu: Option<(i32, i32, usize, usize)>,
     /// A speed zone handle being dragged.
     pub ramp_drag: Option<super::ramp::RampDrag>,
+    /// The timeline's stretched time as it was when a clip drag began (held for the drag).
+    pub warp_hold: Option<super::ramp::Warp>,
     /// A speed zone's right-click menu: (x, y, clip, point or part, 0 point / 1 part, timeline time).
     pub ramp_menu: Option<(i32, i32, u64, usize, u8, f64)>,
     pub tr_drag: Option<u8>,
@@ -967,6 +994,9 @@ impl Default for Editor {
             area_drag: None,
             area_new: None,
             duck_track: None,
+            speed_clip: None,
+            pgm_frame: None,
+            crop_drag: None,
             clip_menu: None,
             lane_menu: None,
             level_drag: None,
@@ -1023,6 +1053,7 @@ impl Default for Editor {
             fx_menu: None,
             zone_menu: None,
             ramp_drag: None,
+            warp_hold: None,
             ramp_menu: None,
             tr_drag: None,
             clip_sub: None,
@@ -1046,7 +1077,7 @@ impl Default for Editor {
             finish_kinds: [true, true, true, false],
             area_note: None,
             fx_total: 0,
-            tools_flow: true,
+            tools_flow: false,
             fade_box: None,
             fade_preset: Default::default(),
             fade_drag: None,

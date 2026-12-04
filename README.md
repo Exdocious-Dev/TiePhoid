@@ -5,15 +5,17 @@
 **A video editor for creators, written from scratch.**<br>
 One download, nothing to install, every format read by its own code.
 
-`v0.1.2` · `pre-release` · `Windows` · `Linux (in progress)` · `0 dependencies`
+`v0.1.4` · `pre-release` · `Windows` · `Linux (in progress)` · `0 dependencies` · `GPL-3.0`
 
 <br>
 
-<img src="docs/images/editor.png" alt="Tiephoid: library, preview, inspector, tools, timeline and mixer" width="100%">
+<img src="docs/images/editor.png" alt="Tiephoid in Neon Dark: library, preview, inspector, tools, timeline and mixer" width="100%">
+
+<sub>Neon Dark: a sample edit with a title, quiet times, cut areas, a highlight, markers and a chapter</sub>
 
 <br>
 
-[Getting started](#-getting-started) · [Features](#-features) · [Formats](#-formats) · [Shortcuts](#%EF%B8%8F-timeline-at-a-glance) · [Roadmap](ROADMAP.md) · [License](#-license-and-support)
+[Getting started](#-getting-started) · [Features](#-features) · [Tools and keys](#%EF%B8%8F-tools-and-keys) · [Formats](#-formats) · [Roadmap](ROADMAP.md) · [License](#-license-and-support)
 
 </div>
 
@@ -21,9 +23,10 @@ One download, nothing to install, every format read by its own code.
 
 ## 🚀 Getting started
 
-1. **Download** `tiephoid.exe` from the latest release and run it. That's all it needs.
+1. **Download** `tiephoid.exe` from the latest release and run it. That's all it needs: run it from any folder
+   (a flash drive too), or let the first start install it.
 2. **Optional: install it.** *About > Install Tiephoid* adds a Start menu entry and makes `.tieproj` projects open
-   with a double-click. Uninstalling keeps your projects.
+   with a double-click; it updates or repairs too. Uninstalling asks first and keeps your projects.
 3. **Optional: captions from speech.** Put the speech model, `speech.tiem`, in `%APPDATA%\Tiephoid`
    (or beside `tiephoid.exe`). Without it everything else works, and *Captions from speech* tells you where it goes.
 
@@ -43,20 +46,23 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 - **Supervised offices:** the office's creator sets a pass phrase; renaming or deleting episodes asks for it on any PC
   (a guard against mistakes, not a lock: anyone who can edit the office's files can remove it)
   (only a fingerprint of it is stored). Deleted files go to the Recycle Bin; missing episodes are marked, and Sync tidies the list
-- Offices can live on a shared drive (Preferences > General > Offices folder) so a team works in them together
-- Autosave, crash recovery, and undo for every edit
-- Media Library with thumbnails, highlights and search
+- **Working together** on a shared drive: saves never overwrite each other (merged when you changed different
+  things), who is on which episode, work orders and timed notes with replies
+- **Libraries** for music, sounds, pictures, titles and intro / outro templates, per office or for every project
+- Autosave, crash recovery, undo for every edit; deleting anything that can't be undone asks first
+- Media Library with thumbnails, favourites, proxies, highlights and search; big folders import in the background
 
 </td>
 <td width="50%" valign="top">
 
 ### ✂️ Editing
-- Trim, ripple, roll, slip and slide; split, groups and linked clips
-- Snapping, markers, In / Out, close gaps, Replace media
-- Speed from 0.25x to 4x (keeps pitch), freeze frames, Reverse
-- Position, size, crop, turn, opacity and blend modes, all keyframed
-- Masks (rectangle, ellipse, path; soft edge, combined shapes), chroma key
-- Scrubbing with sound, J / L shuttle, full-screen player
+- Trim, ripple, roll, slip and slide; split, groups and one Link / Unlink button
+- **Speed ramps** drawn like volume zones: the timeline stretches where a ramp plays, so nothing moves under the
+  pointer and everything on the footage stays with it; speed 0.25x to 4x, freeze frames, Reverse, keep pitch
+- **Edit by text** (delete words in the transcript to cut them), **cut fillers**, multicam, hold the last frame
+- Position, size, crop, turn, opacity and blend modes, all keyframed; adjustment layers
+- Masks (rectangle, ellipse, path), chroma key, **tracking** (a mask or an overlay follows its subject)
+- **Reframe for vertical**, stabilization, scene detection; scrubbing with sound, J / L shuttle
 
 </td>
 </tr>
@@ -67,7 +73,7 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 - Colour tab: levels, lift / gamma / gain, colour wheels, tone curve, qualifier, `.cube` LUTs, white-balance
   eyedropper, looks, copy / paste, Before
 - Scopes: waveform, vectorscope, histogram
-- Picture and sound effects placed over part of a clip, with smooth fades
+- **Match colours** to the clip before; picture and sound effects placed over part of a clip
 - Colour floaters for a flash, a dream or a blurry wake-up
 - 35 transitions, each with an optional sound
 
@@ -77,9 +83,9 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 ### 🔊 Sound
 - A full mixer with up to 128 audio tracks
 - Volume zones that lower *or* raise a stretch (up to +12 dB), level points and fades with curves
-- Voice clean-up: noise reduction and de-esser
-- Loudness evening-out to a LUFS target
-- Space and ear effects
+- Voice clean-up: noise reduction, de-esser, **hum and click removal**
+- **Music lowered under voices** automatically; **beat markers** clips snap to
+- Loudness evening-out to a LUFS target; space and ear effects
 
 </td>
 </tr>
@@ -100,7 +106,7 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 - **Quiet times** found automatically, with a live preview of the settings
 - Areas to cut, editor's recommendations, reviewer's cuts and highlights
 - Everything marked stays with its media when clips move
-- **Finish** applies the cuts for good, with transitions if you want them
+- **Finish** applies the cuts for good, with transitions if you want them (the timeline's Finish button)
 - Markers, foul markers and chapters (exported as YouTube chapters)
 
 </td>
@@ -111,7 +117,7 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 ### 📤 Export
 - MP4 in H.264, HEVC or AV1, on the graphics card when there is one
 - Tiephoid's own AAC sound encoder and MP4 writer
-- Presets: YouTube 1080p / 4K, Shorts / Reels, Podcast WAV
+- Platform presets with their loudness: YouTube, Shorts / Reels / TikTok, Instagram, Podcast
 - Vertical sizes, crop-to-fill, captions and titles burned in
 - Background export and an export queue
 
@@ -126,13 +132,16 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 - OpenGL 2.1 or CPU drawing for older PCs
 - Every shortcut can be changed
 - Popups open as their own windows you can drag anywhere, send behind Tiephoid or pin on top
-- **Workstations**: save your own panel layouts and switch between them (View > Workstations)
+- **Workstations**: save your own panel layouts and switch between them (Window > Workstations)
 
 </td>
 </tr>
 </table>
 
 ## 📸 A closer look
+
+<img src="docs/images/editor-light.png" alt="Tiephoid in Neon Light" width="100%">
+<sub><b>Neon Light</b>: the same edit; every panel can be moved, closed or brought back, and saved as a workstation</sub>
 
 <table>
 <tr>
@@ -151,34 +160,50 @@ Tiephoid's own code behind them.
 |---|---|---|
 | 🎞️ | **AV1** | Every coding tool, 8 and 10-bit; 1080p60 OBS recordings at ~99 fps on the CPU |
 | 🎞️ | **HEVC / H.265** | Main and Main 10; 4K60 on the CPU |
-| 🎞️ | **H.264** | Baseline, Main, High; CABAC and CAVLC; frame-exact playback |
+| 🎞️ | **H.264** | Baseline, Main, High; CABAC and CAVLC; **interlaced 1080i** (field pictures and MBAFF); frame-exact playback |
 | 🎞️ | **VP9** | Profiles 0-3, 8 to 12-bit; transparent WebM |
 | 📦 | **MKV / WebM, MP4 / MOV** | Including fragmented MP4 (OBS, phones) |
-| 📼 | **MPEG-TS (.ts, .m2ts, .mts)** | Camcorder and broadcast files, with LPCM sound |
-| 🔊 | **AAC, MP3, FLAC, WAV, AIFF, Opus, Vorbis, AC-3, E-AC-3** | Bit-exact or within hearing limits of the reference |
+| 📼 | **MPEG-TS (.ts, .m2ts, .mts)** | Camcorder and broadcast files: H.264, HEVC, AAC, AC-3, E-AC-3, MP2, LPCM |
+| 🔊 | **AAC, MP3, MP2, FLAC, WAV, AIFF, Opus, Vorbis, AC-3, E-AC-3** | Bit-exact or within hearing limits of the reference |
 | 🖼️ | **PNG, JPEG** | For titles and stills |
 | 🗣️ | **Speech to text** | Tiephoid's own model and trainer (CPU and GPU) |
 
-<sub>WMA and MP2 sound still go through Windows for now (see the roadmap).</sub>
+<sub>WMA sound still goes through Windows for now. 10-bit H.264 and more HEVC formats are on the
+[roadmap](ROADMAP.md).</sub>
 
-## ⌨️ Timeline at a glance
+## ⌨️ Tools and keys
+
+Left hand on the keys, right hand on the mouse.
+
+| Key | Tool | Does |
+|:---:|---|---|
+| **A** | Select | Move and trim clips · **Alt**+drag an edge: ripple trim |
+| **R** | Razor | Click a clip to split it there |
+| **W** | Slip | Slide the footage inside a clip |
+| **F** | Cut area | Drag to flag a stretch to cut · **Ctrl**: suggest a cut instead |
+| **H** | Highlight | Drag to keep a stretch as a highlight |
+| **V** | Volume | Drag a volume zone on an audio track, click for a level point |
+| **G** | Speed | Drag across a clip for a speed ramp, click for a point on it |
+| **E** | Keyframe | Click a clip to keyframe its picture at that moment |
+| **C** | Crop / position | On the preview: move, resize, crop or turn the selected clip |
+| **Q** | Quiet times | Find where nobody talks |
+| **S** | (split) | Split at the playhead |
 
 | Do this | To |
 |---|---|
 | Drag a clip | Move it with its linked clips and everything marked on it |
 | Drag an edge | Trim · **Alt**: ripple trim · **Ctrl** on a cut: roll |
-| **Alt**-drag / **Ctrl+Alt**-drag | Slip the footage / slide between neighbours |
 | Middle-drag | Move the whole chain |
-| Drop an effect | Placed over 3 s with handles · **Shift**: the whole clip |
-| **S** · **Del** · **Shift+Del** | Split · delete · ripple delete |
+| Right-click the time bar | Add a marker or chapter, cut areas, Quiet times, scene cuts |
+| Right-click a clip | Speed ramp, reverse, reframe, tracking, match colours and more |
+| **Alt**+click a speed point | Its exact moment and speed in the Inspector |
+| **Del** · **Shift+Del** | Delete · ripple delete |
 | **Ctrl+C / X / V / D** | Copy · cut · paste · duplicate |
 | **I** · **O** · **Shift+I / O** | In · Out · go there |
 | **Shift+M** · **Ctrl+↑ / ↓** | Marker · jump between markers |
-| **Shift+H** | Highlight around the playhead |
-| **Esc** | Back to the Select tool |
 | **Ctrl+E** | Export |
 
-Every shortcut can be changed in **Options > Preferences > Keyboard**.
+Every key can be changed in **Options > Preferences > Keyboard**.
 
 ## 🛠️ For developers
 
@@ -242,15 +267,19 @@ src/gfx/               framebuffer, shapes, TrueType text
 src/ui/                immediate-mode toolkit, theme, icons, usability audit
 src/app/               the editor
   editor.rs, editor/     model: media, tracks, clips, undo, projects, areas
-  panels.rs              monitors, timeline, inspector, mixer
+  ramp.rs                speed ramps (and the stretched timeline view)
+  panels.rs              monitors, timeline, inspector, tools, mixer
   effects_panel.rs       effects, transitions, Colour tab
   fxregion.rs            effects placed over part of a track
   designer.rs, design.rs Title designer
   captions.rs, transcript.rs, quiet.rs   captions, speech, quiet times
   office.rs, home.rs     offices and the home screen
+  team.rs, merge.rs      working together: saves, merges, work orders, notes
+  library.rs, libstore.rs  libraries; templates.rs intro / outro templates
   export.rs, sounds.rs, transitions.rs, compose.rs, videofx.rs, audiofx.rs
-src/media/             containers (mkv, mp4, ts), decoders (av1, hevc, h264, aac, mp3,
-                       flac, png, jpeg), AAC encoder, MP4 writer, speech model, loudness
+src/media/             containers (mkv, mp4, ts), decoders (av1, hevc, h264 + h264_field,
+                       vp9, aac, mp3, flac, opus, vorbis, ac3, eac3, png, jpeg), H.264 and
+                       AAC encoders, MP4 writer, speech model, loudness
 ```
 
 </details>

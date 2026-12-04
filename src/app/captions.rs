@@ -1641,7 +1641,19 @@ impl Editor {
     /// and it goes away when that was deleted or trimmed off. Marks over no
     /// clip are left as they are. (The caller records the undo step.)
     pub fn follow_clips(&mut self, before: &[super::editor::Clip]) {
+        self.follow_clips_with(before, None);
+    }
+
+    /// `follow_clips`, with `gap` for what is over no clip (or, timeline-wide,
+    /// only over clips on independent tracks): a change to the whole edit's
+    /// timing (a speed zone on the main video) moves those by it too. Placed
+    /// effects, volume zones and level points over no clip move by it only on
+    /// tracks that follow cuts.
+    pub fn follow_clips_with(&mut self, before: &[super::editor::Clip], gap: Option<&dyn Fn(f64) -> f64>) {
         use super::editor::TrackKind;
+        let follows: Vec<bool> = (0..self.tracks.len()).map(|t| self.follows_cuts(t)).collect();
+        let free = |c: &super::editor::Clip| gap.is_some() && !follows.get(c.track).copied().unwrap_or(true);
+        let by_gap = |t: f64| gap.map_or(0.0, |g| g(t) - t);
         let speech = self.speech_tracks();
         let is_speech = |c: &super::editor::Clip| c.kind == TrackKind::Audio && (speech.is_empty() || speech.contains(&c.track));
         let src_of = |c: &super::editor::Clip, t: f64| c.src_at(t);
@@ -1652,7 +1664,14 @@ impl Editor {
         for cap in &self.captions {
             let mid = (cap.start + cap.end) / 2.0;
             let Some(old) = before.iter().find(|c| is_speech(c) && mid >= c.start && mid < c.end()) else {
-                out.push(cap.clone());
+                let mut n = cap.clone();
+                let d = by_gap(mid);
+                if d.abs() > 1e-9 {
+                    changed = true;
+                    n.start = (n.start + d).max(0.0);
+                    n.end = (n.end + d).max(n.start + 0.05);
+                }
+                out.push(n);
                 continue;
             };
             let src = src_of(old, mid);
@@ -1687,10 +1706,17 @@ impl Editor {
         let mut duck_moves: Vec<(usize, super::audio::Duck)> = Vec::new();
         let mut level_moves: Vec<(usize, (f64, f32))> = Vec::new();
         for ti in 0..n_tracks {
+            let track_gap = |t: f64| if follows.get(ti).copied().unwrap_or(true) { by_gap(t) } else { 0.0 };
             for g in std::mem::take(&mut self.tracks[ti].fx) {
                 let mid = (g.start + g.end) / 2.0;
                 match on_track(ti, mid).map(|old| follow_shift(old, &self.clips, mid)) {
-                    None => fx_moves.push((ti, g)),
+                    None => {
+                        let d = track_gap(mid);
+                        let mut n = g;
+                        n.start = (n.start + d).max(0.0);
+                        n.end = (n.end + d).max(n.start + 0.05);
+                        fx_moves.push((ti, n));
+                    }
                     Some(Some((d, to))) => {
                         let mut n = g;
                         n.start = (n.start + d).max(0.0);
@@ -1703,7 +1729,13 @@ impl Editor {
             for du in std::mem::take(&mut self.tracks[ti].ducks) {
                 let mid = (du.start + du.end) / 2.0;
                 match on_track(ti, mid).map(|old| follow_shift(old, &self.clips, mid)) {
-                    None => duck_moves.push((ti, du)),
+                    None => {
+                        let d = track_gap(mid);
+                        let mut n = du;
+                        n.start = (n.start + d).max(0.0);
+                        n.end = (n.end + d).max(n.start + 0.05);
+                        duck_moves.push((ti, n));
+                    }
                     Some(Some((d, to))) => {
                         let mut n = du;
                         n.start = (n.start + d).max(0.0);
@@ -1716,6 +1748,7 @@ impl Editor {
             for p in std::mem::take(&mut self.tracks[ti].levels) {
                 match on_track(ti, p.0).and_then(|old| follow_shift(old, &self.clips, p.0)) {
                     Some((d, to)) => level_moves.push((to, ((p.0 + d).max(0.0), p.1))),
+                    None if on_track(ti, p.0).is_none() => level_moves.push((ti, ((p.0 + track_gap(p.0)).max(0.0), p.1))),
                     None => level_moves.push((ti, p)),
                 }
             }
@@ -1749,14 +1782,22 @@ impl Editor {
         // picture (the lowest video track), else any clip there.
         let (voice, _) = self.voice_tracks();
         let titles: Vec<usize> = self.tracks.iter().enumerate().filter(|(_, t)| t.titles).map(|(i, _)| i).collect();
-        let pick = |t: f64, prefer: &[usize]| follow_anchor(before, &titles, t, prefer);
+        // (With an edit-wide change, a mark over only independent clips follows the edit.)
+        let pick = |t: f64, prefer: &[usize]| follow_anchor(before, &titles, t, prefer).filter(|c| !free(c));
         let mut areas_changed = false;
         let mut areas = Vec::with_capacity(self.areas.len());
         for q in std::mem::take(&mut self.areas) {
             let mid = (q.start + q.end) / 2.0;
             let prefer: &[usize] = if q.kind == super::editor::areas::MarkKind::Quiet { &voice } else { &[] };
             match pick(mid, prefer).map(|old| follow_shift(old, &self.clips, mid)) {
-                None => areas.push(q),
+                None => {
+                    let d = by_gap(mid);
+                    areas_changed |= d.abs() > 1e-9;
+                    let mut n = q;
+                    n.start = (n.start + d).max(0.0);
+                    n.end = (n.end + d).max(n.start + 0.05);
+                    areas.push(n);
+                }
                 Some(Some((d, _))) => {
                     areas_changed |= d.abs() > 1e-9;
                     let mut n = q;
@@ -1784,6 +1825,7 @@ impl Editor {
                 Some(Some((d, _))) => markers.push(super::editor::Marker { t: (m.t + d).max(0.0), ..m }),
                 // A place marked on what was deleted goes; chapters stay.
                 Some(None) if m.kind != MarkerKind::Chapter => {}
+                None => markers.push(super::editor::Marker { t: (m.t + by_gap(m.t)).max(0.0), ..m }),
                 _ => markers.push(m),
             }
         }
@@ -1792,7 +1834,11 @@ impl Editor {
         for h in &mut self.highlights {
             // A highlight keeps its own copy; only where it's marked moves.
             let mid = (h.start + h.end) / 2.0;
-            if let Some((d, _)) = pick(mid, &[]).and_then(|old| follow_shift(old, &self.clips, mid)) {
+            let d = match pick(mid, &[]) {
+                Some(old) => follow_shift(old, &self.clips, mid).map(|x| x.0),
+                None => Some(by_gap(mid)),
+            };
+            if let Some(d) = d {
                 h.start = (h.start + d).max(0.0);
                 h.end = (h.end + d).max(h.start + 0.05);
             }

@@ -50,13 +50,18 @@ fn new_ref(id: i32, w: usize, h: usize, poc: i32, frame_num: u32, parity: u8) ->
         refid: Buf::new(vec![[-1; 2]; n4]),
         decoded: Progress::new(),
         ready: Progress::new(),
+        src: ColSrc::Own,
+        afrm: false,
+        mbf: Buf::new(vec![0; w * h]),
+        pocs: [poc, poc],
     }
 }
 
 /// Field `p` (0 top, 1 bottom) of a decoded frame, as a picture of its own.
-fn split(f: &RefPic, p: usize, id: i32, poc: i32) -> RefPic {
+fn split(f: &Arc<RefPic>, p: usize, id: i32, poc: i32) -> RefPic {
     f.ready.wait(usize::MAX);
-    let r = new_ref(id, f.w_mbs, f.h_mbs / 2, poc, f.frame_num, p as u8 + 1);
+    let mut r = new_ref(id, f.w_mbs, f.h_mbs / 2, poc, f.frame_num, p as u8 + 1);
+    r.src = ColSrc::Frame(f.clone());
     for (i, src) in [f.y(), f.u(), f.v()].into_iter().enumerate() {
         let w = if i == 0 { f.w_mbs * 16 } else { f.w_mbs * 8 };
         // SAFETY: the new picture isn't shared yet.
@@ -72,10 +77,11 @@ fn split(f: &RefPic, p: usize, id: i32, poc: i32) -> RefPic {
 }
 
 /// The frame of two decoded fields.
-fn weave(t: &RefPic, b: &RefPic, id: i32, poc: i32) -> RefPic {
+fn weave(t: &Arc<RefPic>, b: &Arc<RefPic>, id: i32, poc: i32) -> RefPic {
     t.ready.wait(usize::MAX);
     b.ready.wait(usize::MAX);
-    let r = new_ref(id, t.w_mbs, t.h_mbs * 2, poc, t.frame_num, 0);
+    let mut r = new_ref(id, t.w_mbs, t.h_mbs * 2, poc, t.frame_num, 0);
+    r.src = ColSrc::Fields([t.clone(), b.clone()]);
     for i in 0..3 {
         let w = if i == 0 { t.w_mbs * 16 } else { t.w_mbs * 8 };
         let (st, sb) = match i {
@@ -151,6 +157,35 @@ impl H264Decoder {
         let f = Arc::new(weave(&t, &b, id, poc));
         self.stores[si].frame = Some(f.clone());
         Some(f)
+    }
+
+    /// MBAFF: the top and bottom fields of each frame in the lists (for field macroblocks).
+    pub(super) fn mbaff_fields(&mut self, lists: &[Vec<Arc<RefPic>>; 2]) -> HResult<[Vec<[Arc<RefPic>; 2]>; 2]> {
+        let mut out: [Vec<[Arc<RefPic>; 2]>; 2] = [Vec::new(), Vec::new()];
+        for list in 0..2 {
+            for f in &lists[list] {
+                let si = self.stores.iter().position(|s| s.frame.as_ref().is_some_and(|x| x.id == f.id)).ok_or("a reference frame is missing")?;
+                let (t, b) = (self.field_view(si, 0), self.field_view(si, 1));
+                out[list].push([t.ok_or("a reference field is missing")?, b.ok_or("a reference field is missing")?]);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Every reference view in the frame stores: (picture id, store, parity: 0 frame, 1 top, 2 bottom).
+    pub(super) fn ref_store_map(&self) -> Vec<(i32, usize, u8)> {
+        let mut out = Vec::new();
+        for (si, s) in self.stores.iter().enumerate() {
+            if let Some(f) = &s.frame {
+                out.push((f.id, si, 0));
+            }
+            for p in 0..2 {
+                if let Some(f) = &s.fields[p] {
+                    out.push((f.id, si, p as u8 + 1));
+                }
+            }
+        }
+        out
     }
 
     /// FrameNumWrap of store `s` while decoding frame_num `cur`.
@@ -383,6 +418,7 @@ impl H264Decoder {
         };
         if let Some(m) = Arc::get_mut(&mut pic.shared) {
             m.poc = poc;
+            m.pocs = [top, bot];
             m.frame_num = if mmco5 { 0 } else { cur.frame_num };
             m.parity = cur.field;
         }

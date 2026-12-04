@@ -654,7 +654,8 @@ impl InstallDialog {
                 let exe = exe.clone();
                 if ok {
                     if let Some(e) = exe.filter(|e| e.is_file()) {
-                        if ui.accent_button(id("inst-start"), right(0), "Start Tiephoid") {
+                        ui.tip(right(0), "Starts the installed Tiephoid and closes this window");
+                        if ui.accent_button(id("inst-start"), right(0), "Launch Tiephoid") {
                             out = InstallUi::StartInstalled(e);
                         }
                         if ui.button(id("inst-close"), right(1), "Close") {

@@ -230,6 +230,9 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
             w = area.h * vw.max(1) / vh.max(1);
         }
         let frame = area.center_sized(w, h);
+        if program && !full {
+            ed.pgm_frame = Some((frame.x, frame.y, frame.w, frame.h));
+        }
         // Double-click the picture: full screen (or back).
         // Full screen: clicks on the floating controls are theirs, not the picture's.
         let pb = if full && ed.fs_over { crate::ui::Btn::default() } else { ui.behave(id(&format!("{tag}-picture")), frame) };
@@ -685,6 +688,108 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
         ui.tip(loop_r, if program { "Loop: play round again (between In and Out when they're set)" } else { "Loop: play this media round again" });
         if ui.icon_button(id(&format!("{tag}-loop")), loop_r, Icon::Loop, on) {
             tr.looping = !tr.looping;
+        }
+    }
+    if program && !full && ed.tool == Tool::Crop {
+        crop_overlay(ui, ed);
+    }
+}
+
+/// The Crop / position tool on the program preview: the selected video clip's
+/// box with corner and side handles. Drag inside: move; a corner: resize (the
+/// shape kept); a side: crop that side; Alt+drag: turn. A keyframed clip
+/// changes its keyframe at the playhead; one undo step per drag.
+fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
+    let th = ui.th;
+    let s = ui.s();
+    let Some((fx, fy, fw, fh)) = ed.pgm_frame else { return };
+    if !ui.inp.down[0] {
+        ed.crop_drag = None;
+    }
+    let t = ed.program.position;
+    let Some(ci) = ed.clips.iter().position(|c| c.kind == TrackKind::Video && ed.selected.contains(&c.id) && t >= c.start && t < c.end()) else { return };
+    let c = ed.clips[ci].clone();
+    let xf = super::compose::keyed(&c, t);
+    let (sw, sh) = ed.media_item(c.media).and_then(|m| m.info.video().map(|v| (v.width as f32, v.height as f32))).unwrap_or((fw as f32, fh as f32));
+    let k = (fw as f32 / sw.max(1.0)).min(fh as f32 / sh.max(1.0));
+    let (bw, bh) = (sw * k * xf.scale, sh * k * xf.scale);
+    let (cx, cy) = (fx as f32 + fw as f32 / 2.0 + xf.x * fw as f32, fy as f32 + fh as f32 / 2.0 + xf.y * fh as f32);
+    let l = cx - bw / 2.0 + xf.crop[0] * bw;
+    let tp = cy - bh / 2.0 + xf.crop[1] * bh;
+    let r = cx + bw / 2.0 - xf.crop[2] * bw;
+    let b = cy + bh / 2.0 - xf.crop[3] * bh;
+    let bx = Rect::new(l as i32, tp as i32, (r - l).max(2.0) as i32, (b - tp).max(2.0) as i32);
+    ui.c.stroke_rect(bx, s.max(1), th.keyframe);
+    let hs = 4 * s;
+    let (mxs, mys) = ((l + r) / 2.0, (tp + b) / 2.0);
+    let spots: [(f32, f32); 8] = [(l, tp), (r, tp), (r, b), (l, b), (mxs, tp), (r, mys), (mxs, b), (l, mys)];
+    for (i, (hx, hy)) in spots.iter().enumerate() {
+        let hr = Rect::new(*hx as i32 - hs, *hy as i32 - hs, 2 * hs, 2 * hs);
+        ui.c.fill_rect(hr, if i < 4 { th.keyframe } else { th.clip_ink });
+        ui.c.stroke_rect(hr, 1, with_alpha(0, 160));
+    }
+    let (mx, my) = (ui.inp.mx, ui.inp.my);
+    let part_at = || -> Option<u8> {
+        for (i, (hx, hy)) in spots.iter().enumerate() {
+            if (mx - *hx as i32).abs() <= hs + s && (my - *hy as i32).abs() <= hs + s {
+                return Some(i as u8 + 1);
+            }
+        }
+        bx.contains(mx, my).then_some(0)
+    };
+    let hover = part_at();
+    if let Some(p) = hover {
+        ui.st.cursor = match p {
+            0 => Cursor::Move,
+            6 | 8 => Cursor::ResizeH,
+            5 | 7 => Cursor::ResizeV,
+            _ => Cursor::Move,
+        };
+        ui.tip(bx, "Crop tool: drag inside to move, a corner to resize, a side to crop; Alt+drag turns it");
+    }
+    if ui.inp.pressed[0] && ed.crop_drag.is_none() {
+        if let Some(p) = hover {
+            ed.record_edit(if p >= 5 { "Crop" } else { "Move / size" });
+            ed.crop_drag = Some((p, (mx, my), xf.clone()));
+        }
+    }
+    let Some((part, (x0, y0), start)) = ed.crop_drag.clone() else { return };
+    let (dx, dy) = ((mx - x0) as f32, (my - y0) as f32);
+    let mut n = start.clone();
+    let alt = ui.inp.mods.alt;
+    let (full_w, full_h) = (sw * k * start.scale, sh * k * start.scale);
+    match part {
+        0 if alt => n.rot = start.rot + dx * 0.5,
+        0 => {
+            n.x = start.x + dx / fw as f32;
+            n.y = start.y + dy / fh as f32;
+        }
+        1..=4 => {
+            // Resize about the centre, by how far the corner moved from it.
+            let (scx, scy) = (fx as f32 + fw as f32 / 2.0 + start.x * fw as f32, fy as f32 + fh as f32 / 2.0 + start.y * fh as f32);
+            let d0 = ((x0 as f32 - scx).powi(2) + (y0 as f32 - scy).powi(2)).sqrt().max(1.0);
+            let d1 = ((mx as f32 - scx).powi(2) + (my as f32 - scy).powi(2)).sqrt();
+            n.scale = (start.scale * d1 / d0).clamp(0.05, 8.0);
+        }
+        _ => {
+            let side = (part - 5) as usize; // 0 top, 1 right, 2 bottom, 3 left
+            let (ci_, delta) = match side {
+                0 => (1, dy / full_h.max(1.0)),
+                1 => (2, -dx / full_w.max(1.0)),
+                2 => (3, -dy / full_h.max(1.0)),
+                _ => (0, dx / full_w.max(1.0)),
+            };
+            n.crop[ci_] = (start.crop[ci_] + delta).clamp(0.0, 0.45);
+        }
+    }
+    if n != xf {
+        let half = 0.5 / ed.fps.max(1.0);
+        let cl = &mut ed.clips[ci];
+        if cl.keys.is_empty() {
+            cl.xf = n;
+        } else {
+            let f = super::compose::keyed_fx(cl, t);
+            super::compose::set_key(cl, t, &n, &f, half);
         }
     }
 }
@@ -1251,7 +1356,22 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
     let pxps = ed.zoom * s as f64;
     let visible = lanes.w.max(1) as f64 / pxps;
-    let max_scroll = (ed.duration - visible * 0.75).max(0.0);
+    // Time on screen is stretched where speed zones play (ramp::Warp); the scroll
+    // and zoom are in that view time. While a clip is dragged the stretch stays as
+    // it was when the drag began (a moving zoned clip never shifts the view).
+    let warp = match (&ed.drag, &ed.warp_hold) {
+        (Some(_), Some(w)) => w.clone(),
+        (Some(_), None) => {
+            let w = ed.time_warp();
+            ed.warp_hold = Some(w.clone());
+            w
+        }
+        _ => {
+            ed.warp_hold = None;
+            ed.time_warp()
+        }
+    };
+    let max_scroll = (warp.d(ed.duration) - visible * 0.75).max(0.0);
     ed.scroll = ed.scroll.clamp(0.0, max_scroll);
 
     // ---- scroll bars: one per section (vertical) and one for time (horizontal)
@@ -1271,20 +1391,21 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
     if max_scroll > 0.0 {
         // Playhead tick on the time bar.
-        let px = htrack.x + ((ed.program.position / (max_scroll + visible)).clamp(0.0, 1.0) * htrack.w as f64) as i32;
+        let px = htrack.x + ((warp.d(ed.program.position) / (max_scroll + visible)).clamp(0.0, 1.0) * htrack.w as f64) as i32;
         ui.c.vline(px, htrack.y, htrack.bottom(), 2 * s, th.orange);
     }
     geo = Geo::new(ed, lanes, s, hv, ha, ed.vscroll);
 
     let scroll = ed.scroll;
-    let t2x = move |t: f64| lanes.x + ((t - scroll) * pxps).round() as i32;
-    let x2t = move |x: i32| scroll + (x - lanes.x) as f64 / pxps;
+    let (wa, wb) = (warp.clone(), warp.clone());
+    let t2x = move |t: f64| lanes.x + ((wa.d(t) - scroll) * pxps).round() as i32;
+    let x2t = move |x: i32| wb.t(scroll + (x - lanes.x) as f64 / pxps);
     let track_at = |my: i32| -> Option<usize> { geo.track_at(my) };
 
     // ---- ruler (hover: a guide line and the time a click would land on)
     #[cfg(test)]
     crate::ui::audit::hscroll(ruler);
-    time_ruler(ui, ruler, scroll, pxps, visible, &t2x, &|t| short_tc(t, fps));
+    time_ruler(ui, ruler, x2t(lanes.x), pxps, x2t(lanes.right()) - x2t(lanes.x), &t2x, &|t| short_tc(t, fps));
     highlight_strips(ui, ed, ruler, lanes, &t2x, &x2t, out);
     let rb = ui.behave(id("tl-ruler"), ruler);
     if ui.hover(ruler) && ui.inp.pressed[1] {
@@ -1361,7 +1482,7 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
             if let Some(path) = paths.get(&c.media) {
                 let mut x = cr.x + ((vis.x - cr.x) / tile_w) * tile_w;
                 while x < vis.right() && th_h > 6 * s {
-                    let src = c.src_at(c.start + (x - cr.x) as f64 / pxps);
+                    let src = c.src_at(x2t(x));
                     if let Some(img) = ed.video.thumb(c.media, c.stream, path, src) {
                         strip.push((Rect::new(x, cr.y + hh + s, tile_w, th_h), img));
                     }
@@ -1388,7 +1509,7 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         let tr = &ed.tracks[c.track];
         ui.c.push_clip(sec);
         let offline = ed.is_offline(c.media);
-        draw_clip(ui, &c, cr, sel.contains(&c.id), tr.enabled, tr.color, audio, pxps, &strip, offline, wave.as_ref());
+        draw_clip(ui, &c, cr, sel.contains(&c.id), tr.enabled, tr.color, audio, &x2t, &strip, offline, wave.as_ref());
         if offline {
             let p = paths.get(&c.media).map(|p| p.display().to_string()).unwrap_or_default();
             ui.tip(cr.intersect(&sec), &format!("Media offline: the file is missing, so this clip doesn't play.
@@ -1401,7 +1522,7 @@ Put the file back, or use Replace media."));
     }
     for (c, cr, sec) in &over {
         ui.c.push_clip(*sec);
-        clip_marks(ui, ed, c, *cr, pxps);
+        clip_marks(ui, ed, c, *cr, &t2x);
         ui.c.pop_clip();
     }
 
@@ -1572,7 +1693,7 @@ Put the file back, or use Replace media."));
             let t = if free_place { x2t(mx).max(0.0) } else { snap_time(ed, x2t(mx).max(0.0), pxps, ed.view.snap_px * s as f64) };
             let x0 = t2x(t);
             ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, lanes.y, ((dur * pxps) as i32).max(2), lanes.h), with_alpha(th.accent, 45));
+            ui.c.fill_rect(Rect::new(x0, lanes.y, (t2x(t + dur) - x0).max(2), lanes.h), with_alpha(th.accent, 45));
             ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.accent_hover);
             ui.c.pop_clip();
             if ui.inp.released[0] {
@@ -1609,7 +1730,7 @@ Put the file back, or use Replace media."));
             let x0 = t2x(t);
             let row = ed.tracks.iter().position(|t| t.titles).and_then(|tt| geo.row(tt)).map(|(lr, _)| lr).unwrap_or(lanes);
             ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, row.y, ((len * pxps) as i32).max(2), row.h), with_alpha(th.title_clip, 120));
+            ui.c.fill_rect(Rect::new(x0, row.y, (t2x(t + len) - x0).max(2), row.h), with_alpha(th.title_clip, 120));
             ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.title_clip);
             ui.c.pop_clip();
             if ui.inp.released[0] {
@@ -1629,7 +1750,7 @@ Put the file back, or use Replace media."));
             let t = if ui.inp.mods.shift { x2t(mx).max(0.0) } else { snap_time(ed, x2t(mx).max(0.0), pxps, ed.view.snap_px * s as f64) };
             let x0 = t2x(t);
             ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, lanes.y, ((len * pxps) as i32).max(2), lanes.h), with_alpha(th.mark_highlight, 50));
+            ui.c.fill_rect(Rect::new(x0, lanes.y, (t2x(t + len) - x0).max(2), lanes.h), with_alpha(th.mark_highlight, 50));
             ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.mark_highlight);
             ui.c.pop_clip();
             ui.st.cursor = Cursor::Move;
@@ -1794,7 +1915,7 @@ Put the file back, or use Replace media."));
             Some(Zoom::In) => Some((ed.zoom * 1.5).min(4000.0)),
             Some(Zoom::Fit) => {
                 // The whole edit fills the lanes.
-                let end = ed.content_end().max(1.0);
+                let end = warp.d(ed.content_end()).max(1.0);
                 ed.zoom = (lanes.w as f64 / (end * 1.03) / s as f64).clamp(0.5, 4000.0);
                 ed.scroll = 0.0;
                 None
@@ -2020,7 +2141,7 @@ Put the file back, or use Replace media."));
     };
     let lanes_id = id("tl-lanes");
     let lane_hover = ui.hover(lanes) && !ui.blocked && !zoom_zone.contains(mx, my);
-    transition_marks(ui, ed, &geo, lanes, &t2x, &x2t, pxps);
+    transition_marks(ui, ed, &geo, lanes, &t2x, &x2t);
     let free = ui.st.active == 0 && ed.drag.is_none();
     let pressed = lane_hover && free && ui.inp.pressed[0];
     let mid_pressed = lane_hover && free && ui.inp.pressed[2];
@@ -2033,7 +2154,7 @@ Put the file back, or use Replace media."));
 
     // Closable gaps: a red X in each (click its arms to close the gap).
     let mut gap_hot = None;
-    if ed.drag.is_none() && matches!(ed.tool, Tool::Select | Tool::Ripple | Tool::Slip) {
+    if ed.drag.is_none() && matches!(ed.tool, Tool::Select | Tool::Ripple | Tool::Slip | Tool::Crop) {
         let mut seen: Vec<(u64, u64)> = Vec::new();
         ui.c.push_clip(lanes);
         for (track, a, b) in ed.closable_gaps() {
@@ -2073,20 +2194,15 @@ Put the file back, or use Replace media."));
         let half = 0.5 / ed.fps.max(1.0);
         ed.clips.iter().filter(|c| c.track == tr && c.kind == TrackKind::Video).find_map(|c| {
             if let Some(t) = &c.tin {
-                let w = ((t.dur * pxps) as i32).max(6 * s);
                 let joined = ed.clips.iter().any(|p| p.track == c.track && p.id != c.id && (p.end() - c.start).abs() < half);
-                let (a, b) = if joined {
-                    let a = t2x(c.start - t.lead());
-                    (a, a + w)
-                } else {
-                    (t2x(c.start), t2x(c.start) + w)
-                };
+                let from = if joined { c.start - t.lead() } else { c.start };
+                let (a, b) = (t2x(from), t2x(from + t.dur).max(t2x(from) + 6 * s));
                 if mx >= a && mx <= b {
                     return Some((c.id, true));
                 }
             }
             if let Some(t) = &c.tout {
-                let w = ((t.dur * pxps) as i32).max(6 * s);
+                let w = (t2x(c.end()) - t2x(c.end() - t.dur)).max(6 * s);
                 if mx >= t2x(c.end()) - w && mx <= t2x(c.end()) {
                     return Some((c.id, false));
                 }
@@ -2112,7 +2228,9 @@ Put the file back, or use Replace media."));
     }
     match ed.tool {
         Tool::Area | Tool::Suggest | Tool::Highlight => {
-            // Drag across the timeline to mark an area or a highlight (snaps like clips do).
+            // Drag across the timeline to mark an area or a highlight (snaps like clips do);
+            // Cut area with Ctrl held suggests a cut instead.
+            let suggest = ed.tool == Tool::Suggest || (ed.tool == Tool::Area && mods.ctrl);
             use super::editor::areas::MarkKind;
             if lane_hover || held {
                 ui.st.cursor = Cursor::ResizeH;
@@ -2125,6 +2243,7 @@ Put the file back, or use Replace media."));
                 let t1 = snapped(ed, mx);
                 let (a, b) = (t0.min(t1), t0.max(t1));
                 let col = match ed.tool {
+                    _ if suggest => th.mark_suggest,
                     Tool::Area => th.mark_area,
                     Tool::Highlight => th.mark_highlight,
                     _ => th.mark_suggest,
@@ -2145,7 +2264,7 @@ Put the file back, or use Replace media."));
                     out.push(Action::Notify(msg));
                 } else if !ui.inp.down[0] {
                     ed.area_new = None;
-                    let (kind, closed) = if ed.tool == Tool::Area { (MarkKind::Cut, true) } else { (MarkKind::Review, false) };
+                    let (kind, closed) = if !suggest { (MarkKind::Cut, true) } else { (MarkKind::Review, false) };
                     let msg = match ed.add_area(a, b, kind, "", closed) {
                         Some(_) if closed => "Area flagged to cut: left out when playing; click its strip to keep it, Finish cuts it".to_string(),
                         Some(_) => "Suggested cut added (open: nothing is cut until its flag is closed)".to_string(),
@@ -2217,7 +2336,81 @@ Put the file back, or use Replace media."));
                 }
             }
         }
-        Tool::Select | Tool::Ripple | Tool::Slip => {
+        Tool::Speed => {
+            // Drag across a clip: a speed ramp there; a click: one around it, or a point on its ramp.
+            let under = |ed: &Editor, t: f64| -> Option<u64> {
+                let tr = track_at(my)?;
+                ed.clips.iter().find(|c| c.track == tr && t >= c.start && t < c.end() && c.speed > 0.0).map(|c| c.id)
+            };
+            if pressed && ed.ramp_drag.is_none() {
+                let t = x2t(mx).max(0.0);
+                if let Some(id) = under(ed, t) {
+                    ed.area_new = Some(t);
+                    ed.speed_clip = Some(id);
+                }
+            }
+            if let (Some(t0), Some(id)) = (ed.area_new, ed.speed_clip) {
+                let t1 = x2t(mx).max(0.0);
+                let (a, b) = (t0.min(t1), t0.max(t1));
+                if let Some((lr, _)) = ed.clip(id).and_then(|c| geo.row(c.track)) {
+                    let col = th.zone_speed;
+                    ui.c.push_clip(lanes);
+                    ui.c.fill_rect(Rect::new(t2x(a), lr.y, (t2x(b) - t2x(a)).max(1), lr.h), with_alpha(col, 45));
+                    ui.c.vline(t2x(a), lr.y, lr.bottom(), s.max(1), col);
+                    ui.c.vline(t2x(b), lr.y, lr.bottom(), s.max(1), col);
+                    ui.c.pop_clip();
+                }
+                if !ui.inp.down[0] {
+                    ed.area_new = None;
+                    ed.speed_clip = None;
+                    let has = ed.clip(id).is_some_and(|c| c.has_ramp());
+                    let msg = if has {
+                        ed.ramp_add_point(id, t0)
+                    } else if b - a >= 0.2 {
+                        ed.add_speed_zone_span(id, a, b)
+                    } else {
+                        ed.add_speed_zone(id, t0)
+                    };
+                    out.push(Action::Notify(msg));
+                }
+            }
+        }
+        Tool::Keyframe => {
+            // Click a clip: its picture keyed as it is there; a diamond: go there (Alt: remove it).
+            if pressed {
+                let t = x2t(mx).max(0.0);
+                let hit = track_at(my).and_then(|tr| ed.clips.iter().position(|c| c.track == tr && t >= c.start && t < c.end()));
+                if let Some(ci) = hit {
+                    let c = ed.clips[ci].clone();
+                    let near = c.keys.iter().position(|k| (t2x(c.t_at(k.src)) - mx).abs() <= 5 * s);
+                    let half = 0.5 / ed.fps.max(1.0);
+                    match near {
+                        Some(i) if mods.alt => {
+                            ed.record_edit("Remove keyframe");
+                            let now = c.t_at(c.keys[i].src);
+                            let (nx, nf) = (super::compose::keyed(&c, now), super::compose::keyed_fx(&c, now));
+                            let cl = &mut ed.clips[ci];
+                            cl.keys.remove(i);
+                            if cl.keys.is_empty() {
+                                cl.xf = nx;
+                                cl.vfx = nf;
+                            }
+                            out.push(Action::Notify("Keyframe removed".into()));
+                        }
+                        Some(i) => ed.program.position = c.t_at(c.keys[i].src),
+                        None => {
+                            let t = ed.snap_frame(t).clamp(c.start, c.end());
+                            ed.record_edit("Add keyframe");
+                            let (nx, nf) = (super::compose::keyed(&c, t), super::compose::keyed_fx(&c, t));
+                            super::compose::set_key(&mut ed.clips[ci], t, &nx, &nf, half);
+                            ed.program.position = t;
+                            out.push(Action::Notify("Keyframe added: change the picture here (Crop tool on the preview, or the Inspector); it eases to the next keyframe".into()));
+                        }
+                    }
+                }
+            }
+        }
+        Tool::Select | Tool::Ripple | Tool::Slip | Tool::Crop => {
             if pressed {
                 if let Some((a, b)) = gap_hot {
                     if ed.close_gap(a, b) {
@@ -2336,7 +2529,7 @@ Put the file back, or use Replace media."));
                 kind => {
                     let started = d.moved || (mx - d.start.0).abs() >= 3 || (my - d.start.1).abs() >= 3;
                     if started {
-                        let dt = (mx - d.start.0) as f64 / pxps;
+                        let dt = x2t(mx) - x2t(d.start.0);
                         // (The row under the pointer as the timeline was at the press:
                         // a video track the move's placement added shows rows below
                         // it one further down; that track itself stands for Titles,
@@ -2384,6 +2577,7 @@ Put the file back, or use Replace media."));
 
     // ---- a jump asked for elsewhere (a caption picked in the Transcript): show it
     if let Some(t) = ed.reveal.take() {
+        let t = warp.d(t);
         if t < scroll || t > scroll + visible * 0.95 {
             ed.scroll = (t - visible * 0.3).clamp(0.0, max_scroll.max(0.0));
         }
@@ -2391,7 +2585,7 @@ Put the file back, or use Replace media."));
 
     // ---- follow the playhead while playing
     if ed.follow && ed.program.playing && ed.drag.is_none() {
-        let pos = ed.program.position;
+        let pos = warp.d(ed.program.position);
         if pos > scroll + visible * 0.95 || pos < scroll {
             ed.scroll = (pos - visible * 0.05).clamp(0.0, max_scroll.max(pos));
         }
@@ -2494,12 +2688,18 @@ pub(crate) fn time_ruler(ui: &mut Ui, ruler: Rect, scroll: f64, pxps: f64, visib
     let line = (s * 3 / 2).max(2);
     let foot = ruler.bottom() - line;
     let mut t = (scroll / minor).floor() * minor;
+    // (Where time is squeezed on screen, a label that would run into the last one is left out.)
+    let mut free_x = i32::MIN;
     while t <= scroll + visible + minor {
         let xx = t2x(t);
         let is_major = ((t / major).round() * major - t).abs() < minor * 0.01;
         if is_major {
             ui.c.vline(xx, ruler.y + ruler.h * 2 / 5, foot, s.max(1), th.text_dim);
-            ui.text(xx + 4 * s, ruler.y + 3 * s, &label(t), th.text);
+            let text = label(t);
+            if xx >= free_x {
+                ui.text(xx + 4 * s, ruler.y + 3 * s, &text, th.text);
+                free_x = xx + 4 * s + ui.measure(&text) + 6 * s;
+            }
         } else {
             ui.c.vline(xx, foot - ruler.h / 4, foot, 1, th.text_faint);
         }
@@ -2605,7 +2805,7 @@ impl WaveFx {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, color: u32, audio: Option<&AudioState>, pxps: f64, strip: &[(Rect, std::sync::Arc<crate::media::video::Image>)], offline: bool, wave: Option<&WaveFx>) {
+fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, color: u32, audio: Option<&AudioState>, x2t: &dyn Fn(i32) -> f64, strip: &[(Rect, std::sync::Arc<crate::media::video::Image>)], offline: bool, wave: Option<&WaveFx>) {
     use crate::gfx::mix;
     let s = ui.s();
     // Clip body: the track colour, darkened so content (waveform, label) pops.
@@ -2629,7 +2829,6 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
                 // Waveform: mirrored filled envelope with a brighter core and a
                 // highlighted edge. Square-root scaling keeps quiet passages visible.
                 let clip = ui.c.clip().intersect(&body);
-                let bpp = pcm.rate as f64 / PEAK_BLOCK as f64 / pxps; // peak blocks per pixel
                 let half = (body.h / 2 - s).max(1) as f32;
                 let a = if enabled { 255 } else { 110 };
                 let fill = with_alpha(mix(color, ui.th.clip_ink, 90), a);
@@ -2638,9 +2837,12 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
                 ui.c.hline(body.x, body.right(), cy, 1, with_alpha(mix(color, ui.th.clip_ink, 60), a));
                 let mut prev_h = 0;
                 let env = if wave.is_some() { super::compose::sound_envelope(c) } else { Vec::new() };
-                let rbpp = super::audio::RATE as f64 / PEAK_BLOCK as f64 / pxps;
                 for x in clip.x..clip.right() {
-                    let tl = c.start + (x - r.x) as f64 / pxps;
+                    // Peak blocks per pixel here (time on screen may be stretched).
+                    let tl = x2t(x);
+                    let spp = (x2t(x + 1) - tl).max(1e-9);
+                    let bpp = pcm.rate as f64 / PEAK_BLOCK as f64 * spp * c.speed.max(1e-6);
+                    let rbpp = super::audio::RATE as f64 / PEAK_BLOCK as f64 * spp;
                     let amp = match wave.and_then(|w| w.rendered.as_ref()) {
                         // Through the clip's effects (peaks of the clip, timeline time).
                         Some(rp) => {
@@ -3053,40 +3255,15 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
             if c.has_ramp() {
                 y = speed_zone_rows(ui, ed, c, kx, kw, y);
             }
-            // Speed ramps at the playhead.
-            if c.speed > 0.0 && !c.reverse {
-                if !c.has_ramp() {
-                    let label = "Add a speed zone here";
-                    let bw = (ui.measure(label) + 20 * s).min(kw);
-                    let br = Rect::new(kx, y, bw, rh);
-                    ui.tip(br, "A speed zone at the playhead, like a volume zone: drag its middle up for faster, down for slower; add points (right-click it) for fast, slow motion and back in one zone. The clip gets shorter or longer to fit");
-                    if ui.button(id("insp-szone"), br, label) {
-                        let t = ed.program.position;
-                        ed.notice = Some(ed.add_speed_zone(c.id, t));
-                    }
-                    y += rh + 3 * s;
-                }
-                let mut x = kx;
-                let slow = format!("Ramp to {}x", super::editor::fmt_speed(ed.ramp_slow));
-                for (k, (label, to, tip)) in [
-                    (slow.as_str(), ed.ramp_slow, "From the playhead the clip slows smoothly into slow motion (speed and ramp length: Preferences > Timeline); the rest of the edit moves along"),
-                    ("Ramp to 1x", 1.0, "From the playhead the clip goes smoothly back to normal speed"),
-                    ("Ramp to 2x", 2.0, "From the playhead the clip speeds up smoothly to 2x"),
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let bw = ui.measure(label) + 16 * s;
-                    if x + bw > kx + kw && x > kx {
-                        break;
-                    }
-                    let br = Rect::new(x, y, bw, rh);
-                    ui.tip(br, tip);
-                    if ui.button(id_n("insp-ramp", k), br, label) {
-                        let (t, len) = (ed.program.position, ed.ramp_secs);
-                        ed.notice = Some(ed.speed_ramp(c.id, t, to, len));
-                    }
-                    x += bw + 4 * s;
+            // A speed ramp at the playhead (its points: the rows above, or drag them on the timeline).
+            if c.speed > 0.0 && !c.reverse && !c.has_ramp() {
+                let label = "Add speed ramp";
+                let bw = (ui.measure(label) + 20 * s).min(kw);
+                let br = Rect::new(kx, y, bw, rh);
+                ui.tip(br, "A speed ramp at the playhead, like a volume zone: drag its middle up for faster, down for slower; right-click it to add points. Alt+click a point for its exact moment and speed here (the first and last points' speed holds before / after the ramp)");
+                if ui.button(id("insp-szone"), br, label) {
+                    let t = ed.program.position;
+                    ed.notice = Some(ed.add_speed_zone(c.id, t));
                 }
                 y += rh + 3 * s;
             }
@@ -3214,6 +3391,9 @@ fn tool_icon(t: Tool) -> Icon {
         Tool::Area => Icon::AreaCut,
         Tool::Suggest => Icon::AreaSuggest,
         Tool::Duck => Icon::Speaker,
+        Tool::Speed => Icon::Gauge,
+        Tool::Keyframe => Icon::Diamond,
+        Tool::Crop => Icon::CropCorners,
         Tool::Highlight => Icon::Star,
     }
 }
@@ -3272,17 +3452,17 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     ui.tip(sw, if ed.tools_flow { "Flow: tools run on in one line and wrap; | marks where a group ends. Click for Rows (each group on its own row)." } else { "Rows: each group on its own row. Click for Flow (tools run on and wrap, groups marked with |)." });
     ui.text_left(Rect::new(inner.x, inner.y, inner.w - sw_w - 4 * s, 18 * s), "Tools", th.text_faint);
     let body = Rect::new(inner.x, inner.y + 22 * s, inner.w, inner.h - 22 * s);
-    // Tiles: (group, kind) - kind: Ok(tool) or Err(action index).
-    let n_flags = ed.areas.len();
-    let groups: [(&[Result<Tool, u8>], u32); 4] = [
-        (&[Ok(Tool::Select), Ok(Tool::Razor), Ok(Tool::Ripple), Ok(Tool::Slip)], th.accent),
-        (&[Ok(Tool::Area), Ok(Tool::Suggest), Ok(Tool::Highlight)], th.mark_area),
-        (&[Ok(Tool::Duck)], th.mark_duck),
-        (&[Err(0), Err(1)], th.accent),
+    // Tiles by group. (Markers: right-click the time bar; Finish: the timeline's button.
+    // Ripple trimming is Alt+drag with Select; a suggested cut is Cut area with Ctrl.)
+    let groups: [(&[Tool], u32); 4] = [
+        (&[Tool::Select, Tool::Razor, Tool::Slip], th.accent),
+        (&[Tool::Crop, Tool::Keyframe], th.keyframe),
+        (&[Tool::Area, Tool::Highlight], th.mark_area),
+        (&[Tool::Duck, Tool::Speed], th.mark_duck),
     ];
     // Columns on a fixed grid.
     let cols = ((body.w - 6 * s + gap) / (bs + gap)).max(1);
-    let mut places: Vec<(Rect, Result<Tool, u8>, u32)> = Vec::new();
+    let mut places: Vec<(Rect, Tool, u32)> = Vec::new();
     let mut seps: Vec<(i32, i32)> = Vec::new();
     let (mut col, mut row) = (0i32, 0i32);
     for (gi, (list, accent)) in groups.iter().enumerate() {
@@ -3323,42 +3503,14 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         if br.bottom() < body.y || br.y > body.bottom() {
             continue;
         }
-        match t {
-            Ok(tool) => {
-                let accent = if tool == Tool::Suggest { th.mark_suggest } else { accent };
-                let key = ed.tool_key(tool);
-                let (clicked, hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), tool.short(), &key, ed.tool == tool, accent);
-                if clicked {
-                    ed.tool = tool;
-                }
-                if hovered {
-                    info = Some((format!("{} ({key})", tool.name()), tool.help().to_string()));
-                }
-            }
-            Err(i) => {
-                let i = i as usize;
-                let (icon, key, name) = [(Icon::Marker, "Shift+M", "Marker"), (Icon::Finish, "", "Finish")][i];
-                let help = match i {
-                    0 => "Add / remove a marker at the playhead".to_string(),
-                    _ => format!("Finish {n_flags} flag(s): cut the closed ones for good, dismiss the open ones (one undo step)"),
-                };
-                let enabled = i != 1 || n_flags > 0;
-                let short = if key.len() == 1 { key } else { "" };
-                let (clicked, hovered) = tool_tile(ui, id_n("tool-act", i), br, icon, ["Marker", "Finish"][i], short, false, accent);
-                if !enabled {
-                    ui.c.fill_round_rect(br, 5 * s, with_alpha(th.panel, 150));
-                }
-                if hovered {
-                    let title = if key.is_empty() { name.to_string() } else { format!("{name} ({key})") };
-                    info = Some((title, help));
-                }
-                if clicked && enabled {
-                    out.push(match i {
-                        0 => Action::AddMarker,
-                        _ => Action::Finish,
-                    });
-                }
-            }
+        let tool = t;
+        let key = ed.tool_key(tool);
+        let (clicked, hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), tool.short(), &key, ed.tool == tool, accent);
+        if clicked {
+            ed.tool = tool;
+        }
+        if hovered {
+            info = Some((format!("{} ({key})", tool.name()), tool.help().to_string()));
         }
     }
     // What the hovered (or current) tool does, under the tiles.
@@ -3812,6 +3964,44 @@ mod tests {
         fn v1(&self) -> usize {
             self.ed.tracks_of(TrackKind::Video)[0]
         }
+    }
+
+    /// Dragging a speed zone's point on the timeline: the point follows the
+    /// pointer, the zoned clip keeps its width on screen and the clip after it
+    /// stays where it was (the timeline stretches instead), while the edit
+    /// itself gets shorter.
+    #[test]
+    fn dragging_a_zone_point_moves_nothing_else_on_screen() {
+        use crate::app::ramp::RampKey;
+        let mut h = Harness::new();
+        let a = h.video(0.0).id;
+        let b = h.video(6.0).id;
+        let keys = vec![RampKey { at: 1.0, speed: 1.0 }, RampKey { at: 1.0, speed: 2.0 }, RampKey { at: 3.0, speed: 2.0 }, RampKey { at: 3.0, speed: 1.0 }];
+        h.ed.set_ramp(a, keys, "Speed zone");
+        h.frame();
+        let screen = |h: &Harness, t: f64| h.x(0.0) + (h.ed.time_warp().d(t) * 20.0).round() as i32;
+        assert_eq!(screen(&h, h.ed.clip(b).unwrap().start), h.x(6.0), "the next clip stays put");
+        assert_eq!(screen(&h, h.ed.clip(a).unwrap().end()), h.x(4.0), "the zoned clip keeps its width");
+        // The point at the zone's 2x end (the left half of the step at 3 s), dragged
+        // half a second earlier: 2x until 2.5 s, then a ramp back to 1x at 3 s.
+        let m = Metrics::new(1);
+        let (hv, ha) = row_heights(&m, 1.0);
+        let lr = Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll).row(h.v1()).unwrap().0;
+        let (top, hh) = (lr.y + 8, (lr.h - 16).max(8));
+        let y2 = top + hh / 2 - (1.0 / 4.0 * (hh as f64 / 2.0)) as i32;
+        let from = (h.x(3.0) - 6, y2);
+        let to = (h.x(2.5) - 6, y2);
+        let shift = Mods { shift: true, ..Default::default() };
+        h.at(from.0, from.1);
+        h.frame(); // (the pointer over the point first, as a real mouse is)
+        h.drag(from, to, 0, shift);
+        let c = h.ed.clip(a).unwrap().clone();
+        assert!((c.ramp[2].at - 2.5).abs() < 0.06, "the point went where the pointer went: {:?}", c.ramp);
+        assert!((c.ramp[2].speed - 2.0).abs() < 1e-9, "Shift keeps its speed");
+        let want = 6.0 - 4.0 + (1.0 + 0.75 + 0.5 * 2f64.ln() + 1.0);
+        assert!((h.ed.clip(b).unwrap().start - want).abs() < 0.05, "the edit is shorter: {} (want {want})", h.ed.clip(b).unwrap().start);
+        assert_eq!(screen(&h, h.ed.clip(b).unwrap().start), h.x(6.0), "the next clip still stays put on screen");
+        assert_eq!(screen(&h, c.end()), h.x(4.0));
     }
 
     /// One frame of the mixer panel.
@@ -5170,7 +5360,7 @@ fn highlight_tint(ui: &mut Ui, ed: &Editor, lanes: Rect, t2x: &dyn Fn(f64) -> i3
 
 /// Transitions on clips: click a mark to select it (Delete removes it; the
 /// Inspector shows its settings), drag either side to change its length.
-fn transition_marks(ui: &mut Ui, ed: &mut Editor, geo: &Geo, lanes: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, pxps: f64) {
+fn transition_marks(ui: &mut Ui, ed: &mut Editor, geo: &Geo, lanes: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64) {
     let s = ui.s();
     if !ui.inp.down[0] {
         ed.tr_drag = None;
@@ -5185,15 +5375,12 @@ fn transition_marks(ui: &mut Ui, ed: &mut Editor, geo: &Geo, lanes: Rect, t2x: &
         }
         for at_start in [true, false] {
             let Some(t) = (if at_start { c.tin.clone() } else { c.tout.clone() }) else { continue };
-            let w = ((t.dur * pxps) as i32).max(6 * s);
             let joined = at_start && ed.clips.iter().any(|p| p.track == c.track && p.id != c.id && (p.end() - c.start).abs() < half);
             let (a, b) = if !at_start {
-                (t2x(c.end()) - w, t2x(c.end()))
-            } else if joined {
-                let a = t2x(c.start - t.lead());
-                (a, a + w)
+                (t2x(c.end() - t.dur).min(t2x(c.end()) - 6 * s), t2x(c.end()))
             } else {
-                (t2x(c.start), t2x(c.start) + w)
+                let from = if joined { c.start - t.lead() } else { c.start };
+                (t2x(from), t2x(from + t.dur).max(t2x(from) + 6 * s))
             };
             let mark = Rect::new(a, lr.y + s, (b - a).max(1), (lr.h - 2 * s).max(8 * s)).intersect(&band);
             if mark.w <= 0 {
@@ -5265,7 +5452,7 @@ fn speed_zone_rows(ui: &mut Ui, ed: &mut Editor, c: &Clip, kx: i32, kw: i32, mut
     let f = ed.frame();
     for (k, p) in c.ramp.iter().enumerate() {
         let t = c.t_at(p.at);
-        let edge = is_edge(&c.ramp, k, c.speed);
+        let edge = is_edge(&c.ramp, k, c.speed) || k == 0 || k + 1 == c.ramp.len();
         // [x] [-] time [+]   [-] speed [+]   (from the right: speed, then time)
         let xr = Rect::new(kx + kw - bw, y, bw, rh);
         let sp_plus = Rect::new(xr.x - bw - 6 * s, y, bw, rh);
@@ -5284,11 +5471,9 @@ fn speed_zone_rows(ui: &mut Ui, ed: &mut Editor, c: &Clip, kx: i32, kw: i32, mut
             change = Some((k, c.src_at(t + f), p.speed));
         }
         ui.tip(t_plus, "A frame later");
-        if edge {
-            ui.text_center(Rect::new(sp_minus.x, y, sp_plus.right() - sp_minus.x, rh), &format!("{}x", super::editor::fmt_speed(p.speed)), th.text_faint);
-            ui.tip(Rect::new(sp_minus.x, y, sp_plus.right() - sp_minus.x, rh), "The zone starts / ends here at the clip's own speed");
-        } else {
-            ui.text_center(sp_val, &format!("{}x", super::editor::fmt_speed(p.speed)), th.text);
+        // (The first and last points too: here only. Their speed holds before / after the ramp.)
+        {
+            ui.text_center(sp_val, &format!("{}x", super::editor::fmt_speed(p.speed)), if edge { th.text_dim } else { th.text });
             if ui.button(id_n("sz-sm", k), sp_minus, "-") {
                 change = Some((k, p.at, snap_speed((p.speed / 1.1).max(MIN))));
             }
@@ -5444,17 +5629,20 @@ fn draw_speed_zones(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &
             }
             if b.held && ui.inp.pressed[0] {
                 ed.record_edit("Adjust speed zone");
-                ed.ramp_drag = Some(RampDrag { clip: id, part, idx: k, ctrl, shift, keys: keys.clone(), before: c.clone(), t0: x2t(ui.inp.mx) });
+                ed.ramp_drag = Some(RampDrag { clip: id, part, idx: k, ctrl, shift, keys: keys.clone(), before: c.clone(), u0: c.src_at(x2t(ui.inp.mx)) });
             }
             if b.held && ed.ramp_drag.as_ref().is_some_and(|d| d.clip == id && d.part == part && d.idx == k) {
                 if let Some(d) = ed.ramp_drag.clone() {
-                    // A point keeps where it was grabbed (a step's halves sit beside their moment).
-                    let t = match d.keys.get(d.idx) {
-                        Some(k) if d.part == 0 => d.before.t_at(k.at) + x2t(ui.inp.mx) - d.t0,
-                        _ if d.shift => x2t(ui.inp.mx),
-                        _ => ed.snap_frame(x2t(ui.inp.mx)),
+                    // The footage under the pointer: the clip's footage keeps its place on
+                    // screen however the zone changes (ramp::Warp), so nothing shifts under
+                    // the pointer. A point keeps where it was grabbed (a step's halves sit
+                    // beside their moment).
+                    let u = c.src_at(x2t(ui.inp.mx));
+                    let u = match d.keys.get(d.idx) {
+                        Some(k) if d.part == 0 => k.at + u - d.u0,
+                        _ => u,
                     };
-                    let nk = dragged(&d, t, sp_of(ui.inp.my));
+                    let nk = dragged(&d, u, sp_of(ui.inp.my));
                     if nk != c.ramp {
                         let _ = ed.set_ramp_now(id, nk);
                     }
@@ -5620,7 +5808,7 @@ fn draw_ducks(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &dyn Fn
 }
 
 /// Transition marks and audio effect signs on a clip.
-fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, pxps: f64) {
+fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, t2x: &dyn Fn(f64) -> i32) {
     let s = ui.s();
     let half = 0.5 / ed.fps.max(1.0);
     let tcol = ui.th.mark_highlight;
@@ -5651,7 +5839,7 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, pxps: f64) {
     let x0 = cr.x;
     let x1 = cr.right();
     if let Some(tr) = &c.tin {
-        let w = (tr.dur * pxps) as i32;
+        let w = t2x(c.start + tr.dur) - x0;
         let joined = ed.clips.iter().any(|p| p.kind == c.kind && p.track == c.track && p.id != c.id && (p.end() - c.start).abs() < half);
         if joined {
             mark(ui, x0 - w / 2, x0 + w / 2, tr.label(), &tr.kind);
@@ -5660,7 +5848,7 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, pxps: f64) {
         }
     }
     if let Some(tr) = &c.tout {
-        let w = (tr.dur * pxps) as i32;
+        let w = x1 - t2x(c.end() - tr.dur);
         mark(ui, x1 - w, x1, tr.label(), &tr.kind);
     }
     // Keyframes: small diamonds along the clip's foot.
@@ -5672,7 +5860,7 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, pxps: f64) {
             if t < c.start - 1e-6 || t > c.end() + 1e-6 {
                 continue;
             }
-            let xk = x0 + ((t - c.start) * pxps) as i32;
+            let xk = t2x(t);
             ui.c.fill_triangle([(xk, yk - d), (xk + d, yk), (xk - d, yk)], ui.th.keyframe);
             ui.c.fill_triangle([(xk - d, yk), (xk + d, yk), (xk, yk + d)], ui.th.keyframe);
         }
@@ -5690,12 +5878,12 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, pxps: f64) {
     if c.kind == TrackKind::Audio && !c.afx.is_empty() {
         // Fades as slopes; "fx" in the corner.
         let shade = with_alpha(0, 110);
-        let fi = (c.afx.fade_in * pxps) as i32;
+        let fi = t2x(c.start + c.afx.fade_in) - x0;
         if fi > 1 {
             ui.c.fill_triangle([(x0, cr.y), (x0 + fi, cr.y), (x0, cr.bottom())], shade);
             ui.c.line(x0, cr.bottom(), x0 + fi, cr.y, 1, ui.th.clip_ink);
         }
-        let fo = (c.afx.fade_out * pxps) as i32;
+        let fo = x1 - t2x(c.end() - c.afx.fade_out);
         if fo > 1 {
             ui.c.fill_triangle([(x1 - fo, cr.y), (x1, cr.y), (x1, cr.bottom())], shade);
             ui.c.line(x1 - fo, cr.y, x1, cr.bottom(), 1, ui.th.clip_ink);

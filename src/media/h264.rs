@@ -470,6 +470,7 @@ struct MbInfo {
     direct8: u8,        // bit per 8x8 quadrant predicted in direct mode
     nzc: [u8; 16],      // CAVLC total_coeff per luma 4x4 (raster)
     nzc_c: [[u8; 4]; 2], // CAVLC total_coeff per chroma AC 4x4 (raster)
+    field: bool,        // MBAFF: a field macroblock (mb_field_decoding_flag of its pair)
     // deblocking parameters of the slice the MB belongs to
     disable_deblock: u8,
     alpha_off: i32,
@@ -498,6 +499,34 @@ pub struct RefPic {
     decoded: Progress,
     /// Luma rows that are final (deblocked; usize::MAX: the whole picture).
     ready: Progress,
+    /// Where an interlaced stream's view came from (its motion lives there).
+    src: ColSrc,
+    /// An MBAFF frame (PicCodingStruct AFRM), and its field macroblocks (1 per slot).
+    afrm: bool,
+    mbf: Buf<u8>,
+    /// Top and bottom field order counts (a frame's).
+    pocs: [i32; 2],
+}
+
+/// How a reference picture was coded, for direct prediction (8.4.1.2.1):
+/// as itself, or this is a view made from another coding (a field cut out of
+/// a frame, or a frame woven from two fields), whose motion is the original's.
+#[derive(Clone, Default)]
+enum ColSrc {
+    #[default]
+    Own,
+    Frame(Arc<RefPic>),
+    Fields([Arc<RefPic>; 2]),
+}
+
+/// How the co-located picture relates to the current one (Table 8-6 / 8-8).
+#[derive(Clone, Copy, PartialEq)]
+enum ColKind {
+    Same,
+    /// The current picture is a field, the co-located one was coded as a frame.
+    FrameToField,
+    /// The current picture is a frame, the co-located one was coded as fields.
+    FieldToFrame,
 }
 
 impl RefPic {
@@ -515,6 +544,9 @@ impl RefPic {
     }
     fn refi(&self) -> &[[i8; 2]] {
         self.refi.get()
+    }
+    fn mbf(&self) -> &[u8] {
+        self.mbf.get()
     }
     fn refid(&self) -> &[[i32; 2]] {
         self.refid.get()
@@ -613,6 +645,13 @@ struct Slice {
     constrained_intra: bool,
     /// The picture: 0 a frame, 1 a top field, 2 a bottom field.
     parity: u8,
+    /// Interlaced streams: each reference view's picture id, frame store and
+    /// parity (0 frame), to find "the same picture" as a field or a frame.
+    ref_store: Vec<(i32, usize, u8)>,
+    /// MBAFF: the fields of each frame in the lists (top, bottom), for field macroblocks.
+    mfields: [Vec<[Arc<RefPic>; 2]>; 2],
+    /// The current picture's top and bottom field order counts.
+    field_poc: [i32; 2],
 }
 
 struct Pic {
@@ -628,10 +667,16 @@ struct Pic {
     mv: &'static mut [[[i16; 2]; 2]],
     refi: &'static mut [[i8; 2]],
     refid: &'static mut [[i32; 2]],
+    /// MBAFF: field macroblocks (1) per slot, as later pictures see them.
+    mbf: &'static mut [u8],
     mvd: Vec<[[u8; 2]; 2]>,
     cqo: [i32; 2],
     /// A field picture (field scans, field CABAC contexts, field deblocking).
     field: bool,
+    /// An MBAFF frame (MbaffFrameFlag): macroblocks come in pairs, each pair
+    /// coded as two frame or two field macroblocks. A pair (x, y) is stored in
+    /// the macroblock slots (x, 2y) (top) and (x, 2y + 1) (bottom).
+    mbaff: bool,
     /// The picture as later pictures see it (owns the buffers above).
     shared: Arc<RefPic>,
     /// Macroblocks finished in order so far.
@@ -662,10 +707,14 @@ impl Pic {
             refid: Buf::new(vec![[-1; 2]; n4]),
             decoded: Progress::new(),
             ready: Progress::new(),
+            src: ColSrc::Own,
+            afrm: false,
+            mbf: Buf::new(vec![0; w * h]),
+            pocs: [0, 0],
         });
         // SAFETY: the buffers belong to `shared`, which the Pic keeps; only
         // this picture's threads write them.
-        let (y, u, v, mv, refi, refid) = unsafe { (shared.planes[0].slice_mut(), shared.planes[1].slice_mut(), shared.planes[2].slice_mut(), shared.mv.slice_mut(), shared.refi.slice_mut(), shared.refid.slice_mut()) };
+        let (y, u, v, mv, refi, refid, mbf) = unsafe { (shared.planes[0].slice_mut(), shared.planes[1].slice_mut(), shared.planes[2].slice_mut(), shared.mv.slice_mut(), shared.refi.slice_mut(), shared.refid.slice_mut(), shared.mbf.slice_mut()) };
         Pic {
             w_mbs: w,
             h_mbs: h,
@@ -676,9 +725,11 @@ impl Pic {
             mv,
             refi,
             refid,
+            mbf,
             mvd: vec![[[0; 2]; 2]; n4],
             cqo: pps.chroma_qp_offset,
             field: false,
+            mbaff: false,
             shared,
             next_mb: 0,
             par: false,
@@ -702,6 +753,26 @@ impl Pic {
     }
     fn w4(&self) -> usize {
         self.w_mbs * 4
+    }
+    /// Where macroblock `addr` writes its samples: (luma offset, luma stride, x, y,
+    /// chroma offset, chroma stride, x, y). A field macroblock of an MBAFF frame
+    /// works in its field: every other row from its parity's first one.
+    fn geo(&self, addr: usize) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
+        let (mbx, mby) = (addr % self.w_mbs, addr / self.w_mbs);
+        if self.mbaff && self.mbs[addr].field {
+            let par = mby % 2;
+            (par * self.ys(), 2 * self.ys(), mbx * 16, (mby / 2) * 16, par * self.cs(), 2 * self.cs(), mbx * 8, (mby / 2) * 8)
+        } else {
+            (0, self.ys(), mbx * 16, mby * 16, 0, self.cs(), mbx * 8, mby * 8)
+        }
+    }
+    /// An MBAFF field macroblock's parity: 1 top, 2 bottom (0: not one).
+    fn mb_par(&self, addr: usize) -> u8 {
+        if self.mbaff && self.mbs[addr].field {
+            (addr / self.w_mbs % 2) as u8 + 1
+        } else {
+            0
+        }
     }
     /// Global 4x4 index of block (x4, y4) of macroblock `addr`.
     fn g4(&self, addr: usize, x4: usize, y4: usize) -> usize {
@@ -1037,6 +1108,10 @@ impl H264Decoder {
                 refid: Buf::new(vec![[-1; 2]; n4]),
                 decoded: Progress::new(),
                 ready: Progress::new(),
+                src: ColSrc::Own,
+                afrm: false,
+                mbf: Buf::new(vec![0; w * h]),
+                pocs: [0, 0],
             };
             p.decoded.set(usize::MAX);
             p.ready.set(usize::MAX);
@@ -1277,13 +1352,6 @@ impl H264Decoder {
         if !sps.frame_mbs_only {
             if r.flag() {
                 field = if r.flag() { 2 } else { 1 };
-                // Field pictures are still being finished (field scans and CABAC
-                // contexts to come): only for testing until then.
-                if std::env::var_os("TIEPHOID_H264_FIELDS").is_none() {
-                    return Err("interlaced H.264 (field pictures) is not supported yet".into());
-                }
-            } else if sps.mbaff {
-                return Err("interlaced H.264 (MBAFF) is not supported yet".into());
             }
         }
         if idr {
@@ -1440,6 +1508,13 @@ impl H264Decoder {
             self.cur = Some(CurPic { nal_ref_idc, idr, frame_num, frame_num_offset, poc, poc_msb, poc_lsb, mmco, idr_long, field, second, top_poc, bot_poc, sps: sps.clone() });
             let mut p = if field != 0 { Pic::with_height(&sps, &pps, id, sps.height_mbs / 2) } else { Pic::new(&sps, &pps, id) };
             p.field = field != 0;
+            p.mbaff = sps.mbaff && field == 0;
+            if p.mbaff {
+                p.par = true; // (rows aren't finished in order: no deblocking behind)
+                if let Some(m) = Arc::get_mut(&mut p.shared) {
+                    m.afrm = true;
+                }
+            }
             *pic = Some(p);
         }
         let cur = self.cur.take().ok_or("slice without picture")?;
@@ -1452,6 +1527,9 @@ impl H264Decoder {
         };
         self.cur = Some(cur);
         let (lists, long_term) = built?;
+        let ref_store = if slice_type == 1 && !sps.frame_mbs_only { self.ref_store_map() } else { Vec::new() };
+        let frame_pic = self.cur.as_ref().is_some_and(|c| c.field == 0);
+        let mfields = if sps.mbaff && frame_pic && slice_type != 2 { self.mbaff_fields(&lists)? } else { [Vec::new(), Vec::new()] };
         let cur = self.cur.as_ref().ok_or("slice without picture")?;
         if slice_type == 1 && lists[1].is_empty() {
             return Err("B slice without a list 1 reference".into());
@@ -1476,6 +1554,9 @@ impl H264Decoder {
             cw,
             cur_poc: cur.poc,
             parity: cur.field,
+            ref_store,
+            mfields,
+            field_poc: [cur.top_poc, cur.bot_poc],
             scale4: pps.scale4,
             scale8: pps.scale8.0,
         };
@@ -1536,7 +1617,8 @@ fn decode_picture(mut pic: Pic, jobs: Vec<SliceJob>, sps: &Sps, light: bool) -> 
         // a slice's edge; the deblocking then runs over the whole picture).
         // (TIEPHOID_H264_SERIAL: one after another, for comparing.)
         static SERIAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let side_by_side = jobs.len() > 1
+        let side_by_side = !pic.mbaff
+            && jobs.len() > 1
             && jobs.windows(2).all(|w| w[0].slice.first_mb < w[1].slice.first_mb)
             && super::pool::threads() > 1
             && !*SERIAL.get_or_init(|| std::env::var_os("TIEPHOID_H264_SERIAL").is_some());
@@ -1605,6 +1687,15 @@ fn deblock_behind(pic: &Pic, light: bool) {
     let (w, h) = (pic.w_mbs, pic.h_mbs);
     let sh = &pic.shared;
     let planes = DeblockPlanes { p: [0, 1, 2].map(|i| (sh.planes[i].p, sh.planes[i].n)) };
+    if pic.mbaff {
+        // MBAFF: after the whole picture, in decoding order (see deblock_mbaff).
+        sh.decoded.wait(usize::MAX);
+        if !light {
+            deblock_mbaff(pic, &planes);
+        }
+        sh.ready.set(usize::MAX);
+        return;
+    }
     // Slices decoded side by side (all done before this goes on): the rows
     // on several threads as a wavefront, each macroblock once the row above
     // is two ahead (its left and top edges change the samples it reads).
@@ -1664,6 +1755,9 @@ fn run_slice(pic: &mut Pic, job: &SliceJob, end: usize) -> HResult<()> {
     if !job.pps.cabac {
         let stop = rbsp_stop_bit(&job.d);
         let mut cv = Cavlc { r, stop };
+        if pic.mbaff {
+            return decode_slice_data_cavlc_mbaff(&mut cv, pic, &job.pps, &job.slice);
+        }
         return decode_slice_data_cavlc(&mut cv, pic, &job.pps, &job.slice, end);
     }
     // cabac_alignment_one_bit
@@ -1671,6 +1765,9 @@ fn run_slice(pic: &mut Pic, job: &SliceJob, end: usize) -> HResult<()> {
     let mut cab = Cabac { r, range: 0, offset: 0, ctx: [(0, 0); 460] };
     cab.init_contexts(job.slice.qp, job.model);
     cab.init_engine();
+    if pic.mbaff {
+        return decode_slice_data_mbaff(&mut cab, pic, &job.pps, &job.slice);
+    }
     decode_slice_data(&mut cab, pic, &job.pps, &job.slice, end)
 }
 
@@ -1786,8 +1883,191 @@ fn decode_slice_data(c: &mut Cabac, pic: &mut Pic, pps: &Pps, sl: &Slice, end: u
     Ok(())
 }
 
-/// Neighbour MB address if available (inside the picture, same slice).
+/// MBAFF: mb_field_decoding_flag inferred for the pair whose top macroblock is
+/// `top` (7.4.4): the left pair's in the same slice, else the upper pair's, else frame.
+fn infer_field(pic: &Pic, top: usize, slice: u32) -> bool {
+    let w = pic.w_mbs;
+    let ok = |t: usize| pic.mbs[t].slice == slice && pic.mbs[t].kind != MbKind::None;
+    if top % w > 0 && ok(top - 1) {
+        return pic.mbs[top - 1].field;
+    }
+    if top >= 2 * w && ok(top - 2 * w) {
+        return pic.mbs[top - 2 * w].field;
+    }
+    false
+}
+
+/// MBAFF: both macroblocks of the pair at `top` are frame / field macroblocks.
+fn set_pair_field(pic: &mut Pic, top: usize, field: bool, slice: u32) {
+    let w = pic.w_mbs;
+    for a in [top, top + w] {
+        pic.mbs[a].field = field;
+        pic.mbf[a] = field as u8;
+        let _ = slice;
+    }
+}
+
+/// Slice data of an MBAFF frame with CABAC (7.3.4): macroblock pairs, each
+/// with its mb_field_decoding_flag (read with the first coded macroblock of the
+/// pair, else inferred); a skipped top macroblock waits for the bottom's flag.
+fn decode_slice_data_mbaff(c: &mut Cabac, pic: &mut Pic, pps: &Pps, sl: &Slice) -> HResult<()> {
+    let w = pic.w_mbs;
+    let pairs = w * pic.h_mbs / 2;
+    let mut k = sl.first_mb;
+    let mut qp = sl.qp;
+    let mut last_dqp = 0i32;
+    let slice_id = sl.first_mb as u32 + 1;
+    let skip_flag = |c: &mut Cabac, pic: &Pic, addr: usize| -> bool {
+        let cond = |a: Option<usize>| a.map(|a| !pic.mbs[a].skip).unwrap_or(false) as usize;
+        let inc = cond(nb(pic, addr, -1, 0, slice_id)) + cond(nb(pic, addr, 0, -1, slice_id));
+        c.decision(if sl.slice_type == 0 { 11 } else { 24 } + inc) == 1
+    };
+    let field_flag = |c: &mut Cabac, pic: &Pic, top: usize| -> bool {
+        let ok = |t: usize| pic.mbs[t].slice == slice_id && pic.mbs[t].kind != MbKind::None && pic.mbs[t].field;
+        let a = top % w > 0 && ok(top - 1);
+        let b = top >= 2 * w && ok(top - 2 * w);
+        c.decision(70 + a as usize + b as usize) == 1
+    };
+    loop {
+        if k >= pairs {
+            return Err("macroblock address past end of picture".into());
+        }
+        let top = 2 * (k / w) * w + k % w;
+        let bot = top + w;
+        let inferred = infer_field(pic, top, slice_id);
+        set_pair_field(pic, top, inferred, slice_id);
+        let p_or_b = sl.slice_type != 2;
+        let skip_t = p_or_b && skip_flag(c, pic, top);
+        let mut skip_b = None;
+        if skip_t {
+            // The bottom's skip flag (and its field flag) come before the top is decoded.
+            pic.mbs[top].slice = slice_id;
+            pic.mbs[top].kind = MbKind::Inter;
+            pic.mbs[top].skip = true;
+            let sb = skip_flag(c, pic, bot);
+            skip_b = Some(sb);
+            let f = if sb { inferred } else { field_flag(c, pic, top) };
+            set_pair_field(pic, top, f, slice_id);
+            skip_mb(pic, sl, top, slice_id)?;
+            last_dqp = 0;
+            pic.mbs[top].qp = qp;
+            reconstruct_mb(pic, sl, top, &MbData::new(MbKind::Inter, qp))?;
+        } else {
+            let f = field_flag(c, pic, top);
+            set_pair_field(pic, top, f, slice_id);
+            let mb = parse_mb(c, pic, pps, sl, top, slice_id, &mut qp, &mut last_dqp)?;
+            reconstruct_mb(pic, sl, top, &mb)?;
+        }
+        set_deblock_params(pic, sl, top);
+        let sb = match skip_b {
+            Some(v) => v,
+            None => p_or_b && skip_flag(c, pic, bot),
+        };
+        if sb {
+            skip_mb(pic, sl, bot, slice_id)?;
+            last_dqp = 0;
+            pic.mbs[bot].qp = qp;
+            reconstruct_mb(pic, sl, bot, &MbData::new(MbKind::Inter, qp))?;
+        } else {
+            let mb = parse_mb(c, pic, pps, sl, bot, slice_id, &mut qp, &mut last_dqp)?;
+            reconstruct_mb(pic, sl, bot, &mb)?;
+        }
+        set_deblock_params(pic, sl, bot);
+        if c.terminate() == 1 {
+            break;
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
+/// Slice data of an MBAFF frame with CAVLC (7.3.4): as `decode_slice_data_mbaff`,
+/// with skip runs (a run ending on a top macroblock: the bottom's field flag
+/// is read before the top is decoded).
+fn decode_slice_data_cavlc_mbaff(c: &mut Cavlc, pic: &mut Pic, pps: &Pps, sl: &Slice) -> HResult<()> {
+    let w = pic.w_mbs;
+    let total = w * pic.h_mbs;
+    let mut cur = 2 * sl.first_mb; // CurrMbAddr: 2 x pair + bottom
+    let mut qp = sl.qp;
+    let mut last_dqp = 0i32;
+    let slice_id = sl.first_mb as u32 + 1;
+    let slot = |a: usize| 2 * (a / 2 / w) * w + (a / 2) % w + (a % 2) * w;
+    let mut pre_read: Option<bool> = None;
+    loop {
+        let mut prev_skipped = false;
+        if sl.slice_type != 2 {
+            let run = c.r.ue() as usize;
+            if run > total {
+                return Err("invalid mb_skip_run".into());
+            }
+            prev_skipped = run > 0;
+            for i in 0..run {
+                if cur >= total {
+                    return Err("macroblock address past end of picture".into());
+                }
+                let addr = slot(cur);
+                if cur % 2 == 0 {
+                    let inferred = infer_field(pic, addr, slice_id);
+                    // The bottom coded next: its field flag is the next thing in the stream.
+                    let f = if i + 1 == run && c.more_data() {
+                        let f = c.r.flag();
+                        pre_read = Some(f);
+                        f
+                    } else {
+                        inferred
+                    };
+                    set_pair_field(pic, addr, f, slice_id);
+                }
+                skip_mb(pic, sl, addr, slice_id)?;
+                pic.mbs[addr].qp = qp;
+                reconstruct_mb(pic, sl, addr, &MbData::new(MbKind::Inter, qp))?;
+                set_deblock_params(pic, sl, addr);
+                cur += 1;
+            }
+            if run > 0 && !c.more_data() {
+                break;
+            }
+        }
+        if cur >= total {
+            return Err("macroblock address past end of picture".into());
+        }
+        let addr = slot(cur);
+        if cur % 2 == 0 {
+            let f = c.r.flag();
+            set_pair_field(pic, addr, f, slice_id);
+        } else if prev_skipped {
+            let f = match pre_read.take() {
+                Some(f) => f,
+                None => c.r.flag(),
+            };
+            set_pair_field(pic, addr - w, f, slice_id);
+        }
+        pre_read = None;
+        let mb = parse_mb(c, pic, pps, sl, addr, slice_id, &mut qp, &mut last_dqp)?;
+        reconstruct_mb(pic, sl, addr, &mb)?;
+        set_deblock_params(pic, sl, addr);
+        cur += 1;
+        if c.r.overrun() {
+            return Err("slice data ended early".into());
+        }
+        if !c.more_data() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Neighbour MB address if available (inside the picture, same slice):
+/// (dx, dy) = (-1, 0) A, (0, -1) B, (1, -1) C, (-1, -1) D (6.4.11.1).
 fn nb(pic: &Pic, addr: usize, dx: isize, dy: isize, slice: u32) -> Option<usize> {
+    if pic.mbaff {
+        let xn = match dx {
+            -1 => -1,
+            0 => 0,
+            _ => 16,
+        };
+        return nb_loc(pic, addr, slice, xn, dy.min(0), 16, 16).map(|n| n.0);
+    }
     let w = pic.w_mbs as isize;
     let (x, y) = ((addr as isize) % w + dx, (addr as isize) / w + dy);
     if x < 0 || y < 0 || x >= w || y >= pic.h_mbs as isize {
@@ -1801,35 +2081,125 @@ fn nb(pic: &Pic, addr: usize, dx: isize, dy: isize, slice: u32) -> Option<usize>
     }
 }
 
+/// The macroblock holding location (xn, yn) relative to the top-left of
+/// macroblock `addr` (luma: 16 x 16, chroma: `max_w` x `max_h`) and the
+/// location inside it, if available (6.4.12; MBAFF frames: Table 6-4).
+fn nb_loc(pic: &Pic, addr: usize, slice: u32, xn: isize, yn: isize, max_w: isize, max_h: isize) -> Option<(usize, isize, isize)> {
+    if yn >= max_h || (xn >= max_w && yn >= 0) {
+        return None;
+    }
+    if (0..max_w).contains(&xn) && (0..max_h).contains(&yn) {
+        return Some((addr, xn, yn));
+    }
+    let xw = (xn + max_w) % max_w;
+    if !pic.mbaff {
+        let mdx = if xn < 0 { -1 } else if xn >= max_w { 1 } else { 0 };
+        let a = nb(pic, addr, mdx, if yn < 0 { -1 } else { 0 }, slice)?;
+        return Some((a, xw, (yn + max_h) % max_h));
+    }
+    let w = pic.w_mbs;
+    let (mbx, row) = ((addr % w) as isize, addr / w);
+    let top = row % 2 == 0;
+    let py = (row / 2) as isize;
+    // The pair to the left / above / above right / above left: its top macroblock.
+    let pair = |px: isize, pyy: isize| -> Option<usize> {
+        if px < 0 || pyy < 0 || px >= w as isize {
+            return None;
+        }
+        let t = 2 * pyy as usize * w + px as usize;
+        (pic.mbs[t].slice == slice && pic.mbs[t].kind != MbKind::None).then_some(t)
+    };
+    let frame = !pic.mbs[addr].field;
+    let ffield = |x: usize| pic.mbs[x].field;
+    let below = |x: usize| x + w; // "mbAddrX + 1": the bottom macroblock of the pair
+    let h = max_h;
+    let (n, ym) = if xn < 0 && yn < 0 {
+        match (frame, top) {
+            (true, true) => (below(pair(mbx - 1, py - 1)?), yn),
+            (true, false) => {
+                let a = pair(mbx - 1, py)?;
+                if !ffield(a) { (a, yn) } else { (below(a), (yn + h) >> 1) }
+            }
+            (false, true) => {
+                let d = pair(mbx - 1, py - 1)?;
+                if !ffield(d) { (below(d), 2 * yn) } else { (d, yn) }
+            }
+            (false, false) => (below(pair(mbx - 1, py - 1)?), yn),
+        }
+    } else if xn < 0 {
+        let a = pair(mbx - 1, py)?;
+        match (frame, top, !ffield(a)) {
+            (true, true, true) => (a, yn),
+            (true, true, false) => (if yn % 2 == 0 { a } else { below(a) }, yn >> 1),
+            (true, false, true) => (below(a), yn),
+            (true, false, false) => (if yn % 2 == 0 { a } else { below(a) }, (yn + h) >> 1),
+            (false, true, true) => {
+                if yn < h / 2 { (a, yn << 1) } else { (below(a), (yn << 1) - h) }
+            }
+            (false, true, false) => (a, yn),
+            (false, false, true) => {
+                if yn < h / 2 { (a, (yn << 1) + 1) } else { (below(a), (yn << 1) + 1 - h) }
+            }
+            (false, false, false) => (below(a), yn),
+        }
+    } else {
+        // Above (B) or above right (C).
+        let px = if xn < max_w { mbx } else { mbx + 1 };
+        match (frame, top) {
+            (true, true) => (below(pair(px, py - 1)?), yn),
+            (true, false) => {
+                if xn >= max_w {
+                    return None;
+                }
+                (addr - w, yn)
+            }
+            (false, true) => {
+                let b = pair(px, py - 1)?;
+                if !ffield(b) { (below(b), 2 * yn) } else { (b, yn) }
+            }
+            (false, false) => (below(pair(px, py - 1)?), yn),
+        }
+    };
+    Some((n, xw, (ym + h) % h))
+}
+
 /// Neighbouring 4x4 block at (bx, by) (4x4 units relative to MB `addr`):
 /// (global 4x4 index, its MB) if available. Blocks inside the current MB are
-/// available when their bit is set in `mask` (decoded earlier).
-fn nb4(pic: &Pic, addr: usize, slice: u32, mask: u16, bx: isize, by: isize) -> Option<(usize, usize)> {
-    let w = pic.w_mbs;
-    let (mbx, mby) = (addr % w, addr / w);
-    let g = |bx: isize, by: isize| ((mby * 4) as isize + by) as usize * w * 4 + ((mbx * 4) as isize + bx) as usize;
+/// available when their bit is set in `mask` (decoded earlier). `up`: the
+/// block is looked for from below (B, C, D: by the sample row y - 1, its
+/// last row), else from the right (A: its first row); MBAFF frames tell them apart.
+fn nb4(pic: &Pic, addr: usize, slice: u32, mask: u16, bx: isize, by: isize, up: bool) -> Option<(usize, usize)> {
     if (0..4).contains(&bx) && (0..4).contains(&by) {
         if (mask >> (by * 4 + bx)) & 1 == 0 {
             return None;
         }
-        return Some((g(bx, by), addr));
+        return Some((pic.g4(addr, bx as usize, by as usize), addr));
     }
-    if by >= 4 {
-        return None;
+    let yn = if up { 4 * by + 3 } else { loc4(by) };
+    let (n, xw, yw) = nb_loc(pic, addr, slice, loc4(bx), yn, 16, 16)?;
+    Some((pic.g4(n, (xw / 4) as usize, (yw / 4) as usize), n))
+}
+
+/// The sample location a neighbouring 4x4 block is found by: the block's first
+/// sample, or the one just left of / above the macroblock (-1: in MBAFF frames
+/// rows map between frame and field units, so it must be the adjacent sample).
+fn loc4(b: isize) -> isize {
+    if b < 0 { -1 } else { b * 4 }
+}
+
+/// MBAFF: neighbour motion seen from the current macroblock (8.4.1.3.1):
+/// a frame neighbour of a field macroblock halves its vertical vector and
+/// doubles its reference index, and the other way round.
+fn nb_motion(pic: &Pic, addr: usize, n: usize, g: usize, list: usize) -> (i8, [i16; 2]) {
+    let (r, mv) = (pic.refi[g][list], pic.mv[g][list]);
+    if !pic.mbaff || r < 0 {
+        return (r, mv);
     }
-    let mdx = if bx < 0 {
-        -1
-    } else if bx >= 4 {
-        1
-    } else {
-        0
-    };
-    let mdy = if by < 0 { -1 } else { 0 };
-    if mdy == 0 && mdx == 1 {
-        return None;
+    match (pic.mbs[addr].field, pic.mbs[n].field) {
+        (true, false) => (r * 2, [mv[0], mv[1] / 2]),
+        (false, true) => (r >> 1, [mv[0], mv[1].wrapping_mul(2)]),
+        _ => (r, mv),
     }
-    let a = nb(pic, addr, mdx, mdy, slice)?;
-    Some((g(bx, by), a))
 }
 
 fn intra_suffix(c: &mut Cabac, base: usize) -> u32 {
@@ -1880,7 +2250,7 @@ fn parse_intra<E: Entropy>(
     let mut mb = MbData::new(MbKind::I4x4, *qp);
     clear_motion(pic, addr);
     // Register the MB early so in-MB neighbour lookups see its slice.
-    pic.mbs[addr] = MbInfo { slice, kind: MbKind::I4x4, ..Default::default() };
+    pic.mbs[addr] = MbInfo { slice, kind: MbKind::I4x4, field: pic.mbs[addr].field, ..Default::default() };
 
     if mb_type == 25 {
         // I_PCM: byte-aligned raw samples, then re-initialise the engine.
@@ -1945,7 +2315,7 @@ fn parse_intra<E: Entropy>(
     mb.chroma_pred = c.chroma_pred(pic, left, top)?;
 
     if mb.kind != MbKind::I16x16 {
-        let (l, ch) = c.cbp(pic, left, top, true)?;
+        let (l, ch) = c.cbp(pic, addr, slice, left, top, true)?;
         mb.cbp_luma = l;
         mb.cbp_chroma = ch;
     }
@@ -1961,19 +2331,22 @@ fn parse_intra<E: Entropy>(
 }
 
 /// coded_block_pattern: luma prefix (4 bins), chroma suffix.
-fn cabac_cbp(c: &mut Cabac, pic: &Pic, left: Option<usize>, top: Option<usize>) -> (u8, u8) {
+fn cabac_cbp(c: &mut Cabac, pic: &Pic, addr: usize, slice: u32, left: Option<usize>, top: Option<usize>) -> (u8, u8) {
     let mut cbp = 0u8;
-    let bitn = |a: Option<usize>, bit: u8| -> usize {
-        a.map(|a| {
-            let m = &pic.mbs[a];
-            m.kind != MbKind::Pcm && (m.cbp_luma >> bit) & 1 == 0
-        })
-        .unwrap_or(false) as usize
+    // The neighbouring 8x8 block (6.4.11.2) at luma location (xn, yn): its cbp bit is 0.
+    let bitn = |xn: isize, yn: isize| -> usize {
+        nb_loc(pic, addr, slice, xn, yn, 16, 16)
+            .map(|(a, xw, yw)| {
+                let m = &pic.mbs[a];
+                let b = (yw / 8) * 2 + xw / 8;
+                m.kind != MbKind::Pcm && (m.cbp_luma >> b) & 1 == 0
+            })
+            .unwrap_or(false) as usize
     };
     for b8 in 0..4u8 {
         let (bx, by) = (b8 % 2, b8 / 2);
-        let a = if bx == 0 { bitn(left, b8 + 1) } else { ((cbp >> (b8 - 1)) & 1 == 0) as usize };
-        let b = if by == 0 { bitn(top, b8 + 2) } else { ((cbp >> (b8 - 2)) & 1 == 0) as usize };
+        let a = if bx == 0 { bitn(-1, by as isize * 8) } else { ((cbp >> (b8 - 1)) & 1 == 0) as usize };
+        let b = if by == 0 { bitn(bx as isize * 8, -1) } else { ((cbp >> (b8 - 2)) & 1 == 0) as usize };
         if c.decision(73 + a + 2 * b) == 1 {
             cbp |= 1 << b8;
         }
@@ -2108,11 +2481,11 @@ fn median3(a: i16, b: i16, c: i16) -> i16 {
 /// Motion vector prediction (8.4.1.3). `shape`: 0 median, 1/2 16x8 upper /
 /// lower, 3/4 8x16 left / right.
 fn mv_pred(pic: &Pic, addr: usize, slice: u32, mask: u16, list: usize, x4: usize, y4: usize, w4: usize, r: i8, shape: u8) -> [i16; 2] {
-    let get = |bx: isize, by: isize| nb4(pic, addr, slice, mask, bx, by).map(|(g, _)| (pic.refi[g][list], pic.mv[g][list]));
+    let get = |bx: isize, by: isize, up: bool| nb4(pic, addr, slice, mask, bx, by, up).map(|(g, n)| nb_motion(pic, addr, n, g, list));
     let (x, y) = (x4 as isize, y4 as isize);
-    let a = get(x - 1, y);
-    let b = get(x, y - 1);
-    let c = get(x + w4 as isize, y - 1).or_else(|| get(x - 1, y - 1));
+    let a = get(x - 1, y, false);
+    let b = get(x, y - 1, true);
+    let c = get(x + w4 as isize, y - 1, true).or_else(|| get(x - 1, y - 1, true));
     let val = |n: Option<(i8, [i16; 2])>| n.unwrap_or((-1, [0, 0]));
     let dir = match shape {
         1 => Some(val(b)),
@@ -2142,12 +2515,14 @@ fn mv_pred(pic: &Pic, addr: usize, slice: u32, mask: u16, list: usize, x4: usize
 
 /// Motion vector of a P_Skip macroblock (8.4.1.1).
 fn pskip_mv(pic: &Pic, addr: usize, slice: u32) -> [i16; 2] {
-    let a = nb4(pic, addr, slice, 0, -1, 0);
-    let b = nb4(pic, addr, slice, 0, 0, -1);
+    let a = nb4(pic, addr, slice, 0, -1, 0, false);
+    let b = nb4(pic, addr, slice, 0, 0, -1, true);
     match (a, b) {
-        (Some((ga, _)), Some((gb, _))) => {
-            let za = pic.refi[ga][0] == 0 && pic.mv[ga][0] == [0, 0];
-            let zb = pic.refi[gb][0] == 0 && pic.mv[gb][0] == [0, 0];
+        (Some((ga, na)), Some((gb, nbm))) => {
+            let (ra, ma) = nb_motion(pic, addr, na, ga, 0);
+            let (rb, mb) = nb_motion(pic, addr, nbm, gb, 0);
+            let za = ra == 0 && ma == [0, 0];
+            let zb = rb == 0 && mb == [0, 0];
             if za || zb {
                 [0, 0]
             } else {
@@ -2158,22 +2533,79 @@ fn pskip_mv(pic: &Pic, addr: usize, slice: u32) -> [i16; 2] {
     }
 }
 
+/// The co-located 4x4 block for 4x4 block (bx, by) of macroblock `addr`
+/// (8.4.1.2.1): its reference index, motion vector and reference picture id
+/// in list order (L0, else L1), as stored (vertical not rescaled), and how the
+/// co-located picture relates to the current one. Field / frame mixing per
+/// Table 8-8: a field reads the frame macroblock rows 2y + yCol / 8, a frame
+/// reads field row y / 2 of the field closer in order.
+fn col_block(pic: &Pic, addr: usize, sl: &Slice, bx: usize, by: usize) -> HResult<(i8, [i16; 2], i32, ColKind)> {
+    let l1 = sl.lists[1].first().ok_or("B slice without a list 1 reference")?;
+    let w = pic.w_mbs;
+    let (mbx, mby) = (addr % w, addr / w);
+    // (xCol, yCol): the block itself, or the outer corner of its 8x8 with 8x8 inference.
+    let (xc, yc) = if sl.direct_8x8_inference { ((bx / 2) * 12, (by / 2) * 12) } else { (bx * 4, by * 4) };
+    let cur_fld = sl.parity != 0;
+    let cur_field_mb = pic.mbaff && pic.mbs[addr].field;
+    let near_top = |t: i32, b: i32| (t as i64 - sl.cur_poc as i64).abs() < (b as i64 - sl.cur_poc as i64).abs();
+    // colPic (Table 8-6) and how it was coded.
+    let (col, col_fld): (&RefPic, bool) = match &l1.src {
+        ColSrc::Frame(fr) if cur_fld => (fr, false),
+        ColSrc::Fields([t, b]) if !cur_fld => {
+            let top = if cur_field_mb { mby % 2 == 0 } else { near_top(t.poc, b.poc) };
+            (if top { t } else { b }, true)
+        }
+        _ => (l1, cur_fld),
+    };
+    // mbAddrCol (as a macroblock slot of colPic), yM and vertMvScale (Table 8-8).
+    let field_x = |slot: usize| col.afrm && col.mbf().get(slot).copied().unwrap_or(0) == 1;
+    let (slot, y_m, kind) = if cur_fld {
+        if col_fld {
+            (addr, yc, ColKind::Same)
+        } else if !col.afrm {
+            ((2 * mby + yc / 8) * w + mbx, (2 * yc) % 16, ColKind::FrameToField)
+        } else {
+            let top = 2 * mby * w + mbx;
+            if !field_x(top) {
+                (top + w * (yc / 8), (2 * yc) % 16, ColKind::FrameToField)
+            } else {
+                (top + w * (sl.parity == 2) as usize, yc, ColKind::Same)
+            }
+        }
+    } else if col_fld {
+        let s = (mby / 2) * w + mbx;
+        if cur_field_mb { (s, yc, ColKind::Same) } else { (s, 8 * (mby % 2) + 4 * (yc / 8), ColKind::FieldToFrame) }
+    } else if !pic.mbaff {
+        (addr, yc, ColKind::Same)
+    } else {
+        // Both MBAFF frames: by the co-located macroblock's own coding.
+        let top = (mby / 2) * 2 * w + mbx;
+        match (cur_field_mb, field_x(addr)) {
+            (false, false) | (true, true) => (addr, yc, ColKind::Same),
+            (false, true) => (top + w * (!near_top(col.pocs[0], col.pocs[1])) as usize, 8 * (mby % 2) + 4 * (yc / 8), ColKind::FieldToFrame),
+            (true, false) => (top + w * (yc / 8), (2 * yc) % 16, ColKind::FrameToField),
+        }
+    };
+    if col.w_mbs != w || slot >= col.w_mbs * col.h_mbs {
+        return Err("reference picture size mismatch".into());
+    }
+    col.ready.wait(if kind == ColKind::Same && !pic.mbaff { (mby + 1) * 16 } else { usize::MAX });
+    let g = ((slot / w) * 4 + y_m / 4) * w * 4 + mbx * 4 + xc / 4;
+    let l = if col.refi()[g][0] >= 0 { 0 } else { 1 };
+    Ok((col.refi()[g][l], col.mv()[g][l], col.refid()[g][l], kind))
+}
+
 /// Spatial direct prediction (8.4.1.2.2): per 4x4 block of the MB (raster),
 /// reference indices and motion vectors for both lists.
 fn spatial_direct(pic: &Pic, addr: usize, slice: u32, sl: &Slice) -> HResult<[([i8; 2], [[i16; 2]; 2]); 16]> {
     if !sl.direct_spatial {
         return temporal_direct(pic, addr, sl);
     }
-    let col = sl.lists[1].first().ok_or("B slice without a list 1 reference")?;
-    if col.w_mbs != pic.w_mbs || col.h_mbs != pic.h_mbs {
-        return Err("reference picture size mismatch".into());
-    }
-    col.ready.wait((addr / pic.w_mbs + 1) * 16);
     let minpos = |a: i8, b: i8| if a >= 0 && b >= 0 { a.min(b) } else { a.max(b) };
     let mut refs = [-1i8; 2];
     let mut mvp = [[0i16; 2]; 2];
     for list in 0..2 {
-        let get = |bx: isize, by: isize| nb4(pic, addr, slice, 0, bx, by).map(|(g, _)| pic.refi[g][list]);
+        let get = |bx: isize, by: isize| nb4(pic, addr, slice, 0, bx, by, by < 0).map(|(g, n)| nb_motion(pic, addr, n, g, list).0);
         let a = get(-1, 0).unwrap_or(-1);
         let b = get(0, -1).unwrap_or(-1);
         let c = get(4, -1).or_else(|| get(-1, -1)).unwrap_or(-1);
@@ -2190,15 +2622,12 @@ fn spatial_direct(pic: &Pic, addr: usize, slice: u32, sl: &Slice) -> HResult<[([
         }
     }
     let mut out = [([-1i8; 2], [[0i16; 2]; 2]); 16];
-    let (mbx, mby) = (addr % pic.w_mbs, addr / pic.w_mbs);
-    let w4 = pic.w4();
     for blk in 0..16 {
         let (bx, by) = (blk % 4, blk / 4);
         let mut mv = [[0i16; 2]; 2];
         if !zero {
-            let (cx, cy) = if sl.direct_8x8_inference { ((bx / 2) * 3, (by / 2) * 3) } else { (bx, by) };
-            let g = (mby * 4 + cy) * w4 + mbx * 4 + cx;
-            let (cr, cm) = if col.refi()[g][0] >= 0 { (col.refi()[g][0], col.mv()[g][0]) } else { (col.refi()[g][1], col.mv()[g][1]) };
+            // (The co-located vector as stored: not rescaled between field and frame here.)
+            let (cr, cm, _, _) = col_block(pic, addr, sl, bx, by)?;
             let col_zero = cr == 0 && cm[0].abs() <= 1 && cm[1].abs() <= 1 && !sl.long_term[1].first().copied().unwrap_or(false);
             for list in 0..2 {
                 if refs[list] > 0 || (refs[list] == 0 && !col_zero) {
@@ -2215,25 +2644,49 @@ fn spatial_direct(pic: &Pic, addr: usize, slice: u32, sl: &Slice) -> HResult<[([
 /// RefPicList1[0], scaled by the picture order distances.
 fn temporal_direct(pic: &Pic, addr: usize, sl: &Slice) -> HResult<[([i8; 2], [[i16; 2]; 2]); 16]> {
     let col = sl.lists[1].first().ok_or("B slice without a list 1 reference")?;
-    if col.w_mbs != pic.w_mbs || col.h_mbs != pic.h_mbs {
-        return Err("reference picture size mismatch".into());
-    }
-    col.ready.wait((addr / pic.w_mbs + 1) * 16);
-    let (mbx, mby) = (addr % pic.w_mbs, addr / pic.w_mbs);
-    let w4 = pic.w4();
     let mut out = [([0i8; 2], [[0i16; 2]; 2]); 16];
+    // A reference view's frame store and parity (interlaced streams).
+    let store_of = |id: i32| sl.ref_store.iter().find(|e| e.0 == id).map(|e| (e.1, e.2));
     for blk in 0..16 {
         let (bx, by) = (blk % 4, blk / 4);
-        let (cx, cy) = if sl.direct_8x8_inference { ((bx / 2) * 3, (by / 2) * 3) } else { (bx, by) };
-        let g = (mby * 4 + cy) * w4 + mbx * 4 + cx;
-        let l = if col.refi()[g][0] >= 0 { 0 } else { 1 };
-        let (mv_col, ref_pic) = if col.refi()[g][l] >= 0 { (col.mv()[g][l], col.refid()[g][l]) } else { ([0i16; 2], -1) };
-        // refIdxL0: lowest index in the current list 0 referencing the co-located block's picture
-        let r0 = if ref_pic < 0 { 0 } else { sl.lists[0].iter().position(|p| p.id == ref_pic).unwrap_or(0) };
-        let pic0 = sl.lists[0].get(r0).ok_or("reference index out of range")?;
-        let tb = (sl.cur_poc - pic0.poc).clamp(-128, 127);
-        let td = (col.poc - pic0.poc).clamp(-128, 127);
-        let (mv0, mv1) = if td == 0 || sl.long_term[0].get(r0).copied().unwrap_or(false) {
+        let (cr, cm, cid, kind) = col_block(pic, addr, sl, bx, by)?;
+        let (mut mv_col, ref_pic) = if cr >= 0 { (cm, cid) } else { ([0i16; 2], -1) };
+        // Vertical vectors between frame and field units (8.4.1.2.3).
+        match kind {
+            ColKind::FrameToField => mv_col[1] /= 2,
+            ColKind::FieldToFrame => mv_col[1] = mv_col[1].wrapping_mul(2),
+            ColKind::Same => {}
+        }
+        // refIdxL0 = MapColToList0(refIdxCol) (8.4.1.2.3): the co-located block's
+        // picture found in list 0 as a field or a frame. An MBAFF field macroblock
+        // indexes fields: 2 x the frame's index, + 1 for the other parity.
+        let par = pic.mb_par(addr);
+        let pos = |want: (usize, u8)| sl.lists[0].iter().position(|p| store_of(p.id) == Some(want));
+        let r0 = if ref_pic < 0 {
+            0
+        } else {
+            match store_of(ref_pic) {
+                None => sl.lists[0].iter().position(|p| p.id == ref_pic).unwrap_or(0),
+                Some((si, rpar)) => match kind {
+                    ColKind::Same if par != 0 => pos((si, 0)).map(|i| (i << 1) + (rpar != par) as usize),
+                    ColKind::Same => pos((si, rpar)),
+                    ColKind::FrameToField if par != 0 => pos((si, 0)).map(|i| i << 1),
+                    ColKind::FrameToField => pos((si, sl.parity)),
+                    ColKind::FieldToFrame => pos((si, 0)),
+                }
+                .unwrap_or(0),
+            }
+        };
+        // currPicOrField, pic0, pic1: fields of the same parity for an MBAFF field macroblock.
+        let (cur_poc, p0, p1, long) = if par != 0 {
+            let f1 = sl.mfields[1].first().ok_or("B slice without a list 1 reference")?;
+            (sl.field_poc[par as usize - 1], ref_of(sl, 0, r0 as i8, par)?.poc, f1[par as usize - 1].poc, sl.long_term[0].get(r0 >> 1).copied().unwrap_or(false))
+        } else {
+            (sl.cur_poc, sl.lists[0].get(r0).ok_or("reference index out of range")?.poc, col.poc, sl.long_term[0].get(r0).copied().unwrap_or(false))
+        };
+        let tb = (cur_poc - p0).clamp(-128, 127);
+        let td = (p1 - p0).clamp(-128, 127);
+        let (mv0, mv1) = if td == 0 || long {
             (mv_col, [0, 0])
         } else {
             let tx = (16384 + (td / 2).abs()) / td;
@@ -2267,7 +2720,7 @@ fn set_refids(pic: &mut Pic, sl: &Slice, addr: usize) -> HResult<()> {
             let g = pic.g4(addr, x, y);
             for list in 0..2 {
                 let r = pic.refi[g][list];
-                pic.refid[g][list] = if r >= 0 { sl.lists[list].get(r as usize).ok_or("reference index out of range")?.id } else { -1 };
+                pic.refid[g][list] = if r >= 0 { ref_of(sl, list, r, pic.mb_par(addr))?.id } else { -1 };
             }
         }
     }
@@ -2276,7 +2729,7 @@ fn set_refids(pic: &mut Pic, sl: &Slice, addr: usize) -> HResult<()> {
 
 fn skip_mb(pic: &mut Pic, sl: &Slice, addr: usize, slice: u32) -> HResult<()> {
     clear_motion(pic, addr);
-    pic.mbs[addr] = MbInfo { slice, kind: MbKind::Inter, skip: true, ..Default::default() };
+    pic.mbs[addr] = MbInfo { slice, kind: MbKind::Inter, skip: true, field: pic.mbs[addr].field, ..Default::default() };
     if sl.slice_type == 0 {
         let mv = pskip_mv(pic, addr, slice);
         fill_ref(pic, addr, 0, 0, 0, 4, 4, 0);
@@ -2324,7 +2777,7 @@ fn cabac_b_sub(c: &mut Cabac) -> usize {
 /// ref_idx_lX (ctxIdxOffset 54).
 fn cabac_ref(c: &mut Cabac, pic: &Pic, addr: usize, slice: u32, list: usize, x4: usize, y4: usize) -> HResult<i8> {
     let cond = |bx: isize, by: isize| -> usize {
-        let Some((g, a)) = nb4(pic, addr, slice, 0xFFFF, bx, by) else { return 0 };
+        let Some((g, a)) = nb4(pic, addr, slice, 0xFFFF, bx, by, by < y4 as isize) else { return 0 };
         let m = &pic.mbs[a];
         if is_intra(m.kind) {
             return 0;
@@ -2334,7 +2787,9 @@ fn cabac_ref(c: &mut Cabac, pic: &Pic, addr: usize, slice: u32, list: usize, x4:
         if (m.direct8 >> q) & 1 == 1 {
             return 0;
         }
-        (pic.refi[g][list] > 0) as usize
+        // (MBAFF: a field neighbour of a frame macroblock counts its index halved.)
+        let lim = if pic.mbaff && !pic.mbs[addr].field && m.field { 1 } else { 0 };
+        (pic.refi[g][list] > lim) as usize
     };
     let inc = cond(x4 as isize - 1, y4 as isize) + 2 * cond(x4 as isize, y4 as isize - 1);
     let mut r = 0i8;
@@ -2344,7 +2799,7 @@ fn cabac_ref(c: &mut Cabac, pic: &Pic, addr: usize, slice: u32, list: usize, x4:
         while c.decision(ctx) == 1 {
             r += 1;
             ctx = 59;
-            if r >= MAX_REFS as i8 {
+            if r as usize >= 2 * MAX_REFS {
                 return Err("invalid ref_idx".into());
             }
         }
@@ -2354,12 +2809,23 @@ fn cabac_ref(c: &mut Cabac, pic: &Pic, addr: usize, slice: u32, list: usize, x4:
 
 /// mvd_lX (UEG3, ctxIdxOffset 40 / 47). Returns (mvd, clamped |mvd|).
 fn cabac_mvd(c: &mut Cabac, pic: &Pic, addr: usize, slice: u32, mask: u16, list: usize, x4: usize, y4: usize) -> ([i16; 2], [u8; 2]) {
-    let a = nb4(pic, addr, slice, mask, x4 as isize - 1, y4 as isize);
-    let b = nb4(pic, addr, slice, mask, x4 as isize, y4 as isize - 1);
+    let a = nb4(pic, addr, slice, mask, x4 as isize - 1, y4 as isize, false);
+    let b = nb4(pic, addr, slice, mask, x4 as isize, y4 as isize - 1, true);
     let mut out = [0i16; 2];
     let mut abs = [0u8; 2];
     for comp in 0..2 {
-        let s = a.map(|(g, _)| pic.mvd[g][list][comp] as u32).unwrap_or(0) + b.map(|(g, _)| pic.mvd[g][list][comp] as u32).unwrap_or(0);
+        // (MBAFF: a vertical neighbour value in the other unit, field or frame, is rescaled.)
+        let get = |n: Option<(usize, usize)>| {
+            n.map_or(0, |(g, m)| {
+                let v = pic.mvd[g][list][comp] as u32;
+                match (comp == 1 && pic.mbaff, pic.mbs[addr].field, pic.mbs[m].field) {
+                    (true, false, true) => v * 2,
+                    (true, true, false) => v / 2,
+                    _ => v,
+                }
+            })
+        };
+        let s = get(a) + get(b);
         let inc = if s < 3 {
             0
         } else if s > 32 {
@@ -2397,7 +2863,7 @@ fn cabac_mvd(c: &mut Cabac, pic: &Pic, addr: usize, slice: u32, mask: u16, list:
             }
         }
         out[comp] = v as i16;
-        abs[comp] = v.unsigned_abs().min(64) as u8;
+        abs[comp] = v.unsigned_abs().min(255) as u8; // (not 64: MBAFF halves a frame neighbour's for a field macroblock)
     }
     (out, abs)
 }
@@ -2413,7 +2879,7 @@ fn parse_inter<E: Entropy>(
     let b = sl.slice_type == 1;
     let mut mb = MbData::new(MbKind::Inter, *qp);
     clear_motion(pic, addr);
-    pic.mbs[addr] = MbInfo { slice, kind: MbKind::Inter, ..Default::default() };
+    pic.mbs[addr] = MbInfo { slice, kind: MbKind::Inter, field: pic.mbs[addr].field, ..Default::default() };
     let mut no_sub_lt8 = true;
     let direct16 = b && mbt == 0;
     if direct16 {
@@ -2450,7 +2916,8 @@ fn parse_inter<E: Entropy>(
                     continue;
                 }
                 let (qx, qy) = ((i % 2) * 2, (i / 2) * 2);
-                let r = if sl.num_ref[list] > 1 && !ref0 { c.ref_idx(pic, addr, slice, list, qx, qy, sl.num_ref[list])? } else { 0 };
+                let nref = sl.num_ref[list] << (pic.mbaff && pic.mbs[addr].field) as usize;
+                let r = if nref > 1 && !ref0 { c.ref_idx(pic, addr, slice, list, qx, qy, nref)? } else { 0 };
                 fill_ref(pic, addr, list, qx, qy, 2, 2, r);
             }
         }
@@ -2493,7 +2960,8 @@ fn parse_inter<E: Entropy>(
                 if (pred >> list) & 1 == 0 {
                     continue;
                 }
-                let r = if sl.num_ref[list] > 1 { c.ref_idx(pic, addr, slice, list, x4, y4, sl.num_ref[list])? } else { 0 };
+                let nref = sl.num_ref[list] << (pic.mbaff && pic.mbs[addr].field) as usize;
+                let r = if nref > 1 { c.ref_idx(pic, addr, slice, list, x4, y4, nref)? } else { 0 };
                 fill_ref(pic, addr, list, x4, y4, w4, h4, r);
             }
         }
@@ -2512,7 +2980,7 @@ fn parse_inter<E: Entropy>(
     }
     set_refids(pic, sl, addr)?;
 
-    let (l, ch) = c.cbp(pic, left, top, false)?;
+    let (l, ch) = c.cbp(pic, addr, slice, left, top, false)?;
     mb.cbp_luma = l;
     mb.cbp_chroma = ch;
     if l > 0 && pps.transform_8x8_mode && no_sub_lt8 && (!direct16 || sl.direct_8x8_inference) {
@@ -2542,13 +3010,18 @@ fn pred_mode(pic: &Pic, addr: usize, slice: u32, cur: &[u8; 16], bx: usize, by: 
         if (0..4).contains(&x) && (0..4).contains(&y) {
             return Some(cur[(y * 4 + x) as usize]);
         }
-        let (mdx, mdy) = (if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 });
-        let a = nb(pic, addr, mdx, mdy, slice)?;
+        let (a, xw, yw) = nb_loc(pic, addr, slice, loc4(x), loc4(y), 16, 16)?;
         let m = &pic.mbs[a];
         if constrained && m.kind == MbKind::Inter {
             return None;
         }
-        let (xx, yy) = (x.rem_euclid(4) as usize, y.rem_euclid(4) as usize);
+        let (mut xx, mut yy) = ((xw / 4) as usize, (yw / 4) as usize);
+        if pic.mbaff && pic.mbs[addr].t8x8 {
+            // An 8x8 block takes its left neighbour's 8x8 top-right 4x4 (bottom right when
+            // a frame MB's 8x8 2 looks at a field MB), its upper one's bottom left (8.3.2.1).
+            let (b8x, b8y) = (xx / 2 * 2, yy / 2 * 2);
+            (xx, yy) = if dx < 0 { (b8x + 1, b8y + (!pic.mbs[addr].field && m.field && by == 2) as usize) } else { (b8x, b8y + 1) };
+        }
         Some(if matches!(m.kind, MbKind::I4x4 | MbKind::I8x8) { m.modes[yy * 4 + xx] } else { 2 })
     };
     match (get(-1, 0), get(0, -1)) {
@@ -2568,15 +3041,14 @@ fn cbf_luma_inc(pic: &Pic, addr: usize, slice: u32, intra: bool, cur_cbf: u16, c
             }
             return ((cur_cbf >> (y * 4 + x)) & 1) as usize;
         }
-        let (mdx, mdy) = (if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 });
-        match nb(pic, addr, mdx, mdy, slice) {
+        match nb_loc(pic, addr, slice, loc4(x), loc4(y), 16, 16) {
             None => intra as usize,
-            Some(a) => {
+            Some((a, xw, yw)) => {
                 let m = &pic.mbs[a];
                 if m.kind == MbKind::Pcm {
                     return 1;
                 }
-                let (xx, yy) = (x.rem_euclid(4), y.rem_euclid(4));
+                let (xx, yy) = (xw / 4, yw / 4);
                 let b8 = (yy / 2) * 2 + xx / 2;
                 if (m.cbp_luma >> b8) & 1 == 0 {
                     return 0;
@@ -2610,10 +3082,9 @@ fn cbf_chroma_ac_inc(pic: &Pic, addr: usize, slice: u32, intra: bool, plane: usi
         if (0..2).contains(&x) && (0..2).contains(&y) {
             return ((cur >> (y * 2 + x)) & 1) as usize;
         }
-        let (mdx, mdy) = (if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 });
-        match nb(pic, addr, mdx, mdy, slice) {
+        match nb_loc(pic, addr, slice, loc4(x), loc4(y), 8, 8) {
             None => intra as usize,
-            Some(a) => {
+            Some((a, xw, yw)) => {
                 let m = &pic.mbs[a];
                 if m.kind == MbKind::Pcm {
                     return 1;
@@ -2621,7 +3092,7 @@ fn cbf_chroma_ac_inc(pic: &Pic, addr: usize, slice: u32, intra: bool, plane: usi
                 if m.cbp_chroma != 2 {
                     return 0;
                 }
-                let (xx, yy) = (x.rem_euclid(2), y.rem_euclid(2));
+                let (xx, yy) = (xw / 4, yw / 4);
                 ((m.cbf_chroma[plane] >> (yy * 2 + xx)) & 1) as usize
             }
         }
@@ -2630,7 +3101,7 @@ fn cbf_chroma_ac_inc(pic: &Pic, addr: usize, slice: u32, intra: bool, plane: usi
 }
 
 /// residual_block_cabac (7.3.5.3.3). Returns coefficients in scan order.
-fn residual_block(c: &mut Cabac, cat: usize, cbf_inc: Option<usize>, max: usize, out: &mut [i32]) -> bool {
+fn residual_block(c: &mut Cabac, field: bool, cat: usize, cbf_inc: Option<usize>, max: usize, out: &mut [i32]) -> bool {
     const CBF_OFF: [usize; 6] = [0, 4, 8, 12, 16, 0];
     const SIG_OFF: [usize; 6] = [0, 15, 29, 44, 47, 0];
     const ABS_OFF: [usize; 6] = [0, 10, 20, 30, 39, 0];
@@ -2639,15 +3110,22 @@ fn residual_block(c: &mut Cabac, cat: usize, cbf_inc: Option<usize>, max: usize,
             return false;
         }
     }
-    let (sig_base, last_base, abs_base) =
-        if cat == 5 { (402, 417, 426) } else { (105 + SIG_OFF[cat], 166 + SIG_OFF[cat], 227 + ABS_OFF[cat]) };
+    // Field pictures (and field macroblocks) have their own significance and
+    // last contexts (Table 9-34: 277 / 338, 8x8: 436 / 451).
+    let (sig_base, last_base, abs_base) = match (cat == 5, field) {
+        (true, false) => (402, 417, 426),
+        (true, true) => (436, 451, 426),
+        (false, false) => (105 + SIG_OFF[cat], 166 + SIG_OFF[cat], 227 + ABS_OFF[cat]),
+        (false, true) => (277 + SIG_OFF[cat], 338 + SIG_OFF[cat], 227 + ABS_OFF[cat]),
+    };
+    let sig8 = if field { &SIG_CTX_8X8_FIELD } else { &SIG_CTX_8X8 };
     let mut sig = [false; 64];
     let mut num = max;
     let mut i = 0;
     while i < num - 1 {
         let (si, li) = match cat {
             3 => (i.min(2), i.min(2)),
-            5 => (SIG_CTX_8X8[i] as usize, LAST_CTX_8X8[i] as usize),
+            5 => (sig8[i] as usize, LAST_CTX_8X8[i] as usize),
             _ => (i, i),
         };
         if c.decision(sig_base + si) == 1 {
@@ -2701,16 +3179,19 @@ fn residual_block(c: &mut Cabac, cat: usize, cbf_inc: Option<usize>, max: usize,
 }
 
 fn cabac_residual(c: &mut Cabac, pic: &mut Pic, addr: usize, slice: u32, mb: &mut MbData) -> HResult<()> {
+    // Field pictures (and MBAFF field macroblocks) read coefficients down the columns (8.5.6).
+    let field = pic.field || (pic.mbaff && pic.mbs[addr].field);
+    let (scan4, scan8): (&[usize; 16], &[u8; 64]) = if field { (&FIELD_SCAN_4X4, &FIELD_SCAN_8X8) } else { (&ZIGZAG_4X4, &ZIGZAG_8X8) };
     let mut cbf_luma = 0u16;
     let mut cbf_dc = 0u8;
     let intra = is_intra(mb.kind);
     if mb.kind == MbKind::I16x16 {
         let mut l = [0i32; 16];
         let inc = cbf_dc_inc(pic, addr, slice, intra, 0);
-        if residual_block(c, 0, Some(inc), 16, &mut l) {
+        if residual_block(c, field, 0, Some(inc), 16, &mut l) {
             cbf_dc |= 1;
             for k in 0..16 {
-                mb.luma_dc[ZIGZAG_4X4[k]] = l[k];
+                mb.luma_dc[scan4[k]] = l[k];
             }
         }
         pic.mbs[addr].cbf_dc = cbf_dc;
@@ -2719,9 +3200,9 @@ fn cabac_residual(c: &mut Cabac, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
         if mb.t8x8 {
             if (mb.cbp_luma >> b8) & 1 == 1 {
                 let mut l = [0i32; 64];
-                residual_block(c, 5, None, 64, &mut l);
+                residual_block(c, field, 5, None, 64, &mut l);
                 for k in 0..64 {
-                    mb.luma8[b8][ZIGZAG_8X8[k] as usize] = l[k];
+                    mb.luma8[b8][scan8[k] as usize] = l[k];
                 }
                 let (bx, by) = ((b8 % 2) * 2, (b8 / 2) * 2);
                 for dy in 0..2 {
@@ -2741,18 +3222,18 @@ fn cabac_residual(c: &mut Cabac, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
             let blk = by * 4 + bx;
             if mb.kind == MbKind::I16x16 {
                 let mut l = [0i32; 15];
-                if residual_block(c, 1, Some(inc), 15, &mut l) {
+                if residual_block(c, field, 1, Some(inc), 15, &mut l) {
                     cbf_luma |= 1 << blk;
                     for k in 0..15 {
-                        mb.luma[blk][ZIGZAG_4X4[k + 1]] = l[k];
+                        mb.luma[blk][scan4[k + 1]] = l[k];
                     }
                 }
             } else {
                 let mut l = [0i32; 16];
-                if residual_block(c, 2, Some(inc), 16, &mut l) {
+                if residual_block(c, field, 2, Some(inc), 16, &mut l) {
                     cbf_luma |= 1 << blk;
                     for k in 0..16 {
-                        mb.luma[blk][ZIGZAG_4X4[k]] = l[k];
+                        mb.luma[blk][scan4[k]] = l[k];
                     }
                 }
             }
@@ -2765,7 +3246,7 @@ fn cabac_residual(c: &mut Cabac, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
         for pl in 0..2 {
             let mut l = [0i32; 4];
             let inc = cbf_dc_inc(pic, addr, slice, intra, 1 + pl as u8);
-            if residual_block(c, 3, Some(inc), 4, &mut l) {
+            if residual_block(c, field, 3, Some(inc), 4, &mut l) {
                 cbf_dc |= 2 << pl;
                 mb.chroma_dc[pl] = l;
             }
@@ -2779,10 +3260,10 @@ fn cabac_residual(c: &mut Cabac, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
                 let (bx, by) = (b % 2, b / 2);
                 let inc = cbf_chroma_ac_inc(pic, addr, slice, intra, pl, cur, bx, by);
                 let mut l = [0i32; 15];
-                if residual_block(c, 4, Some(inc), 15, &mut l) {
+                if residual_block(c, field, 4, Some(inc), 15, &mut l) {
                     cur |= 1 << b;
                     for k in 0..15 {
-                        mb.chroma_ac[pl][b][ZIGZAG_4X4[k + 1]] = l[k];
+                        mb.chroma_ac[pl][b][scan4[k + 1]] = l[k];
                     }
                 }
             }
@@ -2868,7 +3349,7 @@ trait Entropy {
     /// (prev_intra_pred_mode_flag, rem_intra_pred_mode)
     fn intra_mode(&mut self) -> (bool, u32);
     fn chroma_pred(&mut self, pic: &Pic, left: Option<usize>, top: Option<usize>) -> HResult<u8>;
-    fn cbp(&mut self, pic: &Pic, left: Option<usize>, top: Option<usize>, intra: bool) -> HResult<(u8, u8)>;
+    fn cbp(&mut self, pic: &Pic, addr: usize, slice: u32, left: Option<usize>, top: Option<usize>, intra: bool) -> HResult<(u8, u8)>;
     fn p_sub(&mut self) -> HResult<usize>;
     fn b_sub(&mut self) -> HResult<usize>;
     fn ref_idx(&mut self, pic: &Pic, addr: usize, slice: u32, list: usize, x4: usize, y4: usize, num_ref: usize) -> HResult<i8>;
@@ -2915,8 +3396,8 @@ impl Entropy for Cabac<'_> {
             3
         })
     }
-    fn cbp(&mut self, pic: &Pic, left: Option<usize>, top: Option<usize>, _intra: bool) -> HResult<(u8, u8)> {
-        Ok(cabac_cbp(self, pic, left, top))
+    fn cbp(&mut self, pic: &Pic, addr: usize, slice: u32, left: Option<usize>, top: Option<usize>, _intra: bool) -> HResult<(u8, u8)> {
+        Ok(cabac_cbp(self, pic, addr, slice, left, top))
     }
     fn p_sub(&mut self) -> HResult<usize> {
         Ok(cabac_p_sub(self))
@@ -3115,9 +3596,10 @@ fn cavlc_nc(pic: &Pic, addr: usize, slice: u32, plane: usize, cur: &[u8], bx: us
         if x >= 0 && y >= 0 {
             return Some(cur[y as usize * n + x as usize] as i32);
         }
-        let a = nb(pic, addr, if x < 0 { -1 } else { 0 }, if y < 0 { -1 } else { 0 }, slice)?;
+        let m4 = n as isize * 4;
+        let (a, xw, yw) = nb_loc(pic, addr, slice, loc4(x), loc4(y), m4, m4)?;
         let m = &pic.mbs[a];
-        let (xx, yy) = (x.rem_euclid(n as isize) as usize, y.rem_euclid(n as isize) as usize);
+        let (xx, yy) = ((xw / 4) as usize, (yw / 4) as usize);
         Some(if plane == 0 { m.nzc[yy * 4 + xx] } else { m.nzc_c[plane - 1][yy * 2 + xx] } as i32)
     };
     match (get(-1, 0), get(0, -1)) {
@@ -3129,6 +3611,9 @@ fn cavlc_nc(pic: &Pic, addr: usize, slice: u32, plane: usize, cur: &[u8], bx: us
 }
 
 fn cavlc_residual(c: &mut Cavlc, pic: &mut Pic, addr: usize, slice: u32, mb: &mut MbData) -> HResult<()> {
+    // Field pictures (and MBAFF field macroblocks) read coefficients down the columns (8.5.6).
+    let field = pic.field || (pic.mbaff && pic.mbs[addr].field);
+    let (scan4, scan8): (&[usize; 16], &[u8; 64]) = if field { (&FIELD_SCAN_4X4, &FIELD_SCAN_8X8) } else { (&ZIGZAG_4X4, &ZIGZAG_8X8) };
     let mut nz = [0u8; 16];
     let mut cbf_luma = 0u16;
     let i16 = mb.kind == MbKind::I16x16;
@@ -3137,7 +3622,7 @@ fn cavlc_residual(c: &mut Cavlc, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
         let mut l = [0i32; 16];
         cavlc_block(&mut c.r, nc, 16, &mut l)?;
         for k in 0..16 {
-            mb.luma_dc[ZIGZAG_4X4[k]] = l[k];
+            mb.luma_dc[scan4[k]] = l[k];
         }
     }
     for b8 in 0..4 {
@@ -3153,20 +3638,20 @@ fn cavlc_residual(c: &mut Cavlc, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
             let tc = if i16 {
                 let tc = cavlc_block(&mut c.r, nc, 15, &mut l)?;
                 for k in 0..15 {
-                    mb.luma[blk][ZIGZAG_4X4[k + 1]] = l[k];
+                    mb.luma[blk][scan4[k + 1]] = l[k];
                 }
                 tc
             } else if mb.t8x8 {
                 // 8x8 blocks are sent as four interleaved 4x4 lists
                 let tc = cavlc_block(&mut c.r, nc, 16, &mut l)?;
                 for k in 0..16 {
-                    mb.luma8[b8][ZIGZAG_8X8[4 * k + b4] as usize] = l[k];
+                    mb.luma8[b8][scan8[4 * k + b4] as usize] = l[k];
                 }
                 tc
             } else {
                 let tc = cavlc_block(&mut c.r, nc, 16, &mut l)?;
                 for k in 0..16 {
-                    mb.luma[blk][ZIGZAG_4X4[k]] = l[k];
+                    mb.luma[blk][scan4[k]] = l[k];
                 }
                 tc
             };
@@ -3207,7 +3692,7 @@ fn cavlc_residual(c: &mut Cavlc, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
                 let mut l = [0i32; 16];
                 cur[b] = cavlc_block(&mut c.r, nc, 15, &mut l)?;
                 for k in 0..15 {
-                    mb.chroma_ac[pl][b][ZIGZAG_4X4[k + 1]] = l[k];
+                    mb.chroma_ac[pl][b][scan4[k + 1]] = l[k];
                 }
             }
             pic.mbs[addr].nzc_c[pl] = cur;
@@ -3245,7 +3730,7 @@ impl Entropy for Cavlc<'_> {
             _ => Err("invalid intra_chroma_pred_mode".into()),
         }
     }
-    fn cbp(&mut self, _pic: &Pic, _left: Option<usize>, _top: Option<usize>, intra: bool) -> HResult<(u8, u8)> {
+    fn cbp(&mut self, _pic: &Pic, _addr: usize, _slice: u32, _left: Option<usize>, _top: Option<usize>, intra: bool) -> HResult<(u8, u8)> {
         let v = self.r.ue() as usize;
         let m = *if intra { CBP_INTRA.get(v) } else { CBP_INTER.get(v) }.ok_or("invalid coded_block_pattern")?;
         Ok((m & 15, m >> 4))
@@ -3426,19 +3911,18 @@ fn chroma_qp(qp: i32, off: i32) -> i32 {
 }
 
 fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResult<()> {
-    let (mbx, mby) = (addr % pic.w_mbs, addr / pic.w_mbs);
-    let (ys, cs) = (pic.ys(), pic.cs());
+    let (yo, ys, px, py, co, cs, cx, cy) = pic.geo(addr);
     if mb.kind == MbKind::Pcm {
         for y in 0..16 {
             for x in 0..16 {
-                pic.y[(mby * 16 + y) * ys + mbx * 16 + x] = mb.pcm[y * 16 + x];
+                pic.y[yo + (py + y) * ys + px + x] = mb.pcm[y * 16 + x];
             }
         }
         for pl in 0..2 {
-            let dst = if pl == 0 { &mut pic.u } else { &mut pic.v };
+            let dst = if pl == 0 { &mut pic.u[co..] } else { &mut pic.v[co..] };
             for y in 0..8 {
                 for x in 0..8 {
-                    dst[(mby * 8 + y) * cs + mbx * 8 + x] = mb.pcm[256 + pl * 64 + y * 8 + x];
+                    dst[co + (cy + y) * cs + cx + x] = mb.pcm[256 + pl * 64 + y * 8 + x];
                 }
             }
         }
@@ -3446,11 +3930,17 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
     }
     let slice = pic.mbs[addr].slice;
     let ci = sl.constrained_intra;
-    let avail = |dx: isize, dy: isize| nb(pic, addr, dx, dy, slice).is_some_and(|a| !(ci && pic.mbs[a].kind == MbKind::Inter));
+    let ok = |a: usize| !(ci && pic.mbs[a].kind == MbKind::Inter);
+    let avail = |dx: isize, dy: isize| {
+        if pic.mbaff && dx < 0 && dy == 0 {
+            // MBAFF: the left column can come from two macroblocks (field rows of a
+            // pair, or both halves of a frame pair); all of them must be usable.
+            return [0, 1, 8, 9].iter().all(|&y| nb_loc(pic, addr, slice, -1, y, 16, 16).is_some_and(|(a, _, _)| ok(a)));
+        }
+        nb(pic, addr, dx, dy, slice).is_some_and(ok)
+    };
     let (has_l, has_t, has_tl) = (avail(-1, 0), avail(0, -1), avail(-1, -1));
     let qp = mb.qp;
-    let px = mbx * 16;
-    let py = mby * 16;
     // scaling matrices for this MB: intra lists 0..2 / 6, inter lists 3..5 / 7
     let inter = (mb.kind == MbKind::Inter) as usize;
     let (w4y, w8y) = (sl.scale4[inter * 3], sl.scale8[inter]);
@@ -3470,7 +3960,7 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
                     if b.iter().any(|v| *v != 0) {
                         dequant8(&mut b, qp, &w8y);
                         idct8(&mut b);
-                        add_block(&mut pic.y, ys, px + (b8 % 2) * 8, py + (b8 / 2) * 8, &b, 8);
+                        add_block(&mut pic.y[yo..], ys, px + (b8 % 2) * 8, py + (b8 / 2) * 8, &b, 8);
                     }
                 }
             } else {
@@ -3479,13 +3969,13 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
                     if b.iter().any(|v| *v != 0) {
                         dequant4(&mut b, qp, false, &w4y);
                         idct4(&mut b);
-                        add_block(&mut pic.y, ys, px + (blk % 4) * 4, py + (blk / 4) * 4, &b, 4);
+                        add_block(&mut pic.y[yo..], ys, px + (blk % 4) * 4, py + (blk / 4) * 4, &b, 4);
                     }
                 }
             }
         }
         MbKind::I16x16 => {
-            pred16(&mut pic.y, ys, px, py, mb.i16_mode, has_l, has_t, has_tl);
+            pred16(&mut pic.y[yo..], ys, px, py, mb.i16_mode, has_l, has_t, has_tl);
             // DC: inverse Hadamard + scaling (8.5.10)
             let mut dc = [0i32; 16];
             let c = &mb.luma_dc;
@@ -3514,7 +4004,7 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
                 dequant4(&mut b, qp, true, &w4y);
                 if b.iter().any(|v| *v != 0) {
                     idct4(&mut b);
-                    add_block(&mut pic.y, ys, px + (blk % 4) * 4, py + (blk / 4) * 4, &b, 4);
+                    add_block(&mut pic.y[yo..], ys, px + (blk % 4) * 4, py + (blk / 4) * 4, &b, 4);
                 }
             }
         }
@@ -3524,12 +4014,12 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
                 let (x, y) = (px + bx * 4, py + by * 4);
                 let n = |dx: isize, dy: isize| block_avail(pic, addr, slice, bx as isize + dx, by as isize + dy, i, ci);
                 let (al, at, atl, atr) = (n(-1, 0), n(0, -1), n(-1, -1), n(1, -1));
-                pred_nxn(&mut pic.y, ys, x, y, 4, mb.modes[by * 4 + bx], al, at, atl, atr);
+                pred_nxn(&mut pic.y[yo..], ys, x, y, 4, mb.modes[by * 4 + bx], al, at, atl, atr);
                 let mut b = mb.luma[by * 4 + bx];
                 if b.iter().any(|v| *v != 0) {
                     dequant4(&mut b, qp, false, &w4y);
                     idct4(&mut b);
-                    add_block(&mut pic.y, ys, x, y, &b, 4);
+                    add_block(&mut pic.y[yo..], ys, x, y, &b, 4);
                 }
             }
         }
@@ -3539,12 +4029,12 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
                 let (x, y) = (px + bx * 4, py + by * 4);
                 let n = |dx: isize, dy: isize| block_avail(pic, addr, slice, bx as isize + dx, by as isize + dy, b8 * 4, ci);
                 let (al, at, atl, atr) = (n(-1, 0), n(0, -1), n(-1, -1), n(2, -1));
-                pred_nxn(&mut pic.y, ys, x, y, 8, mb.modes[by * 4 + bx], al, at, atl, atr);
+                pred_nxn(&mut pic.y[yo..], ys, x, y, 8, mb.modes[by * 4 + bx], al, at, atl, atr);
                 let mut b = mb.luma8[b8];
                 if b.iter().any(|v| *v != 0) {
                     dequant8(&mut b, qp, &w8y);
                     idct8(&mut b);
-                    add_block(&mut pic.y, ys, x, y, &b, 8);
+                    add_block(&mut pic.y[yo..], ys, x, y, &b, 8);
                 }
             }
         }
@@ -3553,9 +4043,9 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
     // Chroma
     for pl in 0..2 {
         let qpc = chroma_qp(qp, pic.cqo[pl]);
-        let dst = if pl == 0 { &mut pic.u } else { &mut pic.v };
+        let dst = if pl == 0 { &mut pic.u[co..] } else { &mut pic.v[co..] };
         if mb.kind != MbKind::Inter {
-            pred_chroma(dst, cs, mbx * 8, mby * 8, mb.chroma_pred, has_l, has_t, has_tl);
+            pred_chroma(dst, cs, cx, cy, mb.chroma_pred, has_l, has_t, has_tl);
         }
         let c = &mb.chroma_dc[pl];
         let f = [c[0] + c[1] + c[2] + c[3], c[0] - c[1] + c[2] - c[3], c[0] + c[1] - c[2] - c[3], c[0] - c[1] - c[2] + c[3]];
@@ -3567,7 +4057,7 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
             dequant4(&mut blk, qpc, true, &wc);
             if blk.iter().any(|v| *v != 0) {
                 idct4(&mut blk);
-                add_block(dst, cs, mbx * 8 + (b % 2) * 4, mby * 8 + (b / 2) * 4, &blk, 4);
+                add_block(dst, cs, cx + (b % 2) * 4, cy + (b / 2) * 4, &blk, 4);
             }
         }
     }
@@ -3580,7 +4070,8 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
 /// Motion-compensate every partition of an inter MB into the picture.
 /// Neighbouring 4x4 blocks with identical motion are predicted together.
 fn mc_mb(pic: &mut Pic, sl: &Slice, addr: usize) -> HResult<()> {
-    let (mbx, mby) = (addr % pic.w_mbs, addr / pic.w_mbs);
+    let (yo, ys, mx, my, co, cs, _, _) = pic.geo(addr);
+    let pos = (yo, ys, co, cs, pic.mb_par(addr));
     let key = |pic: &Pic, x: usize, y: usize| {
         let g = pic.g4(addr, x, y);
         (pic.refi[g], pic.mv[g])
@@ -3591,40 +4082,58 @@ fn mc_mb(pic: &mut Pic, sl: &Slice, addr: usize) -> HResult<()> {
     };
     if same(pic, 0, 0, 4) {
         let g = pic.g4(addr, 0, 0);
-        return mc_block(pic, sl, mbx * 16, mby * 16, 16, g);
+        return mc_block(pic, sl, pos, mx, my, 16, g);
     }
     for q in 0..4 {
         let (qx, qy) = ((q % 2) * 2, (q / 2) * 2);
         if same(pic, qx, qy, 2) {
             let g = pic.g4(addr, qx, qy);
-            mc_block(pic, sl, mbx * 16 + qx * 4, mby * 16 + qy * 4, 8, g)?;
+            mc_block(pic, sl, pos, mx + qx * 4, my + qy * 4, 8, g)?;
         } else {
             for k in 0..4 {
                 let (x, y) = (qx + k % 2, qy + k / 2);
                 let g = pic.g4(addr, x, y);
-                mc_block(pic, sl, mbx * 16 + x * 4, mby * 16 + y * 4, 4, g)?;
+                mc_block(pic, sl, pos, mx + x * 4, my + y * 4, 4, g)?;
             }
         }
     }
     Ok(())
 }
 
+/// The picture reference index `r` of list `list` names: a frame / field of
+/// the list, or for an MBAFF field macroblock of parity `par` (1 top, 2
+/// bottom) a field of frame r / 2: the same parity for even r, the other for odd.
+fn ref_of(sl: &Slice, list: usize, r: i8, par: u8) -> HResult<&Arc<RefPic>> {
+    if par == 0 {
+        return sl.lists[list].get(r as usize).ok_or_else(|| format!("reference index {r} out of range (list {list} has {})", sl.lists[list].len()));
+    }
+    let f = sl.mfields[list].get(r as usize >> 1).ok_or_else(|| format!("field reference index {r} out of range (list {list} has {} frames)", sl.mfields[list].len()))?;
+    let p = if r % 2 == 0 { par - 1 } else { 2 - par };
+    Ok(&f[p as usize])
+}
+
 /// Weighted sample prediction parameters for a plane (0 Y, 1 Cb, 2 Cr):
 /// (logWD, w0, w1, o0, o1), or None for the default (average) prediction.
-fn weights(sl: &Slice, refi: [i8; 2], plane: usize) -> Option<(i32, i32, i32, i32, i32)> {
+fn weights(sl: &Slice, refi: [i8; 2], plane: usize, par: u8) -> Option<(i32, i32, i32, i32, i32)> {
     let (r0, r1) = (refi[0].max(0) as usize, refi[1].max(0) as usize);
+    // (MBAFF field macroblocks: explicit weights of frame r / 2, implicit ones by field order.)
+    let (w0, w1) = if par != 0 { (r0 >> 1, r1 >> 1) } else { (r0, r1) };
     match sl.wmode {
         1 => {
             let get = |list: usize, r: usize| if plane == 0 { sl.lw[list][r] } else { sl.cw[list][r][plane - 1] };
-            let (a, b) = (get(0, r0), get(1, r1));
+            let (a, b) = (get(0, w0), get(1, w1));
             let lwd = if plane == 0 { sl.luma_denom } else { sl.chroma_denom };
             Some((lwd, a[0], b[0], a[1], b[1]))
         }
         2 if refi[0] >= 0 && refi[1] >= 0 => {
-            let (p0, p1) = (sl.lists[0][r0].poc, sl.lists[1][r1].poc);
-            let tb = (sl.cur_poc - p0).clamp(-128, 127);
+            let (p0, p1) = match (ref_of(sl, 0, refi[0], par), ref_of(sl, 1, refi[1], par)) {
+                (Ok(a), Ok(b)) => (a.poc, b.poc),
+                _ => return None,
+            };
+            let cur = if par != 0 { sl.field_poc[par as usize - 1] } else { sl.cur_poc };
+            let tb = (cur - p0).clamp(-128, 127);
             let td = (p1 - p0).clamp(-128, 127);
-            if td == 0 || sl.long_term[0].get(r0).copied().unwrap_or(false) || sl.long_term[1].get(r1).copied().unwrap_or(false) {
+            if td == 0 || sl.long_term[0].get(w0).copied().unwrap_or(false) || sl.long_term[1].get(w1).copied().unwrap_or(false) {
                 return Some((5, 32, 32, 0, 0));
             }
             let tx = (16384 + (td / 2).abs()) / td;
@@ -3640,7 +4149,10 @@ fn weights(sl: &Slice, refi: [i8; 2], plane: usize) -> Option<(i32, i32, i32, i3
 }
 
 /// Predict a square block of `n` luma samples at (px, py) using the motion of 4x4 block `g`.
-fn mc_block(pic: &mut Pic, sl: &Slice, px: usize, py: usize, n: usize, g: usize) -> HResult<()> {
+/// `pos`: where the macroblock writes (luma offset, stride, chroma offset, stride)
+/// and its MBAFF field parity (0 frame macroblock: see `Pic::geo`).
+fn mc_block(pic: &mut Pic, sl: &Slice, pos: (usize, usize, usize, usize, u8), px: usize, py: usize, n: usize, g: usize) -> HResult<()> {
+    let par = pos.4;
     let refi = pic.refi[g];
     let mv = pic.mv[g];
     let mut luma = [[0u8; 256]; 2];
@@ -3651,8 +4163,8 @@ fn mc_block(pic: &mut Pic, sl: &Slice, px: usize, py: usize, n: usize, g: usize)
         if refi[list] < 0 {
             continue;
         }
-        let r = sl.lists[list].get(refi[list] as usize).ok_or("reference index out of range")?;
-        if r.w_mbs != pic.w_mbs || r.h_mbs != pic.h_mbs {
+        let r = ref_of(sl, list, refi[list], par)?;
+        if r.w_mbs != pic.w_mbs || r.h_mbs * (1 + (par != 0) as usize) != pic.h_mbs {
             return Err("reference picture size mismatch".into());
         }
         // The reference may still be decoding: wait for the rows read here
@@ -3664,7 +4176,7 @@ fn mc_block(pic: &mut Pic, sl: &Slice, px: usize, py: usize, n: usize, g: usize)
         let (cw, ch) = (r.w_mbs * 8, r.h_mbs * 8);
         // Fields of opposite parity: the chroma vector moves a quarter sample (Table 8-10).
         let mut cmv = mv[list];
-        match (sl.parity, r.parity) {
+        match (if par != 0 { par } else { sl.parity }, r.parity) {
             (1, 2) => cmv[1] -= 2,
             (2, 1) => cmv[1] += 2,
             _ => {}
@@ -3676,11 +4188,11 @@ fn mc_block(pic: &mut Pic, sl: &Slice, px: usize, py: usize, n: usize, g: usize)
     if !used[0] && !used[1] {
         return Err("inter block without prediction".into());
     }
-    let (ys, cs) = (pic.ys(), pic.cs());
+    let (yo, ys, co, cs, _) = pos;
     for plane in 0..3 {
-        let (size, stride, x0, y0) = if plane == 0 { (n, ys, px, py) } else { (cn, cs, px / 2, py / 2) };
+        let (size, stride, x0, y0, off) = if plane == 0 { (n, ys, px, py, yo) } else { (cn, cs, px / 2, py / 2, co) };
         let srcs: [&[u8]; 2] = if plane == 0 { [&luma[0], &luma[1]] } else { [&chroma[0][plane - 1], &chroma[1][plane - 1]] };
-        let w = weights(sl, refi, plane);
+        let w = weights(sl, refi, plane, par);
         let dst = match plane {
             0 => &mut pic.y,
             1 => &mut pic.u,
@@ -3710,7 +4222,7 @@ fn mc_block(pic: &mut Pic, sl: &Slice, px: usize, py: usize, n: usize, g: usize)
                         _ => a,
                     }
                 };
-                dst[(y0 + i) * stride + x0 + j] = v.clamp(0, 255) as u8;
+                dst[off + (y0 + i) * stride + x0 + j] = v.clamp(0, 255) as u8;
             }
         }
     }
@@ -3883,21 +4395,10 @@ fn block_avail(pic: &Pic, addr: usize, slice: u32, bx: isize, by: isize, cur: us
         let z = zindex(bx as usize, by as usize);
         return z < cur;
     }
-    if by >= 4 {
-        return false;
-    }
-    let mdx = if bx < 0 {
-        -1
-    } else if bx >= 4 {
-        1
-    } else {
-        0
-    };
-    let mdy = if by < 0 { -1 } else { 0 };
-    if mdy == 0 && mdx == 1 {
-        return false; // MB to the right: not decoded yet
-    }
-    nb(pic, addr, mdx, mdy, slice).is_some_and(|a| !(constrained && pic.mbs[a].kind == MbKind::Inter))
+    // (The MB to the right, or below: not decoded yet.) MBAFF: a left column of
+    // a frame macroblock beside a field pair alternates between its two macroblocks.
+    let ok = |yn: isize| nb_loc(pic, addr, slice, loc4(bx), yn, 16, 16).is_some_and(|(a, _, _)| !(constrained && pic.mbs[a].kind == MbKind::Inter));
+    ok(loc4(by)) && (!(pic.mbaff && bx < 0 && by >= 0) || ok(loc4(by) + 1))
 }
 
 fn zindex(bx: usize, by: usize) -> usize {
@@ -4307,6 +4808,192 @@ fn deblock_mb(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
     }
 }
 
+/// MBAFF: the macroblock slot holding luma (or chroma, `chroma`) row `yy` of
+/// pair column `px`, and the row inside that macroblock.
+fn mbaff_mb_at(pic: &Pic, px: usize, yy: usize, chroma: bool) -> (usize, usize) {
+    let (h, w) = (if chroma { 16 } else { 32 }, pic.w_mbs);
+    let (py, local) = (yy / h, yy % h);
+    let top = 2 * py * w + px;
+    if pic.mbs[top].field {
+        (top + w * (local % 2), local / 2)
+    } else {
+        (top + w * (local >= h / 2) as usize, local % (h / 2))
+    }
+}
+
+/// MBAFF boundary strength (8.7.2.1) between 4x4 blocks gp (in MB pm) and gq (in MB qm).
+fn bs_mbaff(pic: &Pic, pm: usize, qm: usize, gp: usize, gq: usize, mb_edge: bool, vertical: bool) -> i32 {
+    let w = pic.w_mbs;
+    let pair = |a: usize| (a / w / 2, a % w);
+    let (fp, fq) = (pic.mbs[pm].field, pic.mbs[qm].field);
+    let mixed = pair(pm) != pair(qm) && fp != fq;
+    if is_intra(pic.mbs[pm].kind) || is_intra(pic.mbs[qm].kind) {
+        return if mb_edge && ((!fp && !fq) || vertical) { 4 } else { 3 };
+    }
+    if has_coeffs(pic, pm, gp) || has_coeffs(pic, qm, gq) {
+        return 2;
+    }
+    if mixed {
+        return 1;
+    }
+    // Field macroblocks: a vertical difference of 2 quarter field samples is 4 frame ones.
+    let lim = if fp { 2 } else { 4 };
+    let (rp, rq) = (pic.refid[gp], pic.refid[gq]);
+    let (mp, mq) = (pic.mv[gp], pic.mv[gq]);
+    let far = |a: [i16; 2], b: [i16; 2]| (a[0] as i32 - b[0] as i32).abs() >= 4 || (a[1] as i32 - b[1] as i32).abs() >= lim;
+    let mut v = rp[0] != rq[0];
+    if !v && rp[0] != -1 {
+        v = far(mp[0], mq[0]);
+    }
+    if !v {
+        v = rp[1] != rq[1] || far(mp[1], mq[1]);
+    }
+    if v {
+        if rp[0] != rq[1] || rp[1] != rq[0] {
+            return 1;
+        }
+        return (far(mp[0], mq[1]) || far(mp[1], mq[0])) as i32;
+    }
+    0
+}
+
+/// Deblocking of an MBAFF frame (8.7): macroblocks in decoding order (pairs,
+/// top then bottom), every edge sample filtered across the macroblocks that
+/// hold p0 and q0, in frame or field rows as the macroblocks are coded.
+fn deblock_mbaff(pic: &Pic, planes: &DeblockPlanes) {
+    let w = pic.w_mbs;
+    for k in 0..w * pic.h_mbs / 2 {
+        for half in 0..2 {
+            deblock_mb_mbaff(pic, planes, 2 * (k / w) * w + k % w + half * w);
+        }
+    }
+}
+
+fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
+    let w = pic.w_mbs;
+    let m = pic.mbs[addr];
+    if m.disable_deblock == 1 || m.kind == MbKind::None {
+        return;
+    }
+    let (px, srow) = (addr % w, addr / w);
+    let (py, bot) = (srow / 2, srow % 2);
+    let f = m.field;
+    let y_i = py * 32 + if f { bot } else { 16 * bot };
+    let x_i = px * 16;
+    let dy = 1 + f as usize;
+    let left_ok = px > 0 && (m.disable_deblock != 2 || nb(pic, addr, -1, 0, m.slice).is_some());
+    let first_row = py == 0 && (f || bot == 0);
+    let top_ok = !first_row && (m.disable_deblock != 2 || nb(pic, addr, 0, -1, m.slice).is_some());
+    let (ys, cs) = (pic.ys(), pic.cs());
+    let params = |qpav: i32| -> (usize, i32, i32) {
+        let ia = (qpav + m.alpha_off).clamp(0, 51) as usize;
+        let ib = (qpav + m.beta_off).clamp(0, 51) as usize;
+        (ia, ALPHA[ia] as i32, BETA[ib] as i32)
+    };
+    let qp_of = |a: usize, plane: usize| if plane == 0 { pic.mbs[a].qp } else { chroma_qp(pic.mbs[a].qp, pic.cqo[plane - 1]) };
+    // (MB, row in it) of luma row yy in this pair column; for the current MB, row kk.
+    // Vertical edges: luma, then chroma with the luma strengths of the same field rows.
+    let mut vbs = [[0i32; 16]; 4];
+    for (ei, xe) in [0usize, 4, 8, 12].into_iter().enumerate() {
+        if (xe == 0 && !left_ok) || (xe > 0 && m.disable_deblock == 1) || (m.t8x8 && xe % 8 == 4) {
+            continue;
+        }
+        for k in 0..16 {
+            let yq = y_i + dy * k;
+            let (pm, prow) = if xe == 0 { mbaff_mb_at(pic, px - 1, yq, false) } else { (addr, k) };
+            let gp = pic.g4(pm, if xe == 0 { 3 } else { xe / 4 - 1 }, prow / 4);
+            let gq = pic.g4(addr, xe / 4, k / 4);
+            let bs = bs_mbaff(pic, pm, addr, gp, gq, xe == 0, true);
+            vbs[ei][k] = bs;
+            if bs > 0 {
+                let (ia, a, b) = params((qp_of(pm, 0) + m.qp + 1) >> 1);
+                if a > 0 && b > 0 {
+                    filter_samples(planes.get(0), yq * ys + x_i + xe, 1, bs, ia, a, b, false);
+                }
+            }
+        }
+    }
+    let yc_i = (y_i + 1) / 2;
+    for (ei, xe) in [(0usize, 0usize), (2, 4)] {
+        for c in 0..8 {
+            let k = if f { 2 * c } else { 4 * (c / 2) + c % 2 };
+            let bs = vbs[ei][k];
+            if bs == 0 {
+                continue;
+            }
+            let yq = yc_i + dy * c;
+            let pm = if xe == 0 { mbaff_mb_at(pic, px - 1, yq, true).0 } else { addr };
+            for pl in 0..2 {
+                let (ia, a, b) = params((qp_of(pm, pl + 1) + qp_of(addr, pl + 1) + 1) >> 1);
+                if a > 0 && b > 0 {
+                    filter_samples(planes.get(1 + pl), yq * cs + px * 8 + xe, 1, bs, ia, a, b, true);
+                }
+            }
+        }
+    }
+    // Horizontal edges: the top edge (a frame macroblock under a field pair:
+    // twice, once per field), then the inner ones.
+    let mut edges: Vec<(usize, bool)> = Vec::new();
+    if top_ok {
+        if !f && bot == 0 && pic.mbs[(2 * py - 1) * w + px].field {
+            edges.extend([(0, true), (1, true)]);
+        } else {
+            edges.push((0, f));
+        }
+    }
+    if m.disable_deblock != 1 {
+        for ye in [4usize, 8, 12] {
+            if !(m.t8x8 && ye % 8 == 4) {
+                edges.push((ye, f));
+            }
+        }
+    }
+    for (ye, fm) in edges {
+        let d = 1 + fm as usize;
+        let mb_edge = ye <= 1;
+        let yq0 = y_i + d * ye - ye % 2;
+        let yp0 = y_i + d * ye - d - ye % 2;
+        let (pm, prow) = if mb_edge { mbaff_mb_at(pic, px, yp0, false) } else { (addr, ye - 1) };
+        let qrow = if mb_edge { 0 } else { ye };
+        let mut hbs = [0i32; 16];
+        for (k, hb) in hbs.iter_mut().enumerate() {
+            let gp = pic.g4(pm, k / 4, prow / 4);
+            let gq = pic.g4(addr, k / 4, qrow / 4);
+            let bs = bs_mbaff(pic, pm, addr, gp, gq, mb_edge, false);
+            *hb = bs;
+            if bs > 0 {
+                let (ia, a, b) = params((qp_of(pm, 0) + m.qp + 1) >> 1);
+                if a > 0 && b > 0 {
+                    filter_samples(planes.get(0), yq0 * ys + x_i + k, (d * ys) as isize, bs, ia, a, b, false);
+                }
+            }
+        }
+        // Chroma: the top edge(s) and the edge at chroma row 4 (luma row 8).
+        let ce = match ye {
+            0 | 1 => Some(ye),
+            8 => Some(4),
+            _ => None,
+        };
+        if let Some(ce) = ce {
+            let cq0 = yc_i + d * ce - ce % 2;
+            let cp0 = yc_i + d * ce - d - ce % 2;
+            let pmc = if mb_edge { mbaff_mb_at(pic, px, cp0, true).0 } else { addr };
+            for c in 0..8 {
+                let bs = hbs[2 * c];
+                if bs == 0 {
+                    continue;
+                }
+                for pl in 0..2 {
+                    let (ia, a, b) = params((qp_of(pmc, pl + 1) + qp_of(addr, pl + 1) + 1) >> 1);
+                    if a > 0 && b > 0 {
+                        filter_samples(planes.get(1 + pl), cq0 * cs + px * 8 + c, (d * cs) as isize, bs, ia, a, b, true);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn filter_edge(
     dst: &mut [u8], stride: usize, x0: usize, y0: usize, dir: usize, edge: usize, len: usize, bsa: [i32; 4], qpav: i32, ao: i32, bo: i32,
     chroma: bool,
@@ -4324,13 +5011,22 @@ fn filter_edge(
         if bs == 0 {
             continue;
         }
-        let tc0 = if bs < 4 { TC0[index_a][(bs - 1) as usize] as i32 } else { 0 };
         // sample at q0 and step towards q1
         let (q0i, step) = if dir == 0 { ((y0 + k) * stride + x0 + edge, 1isize) } else { ((y0 + edge) * stride + x0 + k, stride as isize) };
+        filter_samples(dst, q0i, step, bs, index_a, alpha, beta, chroma);
+    }
+}
+
+/// Filters one set of samples across an edge (8.7.2.3 / 8.7.2.4): q0 at
+/// `q0i`, q1 at `q0i + step`, p0 at `q0i - step`.
+#[allow(clippy::too_many_arguments)]
+fn filter_samples(dst: &mut [u8], q0i: usize, step: isize, bs: i32, index_a: usize, alpha: i32, beta: i32, chroma: bool) {
+    {
+        let tc0 = if bs < 4 { TC0[index_a][(bs - 1) as usize] as i32 } else { 0 };
         let at = |d: &[u8], o: isize| d[(q0i as isize + o * step) as usize] as i32;
         let (p0, p1, q0, q1) = (at(dst, -1), at(dst, -2), at(dst, 0), at(dst, 1));
         if !((p0 - q0).abs() < alpha && (p1 - p0).abs() < beta && (q1 - q0).abs() < beta) {
-            continue;
+            return;
         }
         let idx = |o: isize| (q0i as isize + o * step) as usize;
         if chroma {
@@ -4343,7 +5039,7 @@ fn filter_edge(
                 dst[idx(-1)] = (p0 + delta).clamp(0, 255) as u8;
                 dst[idx(0)] = (q0 - delta).clamp(0, 255) as u8;
             }
-            continue;
+            return;
         }
         let (p2, q2) = (at(dst, -3), at(dst, 2));
         let ap = (p2 - p0).abs();

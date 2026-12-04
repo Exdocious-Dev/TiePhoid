@@ -611,6 +611,41 @@ impl Editor {
     /// good on the tracks that follow cuts, open flags are dismissed (a
     /// reviewer's open suggestion stays). With "Add transitions to the cuts"
     /// on, every cut gets a transition. One undo step.
+    /// Finish: independent audio (music, ambience: tracks that don't follow cuts) ends
+    /// where the last video clip or title ends, with a short fade-out. One undo step
+    /// when anything changes; (clips changed, seconds taken off).
+    pub fn trim_past_end(&mut self) -> (usize, f64) {
+        let end = self.clips.iter().filter(|c| c.kind == super::TrackKind::Video).map(|c| c.end()).chain(self.titles.iter().map(|t| t.end)).fold(0.0, f64::max);
+        if end <= 0.0 {
+            return (0, 0.0);
+        }
+        let free: Vec<bool> = (0..self.tracks.len()).map(|t| !self.follows_cuts(t) && !self.tracks[t].locked).collect();
+        let hits: Vec<usize> = (0..self.clips.len()).filter(|&i| {
+            let c = &self.clips[i];
+            c.kind == super::TrackKind::Audio && free.get(c.track).copied().unwrap_or(false) && c.end() > end + 1e-6
+        }).collect();
+        if hits.is_empty() {
+            return (0, 0.0);
+        }
+        self.record_edit("Cut music past the end");
+        let mut secs = 0.0;
+        let mut gone = Vec::new();
+        for &i in &hits {
+            let c = &mut self.clips[i];
+            if c.start >= end - 1e-6 {
+                secs += c.dur;
+                gone.push(c.id);
+            } else {
+                secs += c.end() - end;
+                c.dur = end - c.start;
+                c.afx.fade_out = c.afx.fade_out.max(0.5_f64.min(c.dur / 2.0));
+            }
+        }
+        self.clips.retain(|c| !gone.contains(&c.id));
+        self.update_duration_pub();
+        (hits.len(), secs)
+    }
+
     pub fn finish_areas(&mut self, range: Option<(f64, f64)>) -> Finished {
         // Only the kinds ticked in the Areas panel.
         let kinds = self.finish_kinds;

@@ -1131,16 +1131,11 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
     }
     if c.speed > 0.0 && !c.reverse {
         if c.has_ramp() || ed.clips.iter().any(|o| o.link == c.link && c.link != 0 && o.has_ramp()) {
-            rows.push((MItem::act("Speed zone: add a point here", true), "sz_point"));
-            rows.push((MItem::act("Remove the speed zone", true), "sz_remove"));
+            rows.push((MItem::act("Add speed point here", true), "sz_point"));
+            rows.push((MItem::act("Remove the speed ramp", true), "sz_remove"));
         } else {
-            rows.push((MItem::act("Add a speed zone here (drag up: faster, down: slower)", true), "sz_add"));
+            rows.push((MItem::act("Add speed ramp (drag up: faster, down: slower)", true), "sz_add"));
         }
-        rows.push((MItem::act(format!("Speed ramp here: into slow motion ({}x)", super::editor::fmt_speed(ed.ramp_slow)), true), "ramp_slow"));
-        if (c.speed - 1.0).abs() > 0.01 {
-            rows.push((MItem::act("Speed ramp here: back to normal (1x)", true), "ramp_normal"));
-        }
-        rows.push((MItem::act("Speed ramp here: up to 2x", true), "ramp_fast"));
     }
     if group.iter().any(|g| ed.clip(*g).is_some_and(|o| o.kind == TrackKind::Video)) {
         rows.push((MItem::act(format!("Hold the last frame ({:.1} s)", ed.hold_secs), true), "hold"));
@@ -1858,23 +1853,15 @@ pub fn draw_ramp_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         ed.ramp_menu = None;
         return None;
     };
-    let slow = ed.ramp_slow;
     let here = c.speed_at(t);
-    let point = part == 0 && k < c.ramp.len();
+    let _ = (k, part);
+    // Only adding a point here: exact moments, speeds and removing are in the Inspector (Alt+click a point).
     let items: Vec<(String, bool)> = vec![
-        (format!("Speed zone: {} points, {}x here", c.ramp.len(), super::editor::fmt_speed(here)), false),
+        (format!("Speed ramp: {} points, {}x here", c.ramp.len(), super::editor::fmt_speed(here)), false),
         (String::new(), false),
-        ("Add a point here (then drag it)".into(), true),
-        (format!("Step into slow motion here ({}x)", super::editor::fmt_speed(slow)), true),
-        ("Step up to 2x here".into(), true),
-        (format!("Step back to {}x here", super::editor::fmt_speed(c.speed)), true),
+        ("Add speed point here".into(), true),
         (String::new(), false),
-        ("Remove this point".into(), point),
-        ("Remove the speed zone".into(), true),
-        ("Fine control (Inspector)...".into(), true),
-        (String::new(), false),
-        ("Drag a point: moment and speed (Ctrl: speed only, Shift: moment only)".into(), false),
-        ("Drag a part's middle: faster up / slower down (Ctrl: move it)".into(), false),
+        ("Alt+click a point: its moment and speed in the Inspector".into(), false),
     ];
     let (picked, close) = menu_list(ui, "ramp-menu", ax, ay, &items);
     if close {
@@ -1882,16 +1869,6 @@ pub fn draw_ramp_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
     }
     let msg = match picked? {
         2 => ed.ramp_add_point(id, t),
-        3 => ed.ramp_add_step(id, t, slow),
-        4 => ed.ramp_add_step(id, t, 2.0),
-        5 => ed.ramp_add_step(id, t, c.speed),
-        7 => ed.ramp_remove_point(id, k),
-        8 => ed.remove_speed_zone(id),
-        9 => {
-            ed.ramp_menu = None;
-            ed.selected = ed.group_of(id);
-            return Some(super::menu::Action::ShowPanel(super::panels::PanelId::Inspector));
-        }
         _ => return None,
     };
     ed.ramp_menu = None;

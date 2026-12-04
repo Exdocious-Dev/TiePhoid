@@ -31,6 +31,8 @@ pub enum Then {
     NewEpisode(Box<(super::office::Office, super::office::EpisodeInfo)>),
     /// Open an autosave (a recovered project).
     OpenAutosave(PathBuf),
+    /// Start the installed Tiephoid (just installed / repaired) and close this window.
+    Launch(PathBuf),
 }
 
 /// A question shown in a small dialog.
@@ -281,6 +283,15 @@ impl Tiephoid {
             Then::Quit => {
                 self.end_session();
                 self.quit = true;
+            }
+            Then::Launch(exe) => {
+                // The installed copy takes over; this window isn't left open beside it.
+                if std::process::Command::new(&exe).spawn().is_ok() {
+                    self.end_session();
+                    self.quit = true;
+                } else {
+                    self.status = format!("Couldn't start {}", exe.display());
+                }
             }
             Then::New => {
                 self.project_activity();

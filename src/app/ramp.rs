@@ -84,11 +84,13 @@ impl SpeedMap {
         let mut raw: Vec<(f64, f64, f64, f64)> = Vec::new();
         match (keys.first(), keys.last()) {
             (Some(f), Some(l)) => {
-                raw.push((f64::NEG_INFINITY, base, f.at, base));
+                // Before and after the ramp: the speed of its first / last point (the clip's
+                // own speed unless that point was changed in the Inspector).
+                raw.push((f64::NEG_INFINITY, sp(f.speed), f.at, sp(f.speed)));
                 for w in keys.windows(2) {
                     raw.push((w[0].at, sp(w[0].speed), w[1].at, sp(w[1].speed)));
                 }
-                raw.push((l.at, base, f64::INFINITY, base));
+                raw.push((l.at, sp(l.speed), f64::INFINITY, sp(l.speed)));
             }
             _ => raw.push((f64::NEG_INFINITY, base, f64::INFINITY, base)),
         }
@@ -168,7 +170,7 @@ pub fn zone(a: f64, b: f64, base: f64, speed: f64, ramp: f64) -> Vec<RampKey> {
 use super::editor::{Clip, Editor};
 
 /// A speed zone handle being dragged: which, how it started (the keys and
-/// the clip then, the pointer, Ctrl / Shift held).
+/// the clip then, the pointer's footage moment, Ctrl / Shift held).
 #[derive(Clone, Debug)]
 pub struct RampDrag {
     pub clip: u64,
@@ -179,7 +181,8 @@ pub struct RampDrag {
     pub shift: bool,
     pub keys: Vec<RampKey>,
     pub before: Clip,
-    pub t0: f64,
+    /// The footage moment under the pointer when the drag began.
+    pub u0: f64,
 }
 
 /// Speeds a drag snaps to (within 4%).
@@ -201,38 +204,10 @@ pub fn is_edge(keys: &[RampKey], k: usize, base: f64) -> bool {
     (k == 0 || k + 1 == keys.len()) && keys.get(k).is_some_and(|p| (p.speed - base).abs() < 1e-6)
 }
 
-/// The keys a drag makes: point / part `d` moved to timeline time `t` and
-/// speed `sp`. A moved point lands under the pointer on the clip as the new
-/// zone makes it (the parts before it change speed as it moves).
-pub fn dragged(d: &RampDrag, t: f64, sp: f64) -> Vec<RampKey> {
-    let n = d.keys.len();
-    let u0 = d.before.src_at(t);
-    let i = d.idx.min(n.max(1) - 1);
-    let moves = n > 0 && d.part == 0 && (!d.ctrl || (d.ctrl && n >= 2 && is_edge(&d.keys, i, d.before.speed)));
-    if !moves {
-        return dragged_at(d, u0, sp);
-    }
-    // Where the point lands for footage moment u: never earlier for a later u.
-    let target = t - d.before.start;
-    let lands = |u: f64| {
-        let keys = dragged_at(d, u, sp);
-        SpeedMap::new(&keys, d.before.speed, d.before.in_point).tau_at(keys[i].at)
-    };
-    let span = (d.before.src_end() - d.before.in_point).max(1.0);
-    let (mut lo, mut hi) = (u0.min(d.before.in_point) - span, u0.max(d.before.src_end()) + span * MAX);
-    for _ in 0..60 {
-        let mid = (lo + hi) / 2.0;
-        if lands(mid) < target {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    dragged_at(d, (lo + hi) / 2.0, sp)
-}
-
-/// `dragged` with the pointer at footage moment `u`.
-fn dragged_at(d: &RampDrag, u: f64, sp: f64) -> Vec<RampKey> {
+/// The keys a drag makes: point / part `d` moved to footage moment `u` and
+/// speed `sp`. The timeline shows a zoned clip's footage at fixed places (see
+/// `Warp`), so the pointer's moment on the footage is where the point goes.
+pub fn dragged(d: &RampDrag, u: f64, sp: f64) -> Vec<RampKey> {
     let mut keys = d.keys.clone();
     let n = keys.len();
     if n == 0 {
@@ -268,7 +243,7 @@ fn dragged_at(d: &RampDrag, u: f64, sp: f64) -> Vec<RampKey> {
             let j = (i + 1).min(n - 1);
             if d.ctrl {
                 // The part moves along the footage.
-                let delta = u - d.before.src_at(d.t0);
+                let delta = u - d.u0;
                 let delta = delta.clamp(lo_of(i, &d.keys) - d.keys[i].at, hi_of(j, &d.keys) - d.keys[j].at);
                 keys[i].at += delta;
                 keys[j].at += delta;
@@ -287,12 +262,102 @@ fn dragged_at(d: &RampDrag, u: f64, sp: f64) -> Vec<RampKey> {
     keys
 }
 
+/// The timeline's view of time: stretched where a speed zone plays, so a
+/// zoned clip keeps the width it has at its own speed and everything before
+/// and after it stays in place on screen while its zone changes. Only the
+/// playhead shows the difference: it crosses a 2x part twice as fast. View
+/// time ("d") is timeline time ("t") outside the zones, shifted by what the
+/// zones before it stretched.
+#[derive(Clone, Debug, Default)]
+pub struct Warp {
+    spans: Vec<WarpSpan>,
+}
+
+#[derive(Clone, Debug)]
+struct WarpSpan {
+    /// Timeline time the zoned clip covers, and its view time.
+    t0: f64,
+    t1: f64,
+    d0: f64,
+    d1: f64,
+    in_point: f64,
+    speed: f64,
+    map: SpeedMap,
+}
+
+impl Warp {
+    /// The warp of these clips' zones: one clip per linked group (its video),
+    /// and where zones on different tracks overlap, only the first.
+    pub fn of(clips: &[Clip]) -> Warp {
+        use super::editor::TrackKind;
+        let mut zoned: Vec<&Clip> = clips
+            .iter()
+            .filter(|c| c.has_ramp() && (c.kind == TrackKind::Video || !clips.iter().any(|o| c.link != 0 && o.link == c.link && o.kind == TrackKind::Video)))
+            .collect();
+        zoned.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.track.cmp(&b.track)));
+        let mut spans: Vec<WarpSpan> = Vec::new();
+        let mut shift = 0.0;
+        for c in zoned {
+            if spans.last().is_some_and(|p| c.start < p.t1 - 1e-9) {
+                continue;
+            }
+            let speed = c.speed.max(1e-6);
+            let (t0, t1) = (c.start, c.end());
+            let d0 = t0 + shift;
+            let d1 = d0 + (c.src_end() - c.in_point) / speed;
+            shift = d1 - t1;
+            spans.push(WarpSpan { t0, t1, d0, d1, in_point: c.in_point, speed, map: c.speed_map() });
+        }
+        Warp { spans }
+    }
+
+    #[cfg(test)]
+    pub fn is_flat(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// Timeline time -> view time.
+    pub fn d(&self, t: f64) -> f64 {
+        let mut shift = 0.0;
+        for s in &self.spans {
+            if t < s.t0 {
+                break;
+            }
+            if t <= s.t1 {
+                return s.d0 + (s.map.src_at(t - s.t0) - s.in_point) / s.speed;
+            }
+            shift = s.d1 - s.t1;
+        }
+        t + shift
+    }
+
+    /// View time -> timeline time.
+    pub fn t(&self, d: f64) -> f64 {
+        let mut shift = 0.0;
+        for s in &self.spans {
+            if d < s.d0 {
+                break;
+            }
+            if d <= s.d1 {
+                return s.t0 + s.map.tau_at(s.in_point + (d - s.d0) * s.speed);
+            }
+            shift = s.d1 - s.t1;
+        }
+        d - shift
+    }
+}
+
 /// A speed in words ("0.25x", "2x").
 fn fmt(s: f64) -> String {
     format!("{}x", super::editor::fmt_speed(s))
 }
 
 impl Editor {
+    /// The timeline's stretched view of time (see `Warp`).
+    pub fn time_warp(&self) -> Warp {
+        Warp::of(&self.clips)
+    }
+
     /// Sets the speed zone of clip `id` and its linked clips to `keys` (on
     /// clip `id`'s footage; empty = none), without an undo step (the caller
     /// records one; a drag records one when it starts). Each clip keeps the
@@ -322,16 +387,35 @@ impl Editor {
         let ids: Vec<u64> = group.iter().map(|&i| self.clips[i].id).collect();
         let locked: Vec<bool> = self.tracks.iter().map(|t| t.locked).collect();
         let is_locked = |tr: usize| locked.get(tr).copied().unwrap_or(false);
-        // Moments inside the clip move with its footage (B-roll, a title over a
-        // moment); what comes after it moves along by the change in length.
-        let n0 = self.clip(id).cloned().unwrap_or_else(|| c0.clone());
-        let inside = |t: f64| t > c0.start + 1e-6 && t < old_end - 1e-6;
-        let follow = |t: f64| if t < c0.end() { n0.t_at(c0.src_at(t)) } else { t + d };
+        let follows: Vec<bool> = (0..self.tracks.len()).map(|t| self.follows_cuts(t)).collect();
+        let follows_t = |tr: usize| follows.get(tr).copied().unwrap_or(true);
+        // A zone on the main edit (a track that follows cuts, like V1) changes the
+        // whole edit's timing: tracks that follow cuts, titles, areas, markers,
+        // In / Out go with it (moments inside the clip to their footage, what
+        // comes after by the change in length). Independent tracks (music,
+        // ambience) stay free; what is pinned to a clip always follows that clip.
+        let edit_wide = group.iter().any(|&i| follows_t(self.clips[i].track));
         let own_tracks: Vec<usize> = group.iter().map(|&i| self.clips[i].track).collect();
+        let n0 = self.clip(id).cloned().unwrap_or_else(|| c0.clone());
+        let c0_start = c0.start;
+        let inside = move |t: f64| t > c0_start + 1e-6 && t < old_end - 1e-6;
+        let edit_map = move |t: f64| {
+            if t <= c0.start {
+                t
+            } else if t < old_end - 1e-6 {
+                n0.t_at(c0.src_at(t))
+            } else {
+                t + d
+            }
+        };
         let mut touched: Vec<usize> = Vec::new();
         for o in self.clips.iter_mut().filter(|o| !ids.contains(&o.id) && !is_locked(o.track)) {
+            let moves = if own_tracks.contains(&o.track) { true } else { edit_wide && follows_t(o.track) };
+            if !moves {
+                continue;
+            }
             if inside(o.start) && !own_tracks.contains(&o.track) {
-                o.start = follow(o.start);
+                o.start = edit_map(o.start);
                 touched.push(o.track);
             } else if o.start >= old_end - 1e-6 && d.abs() > 1e-9 {
                 o.start += d;
@@ -351,51 +435,43 @@ impl Editor {
                 }
             }
         }
-        for t in &mut self.titles {
-            let len = t.end - t.start;
-            if inside(t.start) {
-                t.start = follow(t.start);
-            } else if t.start >= old_end - 1e-6 {
-                t.start += d;
+        if edit_wide {
+            for t in &mut self.titles {
+                let len = t.end - t.start;
+                t.start = edit_map(t.start);
+                t.end = t.start + len;
             }
-            t.end = t.start + len;
+            for m in [&mut self.mark_in, &mut self.mark_out].into_iter().flatten() {
+                *m = edit_map(*m);
+            }
         }
-        self.follow_ramp(&before, old_end, d);
+        let gap: Option<&dyn Fn(f64) -> f64> = if edit_wide { Some(&edit_map) } else { None };
+        self.follow_ramp(&before, gap);
         self.update_duration_pub();
         Ok(d)
     }
 
     /// After a speed change: what is pinned to footage follows it
-    /// (`follow_clips`), and the word times and beats too (titles: `set_ramp_now`).
-    fn follow_ramp(&mut self, before: &[Clip], old_end: f64, d: f64) {
+    /// (`follow_clips`), and the word times and beats too: each with the sound
+    /// under it, else (over no sound) by `gap`, the edit's change, if any.
+    fn follow_ramp(&mut self, before: &[Clip], gap: Option<&dyn Fn(f64) -> f64>) {
         let moved = |t: f64, clips: &[Clip]| -> Option<f64> {
             let old = before.iter().find(|c| c.kind == super::editor::TrackKind::Audio && t >= c.start && t < c.end())?;
             let now = clips.iter().find(|c| c.id == old.id)?;
             Some(now.t_at(old.src_at(t)))
         };
         let clips = self.clips.clone();
+        let to = |t: f64| moved(t, &clips).or_else(|| gap.map(|g| g(t))).unwrap_or(t);
         for w in &mut self.words {
             let mid = (w.start + w.end) / 2.0;
-            match moved(mid, &clips) {
-                Some(t) => {
-                    let half = (w.end - w.start) / 2.0;
-                    let k = (t - mid, half);
-                    w.start += k.0;
-                    w.end += k.0;
-                }
-                None if mid >= old_end - 1e-6 => {
-                    w.start += d;
-                    w.end += d;
-                }
-                None => {}
-            }
+            let k = to(mid) - mid;
+            w.start += k;
+            w.end += k;
         }
         for b in &mut self.beats {
-            if *b >= old_end - 1e-6 {
-                *b += d;
-            }
+            *b = to(*b);
         }
-        self.follow_clips(before);
+        self.follow_clips_with(before, gap);
     }
 
     /// Why clip `id` can't have a speed zone, if it can't.
@@ -430,6 +506,12 @@ impl Editor {
     /// (a second of the clip either side, inside it) at 2x, eased in and out:
     /// drag its middle up (faster) or down (slower), its ends to move it.
     pub fn add_speed_zone(&mut self, id: u64, t: f64) -> String {
+        self.add_speed_zone_span(id, t - 1.0, t + 1.0)
+    }
+
+    /// A speed ramp over timeline times [a, b] of clip `id` (2x, eased in and out).
+    pub fn add_speed_zone_span(&mut self, id: u64, a: f64, b: f64) -> String {
+        let t = (a + b) / 2.0;
         let Some(c) = self.clip(id).cloned() else { return String::new() };
         if c.speed <= 0.0 || c.reverse {
             return "Speed zones work on clips playing forwards".into();
@@ -437,8 +519,8 @@ impl Editor {
         if c.has_ramp() {
             return "The clip has a speed zone already: drag its points, or right-click the zone to add one".into();
         }
-        let t = t.clamp(c.start, c.end());
-        let (a, b) = ((t - 1.0).max(c.start), (t + 1.0).min(c.end()));
+        let _ = t;
+        let (a, b) = (a.max(c.start), b.min(c.end()));
         let (ua, ub) = (c.src_at(a), c.src_at(b));
         if ub - ua < 0.1 {
             return "Too little of the clip here for a speed zone".into();
@@ -495,6 +577,7 @@ impl Editor {
 
     /// A step at timeline time `t`: the speed jumps there to `to` (two points
     /// on the same moment).
+    #[cfg(test)]
     pub fn ramp_add_step(&mut self, id: u64, t: f64, to: f64) -> String {
         let Some(c) = self.clip(id).cloned() else { return String::new() };
         if !c.has_ramp() {
@@ -541,6 +624,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::titles::Title;
 
     fn close(a: f64, b: f64) -> bool {
         (a - b).abs() < 1e-6
@@ -553,7 +637,7 @@ mod tests {
         let m = SpeedMap::new(&[], 1.0, 3.0);
         assert!(close(m.src_at(2.0), 5.0) && close(m.tau_at(5.0), 2.0));
         // 1x to 2 s of footage, a step to 2x until 6 s, a step back to 1x.
-        let keys = [RampKey { at: 2.0, speed: 2.0 }, RampKey { at: 6.0, speed: 2.0 }];
+        let keys = [RampKey { at: 2.0, speed: 1.0 }, RampKey { at: 2.0, speed: 2.0 }, RampKey { at: 6.0, speed: 2.0 }, RampKey { at: 6.0, speed: 1.0 }];
         let m = SpeedMap::new(&keys, 1.0, 0.0);
         assert!(close(m.tau_at(2.0), 2.0));
         assert!(close(m.tau_at(6.0), 4.0), "4 s of footage at 2x take 2 s: {}", m.tau_at(6.0));
@@ -584,8 +668,8 @@ mod tests {
             assert!(u > prev && close(m.tau_at(u), tau));
             prev = u;
         }
-        // After the zone: the clip's own speed again.
-        assert!(close(m.tau_at(5.0) - m.tau_at(3.0), 2.0));
+        // After the ramp: its last point's speed holds (4x).
+        assert!(close(m.tau_at(5.0) - m.tau_at(3.0), 0.5));
     }
 
     /// Several parts in one zone: fast, a step into slow motion, a ramp back.
@@ -730,7 +814,6 @@ mod tests {
     #[test]
     fn broll_inside_a_zone_follows_its_footage() {
         use super::super::editor::{tests_support, TrackKind};
-        use super::super::titles::Title;
         let mut e = Editor::default();
         let a = tests_support::add(&mut e, 1, 10.0);
         e.insert_media(a, 0.0, None);
@@ -759,24 +842,115 @@ mod tests {
         assert!(close(at(&e, ids.0).start, 3.0) && close(at(&e, ids.0).dur, 2.0) && close(e.titles[0].start, 7.0));
     }
 
-    /// A point dragged sideways lands right under the pointer, though the
-    /// parts before it change speed as it moves.
+    /// The timeline stretches where a zone plays: the zoned clip keeps its
+    /// width at its own speed, what comes after it stays put on screen, and
+    /// a dragged point stays where it was put however the zone changes.
     #[test]
-    fn a_dragged_point_stays_under_the_pointer() {
+    fn the_timeline_stretches_with_a_zone() {
         use super::super::editor::{tests_support, TrackKind};
         let mut e = Editor::default();
         let a = tests_support::add(&mut e, 1, 20.0);
+        let b = tests_support::add(&mut e, 2, 5.0);
         e.insert_media(a, 0.0, None);
-        let id = e.clips.iter().find(|c| c.kind == TrackKind::Video).unwrap().id;
-        // 1x at 2 s ramping to 4x at 6 s, back to 1x at 12 s.
+        e.insert_media(b, 20.0, None);
+        let id = e.clips.iter().find(|c| c.kind == TrackKind::Video && c.media == a).unwrap().id;
+        let next = e.clips.iter().find(|c| c.kind == TrackKind::Video && c.media == b).unwrap().id;
+        assert!(e.time_warp().is_flat());
         let keys = vec![RampKey { at: 2.0, speed: 1.0 }, RampKey { at: 6.0, speed: 4.0 }, RampKey { at: 12.0, speed: 1.0 }];
-        e.set_ramp(id, keys.clone(), "Speed zone");
+        e.set_ramp(id, keys, "Speed zone");
+        let w = e.time_warp();
         let c = e.clip(id).unwrap().clone();
-        for (part, idx, ctrl, t) in [(0u8, 1usize, false, 6.5), (0, 1, false, 3.0), (0, 2, true, 8.0), (0, 0, true, 1.0)] {
-            let d = RampDrag { clip: id, part, idx, ctrl, shift: false, keys: c.ramp.clone(), before: c.clone(), t0: t };
-            let k = dragged(&d, t, c.ramp[idx].speed);
-            let now = SpeedMap::new(&k, c.speed, c.in_point);
-            assert!((c.start + now.tau_at(k[idx].at) - t).abs() < 1e-6, "{idx} {t}: {}", c.start + now.tau_at(k[idx].at));
+        assert!(c.end() < 15.0, "the edit is shorter: {}", c.end());
+        // On screen: the clip as wide as 20 s, the next clip where it was.
+        assert!(close(w.d(c.end()), 20.0) && close(w.d(e.clip(next).unwrap().start), 20.0));
+        for t in [0.0, 1.0, 3.3, 7.0, c.end(), 22.0] {
+            assert!(close(w.t(w.d(t)), t), "{t}");
         }
+        // Each footage moment of the clip sits at its own place, before and after a drag.
+        let place = |e: &Editor, u: f64| { let c = e.clip(id).unwrap(); e.time_warp().d(c.t_at(u)) };
+        assert!(close(place(&e, 9.0), 9.0));
+        let d = RampDrag { clip: id, part: 0, idx: 1, ctrl: false, shift: false, keys: c.ramp.clone(), before: c.clone(), u0: 6.0 };
+        let _ = e.set_ramp_now(id, dragged(&d, 8.0, 2.0));
+        assert!(close(e.clip(id).unwrap().ramp[1].at, 8.0));
+        assert!(close(place(&e, 8.0), 8.0) && close(place(&e, 15.0), 15.0));
+        assert!(close(e.time_warp().d(e.clip(next).unwrap().start), 20.0), "the next clip stays put on screen");
+    }
+
+    /// Everything on the edit follows a speed zone on the main video: areas,
+    /// markers, In / Out, captions, titles and placed effects over the clip
+    /// (to their footage) and after it (by the change in length).
+    #[test]
+    fn marks_follow_a_zone() {
+        use super::super::editor::{areas::MarkKind, tests_support, TrackKind};
+        use super::super::fxregion::{FxRegion, RegionFx};
+        let mut e = Editor::default();
+        let a = tests_support::add(&mut e, 1, 10.0);
+        let b = tests_support::add(&mut e, 2, 5.0);
+        e.insert_media(a, 0.0, None);
+        e.insert_media(b, 12.0, None); // a gap 10..12 before it
+        let v = e.clips.iter().find(|c| c.kind == TrackKind::Video && c.media == a).unwrap().clone();
+        // Music on an independent track, starting after the zoned clip.
+        let music = e.add_track(TrackKind::Audio, "Music");
+        e.tracks[music].follow = crate::app::editor::Follow::Never;
+        let mut m = e.clips.iter().find(|c| c.kind == TrackKind::Audio && c.media == b).unwrap().clone();
+        (m.id, m.link, m.track, m.start) = (e.new_id(), 0, music, 12.5);
+        let music_id = m.id;
+        e.clips.push(m);
+        e.add_area(7.0, 8.0, MarkKind::Review, "", true);
+        e.add_area(10.5, 11.5, MarkKind::Review, "", true);
+        e.add_area(14.0, 15.0, MarkKind::Review, "", true);
+        e.add_caption(8.0, "over a");
+        e.add_caption(13.0, "over b");
+        e.tracks[v.track].fx.push(FxRegion::new("grade", 13.0, 1.0, RegionFx::Video(Default::default())));
+        e.markers.push(crate::app::editor::Marker { t: 11.0, name: String::new(), kind: Default::default() });
+        e.mark_in = Some(12.0);
+        e.mark_out = Some(14.0);
+        e.titles.push(Title { start: 13.0, end: 14.0, design: super::super::design::builtin_presets()[0].clone() });
+        let keys = vec![RampKey { at: 2.0, speed: 1.0 }, RampKey { at: 2.0, speed: 2.0 }, RampKey { at: 6.0, speed: 2.0 }, RampKey { at: 6.0, speed: 1.0 }];
+        e.set_ramp(v.id, keys, "Speed zone");
+        let starts: Vec<f64> = e.areas.iter().map(|q| q.start).collect();
+        let mut bad = Vec::new();
+        let mut want = |what: &str, got: f64, w: f64| if (got - w).abs() > 1e-6 { bad.push(format!("{what}: {got} (want {w})")) };
+        want("area over a", starts[0], 5.0);
+        want("area in the gap", starts[1], 8.5);
+        want("area over b", starts[2], 12.0);
+        want("caption over a", e.captions[0].start, 6.0);
+        want("caption over b", e.captions[1].start, 11.0);
+        want("placed effect", e.tracks[v.track].fx[0].start, 11.0);
+        want("marker in the gap", e.markers.iter().map(|m| m.t).fold(0.0, f64::max), 9.0);
+        want("music (independent) stays", e.clip(music_id).unwrap().start, 12.5);
+        want("clip after", e.clips.iter().find(|c| c.kind == TrackKind::Video && c.media == b).unwrap().start, 10.0);
+        want("in", e.mark_in.unwrap(), 10.0);
+        want("out", e.mark_out.unwrap(), 12.0);
+        want("title", e.titles[0].start, 11.0);
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// Finish's "cut music past the end": independent audio ends with the last
+    /// picture (a fade-out), audio that follows cuts stays as it is.
+    #[test]
+    fn music_past_the_end_is_cut() {
+        use super::super::editor::{tests_support, TrackKind};
+        let mut e = Editor::default();
+        let a = tests_support::add(&mut e, 1, 10.0);
+        let b = tests_support::add(&mut e, 2, 20.0);
+        e.insert_media(a, 0.0, None);
+        let music = e.add_track(TrackKind::Audio, "Music");
+        e.tracks[music].follow = crate::app::editor::Follow::Never;
+        let mut m = e.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().clone();
+        (m.id, m.link, m.track, m.media, m.dur, m.src_len) = (e.new_id(), 0, music, b, 15.0, 20.0);
+        let mut late = m.clone();
+        (late.id, late.start, late.dur) = (e.new_id(), 12.0, 3.0);
+        let (mid, lid) = (m.id, late.id);
+        e.clips.extend([m, late]);
+        let (n, secs) = e.trim_past_end();
+        assert_eq!(n, 2);
+        assert!(close(secs, 8.0), "{secs}");
+        let c = e.clip(mid).unwrap();
+        assert!(close(c.end(), 10.0) && c.afx.fade_out > 0.0);
+        assert!(e.clip(lid).is_none(), "wholly past the end: gone");
+        assert!(e.clips.iter().any(|c| c.kind == TrackKind::Audio && c.media == a && close(c.end(), 10.0)), "the clip's own sound stays");
+        e.undo();
+        assert!(e.clip(lid).is_some() && close(e.clip(mid).unwrap().end(), 15.0));
     }
 }

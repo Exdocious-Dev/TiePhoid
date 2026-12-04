@@ -254,10 +254,12 @@ pub enum Icon {
     /// Area tools: to cut (filled flag) / suggested (open flag).
     AreaCut,
     AreaSuggest,
-    Marker,
     /// The Highlight tool (a star).
     Star,
-    Finish,
+    /// The Speed ramp tool (a gauge), the Keyframe tool (a diamond), the Crop tool (two corners).
+    Gauge,
+    Diamond,
+    CropCorners,
     /// Full screen (corner brackets out) / leave it (in).
     Fullscreen,
     FullscreenExit,
@@ -942,6 +944,18 @@ impl<'a> Ui<'a> {
                 p.line(5.0, 12.0, 19.0, 12.0, 2.6);
             }
             Icon::Folder => p.poly(&[(3.0, 6.0), (9.5, 6.0), (11.5, 8.5), (21.0, 8.5), (21.0, 19.0), (3.0, 19.0)]),
+            Icon::Gauge => {
+                p.arc(12.0, 15.0, 8.0, -3.0, -0.14, 1.8);
+                p.line(12.0, 15.0, 16.5, 9.0, 1.8);
+                p.disc(12.0, 15.0, 1.8);
+            }
+            Icon::Diamond => p.poly(&[(12.0, 4.0), (19.0, 12.0), (12.0, 20.0), (5.0, 12.0)]),
+            Icon::CropCorners => {
+                p.line(7.0, 3.0, 7.0, 17.0, 1.8);
+                p.line(7.0, 17.0, 21.0, 17.0, 1.8);
+                p.line(3.0, 7.0, 17.0, 7.0, 1.8);
+                p.line(17.0, 7.0, 17.0, 21.0, 1.8);
+            }
             Icon::Speaker => {
                 p.poly(&[(3.5, 9.0), (7.5, 9.0), (12.5, 4.5), (12.5, 19.5), (7.5, 15.0), (3.5, 15.0)]);
                 p.arc(13.0, 12.0, 4.0, -0.9, 0.9, 1.8);
@@ -1001,7 +1015,6 @@ impl<'a> Ui<'a> {
                     p.line(17.0, 7.0, 10.5, 9.8, 1.4);
                 }
             }
-            Icon::Marker => p.poly(&[(7.0, 4.0), (17.0, 4.0), (17.0, 15.0), (12.0, 20.0), (7.0, 15.0)]),
             Icon::Star => p.poly(&[(12.0, 3.5), (14.2, 9.4), (20.6, 9.7), (15.6, 13.7), (17.3, 19.8), (12.0, 16.3), (6.7, 19.8), (8.4, 13.7), (3.4, 9.7), (9.8, 9.4)]),
             Icon::Fullscreen | Icon::FullscreenExit => {
                 // Four corners: pointing out (enter) or in (leave).
@@ -1035,10 +1048,6 @@ impl<'a> Ui<'a> {
                 p.ring(17.5, 12.0, 4.0, 1.9);
                 p.line(11.0, 6.0, 12.0, 3.5, 1.6);
                 p.line(13.0, 18.0, 12.0, 20.5, 1.6);
-            }
-            Icon::Finish => {
-                p.line(5.0, 3.5, 5.0, 21.0, 1.8);
-                p.poly(&[(5.8, 3.5), (19.0, 3.5), (16.0, 8.0), (19.0, 12.5), (5.8, 12.5)]);
             }
         }
         if let Some(f) = faint {

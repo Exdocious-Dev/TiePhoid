@@ -63,6 +63,9 @@ pub enum Cmd {
     Highlight,
     ToolArea,
     ToolSuggest,
+    ToolSpeed,
+    ToolKeyframe,
+    ToolCrop,
     QuietTimes,
     CutFillers,
     HoldLastFrame,
@@ -155,16 +158,19 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::Link, "link", "Link clips", "Editing", &["Ctrl+L"]),
     c(Cmd::Unlink, "unlink", "Unlink clips", "Editing", &["Ctrl+Shift+L"]),
     c(Cmd::AddMarker, "add_marker", "Add / remove a marker", "Editing", &["Shift+M"]),
-    c(Cmd::ToolSelect, "tool_select", "Select tool", "Tools", &["V"]),
-    c(Cmd::ToolRazor, "tool_razor", "Razor tool", "Tools", &["C"]),
-    c(Cmd::ToolRipple, "tool_ripple", "Ripple edit tool", "Tools", &["B"]),
-    c(Cmd::ToolSlip, "tool_slip", "Slip tool", "Tools", &["Y"]),
-    c(Cmd::ToolDuck, "tool_duck", "Volume zone tool", "Tools", &["U"]),
-    c(Cmd::ToolHighlight, "tool_highlight", "Highlight tool", "Tools", &["D"]),
+    c(Cmd::ToolSelect, "tool_select", "Select tool", "Tools", &["A"]),
+    c(Cmd::ToolRazor, "tool_razor", "Razor tool", "Tools", &["R"]),
+    c(Cmd::ToolRipple, "tool_ripple", "Ripple edit (Select tool)", "Tools", &[]),
+    c(Cmd::ToolSlip, "tool_slip", "Slip tool", "Tools", &["W"]),
+    c(Cmd::ToolDuck, "tool_duck", "Volume tool", "Tools", &["V"]),
+    c(Cmd::ToolHighlight, "tool_highlight", "Highlight tool", "Tools", &["H"]),
     c(Cmd::Highlight, "highlight", "Highlight 1 s each side of the playhead", "Editing", &["Shift+H"]),
     c(Cmd::Fullscreen, "fullscreen", "Full screen preview", "Playback", &["F11"]),
-    c(Cmd::ToolArea, "tool_area", "Cut area tool", "Tools", &["A"]),
-    c(Cmd::ToolSuggest, "tool_suggest", "Suggest cut tool", "Tools", &["R"]),
+    c(Cmd::ToolArea, "tool_area", "Cut area tool", "Tools", &["F"]),
+    c(Cmd::ToolSuggest, "tool_suggest", "Suggest cut (Cut area tool)", "Tools", &[]),
+    c(Cmd::ToolSpeed, "tool_speed", "Speed ramp tool", "Tools", &["G"]),
+    c(Cmd::ToolKeyframe, "tool_keyframe", "Keyframe tool", "Tools", &["E"]),
+    c(Cmd::ToolCrop, "tool_crop", "Crop / position tool", "Tools", &["C"]),
     c(Cmd::QuietTimes, "quiet_times", "Quiet times window", "Editing", &["Q"]),
     c(Cmd::CutFillers, "cut_fillers", "Cut filler words (from the captions)", "Editing", &[]),
     c(Cmd::HoldLastFrame, "hold_last_frame", "Hold the last frame of the selected video clip", "Editing", &[]),
@@ -577,7 +583,7 @@ impl Default for Prefs {
             ramp_slow: 0.3,
             follow_default: true,
             filmstrips: true,
-            tools_flow: true,
+            tools_flow: false,
             fade_in: 0.5,
             fade_out: 0.5,
             fade_curve: 0,
@@ -713,6 +719,9 @@ impl Prefs {
 
     pub fn from_text(text: &str) -> Prefs {
         let mut p = Prefs::default();
+        // Settings from before the left-hand key layout (keys.layout 2, 2026-12-04):
+        // their tool keys go back to the new defaults once.
+        let new_layout = text.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "keys.layout" && v.trim() == "2"));
         let b = |v: &str| matches!(v, "true" | "on" | "yes" | "1");
         for line in text.lines() {
             let line = line.trim();
@@ -754,7 +763,8 @@ impl Prefs {
                 "timeline.hold_secs" => p.hold_secs = v.parse::<f64>().ok().filter(|x| (0.1..=60.0).contains(x)).unwrap_or(p.hold_secs),
                 "timeline.follow_default" => p.follow_default = b(v),
                 "timeline.filmstrips" => p.filmstrips = b(v),
-                "timeline.tools_flow" => p.tools_flow = b(v),
+                // (timeline.tools_flow: the old setting, when Flow was the default: ignored.)
+                "timeline.tools_wrap" => p.tools_flow = b(v),
                 "audio.fade_in" => p.fade_in = v.parse::<f64>().map(|x| x.clamp(0.0, 30.0)).unwrap_or(p.fade_in),
                 "audio.fade_out" => p.fade_out = v.parse::<f64>().map(|x| x.clamp(0.0, 30.0)).unwrap_or(p.fade_out),
                 "audio.fade_curve" => p.fade_curve = v.parse::<u8>().map(|x| x.min(3)).unwrap_or(p.fade_curve),
@@ -804,7 +814,7 @@ impl Prefs {
                 "words.pause" => {}
                 _ => {
                     if let Some(id) = k.strip_prefix("keys.") {
-                        if let Some(ci) = CMDS.iter().find(|i| i.id == id) {
+                        if let Some(ci) = CMDS.iter().find(|i| i.id == id && (new_layout || !i.id.starts_with("tool_"))) {
                             let combos: Vec<Combo> = v.split(',').filter(|s| !s.trim().is_empty()).filter_map(Combo::parse).collect();
                             if let Some((_, cs)) = p.keys.binds.iter_mut().find(|(c, _)| *c == ci.cmd) {
                                 *cs = combos;
@@ -850,7 +860,7 @@ impl Prefs {
         kv("timeline.ramp_slow", self.ramp_slow.to_string());
         kv("timeline.follow_default", self.follow_default.to_string());
         kv("timeline.filmstrips", self.filmstrips.to_string());
-        kv("timeline.tools_flow", self.tools_flow.to_string());
+        kv("timeline.tools_wrap", self.tools_flow.to_string());
         kv("audio.fade_in", self.fade_in.to_string());
         kv("audio.fade_out", self.fade_out.to_string());
         kv("audio.fade_curve", self.fade_curve.to_string());
@@ -894,6 +904,7 @@ impl Prefs {
         kv("words.fine", self.fine_words.join(", "));
         kv("words.retake", self.retake_phrases.join(", "));
         kv("words.filler", self.filler_words.join(", "));
+        kv("keys.layout", "2".into());
         for (cmd, combos) in &self.keys.binds {
             let list: Vec<String> = combos.iter().map(|c| c.file_label()).collect();
             kv(&format!("keys.{}", info(*cmd).id), list.join(", "));
@@ -931,7 +942,7 @@ mod tests {
         let km = Keymap::default();
         let found = |q: &str| -> Vec<&str> { CMDS.iter().filter(|ci| key_search(q, ci, km.combos(ci.cmd))).map(|ci| ci.id).collect() };
         // The D key with any modifier (Ctrl+D duplicates), not Delete or Down.
-        assert_eq!(found(":d"), vec!["duplicate", "tool_highlight"]);
+        assert_eq!(found(":d"), vec!["duplicate"]);
         assert!(found(":down").contains(&"prev_edge") && found(":down").contains(&"prev_marker"));
         assert_eq!(found(":ctrl+down"), vec!["prev_marker"], "one exact combo");
         assert!(found("down arrow").contains(&"prev_edge"), "what people call it");
