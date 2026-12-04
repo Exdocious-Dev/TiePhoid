@@ -590,6 +590,10 @@ impl Editor {
             }
             r.end();
         }
+        for k in &self.compounds {
+            let ms: Vec<String> = k.members.iter().map(|(c, l)| format!("{c}:{l}")).collect();
+            Rec::new(&mut o, "compound").f("id", k.id.to_string()).f("name", k.name.clone()).f("link", k.link.to_string()).f("open", (k.open as u8).to_string()).f("members", ms.join(",")).end();
+        }
         if !self.multicam.is_empty() {
             let list: Vec<String> = self.multicam.iter().map(|id| id.to_string()).collect();
             Rec::new(&mut o, "multicam").f("angles", list.join(",")).end();
@@ -891,6 +895,10 @@ impl Editor {
                 "marker" => fresh.markers.push(Marker { t: f.f64("t", 0.0).max(0.0), name: f.s("name"), kind: super::ops::MarkerKind::from_id(&f.s("kind")) }),
                 "episode" => {
                     fresh.episode = Some(crate::app::office::EpisodeInfo { office: f.s("office"), season: f.u64("season", 1) as u32, episode: f.u64("episode", 0) as u32, title: f.s("title") })
+                }
+                "compound" => {
+                    let members = f.s("members").split(',').filter_map(|p| p.split_once(':')).filter_map(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?))).collect();
+                    fresh.compounds.push(crate::app::compound::Compound { id: f.u64("id", 0), name: f.s("name"), link: f.u64("link", 0), members, open: f.u64("open", 0) == 1 });
                 }
                 "multicam" => {
                     fresh.multicam = f.s("angles").split(',').filter_map(|v| v.trim().parse::<u64>().ok()).collect();

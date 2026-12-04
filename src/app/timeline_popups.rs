@@ -1129,6 +1129,15 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
             rows.push((MItem::act(format!("Match colours to {what}"), true), "cmatch"));
         }
     }
+    // Compound clips.
+    match ed.compound_of(cid) {
+        Some(k) => {
+            rows.push((MItem::act(if ed.compounds[k].open { "Close the compound clip" } else { "Open the compound clip" }, true), "cmp_toggle"));
+            rows.push((MItem::act("Break apart the compound clip", true), "cmp_break"));
+        }
+        None if ed.selected.len() >= 2 => rows.push((MItem::act("Make a compound clip of the selected clips", true), "cmp_make")),
+        None => {}
+    }
     if c.speed > 0.0 && !c.reverse {
         if c.has_ramp() || ed.clips.iter().any(|o| o.link == c.link && c.link != 0 && o.has_ramp()) {
             rows.push((MItem::act("Add speed point here", true), "sz_point"));
@@ -1210,6 +1219,18 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
     match what {
         "split_ph" => Some(Action::Split),
         "sz_add" => note(ed.add_speed_zone(cid, t)),
+        "cmp_make" => {
+            let ids = ed.selected.clone();
+            note(ed.make_compound(&ids))
+        }
+        "cmp_toggle" => match ed.compound_of(cid) {
+            Some(k) => note(ed.toggle_compound(k)),
+            None => None,
+        },
+        "cmp_break" => match ed.compound_of(cid) {
+            Some(k) => note(ed.break_compound(k)),
+            None => None,
+        },
         "sz_point" => note(ed.ramp_add_point(cid, t)),
         "sz_remove" => note(ed.remove_speed_zone(cid)),
         "ramp_slow" | "ramp_normal" | "ramp_fast" => {

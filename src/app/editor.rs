@@ -485,6 +485,7 @@ struct Snapshot {
     multicam: Vec<u64>,
     titles: Vec<super::titles::Title>,
     highlights: Vec<super::highlights::Highlight>,
+    compounds: Vec<super::compound::Compound>,
 }
 
 /// A transport (play head + play state) - used by both monitors.
@@ -609,6 +610,8 @@ pub struct Editor {
     pub ramp_slow: f64,
     /// Multicam: the angles' clips (angle 1 first); the cuts are on the Multicam track.
     pub multicam: Vec<u64>,
+    /// Compound clips (clips folded into one block on the timeline).
+    pub compounds: Vec<super::compound::Compound>,
     /// The program monitor shows every angle at once.
     pub multicam_view: bool,
     /// A clip's effect shape being tracked.
@@ -944,6 +947,7 @@ impl Default for Editor {
             track_path: (0, Vec::new()),
             track_drag: None,
             multicam: Vec::new(),
+            compounds: Vec::new(),
             multicam_view: false,
             favourites: Default::default(),
             edit_by_text: false,
@@ -1305,6 +1309,7 @@ impl Editor {
             words: self.words.clone(),
             beats: self.beats.clone(),
             multicam: self.multicam.clone(),
+            compounds: self.compounds.clone(),
             titles: self.titles.clone(),
             highlights: self.highlights.clone(),
         }
@@ -1321,6 +1326,7 @@ impl Editor {
         self.words = s.words;
         self.beats = s.beats;
         self.multicam = s.multicam;
+        self.compounds = s.compounds;
         self.titles = s.titles;
         self.highlights = s.highlights;
     }
@@ -2393,7 +2399,9 @@ impl Editor {
             return false;
         }
         self.begin_edit("Split");
-        let new_link = self.new_id();
+        // (Inside a compound clip the pieces stay in it: they keep its link.)
+        let in_compound = self.compound_of(clip).is_some();
+        let new_link = if in_compound { self.clip(clip).map_or(0, |c| c.link) } else { self.new_id() };
         let mut new_clips = Vec::new();
         for id in targets {
             let nid = self.new_id();

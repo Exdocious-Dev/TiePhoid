@@ -11,6 +11,7 @@ pub mod loudness;
 pub mod lut;
 pub mod titles_tab;
 pub mod track;
+mod compound;
 mod tracking_panel;
 pub mod areas_panel;
 pub mod compose;

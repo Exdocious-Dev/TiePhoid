@@ -1481,8 +1481,13 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     // What lies over clips (transition blocks spanning a cut, keyframes, tags)
     // is drawn after every clip, so a neighbour drawn later never covers it.
     let mut over: Vec<(Clip, Rect, Rect)> = Vec::new();
+    ed.tidy_compounds();
     for ci in 0..ed.clips.len() {
         let c = ed.clips[ci].clone();
+        // A closed compound clip's clips show as one block (drawn below).
+        if ed.closed_compound_of(c.id).is_some() {
+            continue;
+        }
         let Some((lr, sec)) = geo.row(c.track) else { continue };
         let x0 = t2x(c.start);
         let x1 = t2x(c.end());
@@ -1541,6 +1546,30 @@ Put the file back, or use Replace media."));
     for (c, cr, sec) in &over {
         ui.c.push_clip(*sec);
         clip_marks(ui, ed, c, *cr, &t2x);
+        ui.c.pop_clip();
+    }
+    // Closed compound clips: one block each on their top clip's track.
+    for k in 0..ed.compounds.len() {
+        if ed.compounds[k].open {
+            continue;
+        }
+        let Some((tr, a, b, _)) = ed.compound_span(k) else { continue };
+        let Some((lr, sec)) = geo.row(tr) else { continue };
+        let cr = Rect::new(t2x(a), lr.y + 2 * s, (t2x(b) - t2x(a)).max(2), lr.h - 4 * s);
+        if cr.right() < lanes.x || cr.x > lanes.right() {
+            continue;
+        }
+        let link = ed.compounds[k].link;
+        let n = ed.clips.iter().filter(|c| c.link == link).count();
+        let sel = ed.clips.iter().any(|c| c.link == link && ed.selected.contains(&c.id));
+        ui.c.push_clip(sec);
+        ui.c.fill_round_rect(cr, 3 * s, crate::gfx::mix(th.title_clip, th.accent_dim, 128));
+        // Stacked look: a second edge under the block.
+        ui.c.hline(cr.x + 3 * s, cr.right() - 3 * s, cr.bottom() - 2 * s, s.max(1), with_alpha(th.clip_ink, 90));
+        ui.c.stroke_rect(cr, if sel { 2 * s } else { 1 }, if sel { th.clip_ink } else { with_alpha(0, 170) });
+        let label = format!("{}  ({n} clips)", ed.compounds[k].name);
+        ui.text_left(Rect::new(cr.x + 6 * s, cr.y, (cr.w - 8 * s).max(0), ui.m.row_h.min(cr.h)), &label, th.clip_ink);
+        ui.tip(cr, "A compound clip: its clips move, split and delete as one. Double-click or right-click > Open to see them; Break apart gives them back");
         ui.c.pop_clip();
     }
 
@@ -2145,7 +2174,18 @@ Put the file back, or use Replace media."));
     // Clip under the pointer and which edge (if near one).
     let hit = |ed: &Editor, mx: i32, my: i32| -> Option<(u64, Option<Edge>)> {
         let tr = track_at(my)?;
-        let c = ed.clips.iter().rev().find(|c| c.track == tr && mx >= t2x(c.start) && mx < t2x(c.end()).max(t2x(c.start) + 2))?;
+        // A closed compound clip's block: the whole compound (its clips move together; no trimming).
+        for k in 0..ed.compounds.len() {
+            if ed.compounds[k].open {
+                continue;
+            }
+            if let Some((ktr, a, b, top)) = ed.compound_span(k) {
+                if ktr == tr && mx >= t2x(a) && mx < t2x(b).max(t2x(a) + 2) {
+                    return Some((top, None));
+                }
+            }
+        }
+        let c = ed.clips.iter().rev().find(|c| c.track == tr && mx >= t2x(c.start) && mx < t2x(c.end()).max(t2x(c.start) + 2) && ed.closed_compound_of(c.id).is_none())?;
         let (x0, x1) = (t2x(c.start), t2x(c.end()));
         let zone = edge_px.min((x1 - x0) / 3);
         let edge = if mx - x0 < zone {
