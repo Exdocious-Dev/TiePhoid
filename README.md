@@ -161,7 +161,7 @@ Tiephoid's own code behind them.
 |---|---|---|
 | 🎞️ | **AV1** | Every coding tool, 8 and 10-bit; 1080p60 OBS recordings at ~99 fps on the CPU |
 | 🎞️ | **HEVC / H.265** | Main and Main 10; 4K60 on the CPU |
-| 🎞️ | **H.264** | Baseline, Main, High; CABAC and CAVLC; **interlaced 1080i** (field pictures and MBAFF); frame-exact playback |
+| 🎞️ | **H.264** | Baseline, Main, High, **High 10** (10-bit); CABAC and CAVLC; **interlaced 1080i** (field pictures and MBAFF); frame-exact playback |
 | 🎞️ | **VP9** | Profiles 0-3, 8 to 12-bit; transparent WebM |
 | 📦 | **MKV / WebM, MP4 / MOV** | Including fragmented MP4 (OBS, phones) |
 | 📼 | **MPEG-TS (.ts, .m2ts, .mts)** | Camcorder and broadcast files: H.264, HEVC, AAC, AC-3, E-AC-3, MP2, LPCM |
@@ -169,7 +169,7 @@ Tiephoid's own code behind them.
 | 🖼️ | **PNG, JPEG** | For titles and stills |
 | 🗣️ | **Speech to text** | Tiephoid's own model and trainer (CPU and GPU) |
 
-<sub>WMA sound still goes through Windows for now. 10-bit H.264 and more HEVC formats are on the
+<sub>WMA sound still goes through Windows for now. 4:2:2 H.264 and more HEVC formats are on the
 [roadmap](ROADMAP.md).</sub>
 
 ## ⌨️ Tools and keys

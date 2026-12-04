@@ -8,7 +8,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
    tool and a Crop / position tool on the preview; Finish as a dialog that also trims music running past the end.
 2. **Subject tracking panel**: pick the subject with a box on its own preview, see the tracked path and how sure
    the tracker is, and set how smoothly things follow it (masks, overlays, vertical reframing, later titles).
-3. **More formats in Tiephoid's own decoders**: 10-bit and 4:2:2 H.264, more HEVC formats (4:2:2, 4:4:4, 12-bit),
+3. **More formats in Tiephoid's own decoders**: 4:2:2 H.264, more HEVC formats (4:2:2, 4:4:4, 12-bit),
    the AV1 tools no sample has used yet.
 4. **Linux**: hardware decoding, and release builds that start on older Linux systems.
 5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.

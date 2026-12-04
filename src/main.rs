@@ -674,7 +674,8 @@ fn decode_video(args: &[String]) -> i32 {
 }
 
 /// `--h264-decode <file> <out.yuv> [max]`: decode every picture of the first
-/// H.264 stream in decoding order and write them to raw I420 in display order.
+/// H.264 stream in decoding order and write them to raw I420 in display order
+/// (deeper streams: 16-bit little-endian samples, as yuv420p10le).
 fn h264_decode(args: &[String]) -> i32 {
     let (Some(file), Some(out)) = (args.first(), args.get(1)) else {
         eprintln!("usage: --h264-decode <file> <out.yuv> [max frames]");
@@ -705,7 +706,7 @@ fn h264_decode(args: &[String]) -> i32 {
     let mut inflight: std::collections::VecDeque<(f64, media::h264::Decoded)> = std::collections::VecDeque::new();
     let mut failed = false;
     let mut finish = |pts: f64, d: media::h264::Decoded, frames: &mut Vec<(f64, Vec<u8>)>| match d.wait() {
-        Ok(f) => frames.push((pts, f.to_yuv8())),
+        Ok(f) => frames.push((pts, if f.bit_depth > 8 { f.to_yuv16le() } else { f.to_yuv8() })),
         Err(e) => {
             println!("picture (pts {pts:.3}): {e}");
             failed = true;

@@ -3,6 +3,7 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Added:** 10-bit H.264 (High 10, as cameras and screen recorders write it) is decoded by Tiephoid itself, bit for bit against ffmpeg (CABAC and CAVLC, B-frames, weighted prediction, interlaced, very low quantizers).
 - **Added:** compound clips: select several clips and right-click > Make a compound clip; they show as one block that moves, splits and deletes as one clip (a split cuts all of them). Open shows its clips again, Break apart gives them back as they were. Saved with the project, one undo step each.
 - **Changed:** an adjustment layer grades everything under it as one picture (overlays, picture-in-picture and the black around them together), in the preview and in exports, instead of each clip on its own.
 - **Added:** titles can follow a subject: in the Subject / tracking panel choose Title, select the subject's clip and track; the title at the playhead moves with the subject, each layer keeping its place relative to it (its keyframes over the tracked stretch).

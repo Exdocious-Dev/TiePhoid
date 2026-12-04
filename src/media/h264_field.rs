@@ -124,7 +124,7 @@ pub(super) fn weave_output(first: Frame, second: Frame, first_parity: u8, sps: &
         planes.push(Plane { data, stride: w, width: w, height: h });
     }
     let (width, height) = (top.width, (planes[0].height));
-    Frame { planes, width, height, bit_depth: 8, sub_x: true, sub_y: true }
+    Frame { planes, width, height, bit_depth: top.bit_depth, sub_x: true, sub_y: true }
 }
 
 impl H264Decoder {
