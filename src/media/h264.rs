@@ -311,8 +311,9 @@ fn parse_sps(d: &[u8]) -> HResult<(u32, Sps)> {
             }
         }
     }
-    if s.chroma_format_idc != 1 {
-        return Err(format!("H.264 chroma format {} is not supported yet (4:2:0 only)", s.chroma_format_idc));
+    if !(1..=2).contains(&s.chroma_format_idc) {
+        let name = if s.chroma_format_idc == 0 { "monochrome" } else { "4:4:4" };
+        return Err(format!("{name} H.264 is not supported yet (4:2:0 and 4:2:2 are)"));
     }
     if s.bit_depth > 10 {
         return Err(format!("{}-bit H.264 is not supported yet (8 and 10-bit are)", s.bit_depth));
@@ -486,14 +487,14 @@ struct MbInfo {
     qp: i32, // QPY used for deblocking (0 for I_PCM)
     chroma_pred: u8,
     cbf_luma: u16,      // per 4x4 block, raster order within the MB
-    cbf_chroma: [u8; 2], // per 2x2 chroma AC block, raster order
+    cbf_chroma: [u8; 2], // per chroma AC 4x4 block (2 wide, 2 or 4 high), raster order
     cbf_dc: u8,         // bit0 luma DC, bit1 Cb DC, bit2 Cr DC
     modes: [u8; 16],    // intra 4x4/8x8 modes per 4x4 (raster), 2 for others
     skip: bool,         // P_Skip / B_Skip
     direct16: bool,     // B_Skip / B_Direct_16x16
     direct8: u8,        // bit per 8x8 quadrant predicted in direct mode
     nzc: [u8; 16],      // CAVLC total_coeff per luma 4x4 (raster)
-    nzc_c: [[u8; 4]; 2], // CAVLC total_coeff per chroma AC 4x4 (raster)
+    nzc_c: [[u8; 8]; 2], // CAVLC total_coeff per chroma AC 4x4 (raster, 2 wide; 8 rows of them for 4:2:2)
     field: bool,        // MBAFF: a field macroblock (mb_field_decoding_flag of its pair)
     // deblocking parameters of the slice the MB belongs to
     disable_deblock: u8,
@@ -562,6 +563,10 @@ impl RefPic {
     }
     fn v(&self) -> &[Px] {
         self.planes[2].get()
+    }
+    /// Chroma rows per 8 of a macroblock's: 1 for 4:2:0, 2 for 4:2:2 (from the plane size).
+    fn cf(&self) -> usize {
+        (self.planes[1].get().len() / (self.w_mbs * 8 * self.h_mbs * 8).max(1)).max(1)
     }
     fn mv(&self) -> &[[[i16; 2]; 2]] {
         self.mv.get()
@@ -699,6 +704,8 @@ struct Pic {
     field: bool,
     /// Sample bit depth (8, or 10 for High 10).
     bd: u32,
+    /// Chroma format: 1 4:2:0, 2 4:2:2 (chroma rows = 8 * cf per macroblock).
+    cf: usize,
     /// An MBAFF frame (MbaffFrameFlag): macroblocks come in pairs, each pair
     /// coded as two frame or two field macroblocks. A pair (x, y) is stored in
     /// the macroblock slots (x, 2y) (top) and (x, 2y + 1) (bottom).
@@ -720,6 +727,7 @@ impl Pic {
     fn with_height(sps: &Sps, pps: &Pps, id: i32, h_mbs: usize) -> Pic {
         let (w, h) = (sps.width_mbs, h_mbs);
         let n4 = w * h * 16;
+        let cf = sps.chroma_format_idc as usize;
         let shared = Arc::new(RefPic {
             id,
             poc: 0,
@@ -727,7 +735,7 @@ impl Pic {
             parity: 0,
             w_mbs: w,
             h_mbs: h,
-            planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8]), Buf::new(vec![128; w * 8 * h * 8])],
+            planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8 * cf]), Buf::new(vec![128; w * 8 * h * 8 * cf])],
             mv: Buf::new(vec![[[0; 2]; 2]; n4]),
             refi: Buf::new(vec![[-1; 2]; n4]),
             refid: Buf::new(vec![[-1; 2]; n4]),
@@ -756,6 +764,7 @@ impl Pic {
             cqo: pps.chroma_qp_offset,
             field: false,
             bd: sps.bit_depth,
+            cf,
             mbaff: false,
             shared,
             next_mb: 0,
@@ -781,16 +790,21 @@ impl Pic {
     fn w4(&self) -> usize {
         self.w_mbs * 4
     }
+    /// Chroma rows of a macroblock (MbHeightC): 8, or 16 for 4:2:2.
+    fn cmh(&self) -> usize {
+        8 * self.cf
+    }
     /// Where macroblock `addr` writes its samples: (luma offset, luma stride, x, y,
     /// chroma offset, chroma stride, x, y). A field macroblock of an MBAFF frame
     /// works in its field: every other row from its parity's first one.
     fn geo(&self, addr: usize) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
         let (mbx, mby) = (addr % self.w_mbs, addr / self.w_mbs);
+        let ch = self.cmh();
         if self.mbaff && self.mbs[addr].field {
             let par = mby % 2;
-            (par * self.ys(), 2 * self.ys(), mbx * 16, (mby / 2) * 16, par * self.cs(), 2 * self.cs(), mbx * 8, (mby / 2) * 8)
+            (par * self.ys(), 2 * self.ys(), mbx * 16, (mby / 2) * 16, par * self.cs(), 2 * self.cs(), mbx * 8, (mby / 2) * ch)
         } else {
-            (0, self.ys(), mbx * 16, mby * 16, 0, self.cs(), mbx * 8, mby * 8)
+            (0, self.ys(), mbx * 16, mby * 16, 0, self.cs(), mbx * 8, mby * ch)
         }
     }
     /// An MBAFF field macroblock's parity: 1 top, 2 bottom (0: not one).
@@ -821,8 +835,9 @@ struct MbData {
     luma_dc: [i32; 16],
     luma: [[i32; 16]; 16], // per 4x4 block (raster block index), raster coefficients
     luma8: [[i32; 64]; 4],
-    chroma_dc: [[i32; 4]; 2],
-    chroma_ac: [[[i32; 16]; 4]; 2],
+    /// Chroma DC levels as coded (4 for 4:2:0, 8 for 4:2:2) and the AC blocks (raster, 2 wide).
+    chroma_dc: [[i32; 8]; 2],
+    chroma_ac: [[[i32; 16]; 8]; 2],
     pcm: Vec<Px>,
 }
 
@@ -840,8 +855,8 @@ impl MbData {
             luma_dc: [0; 16],
             luma: [[0; 16]; 16],
             luma8: [[0; 64]; 4],
-            chroma_dc: [[0; 4]; 2],
-            chroma_ac: [[[0; 16]; 4]; 2],
+            chroma_dc: [[0; 8]; 2],
+            chroma_ac: [[[0; 16]; 8]; 2],
             pcm: Vec::new(),
         }
     }
@@ -1129,7 +1144,10 @@ impl H264Decoder {
                 parity: 0,
                 w_mbs: w,
                 h_mbs: h,
-                planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8]), Buf::new(vec![128; w * 8 * h * 8])],
+                planes: {
+                    let cf = sps.chroma_format_idc as usize;
+                    [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8 * cf]), Buf::new(vec![128; w * 8 * h * 8 * cf])]
+                },
                 mv: Buf::new(vec![[[0; 2]; 2]; n4]),
                 refi: Buf::new(vec![[-1; 2]; n4]),
                 refid: Buf::new(vec![[-1; 2]; n4]),
@@ -1860,7 +1878,7 @@ fn output(pic: &Pic, sps: &Sps) -> Frame {
     let h = pic.h_mbs * 16 - ct - cb;
     let mut planes = Vec::new();
     for (i, src) in [&pic.y, &pic.u, &pic.v].iter().enumerate() {
-        let (ss, sh, ox, oy) = if i == 0 { (pic.ys(), pic.h_mbs * 16, cl, ct) } else { (pic.cs(), pic.h_mbs * 8, cl / 2, ct / 2) };
+        let (ss, sh, ox, oy) = if i == 0 { (pic.ys(), pic.h_mbs * 16, cl, ct) } else { (pic.cs(), pic.h_mbs * pic.cmh(), cl / 2, ct * pic.cf / 2) };
         let pw = ss - ox;
         let ph = sh - oy;
         let mut data = vec![0u16; pw * ph];
@@ -1872,7 +1890,7 @@ fn output(pic: &Pic, sps: &Sps) -> Frame {
         }
         planes.push(Plane { data, stride: pw, width: pw, height: ph });
     }
-    Frame { planes, width: w, height: h, bit_depth: pic.bd as u8, sub_x: true, sub_y: true }
+    Frame { planes, width: w, height: h, bit_depth: pic.bd as u8, sub_x: true, sub_y: pic.cf == 1 }
 }
 
 // ---------------------------------------------------------------------------
@@ -2286,7 +2304,7 @@ fn parse_intra<E: Entropy>(
     if mb_type == 25 {
         // I_PCM: byte-aligned raw samples, then re-initialise the engine.
         mb.kind = MbKind::Pcm;
-        mb.pcm = c.pcm();
+        mb.pcm = c.pcm(256 + 128 * pic.cf);
         *last_dqp = 0;
         let info = &mut pic.mbs[addr];
         info.kind = MbKind::Pcm;
@@ -2294,11 +2312,11 @@ fn parse_intra<E: Entropy>(
         info.cbp_luma = 15;
         info.cbp_chroma = 2;
         info.cbf_luma = 0xFFFF;
-        info.cbf_chroma = [0xF, 0xF];
+        info.cbf_chroma = [0xFF, 0xFF];
         info.cbf_dc = 7;
         info.modes = [2; 16];
         info.nzc = [16; 16];
-        info.nzc_c = [[16; 4]; 2];
+        info.nzc_c = [[16; 8]; 2];
         mb.qp = *qp;
         return Ok(mb);
     }
@@ -3110,12 +3128,13 @@ fn cbf_dc_inc(pic: &Pic, addr: usize, slice: u32, intra: bool, bit: u8) -> usize
 }
 
 fn cbf_chroma_ac_inc(pic: &Pic, addr: usize, slice: u32, intra: bool, plane: usize, cur: u8, bx: usize, by: usize) -> usize {
+    let mh = pic.cmh() as isize;
     let cond = |dx: isize, dy: isize| -> usize {
         let (x, y) = (bx as isize + dx, by as isize + dy);
-        if (0..2).contains(&x) && (0..2).contains(&y) {
+        if (0..2).contains(&x) && (0..mh / 4).contains(&y) {
             return ((cur >> (y * 2 + x)) & 1) as usize;
         }
-        match nb_loc(pic, addr, slice, loc4(x), loc4(y), 8, 8) {
+        match nb_loc(pic, addr, slice, loc4(x), loc4(y), 8, mh) {
             None => intra as usize,
             Some((a, xw, yw)) => {
                 let m = &pic.mbs[a];
@@ -3157,7 +3176,8 @@ fn residual_block(c: &mut Cabac, field: bool, cat: usize, cbf_inc: Option<usize>
     let mut i = 0;
     while i < num - 1 {
         let (si, li) = match cat {
-            3 => (i.min(2), i.min(2)),
+            // Chroma DC: Min(levelListIdx / NumC8x8, 2) (9-22); NumC8x8 = max / 4.
+            3 => ((i / (max / 4)).min(2), (i / (max / 4)).min(2)),
             5 => (sig8[i] as usize, LAST_CTX_8X8[i] as usize),
             _ => (i, i),
         };
@@ -3275,11 +3295,13 @@ fn cabac_residual(c: &mut Cabac, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
     }
     pic.mbs[addr].cbf_luma = cbf_luma;
     pic.mbs[addr].t8x8 = mb.t8x8;
+    // Chroma DC: 4 levels (2x2) for 4:2:0, 8 (2x4) for 4:2:2.
+    let ncd = 4 * pic.cf;
     if mb.cbp_chroma & 3 != 0 {
         for pl in 0..2 {
-            let mut l = [0i32; 4];
+            let mut l = [0i32; 8];
             let inc = cbf_dc_inc(pic, addr, slice, intra, 1 + pl as u8);
-            if residual_block(c, field, 3, Some(inc), 4, &mut l) {
+            if residual_block(c, field, 3, Some(inc), ncd, &mut l) {
                 cbf_dc |= 2 << pl;
                 mb.chroma_dc[pl] = l;
             }
@@ -3289,7 +3311,7 @@ fn cabac_residual(c: &mut Cabac, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
     if mb.cbp_chroma & 2 != 0 {
         for pl in 0..2 {
             let mut cur = 0u8;
-            for b in 0..4 {
+            for b in 0..ncd {
                 let (bx, by) = (b % 2, b / 2);
                 let inc = cbf_chroma_ac_inc(pic, addr, slice, intra, pl, cur, bx, by);
                 let mut l = [0i32; 15];
@@ -3378,7 +3400,8 @@ enum MbT {
 trait Entropy {
     fn mb_type(&mut self, slice_type: u32, pic: &Pic, left: Option<usize>, top: Option<usize>) -> HResult<MbT>;
     fn t8x8(&mut self, pic: &Pic, left: Option<usize>, top: Option<usize>) -> bool;
-    fn pcm(&mut self) -> Vec<Px>;
+    /// pcm_sample_luma / _chroma: `n` samples.
+    fn pcm(&mut self, n: usize) -> Vec<Px>;
     /// (prev_intra_pred_mode_flag, rem_intra_pred_mode)
     fn intra_mode(&mut self) -> (bool, u32);
     fn chroma_pred(&mut self, pic: &Pic, left: Option<usize>, top: Option<usize>) -> HResult<u8>;
@@ -3399,10 +3422,10 @@ impl Entropy for Cabac<'_> {
         let t8 = |a: Option<usize>| a.map(|a| pic.mbs[a].t8x8).unwrap_or(false) as usize;
         self.decision(399 + t8(left) + t8(top)) == 1
     }
-    fn pcm(&mut self) -> Vec<Px> {
+    fn pcm(&mut self, n: usize) -> Vec<Px> {
         self.r.byte_align();
         let bits = bd_shift() as u32 + 8;
-        let v = (0..384).map(|_| self.r.f(bits) as Px).collect();
+        let v = (0..n).map(|_| self.r.f(bits) as Px).collect();
         self.init_engine();
         v
     }
@@ -3478,9 +3501,11 @@ impl Cavlc<'_> {
 
 /// Prefix-free code lists, sorted by length: (code, length, value a, value b).
 struct VlcTables {
+    /// coeff_token by nC class: 0..3 (nC ranges), 4 (nC -1, 4:2:0 chroma DC), 5 (nC -2, 4:2:2 chroma DC).
     coeff: Vec<Vec<(u32, u8, u8, u8)>>,
     tz: Vec<Vec<(u32, u8, u8, u8)>>,
     tz_cdc: Vec<Vec<(u32, u8, u8, u8)>>,
+    tz_cdc422: Vec<Vec<(u32, u8, u8, u8)>>,
     run: Vec<Vec<(u32, u8, u8, u8)>>,
 }
 
@@ -3491,12 +3516,12 @@ fn vlc_tables() -> &'static VlcTables {
             v.sort_by_key(|e| e.1);
             v
         };
-        let coeff = (0..5)
+        let coeff = (0..6)
             .map(|t| {
                 let mut v = Vec::new();
                 for tc in 0..17 {
                     for t1 in 0..4 {
-                        let [code, len] = COEFF_TOKEN[t][tc][t1];
+                        let [code, len] = if t == 5 { super::h264_spec::COEFF_TOKEN_CDC422.get(tc).map_or([0, 0], |r| r[t1]) } else { COEFF_TOKEN[t][tc][t1] };
                         if len > 0 {
                             v.push((code as u32, len, tc as u8, t1 as u8));
                         }
@@ -3510,6 +3535,7 @@ fn vlc_tables() -> &'static VlcTables {
             coeff,
             tz: TOTAL_ZEROS.iter().map(|r| list(r)).collect(),
             tz_cdc: TOTAL_ZEROS_CDC.iter().map(|r| list(r)).collect(),
+            tz_cdc422: super::h264_spec::TOTAL_ZEROS_CDC422.iter().map(|r| list(r)).collect(),
             run: RUN_BEFORE.iter().map(|r| list(r)).collect(),
         }
     })
@@ -3533,6 +3559,7 @@ fn read_vlc(r: &mut BitReader, list: &[(u32, u8, u8, u8)]) -> Option<(u8, u8)> {
 fn cavlc_block(r: &mut BitReader, nc: i32, max: usize, out: &mut [i32]) -> HResult<u8> {
     let t = vlc_tables();
     let ti = match nc {
+        -2 => 5,
         -1 => 4,
         0..=1 => 0,
         2..=3 => 1,
@@ -3593,7 +3620,11 @@ fn cavlc_block(r: &mut BitReader, nc: i32, max: usize, out: &mut [i32]) -> HResu
         }
     }
     let mut zeros = if tc < max {
-        let tabs = if max == 4 { &t.tz_cdc[tc] } else { &t.tz[tc] };
+        let tabs = match max {
+            4 => &t.tz_cdc[tc],
+            8 => &t.tz_cdc422[tc],
+            _ => &t.tz[tc],
+        };
         read_vlc(r, tabs).ok_or("invalid total_zeros")?.0 as usize
     } else {
         0
@@ -3625,13 +3656,15 @@ fn cavlc_block(r: &mut BitReader, nc: i32, max: usize, out: &mut [i32]) -> HResu
 /// `cur` holds the counts decoded so far in the current MB.
 fn cavlc_nc(pic: &Pic, addr: usize, slice: u32, plane: usize, cur: &[u8], bx: usize, by: usize) -> i32 {
     let n = if plane == 0 { 4 } else { 2 };
+    // (Chroma blocks are 2 wide, and 2 or 4 high.)
+    let mh = if plane == 0 { 16 } else { pic.cmh() as isize };
     let get = |dx: isize, dy: isize| -> Option<i32> {
         let (x, y) = (bx as isize + dx, by as isize + dy);
         if x >= 0 && y >= 0 {
             return Some(cur[y as usize * n + x as usize] as i32);
         }
         let m4 = n as isize * 4;
-        let (a, xw, yw) = nb_loc(pic, addr, slice, loc4(x), loc4(y), m4, m4)?;
+        let (a, xw, yw) = nb_loc(pic, addr, slice, loc4(x), loc4(y), m4, if plane == 0 { m4 } else { mh })?;
         let m = &pic.mbs[a];
         let (xx, yy) = ((xw / 4) as usize, (yw / 4) as usize);
         Some(if plane == 0 { m.nzc[yy * 4 + xx] } else { m.nzc_c[plane - 1][yy * 2 + xx] } as i32)
@@ -3711,17 +3744,19 @@ fn cavlc_residual(c: &mut Cavlc, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
         info.cbf_luma = cbf_luma;
         info.t8x8 = mb.t8x8;
     }
+    // Chroma DC: 4 levels (2x2) for 4:2:0, 8 (2x4) for 4:2:2 (nC -1 / -2).
+    let ncd = 4 * pic.cf;
     if mb.cbp_chroma & 3 != 0 {
         for pl in 0..2 {
-            let mut l = [0i32; 4];
-            cavlc_block(&mut c.r, -1, 4, &mut l)?;
+            let mut l = [0i32; 8];
+            cavlc_block(&mut c.r, if pic.cf == 2 { -2 } else { -1 }, ncd, &mut l)?;
             mb.chroma_dc[pl] = l;
         }
     }
     if mb.cbp_chroma & 2 != 0 {
         for pl in 0..2 {
-            let mut cur = [0u8; 4];
-            for b in 0..4 {
+            let mut cur = [0u8; 8];
+            for b in 0..ncd {
                 let nc = cavlc_nc(pic, addr, slice, 1 + pl, &cur, b % 2, b / 2);
                 let mut l = [0i32; 16];
                 cur[b] = cavlc_block(&mut c.r, nc, 15, &mut l)?;
@@ -3750,10 +3785,10 @@ impl Entropy for Cavlc<'_> {
     fn t8x8(&mut self, _pic: &Pic, _left: Option<usize>, _top: Option<usize>) -> bool {
         self.r.flag()
     }
-    fn pcm(&mut self) -> Vec<Px> {
+    fn pcm(&mut self, n: usize) -> Vec<Px> {
         self.r.byte_align();
         let bits = bd_shift() as u32 + 8;
-        (0..384).map(|_| self.r.f(bits) as Px).collect()
+        (0..n).map(|_| self.r.f(bits) as Px).collect()
     }
     fn intra_mode(&mut self) -> (bool, u32) {
         let prev = self.r.flag();
@@ -3957,11 +3992,12 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
                 pic.y[yo + (py + y) * ys + px + x] = mb.pcm[y * 16 + x];
             }
         }
+        let ch = pic.cmh();
         for pl in 0..2 {
             let dst = if pl == 0 { &mut pic.u[co..] } else { &mut pic.v[co..] };
-            for y in 0..8 {
+            for y in 0..ch {
                 for x in 0..8 {
-                    dst[co + (cy + y) * cs + cx + x] = mb.pcm[256 + pl * 64 + y * 8 + x];
+                    dst[(cy + y) * cs + cx + x] = mb.pcm[256 + pl * 8 * ch + y * 8 + x];
                 }
             }
         }
@@ -3982,11 +4018,16 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
     // MBAFF: the left chroma rows 0-3 and 4-7 can come from different
     // macroblocks (a field macroblock beside a frame pair), and chroma DC
     // prediction asks per 4x4 block (8.3.4.1-3), so each half counts alone.
+    let cmh = pic.cmh();
     let has_l_c = if pic.mbaff && mb.kind != MbKind::Inter {
-        let half = |y0: isize| (y0..y0 + 4).all(|y| nb_loc(pic, addr, slice, -1, y, 8, 8).is_some_and(|(a, _, _)| ok(a)));
-        [half(0), half(4)]
+        let rows = |y0: isize| (y0..y0 + 4).all(|y| nb_loc(pic, addr, slice, -1, y, 8, cmh as isize).is_some_and(|(a, _, _)| ok(a)));
+        let mut v = [false; 4];
+        for (r, o) in v.iter_mut().enumerate().take(cmh / 4) {
+            *o = rows(4 * r as isize);
+        }
+        v
     } else {
-        [has_l, has_l]
+        [has_l; 4]
     };
     // Scaling uses QP' = QP + QpBdOffset (6 per bit above 8).
     let qp = mb.qp + 6 * bd_shift();
@@ -4094,15 +4135,35 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
         let qpc = chroma_qp(mb.qp, pic.cqo[pl]) + 6 * bd_shift();
         let dst = if pl == 0 { &mut pic.u[co..] } else { &mut pic.v[co..] };
         if mb.kind != MbKind::Inter {
-            pred_chroma(dst, cs, cx, cy, mb.chroma_pred, has_l_c, has_t, has_tl);
+            pred_chroma(dst, cs, cx, cy, mb.chroma_pred, cmh, has_l_c, has_t, has_tl);
         }
         let c = &mb.chroma_dc[pl];
-        let f = [c[0] + c[1] + c[2] + c[3], c[0] - c[1] + c[2] - c[3], c[0] + c[1] - c[2] - c[3], c[0] - c[1] - c[2] + c[3]];
         let wc = sl.scale4[inter * 3 + 1 + pl];
-        let ls = level_scale4((qpc % 6) as usize, 0, 0, &wc);
-        for b in 0..4 {
+        // DC values per 4x4 block (raster, 2 wide): 2x2 transform (8.5.11, 4:2:0)
+        // or 2x4 with the qP + 3 scaling (4:2:2).
+        let mut dc = [0i32; 8];
+        if pic.cf == 1 {
+            let f = [c[0] + c[1] + c[2] + c[3], c[0] - c[1] + c[2] - c[3], c[0] + c[1] - c[2] - c[3], c[0] - c[1] - c[2] + c[3]];
+            let ls = level_scale4((qpc % 6) as usize, 0, 0, &wc);
+            for b in 0..4 {
+                dc[b] = ((f[b] * ls) << (qpc / 6)) >> 5;
+            }
+        } else {
+            // c (8-305): rows of the 2x4 array from the coded order.
+            let cm = [[c[0], c[2]], [c[1], c[5]], [c[3], c[6]], [c[4], c[7]]];
+            const A4: [[i32; 4]; 4] = [[1, 1, 1, 1], [1, 1, -1, -1], [1, -1, -1, 1], [1, -1, 1, -1]];
+            let qdc = qpc + 3;
+            let ls = level_scale4((qdc % 6) as usize, 0, 0, &wc);
+            for i in 0..4 {
+                let g = [0, 1].map(|j| (0..4).map(|k| A4[i][k] * cm[k][j]).sum::<i32>());
+                for (j, f) in [g[0] + g[1], g[0] - g[1]].into_iter().enumerate() {
+                    dc[i * 2 + j] = if qdc >= 36 { (f * ls) << (qdc / 6 - 6) } else { (f * ls + (1 << (5 - qdc / 6))) >> (6 - qdc / 6) };
+                }
+            }
+        }
+        for b in 0..cmh / 2 {
             let mut blk = mb.chroma_ac[pl][b];
-            blk[0] = ((f[b] * ls) << (qpc / 6)) >> 5;
+            blk[0] = dc[b];
             dequant4(&mut blk, qpc, true, &wc);
             if blk.iter().any(|v| *v != 0) {
                 idct4(&mut blk);
@@ -4207,10 +4268,13 @@ fn mc_block(pic: &mut Pic, sl: &Slice, pos: (usize, usize, usize, usize, u8), px
     let refi = pic.refi[g];
     let mv = pic.mv[g];
     let mut luma = [[0 as Px; 256]; 2];
-    let mut chroma = [[[0 as Px; 64]; 2]; 2];
+    let mut chroma = [[[0 as Px; 128]; 2]; 2];
     let mx = maxv();
     let mut used = [false; 2];
-    let cn = n / 2;
+    // Chroma block: n/2 wide, n/2 (4:2:0) or n (4:2:2) high.
+    let cf = pic.cf;
+    let (cn, cnh) = (n / 2, n / 2 * cf);
+    let cyb = py * cf / 2;
     for list in 0..2 {
         if refi[list] < 0 {
             continue;
@@ -4222,19 +4286,25 @@ fn mc_block(pic: &mut Pic, sl: &Slice, pos: (usize, usize, usize, usize, u8), px
         // The reference may still be decoding: wait for the rows read here
         // (luma 6-tap: 3 below the block; chroma: 1 below, in luma rows).
         let luma_rows = py as i32 + (mv[list][1] as i32 >> 2) + n as i32 + 3;
-        let chroma_rows = (py / 2) as i32 + (mv[list][1] as i32 >> 3) + cn as i32 + 1;
-        r.ready.wait(luma_rows.max(2 * chroma_rows).max(1) as usize);
-        mc_luma(r, px as i32, py as i32, n, mv[list], &mut luma[list]);
-        let (cw, ch) = (r.w_mbs * 8, r.h_mbs * 8);
-        // Fields of opposite parity: the chroma vector moves a quarter sample (Table 8-10).
+        // (Chroma vectors in eighths of a chroma sample: 4:2:2's vertical
+        // quarter-sample luma vector is already in chroma samples, 8-232.)
         let mut cmv = mv[list];
-        match (if par != 0 { par } else { sl.parity }, r.parity) {
-            (1, 2) => cmv[1] -= 2,
-            (2, 1) => cmv[1] += 2,
-            _ => {}
+        if cf == 2 {
+            cmv[1] = cmv[1].wrapping_mul(2);
+        } else {
+            // Fields of opposite parity: the chroma vector moves a quarter sample (Table 8-10).
+            match (if par != 0 { par } else { sl.parity }, r.parity) {
+                (1, 2) => cmv[1] -= 2,
+                (2, 1) => cmv[1] += 2,
+                _ => {}
+            }
         }
-        mc_chroma(r.u(), cw, ch, px / 2, py / 2, cn, cmv, &mut chroma[list][0]);
-        mc_chroma(r.v(), cw, ch, px / 2, py / 2, cn, cmv, &mut chroma[list][1]);
+        let chroma_rows = cyb as i32 + (cmv[1] as i32 >> 3) + cnh as i32 + 1;
+        r.ready.wait(luma_rows.max(chroma_rows * 2 / cf as i32).max(1) as usize);
+        mc_luma(r, px as i32, py as i32, n, mv[list], &mut luma[list]);
+        let (cw, ch) = (r.w_mbs * 8, r.h_mbs * 8 * cf);
+        mc_chroma(r.u(), cw, ch, px / 2, cyb, cn, cnh, cmv, &mut chroma[list][0]);
+        mc_chroma(r.v(), cw, ch, px / 2, cyb, cn, cnh, cmv, &mut chroma[list][1]);
         used[list] = true;
     }
     if !used[0] && !used[1] {
@@ -4242,7 +4312,7 @@ fn mc_block(pic: &mut Pic, sl: &Slice, pos: (usize, usize, usize, usize, u8), px
     }
     let (yo, ys, co, cs, _) = pos;
     for plane in 0..3 {
-        let (size, stride, x0, y0, off) = if plane == 0 { (n, ys, px, py, yo) } else { (cn, cs, px / 2, py / 2, co) };
+        let (size, rows, stride, x0, y0, off) = if plane == 0 { (n, n, ys, px, py, yo) } else { (cn, cnh, cs, px / 2, cyb, co) };
         let srcs: [&[Px]; 2] = if plane == 0 { [&luma[0], &luma[1]] } else { [&chroma[0][plane - 1], &chroma[1][plane - 1]] };
         let w = weights(sl, refi, plane, par);
         let dst = match plane {
@@ -4250,7 +4320,7 @@ fn mc_block(pic: &mut Pic, sl: &Slice, pos: (usize, usize, usize, usize, u8), px
             1 => &mut pic.u,
             _ => &mut pic.v,
         };
-        for i in 0..size {
+        for i in 0..rows {
             for j in 0..size {
                 let k = i * size + j;
                 let v = if used[0] && used[1] {
@@ -4393,21 +4463,23 @@ fn mc_luma(r: &RefPic, px: i32, py: i32, n: usize, mv: [i16; 2], out: &mut [Px])
 }
 
 /// Chroma sample interpolation (8.4.2.2.2): 1/8-sample bilinear.
-fn mc_chroma(src: &[Px], pw: usize, ph: usize, cx: usize, cy: usize, n: usize, mv: [i16; 2], out: &mut [Px]) {
+/// Chroma sample interpolation (8.4.2.2.2) of an n x h block, `mv` in eighths.
+#[allow(clippy::too_many_arguments)]
+fn mc_chroma(src: &[Px], pw: usize, ph: usize, cx: usize, cy: usize, n: usize, h: usize, mv: [i16; 2], out: &mut [Px]) {
     let xi = cx as i32 + (mv[0] as i32 >> 3);
     let yi = cy as i32 + (mv[1] as i32 >> 3);
     let (fx, fy) = ((mv[0] & 7) as i32, (mv[1] & 7) as i32);
-    // (n + 1)^2 window, edge-clamped only when it leaves the picture
-    let ww = n + 1;
-    let mut win = [0 as Px; 9 * 9];
-    if xi >= 0 && yi >= 0 && xi as usize + ww <= pw && yi as usize + ww <= ph {
-        for r in 0..ww {
+    // (n + 1) x (h + 1) window, edge-clamped only when it leaves the picture
+    let (ww, wh) = (n + 1, h + 1);
+    let mut win = [0 as Px; 9 * 17];
+    if xi >= 0 && yi >= 0 && xi as usize + ww <= pw && yi as usize + wh <= ph {
+        for r in 0..wh {
             let s = (yi as usize + r) * pw + xi as usize;
             win[r * ww..r * ww + ww].copy_from_slice(&src[s..s + ww]);
         }
     } else {
         let (pwi, phi) = (pw as i32, ph as i32);
-        for r in 0..ww {
+        for r in 0..wh {
             let y = (yi + r as i32).clamp(0, phi - 1) as usize * pw;
             for c in 0..ww {
                 win[r * ww + c] = src[y + (xi + c as i32).clamp(0, pwi - 1) as usize];
@@ -4415,13 +4487,13 @@ fn mc_chroma(src: &[Px], pw: usize, ph: usize, cx: usize, cy: usize, n: usize, m
         }
     }
     if fx == 0 && fy == 0 {
-        for i in 0..n {
+        for i in 0..h {
             out[i * n..i * n + n].copy_from_slice(&win[i * ww..i * ww + n]);
         }
         return;
     }
     let (w00, w01, w10, w11) = ((8 - fx) * (8 - fy), fx * (8 - fy), (8 - fx) * fy, fx * fy);
-    for i in 0..n {
+    for i in 0..h {
         for j in 0..n {
             let o = i * ww + j;
             let v = w00 * win[o] as i32 + w01 * win[o + 1] as i32 + w10 * win[o + ww] as i32 + w11 * win[o + ww + 1] as i32;
@@ -4663,14 +4735,14 @@ fn pred16(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, has_l: bo
 /// `has_lh`: the left samples of chroma rows 0-3 / 4-7 can be used (they differ
 /// only in MBAFF); DC prediction asks per 4x4 block (the other modes are only
 /// coded where their neighbours exist).
-fn pred_chroma(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, has_lh: [bool; 2], has_t: bool, has_tl: bool) {
+fn pred_chroma(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, ch: usize, has_lh: [bool; 4], has_t: bool, has_tl: bool) {
     let mx = maxv();
     let t = |i: usize| dst[(y - 1) * stride + x + i] as i32;
     let l = |i: usize| dst[(y + i) * stride + x - 1] as i32;
-    let mut out = [0 as Px; 64];
+    let mut out = [0 as Px; 128];
     match mode {
         0 => {
-            for b in 0..4 {
+            for b in 0..ch / 2 {
                 let (xo, yo) = ((b % 2) * 4, (b / 2) * 4);
                 let has_l = has_lh[b / 2];
                 let st: i32 = if has_t { (0..4).map(|i| t(xo + i)).sum() } else { 0 };
@@ -4708,14 +4780,14 @@ fn pred_chroma(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, has_
             }
         }
         1 => {
-            for i in 0..8 {
+            for i in 0..ch {
                 for j in 0..8 {
                     out[i * 8 + j] = l(i) as Px;
                 }
             }
         }
         2 => {
-            for i in 0..8 {
+            for i in 0..ch {
                 for j in 0..8 {
                     out[i * 8 + j] = t(j) as Px;
                 }
@@ -4725,23 +4797,27 @@ fn pred_chroma(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, has_
             let tl = if has_tl { dst[(y - 1) * stride + x - 1] as i32 } else { 0 };
             let tt = |i: isize| if i < 0 { tl } else { t(i as usize) };
             let ll = |i: isize| if i < 0 { tl } else { l(i as usize) };
+            // 8.3.4.4: yCF = 4 for 4:2:2 (16 rows).
+            let ycf = if ch == 16 { 4isize } else { 0 };
             let mut h = 0;
             let mut v = 0;
             for k in 0..4isize {
                 h += (k + 1) as i32 * (tt(4 + k) - tt(2 - k));
-                v += (k + 1) as i32 * (ll(4 + k) - ll(2 - k));
             }
-            let a = 16 * (l(7) + t(7));
+            for k in 0..4 + ycf {
+                v += (k + 1) as i32 * (ll(4 + ycf + k) - ll(2 + ycf - k));
+            }
+            let a = 16 * (l(ch - 1) + t(7));
             let b = (34 * h + 32) >> 6;
-            let c = (34 * v + 32) >> 6;
-            for i in 0..8i32 {
+            let c = ((34 - 29 * (ch == 16) as i32) * v + 32) >> 6;
+            for i in 0..ch as i32 {
                 for j in 0..8i32 {
-                    out[(i * 8 + j) as usize] = ((a + b * (j - 3) + c * (i - 3) + 16) >> 5).clamp(0, mx) as Px;
+                    out[(i * 8 + j) as usize] = ((a + b * (j - 3) + c * (i - 3 - ycf as i32) + 16) >> 5).clamp(0, mx) as Px;
                 }
             }
         }
     }
-    for i in 0..8 {
+    for i in 0..ch {
         dst[(y + i) * stride + x..(y + i) * stride + x + 8].copy_from_slice(&out[i * 8..i * 8 + 8]);
     }
 }
@@ -4824,9 +4900,11 @@ fn deblock_mb(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
         // dir 0: vertical edges, 1: horizontal edges
         let nbr = if dir == 0 { left } else { top };
         let mut bss = [[0i32; 4]; 4];
-        // Luma
+        // Luma. (4:2:2 chroma uses the strengths of horizontal luma edges 4 and
+        // 12 too, so those are found even where an 8x8 transform skips them.)
+        let chroma_only = |e: usize| e % 2 == 1 && m.t8x8;
         for e in 0..4 {
-            if e > 0 && m.t8x8 && e % 2 == 1 {
+            if e > 0 && chroma_only(e) && !(pic.cf == 2 && dir == 1) {
                 continue;
             }
             let p_mb = if e == 0 {
@@ -4844,16 +4922,22 @@ fn deblock_mb(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
                 bs[k] = boundary_strength(pic, p_mb, addr, py * w4 + px, qy * w4 + qx, e == 0, dir == 0);
             }
             bss[e] = bs;
-            if bs == [0; 4] {
+            if bs == [0; 4] || (e > 0 && chroma_only(e)) {
                 continue;
             }
             let qpav = (pic.mbs[p_mb].qp + m.qp + 1) >> 1;
             let ys = pic.ys();
             filter_edge(planes.get(0), ys, mbx * 16, mby * 16, dir, e * 4, 16, bs, qpav, m.alpha_off, m.beta_off, false);
         }
-        // Chroma: edges 0 and 4 use the strengths of luma edges 0 and 8
-        for e in 0..2 {
-            let bs = bss[e * 2];
+        // Chroma: edge k (every 4 chroma samples) uses the strengths of the luma
+        // edge holding luma sample (2x, y) (4:2:2) or (2x, 2y) (4:2:0): vertical
+        // edges 0 and 4 take luma edges 0 and 8; horizontal ones 0 / 8 (4:2:0)
+        // or 0 / 4 / 8 / 12 (4:2:2).
+        let ch = pic.cmh();
+        let n_edges = if dir == 1 && pic.cf == 2 { 4 } else { 2 };
+        for e in 0..n_edges {
+            let le = if n_edges == 4 { e } else { e * 2 };
+            let bs = bss[le];
             if bs == [0; 4] {
                 continue;
             }
@@ -4863,7 +4947,8 @@ fn deblock_mb(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
                 let qpp = chroma_qp(pic.mbs[p_mb].qp, pic.cqo[pl]);
                 let qpq = chroma_qp(m.qp, pic.cqo[pl]);
                 let qpav = (qpp + qpq + 1) >> 1;
-                filter_edge(planes.get(1 + pl), cs, mbx * 8, mby * 8, dir, e * 4, 8, bs, qpav, m.alpha_off, m.beta_off, true);
+                let len = if dir == 0 { ch } else { 8 };
+                filter_edge(planes.get(1 + pl), cs, mbx * 8, mby * ch, dir, e * 4, len, bs, qpav, m.alpha_off, m.beta_off, true);
             }
         }
     }
@@ -4872,7 +4957,7 @@ fn deblock_mb(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
 /// MBAFF: the macroblock slot holding luma (or chroma, `chroma`) row `yy` of
 /// pair column `px`, and the row inside that macroblock.
 fn mbaff_mb_at(pic: &Pic, px: usize, yy: usize, chroma: bool) -> (usize, usize) {
-    let (h, w) = (if chroma { 16 } else { 32 }, pic.w_mbs);
+    let (h, w) = (if chroma { 2 * pic.cmh() } else { 32 }, pic.w_mbs);
     let (py, local) = (yy / h, yy % h);
     let top = 2 * py * w + px;
     if pic.mbs[top].field {
@@ -4974,10 +5059,13 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
             }
         }
     }
-    let yc_i = (y_i + 1) / 2;
+    // Chroma rows: (yI + SubHeightC - 1) / SubHeightC; chroma row c takes the
+    // strength of the luma row of the same field holding (2x, SubHeightC * y).
+    let cf = pic.cf;
+    let yc_i = if cf == 2 { y_i } else { (y_i + 1) / 2 };
     for (ei, xe) in [(0usize, 0usize), (2, 4)] {
-        for c in 0..8 {
-            let k = if f { 2 * c } else { 4 * (c / 2) + c % 2 };
+        for c in 0..pic.cmh() {
+            let k = if cf == 2 { c } else if f { 2 * c } else { 4 * (c / 2) + c % 2 };
             let bs = vbs[ei][k];
             if bs == 0 {
                 continue;
@@ -4994,22 +5082,25 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
     }
     // Horizontal edges: the top edge (a frame macroblock under a field pair:
     // twice, once per field), then the inner ones.
-    let mut edges: Vec<(usize, bool)> = Vec::new();
+    // (edge row, field filtering, luma filtered too: 4:2:2 chroma also needs
+    // the strengths of luma rows 4 and 12 where an 8x8 transform skips them).
+    let mut edges: Vec<(usize, bool, bool)> = Vec::new();
     if top_ok {
         if !f && bot == 0 && pic.mbs[(2 * py - 1) * w + px].field {
-            edges.extend([(0, true), (1, true)]);
+            edges.extend([(0, true, true), (1, true, true)]);
         } else {
-            edges.push((0, f));
+            edges.push((0, f, true));
         }
     }
     if m.disable_deblock != 1 {
         for ye in [4usize, 8, 12] {
-            if !(m.t8x8 && ye % 8 == 4) {
-                edges.push((ye, f));
+            let luma = !(m.t8x8 && ye % 8 == 4);
+            if luma || cf == 2 {
+                edges.push((ye, f, luma));
             }
         }
     }
-    for (ye, fm) in edges {
+    for (ye, fm, luma) in edges {
         let d = 1 + fm as usize;
         let mb_edge = ye <= 1;
         let yq0 = y_i + d * ye - ye % 2;
@@ -5022,16 +5113,18 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
             let gq = pic.g4(addr, k / 4, qrow / 4);
             let bs = bs_mbaff(pic, pm, addr, gp, gq, mb_edge, false);
             *hb = bs;
-            if bs > 0 {
+            if bs > 0 && luma {
                 let (ia, a, b) = params((qp_of(pm, 0) + m.qp + 1) >> 1);
                 if a > 0 && b > 0 {
                     filter_samples(planes.get(0), yq0 * ys + x_i + k, (d * ys) as isize, bs, ia, a, b, false);
                 }
             }
         }
-        // Chroma: the top edge(s) and the edge at chroma row 4 (luma row 8).
+        // Chroma: the top edge(s), and the inner ones: chroma row 4 (luma row 8)
+        // for 4:2:0, rows 4 / 8 / 12 (the same luma rows) for 4:2:2.
         let ce = match ye {
             0 | 1 => Some(ye),
+            _ if cf == 2 => Some(ye),
             8 => Some(4),
             _ => None,
         };

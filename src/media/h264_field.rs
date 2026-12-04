@@ -35,7 +35,9 @@ pub(super) struct Half {
     pub frame_num: u32,
 }
 
-fn new_ref(id: i32, w: usize, h: usize, poc: i32, frame_num: u32, parity: u8) -> RefPic {
+/// `cf`: chroma rows per 8 of a macroblock's (1 4:2:0, 2 4:2:2).
+#[allow(clippy::too_many_arguments)]
+fn new_ref(id: i32, w: usize, h: usize, cf: usize, poc: i32, frame_num: u32, parity: u8) -> RefPic {
     let n4 = w * h * 16;
     RefPic {
         id,
@@ -44,7 +46,7 @@ fn new_ref(id: i32, w: usize, h: usize, poc: i32, frame_num: u32, parity: u8) ->
         parity,
         w_mbs: w,
         h_mbs: h,
-        planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8]), Buf::new(vec![128; w * 8 * h * 8])],
+        planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8 * cf]), Buf::new(vec![128; w * 8 * h * 8 * cf])],
         mv: Buf::new(vec![[[0; 2]; 2]; n4]),
         refi: Buf::new(vec![[-1; 2]; n4]),
         refid: Buf::new(vec![[-1; 2]; n4]),
@@ -60,7 +62,7 @@ fn new_ref(id: i32, w: usize, h: usize, poc: i32, frame_num: u32, parity: u8) ->
 /// Field `p` (0 top, 1 bottom) of a decoded frame, as a picture of its own.
 fn split(f: &Arc<RefPic>, p: usize, id: i32, poc: i32) -> RefPic {
     f.ready.wait(usize::MAX);
-    let mut r = new_ref(id, f.w_mbs, f.h_mbs / 2, poc, f.frame_num, p as u8 + 1);
+    let mut r = new_ref(id, f.w_mbs, f.h_mbs / 2, f.cf(), poc, f.frame_num, p as u8 + 1);
     r.src = ColSrc::Frame(f.clone());
     for (i, src) in [f.y(), f.u(), f.v()].into_iter().enumerate() {
         let w = if i == 0 { f.w_mbs * 16 } else { f.w_mbs * 8 };
@@ -80,7 +82,7 @@ fn split(f: &Arc<RefPic>, p: usize, id: i32, poc: i32) -> RefPic {
 fn weave(t: &Arc<RefPic>, b: &Arc<RefPic>, id: i32, poc: i32) -> RefPic {
     t.ready.wait(usize::MAX);
     b.ready.wait(usize::MAX);
-    let mut r = new_ref(id, t.w_mbs, t.h_mbs * 2, poc, t.frame_num, 0);
+    let mut r = new_ref(id, t.w_mbs, t.h_mbs * 2, t.cf(), poc, t.frame_num, 0);
     r.src = ColSrc::Fields([t.clone(), b.clone()]);
     for i in 0..3 {
         let w = if i == 0 { t.w_mbs * 16 } else { t.w_mbs * 8 };
@@ -110,7 +112,9 @@ pub(super) fn weave_output(first: Frame, second: Frame, first_parity: u8, sps: &
     let mut planes = Vec::new();
     for i in 0..3 {
         let (t, b) = (&top.planes[i], &bot.planes[i]);
-        let (cct, ccb) = if i == 0 { (ct, cb) } else { (ct / 2, cb / 2) };
+        // (Chroma rows: half the luma ones for 4:2:0, as many for 4:2:2.)
+        let sub = if i > 0 && top.sub_y { 2 } else { 1 };
+        let (cct, ccb) = (ct / sub, cb / sub);
         let full = t.height + b.height;
         let h = full.saturating_sub(cct + ccb).max(1);
         let w = t.width;
@@ -124,7 +128,7 @@ pub(super) fn weave_output(first: Frame, second: Frame, first_parity: u8, sps: &
         planes.push(Plane { data, stride: w, width: w, height: h });
     }
     let (width, height) = (top.width, (planes[0].height));
-    Frame { planes, width, height, bit_depth: top.bit_depth, sub_x: true, sub_y: true }
+    Frame { planes, width, height, bit_depth: top.bit_depth, sub_x: true, sub_y: top.sub_y }
 }
 
 impl H264Decoder {
@@ -477,7 +481,7 @@ impl H264Decoder {
             }
             self.stores.retain(|s| s.mark != [0, 0]);
             let id = self.new_pic_id();
-            let p = new_ref(id, sps.width_mbs, sps.height_mbs, 0, f, 0);
+            let p = new_ref(id, sps.width_mbs, sps.height_mbs, sps.chroma_format_idc as usize, 0, f, 0);
             p.decoded.set(usize::MAX);
             p.ready.set(usize::MAX);
             self.stores.push(Store { frame_num: f, frame: Some(Arc::new(p)), fields: [None, None], mark: [1, 1], lt: 0, poc: [0, 0] });
