@@ -44,14 +44,21 @@ fn patch(img: &[u8], w: usize, x: i32, y: i32, pw: usize, ph: usize) -> Vec<f32>
 /// The subject's middle in each picture (pixels), starting at `start` in
 /// `frames[0]`, with a patch of `pw` x `ph` pixels. Each next picture: the
 /// closest match within REACH of the last place.
+#[cfg(test)]
 pub fn follow(frames: &[Vec<u8>], w: usize, h: usize, start: (f32, f32), pw: usize, ph: usize) -> Vec<(f32, f32)> {
+    follow_reach(frames, w, h, start, pw, ph, REACH).into_iter().map(|p| (p.0, p.1)).collect()
+}
+
+/// `follow` with how far the subject may move between looks (`reach`), and how
+/// sure each step is (0..1: how well the best match fits).
+pub fn follow_reach(frames: &[Vec<u8>], w: usize, h: usize, start: (f32, f32), pw: usize, ph: usize, reach: i32) -> Vec<(f32, f32, f32)> {
     let (pw, ph) = (pw.clamp(8, w / 2), ph.clamp(8, h / 2));
     let clampx = |x: i32| x.clamp(0, (w - pw) as i32);
     let clampy = |y: i32| y.clamp(0, (h - ph) as i32);
     let (mut x, mut y) = (clampx((start.0 - pw as f32 / 2.0).round() as i32), clampy((start.1 - ph as f32 / 2.0).round() as i32));
     let Some(first) = frames.first() else { return Vec::new() };
     let mut tpl = patch(first, w, x, y, pw, ph);
-    let mut out = vec![(x as f32 + pw as f32 / 2.0, y as f32 + ph as f32 / 2.0)];
+    let mut out = vec![(x as f32 + pw as f32 / 2.0, y as f32 + ph as f32 / 2.0, 1.0)];
     for f in &frames[1..] {
         let sad = |cx: i32, cy: i32| -> f32 {
             let p = patch(f, w, cx, cy, pw, ph);
@@ -59,8 +66,8 @@ pub fn follow(frames: &[Vec<u8>], w: usize, h: usize, start: (f32, f32), pw: usi
         };
         // Coarse (every 2 pixels), then the neighbours of the best.
         let mut best = (x, y, f32::MAX);
-        for dy in (-REACH..=REACH).step_by(2) {
-            for dx in (-REACH..=REACH).step_by(2) {
+        for dy in (-reach..=reach).step_by(2) {
+            for dx in (-reach..=reach).step_by(2) {
                 let (cx, cy) = (clampx(x + dx), clampy(y + dy));
                 let s = sad(cx, cy);
                 if s < best.2 {
@@ -84,9 +91,48 @@ pub fn follow(frames: &[Vec<u8>], w: usize, h: usize, start: (f32, f32), pw: usi
         for (t, n) in tpl.iter_mut().zip(&now) {
             *t = *t * 0.75 + n * 0.25;
         }
-        out.push((x as f32 + pw as f32 / 2.0, y as f32 + ph as f32 / 2.0));
+        // Sure: a match within a few levels per pixel on average.
+        let sure = (1.0 - best.2 / (pw * ph) as f32 / 40.0).clamp(0.0, 1.0);
+        out.push((x as f32 + pw as f32 / 2.0, y as f32 + ph as f32 / 2.0, sure));
     }
     out
+}
+
+/// How a track follows its subject (the Subject / tracking panel).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrackSettings {
+    /// 0 snaps to every look .. 1 eases a lot (no snapping).
+    pub smooth: f32,
+    /// Moves smaller than this share of the picture are held still.
+    pub dead: f32,
+    /// How far (pixels of the 320-wide copy) the subject may move between looks.
+    pub reach: i32,
+}
+
+impl Default for TrackSettings {
+    fn default() -> Self {
+        TrackSettings { smooth: 0.5, dead: 0.005, reach: REACH }
+    }
+}
+
+/// Eases a tracked path (time, x, y as shares): small moves under `dead` held,
+/// the rest followed at a rate set by `smooth`, once forwards and once
+/// backwards so it doesn't lag behind the subject.
+pub fn smooth_path(path: &mut [(f64, f32, f32)], set: &TrackSettings) {
+    let k = 1.0 - set.smooth.clamp(0.0, 1.0) * 0.9;
+    let pass = |p: &mut dyn Iterator<Item = &mut (f64, f32, f32)>| {
+        let mut held: Option<(f32, f32)> = None;
+        for q in p {
+            let (hx, hy) = held.unwrap_or((q.1, q.2));
+            let (dx, dy) = (q.1 - hx, q.2 - hy);
+            let (nx, ny) = if (dx * dx + dy * dy).sqrt() < set.dead { (hx, hy) } else { (hx + dx * k, hy + dy * k) };
+            q.1 = nx;
+            q.2 = ny;
+            held = Some((nx, ny));
+        }
+    };
+    pass(&mut path.iter_mut());
+    pass(&mut path.iter_mut().rev());
 }
 
 /// What a track moves: the clip's own shape (mask), or an overlay clip
@@ -104,7 +150,11 @@ pub struct TrackJob {
     pub mode: TrackMode,
     pub done: Arc<AtomicU32>,
     pub total: u32,
-    rx: Receiver<Result<Vec<(f64, f32, f32)>, String>>,
+    /// The clip whose pictures are followed (for the panel's path).
+    pub base: u64,
+    /// After a forward track, the same back from where it started (Both ways).
+    pub then_back: Option<f64>,
+    rx: Receiver<Result<Vec<(f64, f32, f32, f32)>, String>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -161,6 +211,60 @@ impl Editor {
         self.spawn_track(id, TrackMode::Follow { base: b.id }, &b, t, (u, v), (size, size), backwards)
     }
 
+    /// The Subject / tracking panel's start: the subject box (shares of the base
+    /// picture) followed from `t`, driving an overlay's place (the selected clip
+    /// over another) or the selected clip's own mask. `both`: forwards, then back.
+    pub fn start_subject_both(&mut self, t: f64) -> String {
+        let m = self.start_subject(t, false);
+        if let Some(j) = self.tracking.as_mut() {
+            j.then_back = Some(t);
+        }
+        m
+    }
+
+    pub fn start_subject(&mut self, t: f64, backwards: bool) -> String {
+        let Some((cx, cy, bw, bh)) = self.track_box else { return "Drag a box around the subject on the tracking preview first".into() };
+        let Some(id) = self.selected.iter().copied().find(|i| self.clip(*i).is_some_and(|c| c.kind == TrackKind::Video)) else {
+            return "Select the clip to move (an overlay over the subject's clip, or the clip with the mask)".into();
+        };
+        let Some(o) = self.clip(id).cloned() else { return String::new() };
+        let t = if t >= o.start && t < o.end() { t } else { o.start };
+        match self.track_drive {
+            1 => {
+                let c = o;
+                if c.speed <= 0.0 || c.reverse {
+                    return "Tracking works on clips playing forwards".into();
+                }
+                if super::compose::keyed_fx(&c, t).mask.is_none() {
+                    return "Put a shape on the clip first (Inspector > mask, e.g. with a blur), then track it".into();
+                }
+                self.spawn_track(id, TrackMode::Mask, &c, t, (cx, cy), (bw, bh), backwards)
+            }
+            2 => self.start_reframe(id),
+            _ => {
+                let Some(b) = under(self, &o, t).or_else(|| (o.speed > 0.0 && !o.reverse).then(|| o.clone())) else {
+                    return "Put the overlay over another video clip (a track above it)".into();
+                };
+                if b.id == o.id {
+                    return "Select the overlay (a sticker, logo or title clip above the subject's clip) to make it follow".into();
+                }
+                self.spawn_track(id, TrackMode::Follow { base: b.id }, &b, t, (cx, cy), (bw, bh), backwards)
+            }
+        }
+    }
+
+    /// The clip whose picture the panel shows and tracks: the selected clip's
+    /// clip below (overlay mode), else the selected clip itself.
+    pub fn subject_base(&self, t: f64) -> Option<Clip> {
+        let o = self.selected.iter().filter_map(|i| self.clip(*i)).find(|c| c.kind == TrackKind::Video)?.clone();
+        if self.track_drive == 0 {
+            if let Some(b) = under(self, &o, t) {
+                return Some(b);
+            }
+        }
+        Some(o)
+    }
+
     /// Reads clip `src`'s pictures (from `t` to its end, or from its start
     /// to `t`) and follows the patch at `at` (shares of its picture).
     #[allow(clippy::too_many_arguments)]
@@ -176,6 +280,7 @@ impl Editor {
             return if backwards { "The playhead is at the clip's start: nothing to track back to".into() } else { "Too little of the clip left to track".into() };
         }
         let path = m.info.path.clone();
+        let reach = self.track_set.reach.clamp(4, 48);
         let total = ((to - from) * RATE).ceil().max(1.0) as u32;
         let (pw, ph) = ((patch.0 * W as f32) as usize, (patch.1 * h as f32) as usize);
         let start = (at.0 * W as f32, at.1 * h as f32);
@@ -203,15 +308,15 @@ impl Editor {
                     frames.reverse();
                     times.reverse();
                 }
-                let at = follow(&frames, W, h, start, pw, ph);
-                Ok(times.into_iter().zip(at).map(|(s, (x, y))| (s, x / W as f32, y / h as f32)).collect())
+                let at = follow_reach(&frames, W, h, start, pw, ph, reach);
+                Ok(times.into_iter().zip(at).map(|(s, (x, y, c))| (s, x / W as f32, y / h as f32, c)).collect())
             })();
             let _ = tx.send(res);
         });
         if let Err(e) = started {
             return format!("Couldn't start: {e}");
         }
-        self.tracking = Some(TrackJob { clip: target, mode, done, total, rx, cancel });
+        self.tracking = Some(TrackJob { clip: target, mode, done, total, base: src.id, then_back: None, rx, cancel });
         match (mode, backwards) {
             (TrackMode::Mask, false) => "Tracking the shape from the playhead to the clip's end...".into(),
             (TrackMode::Mask, true) => "Tracking the shape from the playhead back to the clip's start...".into(),
@@ -224,14 +329,27 @@ impl Editor {
     pub fn poll_track(&mut self) -> Option<String> {
         let res = self.tracking.as_ref()?.rx.try_recv().ok()?;
         let job = self.tracking.take()?;
-        Some(match res {
+        let msg = match res {
             Err(e) => format!("Couldn't track: {e}"),
             Ok(path) if path.len() < 2 => "Too little of the clip to track".into(),
-            Ok(path) => match job.mode {
-                TrackMode::Mask => self.apply_track(job.clip, &path),
-                TrackMode::Follow { base } => self.apply_follow(job.clip, base, &path),
-            },
-        })
+            Ok(raw) => {
+                // The panel shows the path with how sure each step was; the keyframes are eased.
+                self.track_path = (job.base, raw.clone());
+                let mut path: Vec<(f64, f32, f32)> = raw.iter().map(|p| (p.0, p.1, p.2)).collect();
+                path.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let set = self.track_set;
+                smooth_path(&mut path, &set);
+                match job.mode {
+                    TrackMode::Mask => self.apply_track(job.clip, &path),
+                    TrackMode::Follow { base } => self.apply_follow(job.clip, base, &path),
+                }
+            }
+        };
+        if let Some(t) = job.then_back {
+            let m2 = self.start_subject(t, true);
+            return Some(format!("{msg}; {m2}"));
+        }
+        Some(msg)
     }
 
     /// Writes the tracked places (source time, shape middle x, y as shares
@@ -393,5 +511,19 @@ mod tests {
         assert!((mk.cx - 0.42).abs() < 0.01 && mid.blur == 20.0, "{mk:?}");
         e.undo();
         assert!(e.clip(id).unwrap().keys.is_empty());
+    }
+
+    /// Smoothing holds jitter under the still zone, eases jumps, and doesn't lag
+    /// (it runs both ways): a step ends up centred on the step.
+    #[test]
+    fn smoothing_holds_jitter_and_eases_jumps() {
+        let set = TrackSettings { smooth: 0.8, dead: 0.01, reach: 14 };
+        let mut p: Vec<(f64, f32, f32)> = (0..20).map(|i| (i as f64, 0.5 + if i % 2 == 0 { 0.003 } else { -0.003 }, 0.5)).collect();
+        smooth_path(&mut p, &set);
+        assert!(p.iter().all(|q| (q.1 - p[0].1).abs() < 1e-6), "jitter held still: {:?}", &p[..4]);
+        let mut j: Vec<(f64, f32, f32)> = (0..20).map(|i| (i as f64, if i < 10 { 0.2 } else { 0.8 }, 0.5)).collect();
+        smooth_path(&mut j, &set);
+        assert!(j[9].1 > 0.2 && j[10].1 < 0.8, "eased, not snapped");
+        assert!((j[9].1 + j[10].1 - 1.0).abs() < 0.2, "about centred on the step: {} {}", j[9].1, j[10].1);
     }
 }

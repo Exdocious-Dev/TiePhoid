@@ -153,7 +153,7 @@ impl Default for Dock {
             }
         };
         put(&mut d, Slot::Left, &[PanelId::MediaLibrary, PanelId::Effects, PanelId::Transitions, PanelId::Titles]);
-        put(&mut d, Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview]);
+        put(&mut d, Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview, PanelId::Tracking]);
         put(&mut d, Slot::Right, &[PanelId::Inspector, PanelId::History, PanelId::Transcript, PanelId::Areas]);
         put(&mut d, Slot::BottomLeft, &[PanelId::Tools]);
         put(&mut d, Slot::BottomCenter, &[PanelId::Timeline]);

@@ -613,6 +613,14 @@ pub struct Editor {
     pub multicam_view: bool,
     /// A clip's effect shape being tracked.
     pub tracking: Option<super::track::TrackJob>,
+    /// The Subject / tracking panel: the subject box (centre x, y, size w, h as
+    /// shares of the picture), what it drives (0 overlay, 1 mask, 2 reframe),
+    /// its settings, the last path (its clip; source time, x, y, how sure) and a box being drawn.
+    pub track_box: Option<(f32, f32, f32, f32)>,
+    pub track_drive: u8,
+    pub track_set: super::track::TrackSettings,
+    pub track_path: (u64, Vec<(f64, f32, f32, f32)>),
+    pub track_drag: Option<(f32, f32)>,
     /// A clip being reframed for vertical.
     pub reframe: Option<super::reframe::ReframeJob>,
     /// A colour match being worked out (Match colours).
@@ -930,6 +938,11 @@ impl Default for Editor {
             color_match: None,
             reframe: None,
             tracking: None,
+            track_box: None,
+            track_drive: 0,
+            track_set: Default::default(),
+            track_path: (0, Vec::new()),
+            track_drag: None,
             multicam: Vec::new(),
             multicam_view: false,
             favourites: Default::default(),

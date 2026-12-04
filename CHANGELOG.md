@@ -3,6 +3,7 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Added:** the **Subject / tracking** panel (a tab beside the previews; Window > Show All Panels brings it into an older layout): the subject's clip at the playhead, drag a box around the subject, then track forward, back or both ways. Its path shows over the picture (green where the tracker was sure, orange where it wasn't); it drives an overlay's place, the clip's mask or the vertical reframe. Smoothness, a still zone and the search reach set how it follows: eased, without jitter or snapping.
 - **Added:** three tools: **Speed** (G: drag across a clip for a speed ramp, click for one or for a point on it), **Keyframe** (E: click a clip to keyframe its picture there; click a diamond to go there, Alt+click removes it) and **Crop / position** (C: on the program preview, drag the selected clip to move it, a corner to resize, a side to crop, Alt+drag to turn; a keyframed clip changes its keyframe at the playhead).
 - **Changed:** Finish opens a small dialog: cut the flagged areas, and (on by default) cut music and ambience that runs past the end of the video and titles, with a short fade-out.
 - **Changed:** after installing, updating or repairing, **Launch Tiephoid** starts the installed copy and closes the window that installed it (asking to save unsaved work first), so no old window is left open.

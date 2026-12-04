@@ -24,10 +24,11 @@ pub enum PanelId {
     Transitions,
     Titles,
     Areas,
+    Tracking,
 }
 
 impl PanelId {
-    pub const COUNT: usize = 13;
+    pub const COUNT: usize = 14;
     pub const ALL: [PanelId; Self::COUNT] = [
         PanelId::MediaLibrary,
         PanelId::Effects,
@@ -42,6 +43,7 @@ impl PanelId {
         PanelId::Transitions,
         PanelId::Titles,
         PanelId::Areas,
+        PanelId::Tracking,
     ];
     pub fn index(self) -> usize {
         self as usize
@@ -61,6 +63,7 @@ impl PanelId {
             PanelId::Transitions => "Transitions",
             PanelId::Titles => "Titles",
             PanelId::Areas => "Areas",
+            PanelId::Tracking => "Subject / tracking",
         }
     }
 }
@@ -122,6 +125,7 @@ fn draw_one(ui: &mut Ui, ed: &mut Editor, p: PanelId, r: Rect, out: &mut Vec<Act
         PanelId::Transitions => super::effects_panel::transitions_panel(ui, ed, r, out),
         PanelId::Titles => super::titles_tab::titles_tab(ui, ed, r, out),
         PanelId::Areas => super::areas_panel::panel(ui, ed, r, out),
+        PanelId::Tracking => super::tracking_panel::panel(ui, ed, r, out),
     }
 }
 

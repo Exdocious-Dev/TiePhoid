@@ -61,7 +61,8 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
   pointer and everything on the footage stays with it; speed 0.25x to 4x, freeze frames, Reverse, keep pitch
 - **Edit by text** (delete words in the transcript to cut them), **cut fillers**, multicam, hold the last frame
 - Position, size, crop, turn, opacity and blend modes, all keyframed; adjustment layers
-- Masks (rectangle, ellipse, path), chroma key, **tracking** (a mask or an overlay follows its subject)
+- Masks (rectangle, ellipse, path), chroma key, **subject tracking** with its own panel and preview (an overlay,
+  a mask or the vertical crop follows the subject, smoothly)
 - **Reframe for vertical**, stabilization, scene detection; scrubbing with sound, J / L shuttle
 
 </td>
