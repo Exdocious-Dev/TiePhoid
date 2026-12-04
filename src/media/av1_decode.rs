@@ -5391,7 +5391,7 @@ impl Av1Decoder {
                                 self.ref_mf[i] = m.clone();
                             }
                         }
-                        out.push(Shown::Pending(f));
+                        out.push(Shown::with_grain(f, &h, &self.hp.seq));
                         continue;
                     }
                     if o.kind == ObuType::Frame {
@@ -5498,21 +5498,34 @@ impl Av1Decoder {
         }
         self.hp.finish_frame(&h);
         if h.show_frame {
-            out.push(Shown::Pending(slot));
+            out.push(Shown::with_grain(slot, &h, &self.hp.seq));
         }
         Ok(())
     }
 }
 
-/// A frame to show: decoded, or still being decoded on its own thread.
+/// A frame to show: decoded, or still being decoded on its own thread; with
+/// the film grain to add to the shown picture (7.18.3), if any.
 pub enum Shown {
     Pending(FrameSlot),
+    Grain(FrameSlot, Box<super::av1_frame::FilmGrain>, bool),
 }
 
 impl Shown {
+    /// `slot` shown with frame header `h`'s film grain (when the stream has grain
+    /// and the frame applies it; light previews skip it).
+    fn with_grain(slot: FrameSlot, h: &FrameHeader, seq: &SequenceHeader) -> Shown {
+        if seq.film_grain_params_present && h.film_grain.apply_grain && !super::light_decode() {
+            // MC_IDENTITY (matrix_coefficients 0) changes the restricted chroma range.
+            Shown::Grain(slot, Box::new(h.film_grain.clone()), seq.color.matrix_coefficients == 0)
+        } else {
+            Shown::Pending(slot)
+        }
+    }
+
     pub fn is_ready(&self) -> bool {
         match self {
-            Shown::Pending(s) => s.is_ready(),
+            Shown::Pending(s) | Shown::Grain(s, ..) => s.is_ready(),
         }
     }
 
@@ -5520,6 +5533,7 @@ impl Shown {
     pub fn wait(self) -> DResult<std::sync::Arc<Frame>> {
         match self {
             Shown::Pending(s) => s.wait(),
+            Shown::Grain(s, fg, identity) => s.wait().map(|f| Arc::new(super::av1_grain::apply(&f, &fg, identity))),
         }
     }
 }
@@ -5663,7 +5677,7 @@ pub fn decode_frame(
         run_tiles(&mut d, fh, tile_groups)?;
         hand_out(&mut d, parsed);
     }
-    // decode_frame_wrapup: loop filter, CDEF, loop restoration (superres unused here)
+    // decode_frame_wrapup (7.4): loop filter, CDEF, superres upscaling, loop restoration
     let t_tiles = t0.elapsed();
     if !light {
         d.loop_filter();
@@ -5675,6 +5689,13 @@ pub fn decode_frame(
         d.cdef();
     }
     let t_cdef = t0.elapsed();
+    // Superres (7.16): CdefFrame and CurrFrame widened to the upscaled width.
+    let pre_cdef = if fh.use_superres {
+        d.frame.planes = upscale(seq, fh, &d.frame.planes);
+        pre_cdef.map(|p| upscale(seq, fh, &p))
+    } else {
+        pre_cdef
+    };
     if let Some(pre_cdef) = pre_cdef {
         let cdef_frame = d.frame.planes.clone();
         d.loop_restoration(&pre_cdef, &cdef_frame);
@@ -5688,6 +5709,45 @@ pub fn decode_frame(
         eprintln!("[av1] (motion comp. {mc:.1} ms, pred {pre:.1} ms, recon {rec:.1} ms) alloc {:.1} ms, tiles {:.1} ms, loopfilter {:.1} ms, cdef {:.1} ms", t_alloc.as_secs_f64() * 1e3, (t_tiles - t_alloc).as_secs_f64() * 1e3, (t_lf - t_tiles).as_secs_f64() * 1e3, (t_cdef - t_lf).as_secs_f64() * 1e3);
     }
     Ok(d.frame)
+}
+
+/// The upscaling process (7.16): each plane widened from FrameWidth to
+/// UpscaledWidth with the 8-tap superres filter (new planes, padded like the
+/// decoded ones but to the upscaled width).
+fn upscale(seq: &SequenceHeader, fh: &FrameHeader, planes: &[Plane]) -> Vec<Plane> {
+    let c = &seq.color;
+    let max = (1i32 << c.bit_depth) - 1;
+    let sb = if seq.use_128x128_superblock { 128 } else { 64 };
+    planes
+        .iter()
+        .enumerate()
+        .map(|(plane, src)| {
+            let sub_x = if plane > 0 { c.subsampling_x as u32 } else { 0 };
+            let down_w = round2(fh.frame_width as i64, sub_x);
+            let up_w = round2(fh.upscaled_width as i64, sub_x);
+            let step = ((down_w << SUPERRES_SCALE_BITS) + up_w / 2) / up_w;
+            let err = up_w * step - (down_w << SUPERRES_SCALE_BITS);
+            let initial = ((-((up_w - down_w) << (SUPERRES_SCALE_BITS - 1)) + up_w / 2) / up_w + (1 << (SUPERRES_EXTRA_BITS - 1)) - err / 2) & ((1 << SUPERRES_SCALE_BITS) - 1);
+            let max_x = ((fh.mi_cols as i64 >> sub_x) * 4 - 1).min(src.width as i64 - 1);
+            let pw = ((fh.upscaled_width as usize).div_ceil(sb) * sb + sb) >> sub_x;
+            let mut out = Plane::new(pw.max(src.width), src.height);
+            for y in 0..src.height {
+                let row = &src.data[y * src.stride..y * src.stride + src.width];
+                for x in 0..up_w {
+                    let sx = -(1i64 << SUPERRES_SCALE_BITS) + initial + x * step;
+                    let px = sx >> SUPERRES_SCALE_BITS;
+                    let sub = ((sx & ((1 << SUPERRES_SCALE_BITS) - 1)) >> SUPERRES_EXTRA_BITS) as usize;
+                    let mut sum = 0i32;
+                    for (k, &f) in Upscale_Filter[sub].iter().enumerate() {
+                        let xx = (px + k as i64 - SUPERRES_FILTER_OFFSET as i64).clamp(0, max_x) as usize;
+                        sum += row[xx] as i32 * f as i32;
+                    }
+                    out.set(x as usize, y, ((sum + 64) >> 7).clamp(0, max) as u16);
+                }
+            }
+            out
+        })
+        .collect()
 }
 
 /// The parse results the next frames need: frame_end_update_cdf (the saved

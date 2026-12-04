@@ -6,10 +6,9 @@
 //! Like the intra stages, names follow the specification so each step can be
 //! checked against it. Overlapped motion (OBMC), warped motion (local and
 //! global, 7.10.4, 7.11.3.5 - 7.11.3.10) and temporal motion vector
-//! projection (7.9, 7.10.2.5-6, 7.19-7.20) are decoded. Tools not handled
-//! here (masked / distance compound, inter-intra, skip mode) are refused
-//! when a frame header enables them, so a stream that needs them reports
-//! "not supported" instead of decoding wrongly.
+//! projection (7.9, 7.10.2.5-6, 7.19-7.20) are decoded, as are masked /
+//! distance compound, inter-intra and skip mode (checked against libaom
+//! streams that force each tool on).
 
 use super::*;
 use std::sync::Arc;

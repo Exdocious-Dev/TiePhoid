@@ -45,7 +45,17 @@ impl Av1Source {
             if take {
                 let (t, f) = self.ready.pop_front().expect("checked above");
                 let f = f.wait()?;
-                return Ok(Some((t, std::sync::Arc::try_unwrap(f).unwrap_or_else(|a| (*a).clone()))));
+                let mut f = std::sync::Arc::try_unwrap(f).unwrap_or_else(|a| (*a).clone());
+                if f.planes.len() == 1 {
+                    // Monochrome: neutral 4:2:0 chroma, so the frame reads like any other.
+                    let (cw, ch) = (f.width.div_ceil(2), f.height.div_ceil(2));
+                    let mid = 1u16 << (f.bit_depth - 1);
+                    for _ in 0..2 {
+                        f.planes.push(super::av1_decode::Plane { data: vec![mid; cw * ch], stride: cw, width: cw, height: ch });
+                    }
+                    (f.sub_x, f.sub_y) = (true, true);
+                }
+                return Ok(Some((t, f)));
             }
             if self.eof {
                 return Ok(None);

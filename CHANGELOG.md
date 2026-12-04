@@ -3,6 +3,8 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Added:** AV1 film grain (the grain an encoder took out is put back, as the stream asks) and AV1 superres (frames coded narrower and widened on decode), bit for bit against ffmpeg. Every other AV1 tool was checked the same way with streams that force it on.
+- **Fixed:** monochrome AV1 video could stop the preview.
 - **Added:** HEVC in 4:2:2, 4:4:4, 12-bit and monochrome (the range extension formats, as x265, cameras and screen recorders write them) is decoded by Tiephoid itself, bit for bit against ffmpeg. Streams using the rarer range-extension coding tools say which tool is missing.
 - **Fixed:** some HEVC streams (B-frames with 8x4 / 4x8 blocks) could show smeared blocks: a merge candidate was compared with leftovers of a list it doesn't use.
 - **Added:** 10-bit H.264 (High 10, as cameras and screen recorders write it) is decoded by Tiephoid itself, bit for bit against ffmpeg (CABAC and CAVLC, B-frames, weighted prediction, interlaced, very low quantizers).

@@ -16,6 +16,7 @@ pub mod av1;
 pub mod av1_decode;
 pub mod av1_source;
 pub mod av1_frame;
+pub mod av1_grain;
 pub mod bits;
 pub mod flac;
 pub mod h264;

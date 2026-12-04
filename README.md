@@ -159,7 +159,7 @@ Tiephoid's own code behind them.
 
 | | Format | Status |
 |---|---|---|
-| 🎞️ | **AV1** | Every coding tool, 8 and 10-bit; 1080p60 OBS recordings at ~99 fps on the CPU |
+| 🎞️ | **AV1** | Every coding tool (film grain and superres too), 8 and 10-bit, 4:2:2 / 4:4:4, monochrome; 1080p60 OBS recordings at ~99 fps on the CPU |
 | 🎞️ | **HEVC / H.265** | Main, Main 10 and the range extensions: 4:2:2, 4:4:4, 12-bit, monochrome; 4K60 on the CPU |
 | 🎞️ | **H.264** | Baseline, Main, High, **High 10** (10-bit); CABAC and CAVLC; **interlaced 1080i** (field pictures and MBAFF); frame-exact playback |
 | 🎞️ | **VP9** | Profiles 0-3, 8 to 12-bit; transparent WebM |
