@@ -141,6 +141,8 @@ pub fn smooth_path(path: &mut [(f64, f32, f32)], set: &TrackSettings) {
 pub enum TrackMode {
     Mask,
     Follow { base: u64 },
+    /// Title `index` (in the edit's titles) follows the subject in the clip.
+    Title { index: usize },
 }
 
 /// A track being worked out.
@@ -241,6 +243,15 @@ impl Editor {
                 self.spawn_track(id, TrackMode::Mask, &c, t, (cx, cy), (bw, bh), backwards)
             }
             2 => self.start_reframe(id),
+            3 => {
+                let Some(index) = self.titles.iter().position(|ti| t >= ti.start && t < ti.end) else {
+                    return "Put the playhead on the title that should follow (and select the subject's video clip)".into();
+                };
+                if o.speed <= 0.0 || o.reverse {
+                    return "Tracking works on clips playing forwards".into();
+                }
+                self.spawn_track(id, TrackMode::Title { index }, &o, t, (cx, cy), (bw, bh), backwards)
+            }
             _ => {
                 let Some(b) = under(self, &o, t).or_else(|| (o.speed > 0.0 && !o.reverse).then(|| o.clone())) else {
                     return "Put the overlay over another video clip (a track above it)".into();
@@ -251,6 +262,43 @@ impl Editor {
                 self.spawn_track(id, TrackMode::Follow { base: b.id }, &b, t, (cx, cy), (bw, bh), backwards)
             }
         }
+    }
+
+    /// A title follows a tracked subject (source time, x, y as shares of clip
+    /// `base`'s picture): each of its layers keeps its offset from the subject
+    /// at the first tracked moment; their keyframes in the tracked stretch are
+    /// replaced (one undo step).
+    pub fn apply_title_follow(&mut self, index: usize, base: u64, path: &[(f64, f32, f32)]) -> String {
+        let Some(b) = self.clip(base).cloned() else { return "The subject's clip is gone".into() };
+        let Some(title) = self.titles.get(index).cloned() else { return "The title is gone".into() };
+        // The subject on the frame, at title time.
+        let pts: Vec<(f64, f32, f32)> = path
+            .iter()
+            .map(|&(s, u, v)| {
+                let t = b.t_at(s);
+                let x = keyed(&b, t);
+                (t - title.start, 0.5 + x.x + (u - 0.5) * x.scale, 0.5 + x.y + (v - 0.5) * x.scale)
+            })
+            .filter(|p| p.0 >= 0.0 && p.0 <= title.end - title.start)
+            .collect();
+        if pts.len() < 2 {
+            return "The track and the title don't overlap in time".into();
+        }
+        self.record_edit("Title follows the subject");
+        let (t0, t1) = (pts[0].0.min(pts[pts.len() - 1].0), pts[0].0.max(pts[pts.len() - 1].0));
+        let first = pts.iter().min_by(|a, c| a.0.total_cmp(&c.0)).copied().unwrap_or(pts[0]);
+        let ti = &mut self.titles[index];
+        for layer in &mut ti.design.layers {
+            let s0 = layer.state(first.0);
+            let (ox, oy) = (s0.x - first.1, s0.y - first.2);
+            let states: Vec<_> = pts.iter().map(|p| (p.0, layer.state(p.0), p.1, p.2)).collect();
+            layer.keys.retain(|k| k.t < t0 - 1e-6 || k.t > t1 + 1e-6);
+            for (tt, st, x, y) in states {
+                layer.keys.push(super::design::Key { t: tt, x: x + ox, y: y + oy, ..st });
+            }
+            layer.keys.sort_by(|a, c| a.t.total_cmp(&c.t));
+        }
+        format!("The title follows the subject over {:.1} s ({} keyframes per layer)", t1 - t0, pts.len())
     }
 
     /// The clip whose picture the panel shows and tracks: the selected clip's
@@ -342,6 +390,7 @@ impl Editor {
                 match job.mode {
                     TrackMode::Mask => self.apply_track(job.clip, &path),
                     TrackMode::Follow { base } => self.apply_follow(job.clip, base, &path),
+                    TrackMode::Title { index } => self.apply_title_follow(index, job.clip, &path),
                 }
             }
         };
@@ -525,5 +574,30 @@ mod tests {
         smooth_path(&mut j, &set);
         assert!(j[9].1 > 0.2 && j[10].1 < 0.8, "eased, not snapped");
         assert!((j[9].1 + j[10].1 - 1.0).abs() < 0.2, "about centred on the step: {} {}", j[9].1, j[10].1);
+    }
+
+    /// A title follows a tracked subject: its layer moves by what the subject
+    /// moved, from where it was; one undo puts it back.
+    #[test]
+    fn a_title_follows_the_subject() {
+        use crate::app::editor::{tests_support, TrackKind};
+        let mut e = Editor::default();
+        let a = tests_support::add(&mut e, 1, 10.0);
+        e.insert_media(a, 0.0, None);
+        let v = e.clips.iter().find(|c| c.kind == TrackKind::Video).unwrap().id;
+        e.titles.push(crate::app::titles::Title { start: 2.0, end: 6.0, design: crate::app::design::builtin_presets()[0].clone() });
+        let x0 = e.titles[0].design.layers[0].state(1.0).x;
+        let keys_before = e.titles[0].design.layers[0].keys.clone();
+        // The subject goes from the middle to 0.2 further right between 3 s and 5 s.
+        let path: Vec<(f64, f32, f32)> = (0..=20).map(|i| (3.0 + i as f64 * 0.1, 0.5 + 0.01 * i as f32, 0.5)).collect();
+        let msg = e.apply_title_follow(0, v, &path);
+        assert!(msg.starts_with("The title follows"), "{msg}");
+        // (Title time: the track covers 1..3 s of the title, which starts at 2 s.)
+        let l = &e.titles[0].design.layers[0];
+        assert!((l.state(1.0).x - x0).abs() < 1e-4, "starts where it was: {} vs {x0}", l.state(1.0).x);
+        assert!((l.state(3.0).x - (x0 + 0.2)).abs() < 1e-3, "moved with the subject: {}", l.state(3.0).x);
+        assert!((l.state(2.0).x - (x0 + 0.1)).abs() < 1e-3, "in between too");
+        e.undo();
+        assert_eq!(e.titles[0].design.layers[0].keys, keys_before, "undo puts it back");
     }
 }

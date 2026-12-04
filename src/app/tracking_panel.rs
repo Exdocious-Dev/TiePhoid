@@ -106,6 +106,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         ("Overlay", "The selected clip (a sticker, logo or title above the subject's clip) follows the subject"),
         ("Mask", "The selected clip's mask (e.g. a blur over a face) follows the subject"),
         ("Reframe", "The vertical 9:16 crop follows the subject (Reframe for vertical)"),
+        ("Title", "The title at the playhead follows the subject (select the subject's video clip): each layer keeps its place relative to it"),
     ]
     .into_iter()
     .enumerate()
