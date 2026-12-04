@@ -98,7 +98,7 @@ impl Finisher {
                 // it got (its slot must be filled, and this worker must live on).
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| j.st.finish(&j.sps, &j.pps)));
                 prof_add(1, t0);
-                let pic = Arc::new(std::mem::replace(&mut j.st.pic, Picture { w: 0, h: 0, cw: 0, ch: 0, planes: [Vec::new(), Vec::new(), Vec::new()], bit_depth: 8, crop: [0; 4] }));
+                let pic = Arc::new(std::mem::replace(&mut j.st.pic, Picture { w: 0, h: 0, cw: 0, ch: 0, planes: [Vec::new(), Vec::new(), Vec::new()], bit_depth: 8, crop: [0; 4], fmt: 1 }));
                 j.slot.set(pic.clone());
                 j.st.motion_shared = None;
                 if done_tx.send((seq, Decoded { pic, poc: j.poc, cvs: j.cvs }, j.st)).is_err() {
@@ -334,9 +334,7 @@ impl HevcDecoder {
     /// A grey stand-in for a reference picture the stream lost (8.3.3).
     fn missing(&mut self, sps: &Sps, poc: i32) -> usize {
         let (w, h) = (sps.width as usize, sps.height as usize);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        let g = 1u16 << (sps.bit_depth - 1);
-        let pic = Picture { w, h, cw, ch, planes: [vec![g; w * h], vec![g; cw * ch], vec![g; cw * ch]], bit_depth: sps.bit_depth, crop: [0; 4] };
+        let pic = Picture::blank(sps, 1u16 << (sps.bit_depth - 1));
         let w4 = w.div_ceil(4);
         self.next_id += 1;
         self.dpb.push(DpbPic { pic: Arc::new(PicSlot::ready(Arc::new(pic))), motion: Arc::new(vec![Stored::default(); w4 * h.div_ceil(4)]), poc, id: self.next_id, mark: Mark::Short, w4 });
@@ -437,11 +435,23 @@ mod tests {
             }
             return;
         }
+        // TIEPHOID_HEVC_DUMP=<file>: our pictures as raw planes (same layout as the reference).
+        if let Ok(dump) = std::env::var("TIEPHOID_HEVC_DUMP") {
+            let mut v = Vec::new();
+            for p in &out {
+                for c in 0..p.pic.comps() {
+                    for x in p.pic.cropped(c).2 {
+                        if p.pic.bit_depth > 8 { v.extend_from_slice(&x.to_le_bytes()) } else { v.push(x as u8) }
+                    }
+                }
+            }
+            std::fs::write(dump, v).unwrap();
+        }
         let mut off = 0;
         let mut bad_pics = 0;
         for (i, p) in out.iter().enumerate() {
             let mut line = format!("picture {i} (poc {}):", p.poc);
-            for c in 0..3 {
+            for c in 0..p.pic.comps() {
                 // 8-bit references are bytes; deeper ones (yuv420p10le) two bytes per sample.
                 let (w, h, plane) = p.pic.cropped(c);
                 let bytes = if p.pic.bit_depth > 8 { 2 } else { 1 };

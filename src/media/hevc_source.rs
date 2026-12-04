@@ -21,16 +21,24 @@ pub struct HevcSource {
     eof: bool,
 }
 
-/// A decoded picture, cropped, as Tiephoid's planar frame.
+/// A decoded picture, cropped, as Tiephoid's planar frame (grey pictures
+/// get neutral 4:2:0 chroma).
 pub fn to_frame(p: &super::hevc_ctu::Picture) -> Frame {
-    let planes: Vec<Plane> = (0..3)
+    let mut planes: Vec<Plane> = (0..p.comps())
         .map(|c| {
             let (w, h, data) = p.cropped(c);
             Plane { data, stride: w, width: w, height: h }
         })
         .collect();
     let (width, height) = (planes[0].width, planes[0].height);
-    Frame { planes, width, height, bit_depth: p.bit_depth as u8, sub_x: true, sub_y: true }
+    if p.fmt == 0 {
+        let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
+        for _ in 0..2 {
+            planes.push(Plane { data: vec![1 << (p.bit_depth - 1); cw * ch], stride: cw, width: cw, height: ch });
+        }
+    }
+    let (sx, sy) = super::hevc_ctu::chroma_shift(p.fmt.max(1));
+    Frame { planes, width, height, bit_depth: p.bit_depth as u8, sub_x: sx == 1, sub_y: sy == 1 }
 }
 
 impl HevcSource {
@@ -111,7 +119,8 @@ impl HevcSource {
 
 #[cfg(test)]
 mod tests {
-    /// TIEPHOID_HEVC_MP4=<mp4/mkv> TIEPHOID_HEVC_MP4_REF=<ffmpeg yuv420p of it>: every
+    /// TIEPHOID_HEVC_MP4=<mp4/mkv> TIEPHOID_HEVC_MP4_REF=<ffmpeg raw yuv of it, in
+    /// its own format (16-bit little-endian samples above 8 bits)>: every
     /// frame in display order, and again after a seek, matches the reference.
     #[test]
     fn container_frames_match_the_reference() {
@@ -121,11 +130,12 @@ mod tests {
         let v = info.video().unwrap().clone();
         let reference = std::fs::read(rf).unwrap();
         let mut src = super::HevcSource::open(path, v.index).unwrap();
-        let frame_bytes = |fr: &super::Frame| fr.planes.iter().map(|p| p.width * p.height).sum::<usize>();
+        let bytes = |fr: &super::Frame| if fr.bit_depth > 8 { 2 } else { 1 };
+        let frame_bytes = |fr: &super::Frame| fr.planes.iter().map(|p| p.width * p.height).sum::<usize>() * bytes(fr);
         let same = |fr: &super::Frame, k: usize| -> bool {
             let n = frame_bytes(fr);
             let r = &reference[k * n..(k + 1) * n];
-            let mine: Vec<u8> = fr.planes.iter().flat_map(|p| p.data.iter().map(|&x| x as u8)).collect();
+            let mine: Vec<u8> = fr.planes.iter().flat_map(|p| p.data.iter().flat_map(|&x| if bytes(fr) == 2 { x.to_le_bytes().to_vec() } else { vec![x as u8] })).collect();
             mine == r
         };
         let t0 = std::time::Instant::now();

@@ -10,7 +10,8 @@ use super::hevc_intra::{chroma_mode, filter_refs, intra_predict, luma_mode, mpm_
 use super::hevc_residual::{intra_scan_idx, residual_coding, ResidualParams};
 use super::hevc_inter::{amvp, interpolate, merge, weighted, Motion, MvEnv, RefPic, Stored, Weights};
 
-/// A decoded picture: planes of `bit_depth`-bit samples (4:2:0 for now).
+/// A decoded picture: planes of `bit_depth`-bit samples, chroma as `fmt`
+/// says (0 grey: no chroma planes, 1 4:2:0, 2 4:2:2, 3 4:4:4).
 #[derive(Clone)]
 pub struct Picture {
     pub w: usize,
@@ -21,14 +22,51 @@ pub struct Picture {
     pub bit_depth: u32,
     /// Conformance window (luma samples): left, right, top, bottom.
     pub crop: [usize; 4],
+    pub fmt: u32,
+}
+
+/// Chroma subsampling shifts (log2 SubWidthC, SubHeightC) of chroma format `fmt`.
+pub fn chroma_shift(fmt: u32) -> (usize, usize) {
+    match fmt {
+        1 => (1, 1),
+        2 => (1, 0),
+        _ => (0, 0),
+    }
 }
 
 impl Picture {
+    /// A picture for `sps`, every sample `fill`.
+    pub fn blank(sps: &Sps, fill: u16) -> Picture {
+        let (w, h) = (sps.width as usize, sps.height as usize);
+        let fmt = sps.chroma_array_type();
+        let (cw, ch) = Picture::chroma_size(fmt, w, h);
+        Picture { w, h, cw, ch, planes: [vec![fill; w * h], vec![fill; cw * ch], vec![fill; cw * ch]], bit_depth: sps.bit_depth, crop: [0; 4], fmt }
+    }
+
+    /// Chroma plane size of a w x h picture in format `fmt` (0 x 0 for grey).
+    pub fn chroma_size(fmt: u32, w: usize, h: usize) -> (usize, usize) {
+        if fmt == 0 {
+            return (0, 0);
+        }
+        let (sx, sy) = chroma_shift(fmt);
+        ((w + sx) >> sx, (h + sy) >> sy)
+    }
+
+    /// Number of colour planes (1 for grey).
+    pub fn comps(&self) -> usize {
+        if self.fmt == 0 { 1 } else { 3 }
+    }
+
+    /// Subsampling shifts of plane `c`.
+    pub fn shift(&self, c: usize) -> (usize, usize) {
+        if c == 0 { (0, 0) } else { chroma_shift(self.fmt) }
+    }
+
     /// Plane `c` cropped to the conformance window, at full bit depth.
     pub fn cropped(&self, c: usize) -> (usize, usize, Vec<u16>) {
-        let sub = if c == 0 { 0 } else { 1 };
+        let (sx, sy) = self.shift(c);
         let (pw, ph) = if c == 0 { (self.w, self.h) } else { (self.cw, self.ch) };
-        let (l, r, t, b) = (self.crop[0] >> sub, self.crop[1] >> sub, self.crop[2] >> sub, self.crop[3] >> sub);
+        let (l, r, t, b) = (self.crop[0] >> sx, self.crop[1] >> sx, self.crop[2] >> sy, self.crop[3] >> sy);
         let (w, h) = (pw - l - r, ph - t - b);
         let mut v = Vec::with_capacity(w * h);
         for y in t..t + h {
@@ -40,9 +78,9 @@ impl Picture {
     /// Plane `c` cropped to the conformance window, as 8-bit samples (tests / previews).
     #[cfg(test)]
     pub fn cropped8(&self, c: usize) -> (usize, usize, Vec<u8>) {
-        let sub = if c == 0 { 0 } else { 1 };
+        let (sx, sy) = self.shift(c);
         let (pw, ph) = if c == 0 { (self.w, self.h) } else { (self.cw, self.ch) };
-        let (l, r, t, b) = (self.crop[0] >> sub, self.crop[1] >> sub, self.crop[2] >> sub, self.crop[3] >> sub);
+        let (l, r, t, b) = (self.crop[0] >> sx, self.crop[1] >> sx, self.crop[2] >> sy, self.crop[3] >> sy);
         let (w, h) = (pw - l - r, ph - t - b);
         let shift = self.bit_depth.saturating_sub(8);
         let mut v = Vec::with_capacity(w * h);
@@ -193,10 +231,9 @@ struct Xform {
 impl PicState {
     pub fn new(sps: &Sps, pps: &Pps) -> PicState {
         let (w, h) = (sps.width as usize, sps.height as usize);
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         let (w4, h4) = (w.div_ceil(4), h.div_ceil(4));
         let crop = [sps.crop[0] as usize, sps.crop[1] as usize, sps.crop[2] as usize, sps.crop[3] as usize];
-        let pic = Picture { w, h, cw, ch, planes: [vec![0; w * h], vec![0; cw * ch], vec![0; cw * ch]], bit_depth: sps.bit_depth, crop };
+        let pic = Picture { crop, ..Picture::blank(sps, 0) };
         let (wc, hc) = (sps.pic_w_ctb() as usize, sps.pic_h_ctb() as usize);
         // Tile scan (6.5.1).
         let mut col_bd = vec![0usize];
@@ -302,14 +339,15 @@ impl PicState {
         if self.pic.w != w && !self.pic.planes[0].is_empty() || self.w4 != w.div_ceil(4) || self.h4 != h.div_ceil(4) || !tiles_same || sps.log2_ctb as usize != self.zs_log2 {
             return None;
         }
-        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let fmt = sps.chroma_array_type();
+        let (cw, ch) = Picture::chroma_size(fmt, w, h);
         let n4 = self.w4 * self.h4;
         let planes = match planes {
             Some(p) if p[0].len() == w * h && p[1].len() == cw * ch && p[2].len() == cw * ch => p,
             _ => [vec![0; w * h], vec![0; cw * ch], vec![0; cw * ch]],
         };
         let crop = [sps.crop[0] as usize, sps.crop[1] as usize, sps.crop[2] as usize, sps.crop[3] as usize];
-        self.pic = Picture { w, h, cw, ch, planes, bit_depth: sps.bit_depth, crop };
+        self.pic = Picture { w, h, cw, ch, planes, bit_depth: sps.bit_depth, crop, fmt };
         self.ct_depth.fill(0);
         self.intra.fill(false);
         self.skip.fill(false);
@@ -426,6 +464,10 @@ struct Slice<'a, 'b> {
     inter: Option<&'a InterSlice>,
     /// The coding unit being decoded is inter.
     cu_inter: bool,
+    /// Intra chroma prediction modes of the coding unit's four quarters (one
+    /// each only for NxN in 4:4:4), and the coding unit's corner and half size.
+    c_modes: [u32; 4],
+    cu_half: (usize, usize, usize),
     /// Which residual buffer this slice (or wavefront row) writes.
     res_buf: usize,
 }
@@ -437,13 +479,30 @@ pub struct InterSlice {
     pub lists: [Vec<RefPic>; 2],
 }
 
+/// Table 8-3: intra chroma prediction mode for 4:2:2 from the 4:2:0-style mode.
+const MODE_422: [u8; 35] = [0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20, 21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31];
+
+/// Why a stream with these parameter sets can't be decoded yet (None: it can).
+pub fn unsupported(sps: &Sps, pps: &Pps) -> Option<String> {
+    if sps.separate_colour_plane {
+        return Some("HEVC with separately coded colour planes is not decoded yet".into());
+    }
+    if sps.bit_depth > 12 || (sps.chroma_array_type() != 0 && sps.bit_depth_c != sps.bit_depth) {
+        return Some(format!("{}-bit HEVC (chroma {}-bit) is not decoded yet (8 to 12-bit are)", sps.bit_depth, sps.bit_depth_c));
+    }
+    if let Some(t) = sps.range_tools.first().copied().or(pps.range_tool) {
+        return Some(format!("this HEVC stream uses a range extension tool not decoded yet ({t})"));
+    }
+    None
+}
+
 /// Decodes one slice segment's data into `st` (I slices so far).
 pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], ep: &[usize], st: &mut PicState, inter: Option<&InterSlice>) -> HResult<()> {
     if sh.slice_type != SliceType::I && inter.is_none() {
         return Err("P / B slice without reference pictures".into());
     }
-    if sps.chroma_format_idc != 1 {
-        return Err("only 4:2:0 is decoded so far".into());
+    if let Some(e) = unsupported(sps, pps) {
+        return Err(e);
     }
     let slice_addr = if sh.dependent {
         // The slice this segment belongs to: the address of its CTB's slice so far.
@@ -469,6 +528,8 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
         coeffs: vec![0; 32 * 32],
         inter: if sh.slice_type == SliceType::I { None } else { inter },
         cu_inter: false,
+        c_modes: [0; 4],
+        cu_half: (0, 0, 1),
         res_buf: 0,
     };
     if s.st.defer.res.is_empty() {
@@ -645,6 +706,8 @@ fn decode_rows_parallel(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], ep:
             coeffs: vec![0; 32 * 32],
             inter: if sh.slice_type == SliceType::I { None } else { inter },
             cu_inter: false,
+            c_modes: [0; 4],
+            cu_half: (0, 0, 1),
             res_buf: 1 + cy,
         };
         for cx in 0..wc {
@@ -757,7 +820,8 @@ fn parse_sao(s: &mut Slice, rs: usize, cx: usize, cy: usize) -> HResult<()> {
         return Ok(());
     }
     let mut p = Sao::default();
-    for c_idx in 0..3 {
+    let comps = if s.sps.chroma_array_type() == 0 { 1 } else { 3 };
+    for c_idx in 0..comps {
         let on = if c_idx == 0 { s.sh.sao_luma } else { s.sh.sao_chroma };
         if !on {
             continue;
@@ -781,7 +845,8 @@ fn parse_sao(s: &mut Slice, rs: usize, cx: usize, cy: usize) -> HResult<()> {
             }
             *a = v;
         }
-        let shift = bd as i32 - bd.min(10) as i32;
+        // SaoOffsetVal (7-72): scaled by log2_sao_offset_scale (range extension; 0 otherwise).
+        let shift = s.pps.log2_sao_scale[(c_idx > 0) as usize];
         if p.kind[c_idx] == 1 {
             for (i, a) in abs.iter().enumerate() {
                 let neg = *a != 0 && s.c.bypass() == 1;
@@ -954,7 +1019,8 @@ fn coding_unit(s: &mut Slice, x0: usize, y0: usize, log2: u32, depth: u8) -> HRe
     if root_cbf {
         let max_depth = s.sps.max_th_depth_inter;
         let inter_split = s.sps.max_th_depth_inter == 0 && part != 0;
-        transform_tree(s, x0, y0, x0, y0, log2, 0, 0, max_depth, inter_split, 0, [true, true])?;
+        s.cu_half = (x0, y0, size / 2);
+        transform_tree(s, x0, y0, x0, y0, log2, 0, 0, max_depth, inter_split, [[true, false]; 2])?;
     } else {
         mark_tu(s.st, x0, y0, size, false);
     }
@@ -1081,6 +1147,14 @@ fn prediction_unit(s: &mut Slice, x_cb: usize, y_cb: usize, n_cb: usize, x_pb: u
         for l in 0..2 {
             if m.pred[l] {
                 let p = amvp(&env, &nb, x_pb, y_pb, w, h, l, m.ref_idx[l], flags[l]);
+                {
+                    let v = trace_pu();
+                    if v.len() == 3 && inter.poc == v[2] as i32 && v[0] >= x_pb && v[0] < x_pb + w && v[1] >= y_pb && v[1] < y_pb + h {
+                        let (a, b_) = (x_pb as isize, y_pb as isize);
+                        let (ww, hh) = (w as isize, h as isize);
+                        eprintln!("amvp l{l} ref {} flag {} mvd {:?} -> pred {:?}; A0 {:?} A1 {:?} B0 {:?} B1 {:?} B2 {:?}; refs {:?}", m.ref_idx[l], flags[l], mvd[l], p, nb(a - 1, b_ + hh), nb(a - 1, b_ + hh - 1), nb(a + ww, b_ - 1), nb(a + ww - 1, b_ - 1), nb(a - 1, b_ - 1), inter.lists[l].iter().map(|r| r.poc).collect::<Vec<_>>());
+                    }
+                }
                 let add = |a: i32, b: i32| {
                     let u = (a + b + (1 << 16)) & 0xFFFF;
                     if u >= 1 << 15 { u - (1 << 16) } else { u }
@@ -1214,8 +1288,10 @@ fn mc_block(pl: &Planes, inter: &InterSlice, sps: &Sps, x_pb: usize, y_pb: usize
         static BUF: std::cell::RefCell<([Vec<i32>; 2], Vec<u16>)> = const { std::cell::RefCell::new(([Vec::new(), Vec::new()], Vec::new())) };
     }
     let mut guard_bufs = BUF.with(|b| std::mem::take(&mut *b.borrow_mut()));
-    for c in 0..3 {
-        let (bx, by, bw, bh) = if c == 0 { (x_pb, y_pb, w, h) } else { (x_pb / 2, y_pb / 2, w / 2, h / 2) };
+    let fmt = sps.chroma_array_type();
+    let (sx, sy) = chroma_shift(fmt);
+    for c in 0..(if fmt == 0 { 1 } else { 3 }) {
+        let (bx, by, bw, bh) = if c == 0 { (x_pb, y_pb, w, h) } else { (x_pb >> sx, y_pb >> sy, w >> sx, h >> sy) };
         let (bufs, out) = (&mut guard_bufs.0, &mut guard_bufs.1);
         let mut ok = true;
         for l in 0..2 {
@@ -1223,7 +1299,9 @@ fn mc_block(pl: &Planes, inter: &InterSlice, sps: &Sps, x_pb: usize, y_pb: usize
                 match inter.lists[l].get(m.ref_idx[l] as usize) {
                     Some(r) => {
                         bufs[l].resize(bw * bh, 0);
-                        interpolate(r.pic.get(), c, bx as i32, by as i32, m.mv[l], bw, bh, &mut bufs[l]);
+                        // Chroma vectors in eighths of a chroma sample (8-228, 8-229).
+                        let mv = if c == 0 { m.mv[l] } else { [m.mv[l][0] << (1 - sx), m.mv[l][1] << (1 - sy)] };
+                        interpolate(r.pic.get(), c, bx as i32, by as i32, mv, bw, bh, &mut bufs[l]);
                     }
                     None => ok = false,
                 }
@@ -1400,11 +1478,22 @@ fn intra_cu(s: &mut Slice, x0: usize, y0: usize, log2: u32) -> HResult<()> {
         modes[i] = m;
         PicState::set_area(&mut s.st.luma_mode, w4, xp, yp, pb, m as u8);
     }
-    let chroma_code = if s.c.decision(Ctx::IntraChromaPredMode as usize) == 0 { 4 } else { s.c.bypass_bits(2) };
-    let c_mode = chroma_mode(chroma_code, modes[0]);
+    // intra_chroma_pred_mode: one per quarter for NxN in 4:4:4, else one (none for grey).
+    let cat = s.sps.chroma_array_type();
+    let n_c = if cat == 3 && nxn { 4 } else if cat != 0 { 1 } else { 0 };
+    for i in 0..n_c {
+        let code = if s.c.decision(Ctx::IntraChromaPredMode as usize) == 0 { 4 } else { s.c.bypass_bits(2) };
+        let m = chroma_mode(code, modes[i]);
+        // 4:2:2 (8.4.3, table 8-3): the mode is mapped for the half-width chroma.
+        s.c_modes[i] = if cat == 2 { MODE_422[m as usize] as u32 } else { m };
+    }
+    if n_c == 1 {
+        s.c_modes = [s.c_modes[0]; 4];
+    }
+    s.cu_half = (x0, y0, size / 2);
     // Transform tree (rqt_root_cbf is 1 for intra).
     let max_depth = s.sps.max_th_depth_intra + nxn as u32;
-    transform_tree(s, x0, y0, x0, y0, log2, 0, 0, max_depth, nxn, c_mode, [true, true])?;
+    transform_tree(s, x0, y0, x0, y0, log2, 0, 0, max_depth, nxn, [[true, false]; 2])?;
     PicState::set_area(&mut s.st.qp_y, w4, x0, y0, size, s.qp_y as i8);
     Ok(())
 }
@@ -1422,11 +1511,12 @@ fn decode_pcm(s: &mut Slice, x0: usize, y0: usize, size: usize) -> HResult<()> {
         }
     }
     let cw = s.st.pic.cw;
-    for c in 1..3 {
-        for y in 0..size / 2 {
-            for x in 0..size / 2 {
+    let (sx, sy) = s.st.pic.shift(1);
+    for c in 1..s.st.pic.comps() {
+        for y in 0..size >> sy {
+            for x in 0..size >> sx {
                 let v = s.c.r.f(bdc) << sh_c;
-                s.st.pic.planes[c][(y0 / 2 + y) * cw + x0 / 2 + x] = v as u16;
+                s.st.pic.planes[c][((y0 >> sy) + y) * cw + (x0 >> sx) + x] = v as u16;
             }
         }
     }
@@ -1434,40 +1524,47 @@ fn decode_pcm(s: &mut Slice, x0: usize, y0: usize, size: usize) -> HResult<()> {
     Ok(())
 }
 
-fn transform_tree(s: &mut Slice, x0: usize, y0: usize, xb: usize, yb: usize, log2: u32, depth: u32, blk: usize, max_depth: u32, intra_split: bool, c_mode: u32, parent_cbf: [bool; 2]) -> HResult<()> {
+/// `parent_cbf`: the parent's chroma cbfs, [cb, cr] x [block, lower block (4:2:2)].
+fn transform_tree(s: &mut Slice, x0: usize, y0: usize, xb: usize, yb: usize, log2: u32, depth: u32, blk: usize, max_depth: u32, intra_split: bool, parent_cbf: [[bool; 2]; 2]) -> HResult<()> {
     let split = if log2 <= s.sps.log2_max_tb && log2 > s.sps.log2_min_tb && depth < max_depth && !(intra_split && depth == 0) {
         s.c.decision(Ctx::SplitTransformFlag as usize + (5 - log2) as usize) == 1
     } else {
         // intra_split also carries interSplitFlag for inter CUs.
         log2 > s.sps.log2_max_tb || (intra_split && depth == 0)
     };
-    let mut cbf_c = [false, false];
-    if log2 > 2 {
+    let cat = s.sps.chroma_array_type();
+    let mut cbf_c = [[false; 2]; 2];
+    if (log2 > 2 && cat != 0) || cat == 3 {
         for (k, cb) in cbf_c.iter_mut().enumerate() {
-            if depth == 0 || parent_cbf[k] {
-                *cb = s.c.decision(Ctx::CbfChroma as usize + depth as usize) == 1;
+            if depth == 0 || parent_cbf[k][0] {
+                cb[0] = s.c.decision(Ctx::CbfChroma as usize + depth as usize) == 1;
+                // 4:2:2: the lower square chroma block's own flag.
+                if cat == 2 && (!split || log2 == 3) {
+                    cb[1] = s.c.decision(Ctx::CbfChroma as usize + depth as usize) == 1;
+                }
             }
         }
-    } else {
+    } else if cat != 0 {
         // 4x4 luma: the chroma of the 8x8 parent is coded with its last block.
         cbf_c = parent_cbf;
     }
     if split {
         let half = 1usize << (log2 - 1);
         for (i, (dx, dy)) in [(0, 0), (half, 0), (0, half), (half, half)].into_iter().enumerate() {
-            transform_tree(s, x0 + dx, y0 + dy, x0, y0, log2 - 1, depth + 1, i, max_depth, intra_split, c_mode, cbf_c)?;
+            transform_tree(s, x0 + dx, y0 + dy, x0, y0, log2 - 1, depth + 1, i, max_depth, intra_split, cbf_c)?;
         }
         return Ok(());
     }
     // Luma cbf: coded for intra, below the root, or when chroma has coefficients; else 1.
-    let cbf_l = if !s.cu_inter || depth != 0 || cbf_c[0] || cbf_c[1] { s.c.decision(Ctx::CbfLuma as usize + if depth == 0 { 1 } else { 0 }) == 1 } else { true };
-    transform_unit(s, x0, y0, xb, yb, log2, blk, cbf_l, cbf_c, c_mode)
+    let any_c = cbf_c.iter().flatten().any(|&b| b);
+    let cbf_l = if !s.cu_inter || depth != 0 || any_c { s.c.decision(Ctx::CbfLuma as usize + if depth == 0 { 1 } else { 0 }) == 1 } else { true };
+    transform_unit(s, x0, y0, xb, yb, log2, blk, cbf_l, cbf_c)
 }
 
-fn transform_unit(s: &mut Slice, x0: usize, y0: usize, xb: usize, yb: usize, log2: u32, blk: usize, cbf_l: bool, cbf_c: [bool; 2], c_mode: u32) -> HResult<()> {
-    let chroma_here = log2 > 2 || blk == 3;
+fn transform_unit(s: &mut Slice, x0: usize, y0: usize, xb: usize, yb: usize, log2: u32, blk: usize, cbf_l: bool, cbf_c: [[bool; 2]; 2]) -> HResult<()> {
+    let cat = s.sps.chroma_array_type();
     // cbfChroma (7.3.8.10) uses the parent's flags for 4x4 luma blocks, whichever block this is.
-    let any_c = cbf_c[0] || cbf_c[1];
+    let any_c = cbf_c.iter().flatten().any(|&b| b);
     if (cbf_l || any_c) && s.pps.cu_qp_delta_depth.is_some() && !s.is_cu_qp_delta_coded {
         // cu_qp_delta_abs: TU prefix (5, contexts 0 then 1), EG0 suffix; sign bypass.
         let mut v = 0;
@@ -1494,10 +1591,27 @@ fn transform_unit(s: &mut Slice, x0: usize, y0: usize, xb: usize, yb: usize, log
     // Luma: predict, then add the residual.
     let mode = s.st.luma_mode[s.st.at(x0, y0)] as u32;
     reconstruct(s, 0, x0, y0, log2, mode, cbf_l)?;
-    if chroma_here {
-        let (xc, yc, lc) = if log2 > 2 { (x0 / 2, y0 / 2, log2 - 1) } else { (xb / 2, yb / 2, 2) };
-        reconstruct(s, 1, xc, yc, lc, c_mode, cbf_c[0])?;
-        reconstruct(s, 2, xc, yc, lc, c_mode, cbf_c[1])?;
+    if cat == 0 {
+        return Ok(());
+    }
+    let (sx, sy) = chroma_shift(cat);
+    // Chroma blocks: with this block (log2TrafoSizeC), or for 4x4 luma (not
+    // 4:4:4) with the last of the four, covering their 8x8 parent.
+    let (xc, yc, lc) = if log2 > 2 || cat == 3 {
+        (x0 >> sx, y0 >> sy, log2 - sx as u32)
+    } else if blk == 3 {
+        (xb >> sx, yb >> sy, 2)
+    } else {
+        return Ok(());
+    };
+    let (cx, cy, half) = s.cu_half;
+    let quarter = (x0 >= cx + half) as usize + 2 * (y0 >= cy + half) as usize;
+    let c_mode = s.c_modes[quarter.min(3)];
+    for k in 0..2 {
+        // 4:2:2: two square blocks, one above the other.
+        for t in 0..(if cat == 2 { 2 } else { 1 }) {
+            reconstruct(s, 1 + k, xc, yc + (t << lc), lc, c_mode, cbf_c[k][t])?;
+        }
     }
     Ok(())
 }
@@ -1527,7 +1641,7 @@ fn reconstruct(s: &mut Slice, c: usize, x: usize, y: usize, log2: u32, mode: u32
     let mut res = u32::MAX;
     let mut xf = None;
     if cbf {
-        let scan_idx = if s.cu_inter { 0 } else { intra_scan_idx(log2, c as u32, mode) };
+        let scan_idx = if s.cu_inter { 0 } else { intra_scan_idx(log2, c as u32, mode, s.sps.chroma_array_type() == 3) };
         let p = ResidualParams {
             log2_size: log2,
             c_idx: c as u32,
@@ -1544,7 +1658,9 @@ fn reconstruct(s: &mut Slice, c: usize, x: usize, y: usize, log2: u32, mode: u32
             } else {
                 let off = if c == 1 { s.pps.cb_qp_offset + s.sh.cb_qp_offset } else { s.pps.cr_qp_offset + s.sh.cr_qp_offset };
                 let qpi = (s.qp_y + off).clamp(-6 * (bd as i32 - 8), 57);
-                chroma_qp_420(qpi) + 6 * (bd as i32 - 8)
+                // QpC (8.6.1): the table for 4:2:0, else Min(qPi, 51).
+                let qpc = if s.sps.chroma_array_type() == 1 { chroma_qp_420(qpi) } else { qpi.min(51) };
+                qpc + 6 * (bd as i32 - 8)
             };
             xf = Some(Xform { qp: qp as i16, skip, dst: c == 0 && n == 4 && !s.cu_inter, matrix: (if s.cu_inter { 3 + c } else { c }) as u8 });
         }
@@ -1558,8 +1674,8 @@ fn reconstruct(s: &mut Slice, c: usize, x: usize, y: usize, log2: u32, mode: u32
     if s.cu_inter && res == u32::MAX {
         return Ok(());
     }
-    let (xl, yl) = if c == 0 { (x, y) } else { (x << 1, y << 1) };
-    let rs = ctb_of(s.sps, xl, yl);
+    let (sx, sy) = s.st.pic.shift(c);
+    let rs = ctb_of(s.sps, x << sx, y << sy);
     let Some(ops) = s.st.defer.ops.get_mut(rs) else { return Err("block outside the picture".into()) };
     ops.push(Op::Tu { c: c as u8, x: x as u32, y: y as u32, log2: log2 as u8, mode: mode as u8, inter: s.cu_inter, buf: s.res_buf as u16, res, xf });
     Ok(())
@@ -1600,8 +1716,8 @@ fn predict_and_add(pl: &Planes, st: &PicState, sps: &Sps, pps: &Pps, c: usize, x
     let n = 1usize << log2;
     let (pw, ph) = (pl.w[c], pl.h[c]);
     let bd = if c == 0 { sps.bit_depth } else { sps.bit_depth_c };
-    let sub = if c == 0 { 0 } else { 1 };
-    let (xl, yl) = (x << sub, y << sub);
+    let (sx, sy) = st.pic.shift(c);
+    let (xl, yl) = (x << sx, y << sy);
     let t_pred = tick();
     let mut pred = [0i32; 32 * 32];
     let pred = &mut pred[..n * n];
@@ -1617,10 +1733,10 @@ fn predict_and_add(pl: &Planes, st: &PicState, sps: &Sps, pps: &Pps, c: usize, x
             if xs < 0 || ys < 0 || xs as usize >= pw || ys as usize >= ph {
                 return None;
             }
-            if !st.available(sps, xl, yl, xs << sub, ys << sub) {
+            if !st.available(sps, xl, yl, xs << sx, ys << sy) {
                 return None;
             }
-            if pps.constrained_intra_pred && !st.intra[st.at((xs << sub) as usize, (ys << sub) as usize)] {
+            if pps.constrained_intra_pred && !st.intra[st.at((xs << sx) as usize, (ys << sy) as usize)] {
                 return None;
             }
             Some(pl.get(c, xs as usize, ys as usize) as i32)
@@ -1634,8 +1750,9 @@ fn predict_and_add(pl: &Planes, st: &PicState, sps: &Sps, pps: &Pps, c: usize, x
             top[1 + i] = sample((x + i) as isize, y as isize - 1);
         }
         let mut refs: Refs = substitute(&left[..2 * n + 1], &top[..2 * n + 1], bd);
-        if c == 0 {
-            filter_refs(&mut refs, n, mode, sps.strong_intra_smoothing, bd);
+        // Reference smoothing: luma, and 4:4:4 chroma (strong smoothing luma only).
+        if c == 0 || sps.chroma_array_type() == 3 {
+            filter_refs(&mut refs, n, mode, c == 0 && sps.strong_intra_smoothing, bd);
         }
         intra_predict(&refs, n, mode, c == 0 && n < 32, bd, pred);
     }

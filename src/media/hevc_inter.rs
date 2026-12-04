@@ -186,21 +186,26 @@ pub fn merge(env: &MvEnv, nb: &dyn Fn(isize, isize) -> Option<Motion>, x_pb: usi
     let b0 = nb(xp + w_, yp - 1);
     let a0 = nb(xp - 1, yp + h_);
     let b2 = nb(xp - 1, yp - 1);
-    // Pruning compares with the neighbours' own motion (pruned or not).
+    // Pruning compares with the neighbours' own motion (pruned or not): the
+    // lists they use, their vectors and reference indices (a list a block
+    // doesn't use may still hold an old vector, e.g. an 8x4 block's).
+    let same = |m: &Motion, o: Option<Motion>| -> bool {
+        o.is_some_and(|o| o.pred == m.pred && (0..2).all(|l| !m.pred[l] || (o.mv[l] == m.mv[l] && o.ref_idx[l] == m.ref_idx[l])))
+    };
     if let Some(m) = a1 {
         list.push(m);
     }
-    if let Some(m) = b1.filter(|m| Some(*m) != a1) {
+    if let Some(m) = b1.filter(|m| !same(m, a1)) {
         list.push(m);
     }
-    if let Some(m) = b0.filter(|m| Some(*m) != b1) {
+    if let Some(m) = b0.filter(|m| !same(m, b1)) {
         list.push(m);
     }
-    if let Some(m) = a0.filter(|m| Some(*m) != a1) {
+    if let Some(m) = a0.filter(|m| !same(m, a1)) {
         list.push(m);
     }
     if list.len() < 4 {
-        if let Some(m) = b2.filter(|m| Some(*m) != a1 && Some(*m) != b1) {
+        if let Some(m) = b2.filter(|m| !same(m, a1) && !same(m, b1)) {
             list.push(m);
         }
     }
@@ -539,7 +544,7 @@ mod tests {
 
     #[test]
     fn interpolation_of_a_flat_picture_is_flat() {
-        let pic = Picture { w: 32, h: 32, cw: 16, ch: 16, planes: [vec![100; 1024], vec![60; 256], vec![60; 256]], bit_depth: 8, crop: [0; 4] };
+        let pic = Picture { w: 32, h: 32, cw: 16, ch: 16, planes: [vec![100; 1024], vec![60; 256], vec![60; 256]], bit_depth: 8, crop: [0; 4], fmt: 1 };
         let mut out = vec![0; 64];
         for mv in [[0, 0], [1, 0], [0, 3], [5, 7], [-9, 2]] {
             interpolate(&pic, 0, 4, 4, mv, 8, 8, &mut out);

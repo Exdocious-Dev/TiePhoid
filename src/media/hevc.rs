@@ -367,6 +367,9 @@ pub struct Sps {
     pub long_term: Option<Vec<(u32, bool)>>,
     pub temporal_mvp: bool,
     pub strong_intra_smoothing: bool,
+    /// Range extension tools turned on (sps_range_extension, 7.3.2.2.2), by
+    /// name: none of them is decoded yet, so a stream using one is refused.
+    pub range_tools: Vec<&'static str>,
 }
 
 #[derive(Clone, Debug)]
@@ -484,9 +487,29 @@ pub fn parse_sps(d: &[u8]) -> HResult<Sps> {
     };
     let temporal_mvp = r.flag();
     let strong_intra_smoothing = r.flag();
-    // VUI and extensions follow; nothing in them changes decoding (version 1 profiles).
     if r.overrun() {
         return Err("SPS cut short".into());
+    }
+    // VUI (nothing in it changes decoding), then the extensions: the range
+    // extension's tools are noted. (A VUI we can't read leaves them unknown.)
+    let mut range_tools = Vec::new();
+    let vui = r.flag();
+    let vui_ok = !vui || skip_vui(&mut r, max_sub);
+    let ext = vui_ok && !r.overrun() && r.flag();
+    if ext {
+        let range = r.flag();
+        r.skip(3 + 4); // multilayer, 3D, SCC extension flags, sps_extension_4bits
+        if range {
+            const NAMES: [&str; 9] = ["transform skip rotation", "transform skip contexts", "implicit RDPCM", "explicit RDPCM", "extended precision", "intra smoothing off", "high precision offsets", "persistent Rice adaptation", "CABAC bypass alignment"];
+            for name in NAMES {
+                if r.flag() {
+                    range_tools.push(name);
+                }
+            }
+            if r.overrun() {
+                range_tools.clear();
+            }
+        }
     }
     Ok(Sps {
         id,
@@ -513,7 +536,97 @@ pub fn parse_sps(d: &[u8]) -> HResult<Sps> {
         long_term,
         temporal_mvp,
         strong_intra_smoothing,
+        range_tools,
     })
+}
+
+/// Skips vui_parameters() (E.2.1); false if it runs past the data.
+fn skip_vui(r: &mut BitReader, max_sub: u32) -> bool {
+    if r.flag() && r.f(8) == 255 {
+        r.skip(32); // sar_width, sar_height
+    }
+    if r.flag() {
+        r.skip(1); // overscan_appropriate_flag
+    }
+    if r.flag() {
+        r.skip(4); // video_format, video_full_range_flag
+        if r.flag() {
+            r.skip(24); // colour description
+        }
+    }
+    if r.flag() {
+        ue(r);
+        ue(r); // chroma sample locations
+    }
+    r.skip(3); // neutral_chroma_indication, field_seq, frame_field_info_present
+    if r.flag() {
+        for _ in 0..4 {
+            ue(r); // default display window
+        }
+    }
+    if r.flag() {
+        r.skip(64); // num_units_in_tick, time_scale
+        if r.flag() {
+            ue(r); // num_ticks_poc_diff_one_minus1
+        }
+        if r.flag() {
+            skip_hrd(r, true, max_sub);
+        }
+    }
+    if r.flag() {
+        r.skip(3);
+        for _ in 0..5 {
+            ue(r);
+        }
+    }
+    !r.overrun()
+}
+
+/// Skips hrd_parameters() (E.2.2).
+fn skip_hrd(r: &mut BitReader, common: bool, max_sub: u32) {
+    let (mut nal, mut vcl, mut sub_pic) = (false, false, false);
+    if common {
+        nal = r.flag();
+        vcl = r.flag();
+        if nal || vcl {
+            sub_pic = r.flag();
+            if sub_pic {
+                r.skip(8 + 5 + 1 + 5);
+            }
+            r.skip(8); // bit_rate_scale, cpb_size_scale
+            if sub_pic {
+                r.skip(4);
+            }
+            r.skip(15);
+        }
+    }
+    for _ in 0..=max_sub {
+        let general = r.flag();
+        let within = general || r.flag();
+        let mut low_delay = false;
+        if within {
+            ue(r);
+        } else {
+            low_delay = r.flag();
+        }
+        let cpb = if !low_delay { ue(r) } else { 0 };
+        for present in [nal, vcl] {
+            if present {
+                for _ in 0..=cpb.min(31) {
+                    ue(r);
+                    ue(r);
+                    if sub_pic {
+                        ue(r);
+                        ue(r);
+                    }
+                    r.skip(1);
+                }
+            }
+        }
+        if r.overrun() {
+            return;
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -552,6 +665,10 @@ pub struct Pps {
     pub lists_modification_present: bool,
     pub log2_parallel_merge_level: u32,
     pub slice_header_extension_present: bool,
+    /// log2_sao_offset_scale_luma / _chroma (pps_range_extension).
+    pub log2_sao_scale: [u32; 2],
+    /// A range extension tool of this PPS that isn't decoded yet.
+    pub range_tool: Option<&'static str>,
 }
 
 /// `spss` gives the picture size for uniformly spaced tiles.
@@ -622,6 +739,28 @@ pub fn parse_pps(d: &[u8], spss: &HashMap<u32, Sps>) -> HResult<Pps> {
     if r.overrun() {
         return Err("PPS cut short".into());
     }
+    // pps_range_extension (7.3.2.3.2).
+    let (mut log2_sao_scale, mut range_tool) = ([0, 0], None);
+    if r.flag() {
+        let range = r.flag();
+        r.skip(3 + 4);
+        if range {
+            if transform_skip && ue(&mut r) != 0 {
+                range_tool = Some("transform skip above 4x4");
+            }
+            if r.flag() {
+                range_tool = Some("cross-component prediction");
+            }
+            if r.flag() {
+                range_tool = Some("chroma QP offset lists");
+            } else {
+                log2_sao_scale = [ue(&mut r), ue(&mut r)];
+            }
+            if r.overrun() || log2_sao_scale.iter().any(|&v| v > 6) {
+                return Err("bad PPS range extension".into());
+            }
+        }
+    }
     Ok(Pps {
         id,
         sps_id,
@@ -655,6 +794,8 @@ pub fn parse_pps(d: &[u8], spss: &HashMap<u32, Sps>) -> HResult<Pps> {
         lists_modification_present,
         log2_parallel_merge_level,
         slice_header_extension_present,
+        log2_sao_scale,
+        range_tool,
     })
 }
 
@@ -1417,8 +1558,9 @@ pub fn chroma_qp_420(qpi: i32) -> i32 {
 pub fn dequant(levels: &mut [i32], log2n: u32, qp: i32, bit_depth: u32, m: &dyn Fn(usize, usize) -> i32) {
     let n = 1usize << log2n;
     let bd_shift = bit_depth as i32 + log2n as i32 - 5;
-    // (Damaged quantiser deltas can push it out of range: kept within it.)
-    let qp = qp.clamp(0, 63);
+    // (Damaged quantiser deltas can push it out of range: kept within it.
+    // QP' reaches 51 + 6 * (bit depth - 8): 75 at 12 bits.)
+    let qp = qp.clamp(0, 51 + 48);
     let ls = LEVEL_SCALE[(qp % 6) as usize] << (qp / 6);
     let add = 1i64 << (bd_shift - 1);
     for y in 0..n {

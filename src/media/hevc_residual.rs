@@ -20,8 +20,9 @@ pub struct ResidualParams {
 
 /// scanIdx for an intra TU (7.4.9.11): modes 6..14 vertical, 22..30 horizontal,
 /// for 4x4 blocks and 8x8 luma (4:2:0).
-pub fn intra_scan_idx(log2_size: u32, c_idx: u32, mode: u32) -> usize {
-    if log2_size == 2 || (log2_size == 3 && c_idx == 0) {
+/// `full_chroma`: 4:4:4, where 8x8 chroma blocks follow the mode too.
+pub fn intra_scan_idx(log2_size: u32, c_idx: u32, mode: u32, full_chroma: bool) -> usize {
+    if log2_size == 2 || (log2_size == 3 && (c_idx == 0 || full_chroma)) {
         if (6..=14).contains(&mode) {
             return 2;
         }
@@ -274,10 +275,10 @@ mod tests {
 
     #[test]
     fn scan_index_rules() {
-        assert_eq!(intra_scan_idx(2, 0, 10), 2, "horizontal-ish modes scan vertically");
-        assert_eq!(intra_scan_idx(2, 0, 26), 1);
-        assert_eq!(intra_scan_idx(3, 1, 10), 0, "8x8 chroma always diagonal (4:2:0)");
-        assert_eq!(intra_scan_idx(4, 0, 10), 0);
+        assert_eq!(intra_scan_idx(2, 0, 10, false), 2, "horizontal-ish modes scan vertically");
+        assert_eq!(intra_scan_idx(2, 0, 26, false), 1);
+        assert_eq!(intra_scan_idx(3, 1, 10, false), 0, "8x8 chroma always diagonal (4:2:0)");
+        assert_eq!(intra_scan_idx(4, 0, 10, false), 0);
     }
 
     #[test]

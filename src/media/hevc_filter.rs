@@ -279,15 +279,19 @@ pub fn deblock(stm: &mut PicState, sps: &Sps, pps: &Pps) {
         };
         let lb = if vertical { bounds_every(h, 32, 32) } else { bounds_every(h, 4, 8) };
         par_bands(&mut planes[0], w, &lb, true, &luma);
-        // Chroma: strength-2 edges on the 8x8 chroma grid (16 luma).
-        for c in 1..3 {
+        // Chroma: strength-2 edges on the 8x8 chroma-sample grid (16 luma for 4:2:0).
+        let fmt = st.pic.fmt;
+        let (sx, sy) = st.pic.shift(1);
+        for c in 1..st.pic.comps() {
             let off = if c == 1 { pps.cb_qp_offset } else { pps.cr_qp_offset };
             let chroma = |r0: usize, band: &mut [u16]| {
                 let rows = band.len() / cw;
                 let max = (1i32 << bdc) - 1;
                 // (edge position, line) pairs inside this band.
                 let mut one = |pos: usize, line: usize| {
-                    let (lx, ly) = if vertical { (pos * 2, ((line >> 2) << 3)) } else { (((line >> 2) << 3), pos * 2) };
+                    // The strength of each 4-line segment is the one at its first line.
+                    let seg = (line >> 2) << 2;
+                    let (lx, ly) = if vertical { (pos << sx, seg << sy) } else { (seg << sx, pos << sy) };
                     if lx >= w || ly >= h {
                         return;
                     }
@@ -295,10 +299,12 @@ pub fn deblock(stm: &mut PicState, sps: &Sps, pps: &Pps) {
                     if bs[y4 * w4 + x4] != 2 {
                         return;
                     }
-                    let (ql, pl_) = if vertical { ((line / 2) * w4 + x4, (line / 2) * w4 + x4 - 1) } else { (y4 * w4 + (line / 2), (y4 - 1) * w4 + (line / 2)) };
+                    // This line's p and q blocks (luma 4x4 units).
+                    let (lu_x, lu_y) = if vertical { (x4, (line << sy) >> 2) } else { ((line << sx) >> 2, y4) };
+                    let (ql, pl_) = if vertical { (lu_y * w4 + lu_x, lu_y * w4 + lu_x - 1) } else { (lu_y * w4 + lu_x, (lu_y - 1) * w4 + lu_x) };
                     let qpi = ((st.qp_y[ql] as i32 + st.qp_y[pl_] as i32 + 1) >> 1) + off;
-                    let sf = slice_of(if vertical { x4 } else { line / 2 }, if vertical { line / 2 } else { y4 });
-                    let qpc = chroma_qp_420(qpi);
+                    let sf = slice_of(lu_x, lu_y);
+                    let qpc = if fmt == 1 { chroma_qp_420(qpi) } else { qpi.clamp(0, 51) };
                     let qt = (qpc + 2 + sf.tc_offset).clamp(0, 53) as usize;
                     let tc = (TC[qt] as i32) << (bdc - 8);
                     let idx = |i: i32| -> usize {
@@ -404,8 +410,8 @@ pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
             continue;
         }
         let (pw, ph) = if c == 0 { (st_ref.pic.w, st_ref.pic.h) } else { (st_ref.pic.cw, st_ref.pic.ch) };
-        let sub = if c == 0 { 0 } else { 1 };
-        let ctb = (1usize << sps.log2_ctb) >> sub;
+        let (sx, sy) = st_ref.pic.shift(c);
+        let (ctbw, ctb) = ((1usize << sps.log2_ctb) >> sx, (1usize << sps.log2_ctb) >> sy);
         let bd = if c == 0 { sps.bit_depth } else { sps.bit_depth_c };
         let max = (1i32 << bd) - 1;
         // The deblocked picture (neighbours come from here): copied into a buffer kept
@@ -435,14 +441,14 @@ pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
                 if kind == 0 {
                     continue;
                 }
-                let (x0, y0) = (cx * ctb, cy * ctb);
-                let (x1, y1) = ((x0 + ctb).min(pw), (y0 + ctb).min(ph));
+                let (x0, y0) = (cx * ctbw, cy * ctb);
+                let (x1, y1) = ((x0 + ctbw).min(pw), (y0 + ctb).min(ph));
                 let offs = p.offsets[c];
                 let this_slice = st.ctb_slice[rs];
                 let this_flag = st.slices[st.ctb_sh[rs] as usize].across_slices;
                 // Any lossless (bypass / PCM) samples in this CTB? Then check each one.
-                let (lx0, ly0) = (x0 << sub, y0 << sub);
-                let (lx1, ly1) = ((x1 << sub).min(st.pic.w), (y1 << sub).min(st.pic.h));
+                let (lx0, ly0) = (x0 << sx, y0 << sy);
+                let (lx1, ly1) = ((x1 << sx).min(st.pic.w), (y1 << sy).min(st.pic.h));
                 let mut lossless = false;
                 'scan: for yy in (ly0..ly1).step_by(4) {
                     for xx in (lx0..lx1).step_by(4) {
@@ -452,7 +458,7 @@ pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
                         }
                     }
                 }
-                let skip = |x: usize, y: usize| lossless && st.no_filter[st.at4(x << sub, y << sub)];
+                let skip = |x: usize, y: usize| lossless && st.no_filter[st.at4(x << sx, y << sy)];
                 if kind == 1 {
                     let shift = bd - 5;
                     let pos = p.band_or_class[c];
@@ -499,13 +505,13 @@ pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
                         return false;
                     }
                     let (nx, ny) = (nx as usize, ny as usize);
-                    let nrs = ((ny << sub) >> sps.log2_ctb) * wc + ((nx << sub) >> sps.log2_ctb);
+                    let nrs = ((ny << sy) >> sps.log2_ctb) * wc + ((nx << sx) >> sps.log2_ctb);
                     if nrs == rs {
                         return true;
                     }
                     if st.ctb_slice[nrs] != this_slice {
                         // Across a slice boundary: the later slice's flag decides.
-                        let n_first = st.zs[st.at4(nx << sub, ny << sub)] < st.zs[st.at4(x << sub, y << sub)];
+                        let n_first = st.zs[st.at4(nx << sx, ny << sy)] < st.zs[st.at4(x << sx, y << sy)];
                         let flag = if n_first { this_flag } else { st.slices[st.ctb_sh[nrs] as usize].across_slices };
                         if !flag {
                             return false;

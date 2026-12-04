@@ -3,6 +3,8 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Added:** HEVC in 4:2:2, 4:4:4, 12-bit and monochrome (the range extension formats, as x265, cameras and screen recorders write them) is decoded by Tiephoid itself, bit for bit against ffmpeg. Streams using the rarer range-extension coding tools say which tool is missing.
+- **Fixed:** some HEVC streams (B-frames with 8x4 / 4x8 blocks) could show smeared blocks: a merge candidate was compared with leftovers of a list it doesn't use.
 - **Added:** 10-bit H.264 (High 10, as cameras and screen recorders write it) is decoded by Tiephoid itself, bit for bit against ffmpeg (CABAC and CAVLC, B-frames, weighted prediction, interlaced, very low quantizers).
 - **Added:** compound clips: select several clips and right-click > Make a compound clip; they show as one block that moves, splits and deletes as one clip (a split cuts all of them). Open shows its clips again, Break apart gives them back as they were. Saved with the project, one undo step each.
 - **Changed:** an adjustment layer grades everything under it as one picture (overlays, picture-in-picture and the black around them together), in the preview and in exports, instead of each clip on its own.
