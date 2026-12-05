@@ -4,14 +4,11 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Next
 
-1. **Tracking for shorts**: a follow zoom that keeps a subject framed (also tight shots of something far away),
-   points you can pin things to, and tracking that holds small, distant or briefly hidden subjects.
-2. **Tidying and speed**: VP9 on several cores, quick code clean-ups.
-3. **More formats in Tiephoid's own decoders**: 4:4:4 H.264.
-4. **Tracking, the rest**: following a subject's size and turn, several subjects with switching, fixing a track
-   by hand.
-5. **Linux**: hardware decoding.
-6. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
+1. **Tidying and speed**: VP9 on several cores, quick code clean-ups.
+2. **More formats in Tiephoid's own decoders**: 4:4:4 H.264.
+3. **Tracking, finishing touches**: tracking on several cores, a key for switching subjects.
+4. **Linux**: hardware decoding.
+5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
 
 ## Later
 
