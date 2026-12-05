@@ -353,6 +353,10 @@ pub struct Sps {
     pub bit_depth_c: u32,
     pub log2_max_poc_lsb: u32,
     pub max_num_reorder: u32,
+    /// sps_max_dec_pic_buffering_minus1 + 1 and sps_max_latency_increase_plus1
+    /// (highest sub-layer): the output process's limits (C.5.2.2).
+    pub max_dec_pic_buffering: u32,
+    pub max_latency_increase_plus1: u32,
     pub log2_min_cb: u32,
     pub log2_ctb: u32,
     pub log2_min_tb: u32,
@@ -461,11 +465,11 @@ pub fn parse_sps(d: &[u8]) -> HResult<Sps> {
         return Err("bad log2_max_pic_order_cnt_lsb".into());
     }
     let all = r.flag();
-    let mut max_num_reorder = 0;
+    let (mut max_num_reorder, mut max_dec_pic_buffering, mut max_latency_increase_plus1) = (0, 1, 0);
     for _ in (if all { 0 } else { max_sub })..=max_sub {
-        ue(&mut r); // max_dec_pic_buffering (the picture pool sizes itself)
+        max_dec_pic_buffering = ue(&mut r) + 1;
         max_num_reorder = ue(&mut r);
-        ue(&mut r);
+        max_latency_increase_plus1 = ue(&mut r);
     }
     let log2_min_cb = ue(&mut r) + 3;
     let log2_ctb = log2_min_cb + ue(&mut r);
@@ -552,6 +556,8 @@ pub fn parse_sps(d: &[u8]) -> HResult<Sps> {
         bit_depth_c,
         log2_max_poc_lsb,
         max_num_reorder,
+        max_dec_pic_buffering,
+        max_latency_increase_plus1,
         log2_min_cb,
         log2_ctb,
         log2_min_tb,
@@ -864,6 +870,8 @@ pub struct SliceHeader {
     pub address: u32,
     pub slice_type: SliceType,
     pub pic_output: bool,
+    /// no_output_of_prior_pics_flag (IRAP pictures).
+    pub no_output_of_prior_pics: bool,
     pub poc_lsb: u32,
     pub rps: StRps,
     /// Long-term pictures: (poc lsb or full POC when msb present, used, msb present).
@@ -956,9 +964,7 @@ fn parse_pred_weight(r: &mut BitReader, sh: &SliceHeader, sps: &Sps) -> HResult<
 pub fn parse_slice_header(d: &[u8], nal_type: u8, spss: &HashMap<u32, Sps>, ppss: &HashMap<u32, Pps>, prev: Option<&SliceHeader>) -> HResult<SliceHeader> {
     let mut r = BitReader::new(d);
     let first_in_pic = r.flag();
-    if (nut::BLA_W_LP..=nut::RSV_IRAP_23).contains(&nal_type) {
-        r.skip(1); // no_output_of_prior_pics_flag
-    }
+    let no_output_of_prior_pics = (nut::BLA_W_LP..=nut::RSV_IRAP_23).contains(&nal_type) && r.flag();
     let pps_id = ue(&mut r);
     let pps = ppss.get(&pps_id).ok_or("slice refers to a missing PPS")?;
     let sps = spss.get(&pps.sps_id).ok_or("slice refers to a missing SPS")?;
@@ -991,6 +997,7 @@ pub fn parse_slice_header(d: &[u8], nal_type: u8, spss: &HashMap<u32, Sps>, ppss
             address,
             slice_type: SliceType::I,
             pic_output: true,
+            no_output_of_prior_pics,
             poc_lsb: 0,
             rps: StRps::default(),
             long_term: Vec::new(),
@@ -1868,6 +1875,9 @@ pub fn inverse_transform(d: &mut [i32], log2n: u32, bit_depth: u32, log2_range: 
 pub struct ParamSets {
     pub sps: HashMap<u32, Sps>,
     pub pps: HashMap<u32, Pps>,
+    /// Each PPS as it came (its SPS id, RBSP): parsed again when its SPS
+    /// arrives or changes (a PPS may come before its SPS; tile spacing needs it).
+    pps_raw: HashMap<u32, (u32, Vec<u8>)>,
 }
 
 impl ParamSets {
@@ -1878,11 +1888,30 @@ impl ParamSets {
         match t {
             nut::SPS => {
                 let s = parse_sps(&d)?;
-                self.sps.insert(s.id, s);
+                let id = s.id;
+                self.sps.insert(id, s);
+                for (pid, (sid, raw)) in &self.pps_raw {
+                    if *sid == id {
+                        if let Ok(p) = parse_pps(raw, &self.sps) {
+                            self.pps.insert(*pid, p);
+                        }
+                    }
+                }
             }
             nut::PPS => {
-                let p = parse_pps(&d, &self.sps)?;
-                self.pps.insert(p.id, p);
+                let mut r = BitReader::new(&d);
+                let (id, sps_id) = (ue(&mut r), ue(&mut r));
+                if id > 63 || sps_id > 15 {
+                    return Err("bad pps id".into());
+                }
+                self.pps_raw.insert(id, (sps_id, d.clone()));
+                if self.sps.contains_key(&sps_id) {
+                    let p = parse_pps(&d, &self.sps)?;
+                    self.pps.insert(p.id, p);
+                } else {
+                    // (Parsed once its SPS comes.)
+                    self.pps.remove(&id);
+                }
             }
             _ => {}
         }

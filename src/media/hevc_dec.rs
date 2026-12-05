@@ -39,6 +39,8 @@ struct Cur {
     pps: Pps,
     poc: i32,
     id: u32,
+    /// PicOutputFlag (pic_output_flag of its slices).
+    output: bool,
     /// Reference sets of this picture (for the slices' lists).
     st_before: Vec<usize>,
     st_after: Vec<usize>,
@@ -53,6 +55,10 @@ pub struct Decoded {
     pub poc: i32,
     /// Coded video sequence number (POC restarts with each).
     pub cvs: u32,
+    /// Whether the output process (C.5.2) shows it: false for pictures with
+    /// pic_output_flag 0 and ones an IRAP's no_output_of_prior_pics drops.
+    pub output: bool,
+    id: u32,
 }
 
 /// A parsed picture handed to the finishing thread.
@@ -63,6 +69,7 @@ struct Job {
     slot: Arc<PicSlot>,
     poc: i32,
     cvs: u32,
+    id: u32,
 }
 
 /// Pictures finished at once (each waits for its references first; one
@@ -101,7 +108,7 @@ impl Finisher {
                 let pic = Arc::new(std::mem::replace(&mut j.st.pic, Picture { w: 0, h: 0, cw: 0, ch: 0, planes: [Vec::new(), Vec::new(), Vec::new()], bit_depth: 8, bit_depth_c: 8, crop: [0; 4], fmt: 1 }));
                 j.slot.set(pic.clone());
                 j.st.motion_shared = None;
-                if done_tx.send((seq, Decoded { pic, poc: j.poc, cvs: j.cvs }, j.st)).is_err() {
+                if done_tx.send((seq, Decoded { pic, poc: j.poc, cvs: j.cvs, output: true, id: j.id }, j.st)).is_err() {
                     break;
                 }
             });
@@ -134,30 +141,40 @@ pub struct HevcDecoder {
     /// may read: their memory is reused once nothing holds them.
     limbo: Vec<(Arc<PicSlot>, Arc<Vec<Stored>>)>,
     finisher: Option<Finisher>,
+    /// The output process (C.5.2): pictures "needed for output" (id, POC,
+    /// PicLatencyCount), the decisions made (id: output or dropped), its limits
+    /// (sps_max_num_reorder_pics, _latency_increase_plus1, _dec_pic_buffering),
+    /// and finished pictures waiting (in decoding order) for their decision.
+    pending: Vec<(u32, i32, u32)>,
+    fate: std::collections::HashMap<u32, bool>,
+    limits: (usize, u32, usize),
+    held: std::collections::VecDeque<Decoded>,
 }
 
 impl HevcDecoder {
     /// Feeds one NAL unit (without start code / length). Returns a picture when
     /// one finishes (the previous picture, once the next one starts).
     pub fn decode_nal(&mut self, nal: &[u8]) -> HResult<Option<Decoded>> {
-        let Some((t, _, tid)) = nal_header(nal) else { return Ok(None) };
+        let Some((t, _, tid)) = nal_header(nal) else { return Ok(self.pop_ready(false)) };
         if t >= 32 {
             if t == nut::VPS || t == nut::SPS || t == nut::PPS {
                 self.ps.add(nal)?;
             }
             if t == nut::EOS {
-                self.started = false; // the next picture starts afresh
+                // The next picture starts afresh (and, being an IRAP that does, decides
+                // what happens to the pictures still waiting: C.5.2.2).
+                self.started = false;
             }
-            return Ok(None);
+            return Ok(self.pop_ready(false));
         }
         if t > nut::RSV_IRAP_23 {
-            return Ok(None); // reserved VCL types
+            return Ok(self.pop_ready(false)); // reserved VCL types
         }
         let (d, ep) = super::hevc::rbsp_ep(&nal[2..]);
         let sh = parse_slice_header(&d, t, &self.ps.sps, &self.ps.pps, self.prev_sh.as_ref())?;
-        let mut done = None;
         if sh.first_in_pic {
-            done = self.finish(false).pop();
+            let fin = self.finish(false);
+            self.held.extend(fin);
             let t0 = std::time::Instant::now();
             self.start_picture(&sh, t, tid)?;
             prof_add(2, t0);
@@ -172,7 +189,48 @@ impl HevcDecoder {
             prof_add(0, t0);
         }
         self.prev_sh = Some(sh);
-        Ok(done)
+        Ok(self.pop_ready(false))
+    }
+
+    /// The oldest finished picture once its output is decided (all of them at the end).
+    fn pop_ready(&mut self, all: bool) -> Option<Decoded> {
+        let id = self.held.front()?.id;
+        let fate = self.fate.remove(&id);
+        if fate.is_none() && !all {
+            return None;
+        }
+        let mut d = self.held.pop_front()?;
+        d.output = fate.unwrap_or(true);
+        Some(d)
+    }
+
+    /// "Bumping" (C.5.2.4): the waiting picture with the smallest POC is shown.
+    fn bump(&mut self) {
+        if let Some(i) = (0..self.pending.len()).min_by_key(|&i| self.pending[i].1) {
+            let (id, _, _) = self.pending.remove(i);
+            self.fate.insert(id, true);
+        }
+    }
+
+    /// Every waiting picture shown (`show`) or dropped.
+    fn bump_all(&mut self, show: bool) {
+        for (id, _, _) in self.pending.drain(..) {
+            self.fate.insert(id, show);
+        }
+    }
+
+    /// Bumping while too many pictures wait or one waited too long (C.5.2.2 /
+    /// C.5.2.3); `storage`: also while the picture buffer is full.
+    fn bump_while_over(&mut self, storage: bool) {
+        let (reorder, lat1, dpb_size) = self.limits;
+        loop {
+            let latency = lat1 != 0 && self.pending.iter().any(|p| p.2 >= reorder as u32 + lat1 - 1);
+            let held: usize = self.dpb.len() + self.pending.iter().filter(|p| !self.dpb.iter().any(|d| d.id == p.0)).count();
+            if self.pending.is_empty() || !(self.pending.len() > reorder || latency || (storage && held >= dpb_size)) {
+                break;
+            }
+            self.bump();
+        }
     }
 
     /// Pictures begun so far (skipped RASL pictures don't count).
@@ -182,7 +240,14 @@ impl HevcDecoder {
 
     /// The pictures still on their way (call at the end of the stream), in decoding order.
     pub fn flush(&mut self) -> Vec<Decoded> {
-        self.finish(true)
+        let fin = self.finish(true);
+        self.held.extend(fin);
+        self.bump_all(true);
+        let mut out = Vec::new();
+        while let Some(d) = self.pop_ready(true) {
+            out.push(d);
+        }
+        out
     }
 
     /// Hands the parsed picture to the finishing thread (its motion goes to
@@ -196,7 +261,17 @@ impl HevcDecoder {
             c.st.motion_shared = Some(motion.clone());
             let slot = Arc::new(PicSlot::default());
             self.dpb.push(DpbPic { pic: slot.clone(), motion, poc: c.poc, id: c.id, mark: Mark::Short, w4 });
-            if fin.tx.send((fin.sent, Job { st: c.st, sps: c.sps, pps: c.pps, slot, poc: c.poc, cvs: self.cvs })).is_ok() {
+            // Additional bumping (C.5.2.3): the picture waits for output, or not.
+            let id = c.id;
+            if c.output {
+                for p in self.pending.iter_mut().filter(|p| p.1 > c.poc) {
+                    p.2 += 1;
+                }
+                self.pending.push((id, c.poc, 0));
+            } else {
+                self.fate.insert(id, false);
+            }
+            if fin.tx.send((fin.sent, Job { st: c.st, sps: c.sps, pps: c.pps, slot, poc: c.poc, cvs: self.cvs, id })).is_ok() {
                 fin.sent += 1;
             }
         }
@@ -222,6 +297,7 @@ impl HevcDecoder {
                 }
             }
         }
+        self.bump_while_over(false);
         out
     }
 
@@ -301,6 +377,17 @@ impl HevcDecoder {
             }
         }
         self.dpb = kept;
+        // Output before this picture (C.5.2.2): an IRAP that starts afresh shows
+        // (or, with NoOutputOfPriorPicsFlag, drops) every waiting picture; else
+        // bumping while there are too many or the buffer is full.
+        self.limits = (sps.max_num_reorder as usize, sps.max_latency_increase_plus1, sps.max_dec_pic_buffering as usize);
+        if irap && no_rasl_output && self.started_count > 0 {
+            // (CRA: NAL type 21, which always drops them.)
+            let drop = t == 21 || sh.no_output_of_prior_pics;
+            self.bump_all(!drop);
+        } else {
+            self.bump_while_over(true);
+        }
         let map = |v: Vec<usize>| v.into_iter().map(|i| remap[i]).collect::<Vec<_>>();
         self.next_id += 1;
         self.started_count += 1;
@@ -327,7 +414,7 @@ impl HevcDecoder {
             None => (None, None),
         };
         let st = self.spare.take().and_then(|st| st.recycle(&sps, &pps, planes, motion)).unwrap_or_else(|| PicState::new(&sps, &pps));
-        self.cur = Some(Cur { st, sps, pps, poc, id: self.next_id, st_before: map(st_before), st_after: map(st_after), lt_curr: map(lt_curr) });
+        self.cur = Some(Cur { st, sps, pps, poc, id: self.next_id, output: sh.pic_output, st_before: map(st_before), st_after: map(st_after), lt_curr: map(lt_curr) });
         Ok(())
     }
 
@@ -423,6 +510,7 @@ mod tests {
         eprintln!("  filters: strengths {:.1} ms, deblocking {:.1} ms, SAO {:.1} ms", fp[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, fp[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, fp[2].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
         let c = &crate::media::hevc_ctu::PROF;
         eprintln!("  reconstruction (in filters, on several cores) {:.1} ms; summed over threads: motion comp {:.1} ms, intra / refs {:.1} ms; residual + transform (parsing) {:.1} ms", c[3].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, c[0].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, c[1].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6, c[2].load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e6);
+        out.retain(|p| p.output);
         out.sort_by_key(|p| (p.cvs, p.poc));
         if crc {
             for p in &out {

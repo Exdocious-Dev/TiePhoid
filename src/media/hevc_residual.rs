@@ -96,7 +96,7 @@ fn abs_level_remaining(c: &mut Cabac, rice: u32, ext_range: u32) -> u32 {
     let pel = prefix - 4;
     let k = rice + 1;
     let len = if ext_range > 0 && prefix == max_ones { ext_range } else { pel + k };
-    let base = (4u64 << rice) + ((((1u64 << pel) - 1) << k) as u64);
+    let base = (4u64 << rice) + (((1u64 << pel) - 1) << k);
     (base + c.bypass_bits(len) as u64).min(u32::MAX as u64) as u32
 }
 

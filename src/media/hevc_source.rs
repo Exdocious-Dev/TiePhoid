@@ -84,7 +84,10 @@ impl HevcSource {
 
     fn take(&mut self, done: super::hevc_dec::Decoded) {
         let t = self.times.pop_front().unwrap_or(0.0);
-        self.held.push((t, to_frame(&done.pic)));
+        // (A picture the stream doesn't show still had its time.)
+        if done.output {
+            self.held.push((t, to_frame(&done.pic)));
+        }
     }
 
     /// The next frame in display order and its time, None at the end.
