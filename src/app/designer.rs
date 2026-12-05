@@ -33,8 +33,6 @@ pub struct Designer {
     name: TextField,
     drag: Option<StageDrag>,
     fonts: Option<Vec<(String, String)>>,
-    font_list: bool,
-    font_scroll: i32,
     prop_scroll: i32,
     prop_total: i32,
     pub rect: Rect,
@@ -217,8 +215,6 @@ impl Designer {
             name: TextField::default(),
             drag: None,
             fonts: None,
-            font_list: false,
-            font_scroll: 0,
             prop_scroll: 0,
             prop_total: 0,
             rect: Rect::default(),
@@ -993,7 +989,7 @@ impl Designer {
         let s = ui.s();
         let rh = ui.m.row_h;
         let area = Rect::new(r.x, r.y, r.w, r.h - rh - 8 * s);
-        let step = if self.font_list { 0 } else { rh * 2 };
+        let step = rh * 2;
         let inner = ui.vscroll(id("ds-props-bar"), area, &mut self.prop_scroll, self.prop_total, step);
         // The settings keep clear of the scroll bar.
         let r = Rect::new(r.x, r.y, inner.w, r.h);
@@ -1179,7 +1175,6 @@ impl Designer {
         // What the layer is.
         let mut changed_text = None;
         let mut fill_frame = false;
-        let mut want_fonts = false;
         let mut open_wheel: Option<(u8, u32, Rect)> = None;
         if let Some(l) = self.design.layers.get_mut(sel) {
             match &mut l.content {
@@ -1286,10 +1281,24 @@ impl Designer {
                         }
                         y += rh + 4 * s;
                     }
-                    let fname = if font.is_empty() { "Interface font".to_string() } else { design::file_name(font) };
-                    ui.text_left(Rect::new(r.x, y, 50 * s, rh), "Font", th.text_dim);
-                    if ui.button(id("ds-font"), Rect::new(r.x + 50 * s, y, r.w - 50 * s, rh), &format!("{fname}  v")) {
-                        want_fonts = true;
+                    {
+                        if self.fonts.is_none() {
+                            self.fonts = Some(design::system_fonts());
+                        }
+                        let fonts = self.fonts.as_ref().unwrap();
+                        let mut names: Vec<String> = vec!["Interface font".into()];
+                        let mut paths: Vec<String> = vec![String::new()];
+                        for (n, p) in fonts {
+                            names.push(n.clone());
+                            paths.push(p.clone());
+                        }
+                        let cur = paths.iter().position(|p| p == font).unwrap_or(0);
+                        let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+                        ui.text_right(Rect::new(r.x, y, 50 * s, rh), "Font", th.text_dim);
+                        let sw = crate::ui::form::select_w(ui, refs[cur], (r.w - 58 * s).min(200 * s));
+                        if let Some(i) = crate::ui::form::select(ui, id("ds-font"), Rect::new(r.x + 58 * s, y, sw, rh), &refs, cur) {
+                            *font = paths[i].clone();
+                        }
                     }
                     y += rh + 2 * s;
                     let d = stepper(ui, r, y, 10, "Size", &format!("{:.1}%", *size * 100.0));
@@ -1420,40 +1429,8 @@ impl Designer {
                 self.wheel_hsv = crate::ui::color_wheel::to_hsv(base);
             }
         }
-        if want_fonts {
-            self.font_list = !self.font_list;
-            if self.fonts.is_none() {
-                self.fonts = Some(design::system_fonts());
-            }
-        }
         self.prop_total = y + self.prop_scroll - area.y;
         ui.c.pop_clip();
-        // The font list, over the settings.
-        if self.font_list {
-            let fl = Rect::new(r.x, r.y + 3 * rh, r.w, (r.h - 5 * rh).max(4 * rh));
-            ui.c.fill_round_rect(fl.shrink(-2 * s), 4 * s, th.border);
-            ui.c.fill_rect(fl, th.panel_alt);
-            let fonts = self.fonts.clone().unwrap_or_default();
-            let fl = ui.vscroll(id("ds-font-bar"), fl, &mut self.font_scroll, (fonts.len() as i32 + 1) * rh, rh * 3);
-            ui.c.push_clip(fl);
-            let mut picked: Option<String> = None;
-            let mut fy = fl.y - self.font_scroll;
-            for (i, (name, path)) in std::iter::once(("Interface font".to_string(), String::new())).chain(fonts).enumerate() {
-                if fy + rh >= fl.y && fy <= fl.bottom() && list_row(ui, id_n("ds-fontrow", i), Rect::new(fl.x, fy, fl.w, rh), &name, false) {
-                    picked = Some(path);
-                }
-                fy += rh;
-            }
-            ui.c.pop_clip();
-            if let Some(p) = picked {
-                if let Some(Content::Text { font, .. }) = self.design.layers.get_mut(sel).map(|l| &mut l.content) {
-                    *font = p;
-                }
-                self.font_list = false;
-            } else if ui.inp.pressed[0] && !fl.contains(ui.inp.mx, ui.inp.my) {
-                self.font_list = false;
-            }
-        }
     }
 
     fn draw_strip(&mut self, ui: &mut Ui, r: Rect) {

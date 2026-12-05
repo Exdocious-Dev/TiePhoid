@@ -1844,7 +1844,9 @@ impl Tiephoid {
         self.ui.ring.new_frame();
         self.ui.animating = false;
         self.ui.no_tips = false;
-        let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet };
+        // A compact form select (export / panels) sits in front: block under it.
+        let form_sel_open = self.ui.select.is_some();
+        let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet || form_sel_open };
 
         // --- splitters ---------------------------------------------------------
         if self.dock.split_drag.is_some() {
@@ -2142,6 +2144,13 @@ impl Tiephoid {
             let was = ui.blocked;
             ui.blocked = false;
             timeline_popups::draw_cuts_dropdown(&mut ui, &mut self.editor, &mut actions);
+            ui.blocked = was;
+        }
+        // Compact form selects (export, caption style, tracking, …) in front of everything.
+        {
+            let was = ui.blocked;
+            ui.blocked = false;
+            crate::ui::form::draw_select(&mut ui);
             ui.blocked = was;
         }
         if self.editor.lib.menu.is_some() || self.editor.lib.hl_menu.is_some() {
@@ -2536,7 +2545,8 @@ impl Tiephoid {
             ui.c.fill_rect(full, with_alpha(0, 110));
         }
         if let Some(d) = self.export_dialog.as_mut().filter(|_| self.browser.is_none() && !self.pop_windows) {
-            ui.blocked = false;
+            // Open compact select lists sit in front of the dialog.
+            ui.blocked = ui.st.select.is_some();
             match d.draw(&mut ui, &self.editor) {
                 ExportUi::None => {}
                 ExportUi::Browse => self.browser = Some(FileBrowser::export_target(&d.path)),
@@ -2550,7 +2560,7 @@ impl Tiephoid {
             }
         }
         if let Some(d) = self.prefs_dialog.as_mut().filter(|_| !self.pop_windows) {
-            ui.blocked = false;
+            ui.blocked = ui.st.select.is_some();
             match d.draw(&mut ui, &self.prefs) {
                 PrefsResult::None => {}
                 PrefsResult::Apply(p) => actions.push(Action::ApplyPrefs(Box::new(p), false)),

@@ -3112,12 +3112,18 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
                 let joined = at_start && ed.clip(cid).is_some_and(|c| ed.clips.iter().any(|p| p.track == c.track && p.id != c.id && (p.end() - c.start).abs() < half));
                 if joined {
                     row(ui, y, "On the cut");
-                    let mut cx = kx + 90 * s;
-                    for (a, label, tip) in [(-1i8, "Before", "Ends on the cut (the first clip's end mixes into the next clip's first frame)"), (0, "Centred", "Half before the cut, half after"), (1, "After", "Starts on the cut (the first clip's last frame mixes into the next clip)")] {
-                        let w = super::timeline_popups::chip_w(ui, label);
-                        let cr = Rect::new(cx, y, w, rh);
-                        ui.tip(cr, tip);
-                        if super::timeline_popups::chip(ui, id_n("insp-tr-align", (a + 1) as usize), cr, label, t.align == a) && t.align != a {
+                    let aligns: [(i8, &str, &str); 3] = [
+                        (-1, "Before", "Ends on the cut (the first clip's end mixes into the next clip's first frame)"),
+                        (0, "Centred", "Half before the cut, half after"),
+                        (1, "After", "Starts on the cut (the first clip's last frame mixes into the next clip)"),
+                    ];
+                    let labels: Vec<&str> = aligns.iter().map(|(_, l, _)| *l).collect();
+                    let tips: Vec<&str> = aligns.iter().map(|(_, _, t)| *t).collect();
+                    let cur = aligns.iter().position(|(a, ..)| t.align == *a).unwrap_or(1);
+                    let sw = crate::ui::form::select_w(ui, labels[cur], (kw - 90 * s).min(140 * s));
+                    if let Some(i) = crate::ui::form::select_tips(ui, id("insp-tr-align"), Rect::new(kx + 90 * s, y, sw, rh), &labels, &tips, cur, &[]) {
+                        let a = aligns[i].0;
+                        if t.align != a {
                             ed.record_edit("Transition placement");
                             if let Some(c) = ed.clips.iter_mut().find(|c| c.id == cid) {
                                 if let Some(tt) = c.tin.as_mut() {
@@ -3125,7 +3131,6 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
                                 }
                             }
                         }
-                        cx += w + 4 * s;
                     }
                     y += rh + 4 * s;
                 }
@@ -3232,19 +3237,21 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
             // Speed: the footage plays faster or slower; Freeze holds the first frame.
             ui.text_left(Rect::new(kx, y + 2 * s, kw, rh), "Speed", th.text_faint);
             y += rh + 2 * s;
-            let mut x = kx;
-            for (k, (label, v)) in [("Freeze", 0.0), ("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("1.5x", 1.5), ("2x", 2.0), ("4x", 4.0)].into_iter().enumerate() {
-                let cw = ui.measure(label) + 12 * s;
-                if x + cw > kx + kw && x > kx {
-                    x = kx;
-                    y += rh + 3 * s;
-                }
-                let cr = Rect::new(x, y, cw, rh);
-                if super::timeline_popups::chip(ui, id_n("insp-speed", k), cr, label, (c.speed - v).abs() < 1e-6) {
-                    ed.notice = Some(ed.set_speed(c.id, v));
-                }
-                ui.tip(cr, if v == 0.0 { "Freeze frame: the clip shows its first frame for its whole length (sound off)" } else { "Plays the clip's footage at this speed: the clip gets shorter or longer to fit (the sound keeps its pitch with Keep pitch, else it goes higher / lower like tape)" });
-                x += cw + 4 * s;
+            let speeds: [(&str, f64); 7] = [("Freeze", 0.0), ("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("1.5x", 1.5), ("2x", 2.0), ("4x", 4.0)];
+            let labels: Vec<&str> = speeds.iter().map(|(l, _)| *l).collect();
+            let cur = speeds.iter().position(|(_, v)| (c.speed - v).abs() < 1e-6).unwrap_or(3);
+            let tips = [
+                "Freeze frame: the clip shows its first frame for its whole length (sound off)",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+            ];
+            let sw = crate::ui::form::select_w(ui, labels[cur], kw.min(140 * s));
+            if let Some(i) = crate::ui::form::select_tips(ui, id("insp-speed"), Rect::new(kx, y, sw, rh), &labels, &tips, cur, &[]) {
+                ed.notice = Some(ed.set_speed(c.id, speeds[i].1));
             }
             y += rh + 3 * s;
             if c.kind == TrackKind::Video {

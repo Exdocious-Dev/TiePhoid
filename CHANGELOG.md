@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** form controls across Export, Caption style, Subject tracking, Colour, Inspector, Preferences, Quiet times and the Title designer: multi-option picks (more than two) use compact dropdowns with a tight border; labels sit right-aligned on a shared centre line; checkboxes show a clearer on state; colour sliders keep a reserved unit width so values do not jump the layout.
 - **Added:** H.264 High 4:4:4 Predictive (full-resolution chroma, CABAC and CAVLC, Intra and Inter, deblocking, transform-bypass lossless with the 8.5.15 horizontal/vertical residual) decoded by Tiephoid itself, bit for bit against ffmpeg on progressive streams (incl. 8- and 10-bit lossless CABAC). Interlaced 4:4:4 no longer aborts; bit-exact MBAFF deblock and CAVLC lossless on long clips are still open.
 - **Fixed:** exporting (and playing) interlaced / MBAFF High 4:4:4 H.264 no longer fails when deblocking panics (`index out of bounds` in the deblock job); that was aborting 9:16 and other exports of those clips.
 - **Fixed:** Subject / tracking defaults to Vertical (lock onto someone in the clip); Overlay with no sticker selected says so clearly (Drives is not changed quietly).

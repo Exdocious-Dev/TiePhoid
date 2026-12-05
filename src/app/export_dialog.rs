@@ -5,6 +5,7 @@
 use super::editor::{timecode, Editor};
 use super::export::{ExportJob, ExportProgress, Quality};
 use crate::gfx::{font, with_alpha, Rect};
+use crate::ui::form::{self, FormCol};
 use crate::ui::textfield::TextField;
 use crate::ui::{id, id_n, Ui};
 use std::collections::VecDeque;
@@ -557,16 +558,16 @@ impl ExportDialog {
                 None => {}
             }
         } else {
-            // Settings view.
-            let lw = 90 * s;
+            // Settings view: right-aligned labels, compact selects for multi-option rows.
+            use crate::platform::hwenc::VideoCodec;
+            let form = FormCol::new(ui, body.x, body.w, &["File", "Preset", "Size", "Loudness", "Quality", "Format", "Range", "Captions", "Sound", "Queue", "Cropped"]);
             let mut y = body.y;
-            let row = |y: i32| (Rect::new(body.x, y, lw, rh), Rect::new(body.x + lw, y, body.w - lw, rh));
-            let (l, r) = row(y);
-            ui.text_left(l, "File", th.text_dim);
+            let step = rh + 6 * s;
+            // File
+            let r = form.label(ui, y, rh, "File");
             let cw = 96 * s;
-            let pr = Rect::new(r.x, r.y, r.w - cw - 8 * s, r.h);
+            let pr = Rect::new(r.x, r.y, (r.w - cw - 8 * s).max(0), r.h);
             ui.c.push_clip(pr);
-            // Long paths keep their end (the file name) in view.
             let full = self.path.display().to_string();
             let mut shown_t = full.clone();
             while ui.measure(&shown_t) > pr.w && shown_t.chars().count() > 4 {
@@ -580,194 +581,185 @@ impl ExportDialog {
                 result = ExportUi::Browse;
             }
             ui.tip(Rect::new(r.right() - cw, r.y, cw, rh), "Choose the folder and file name for the export");
-            y += rh + 6 * s;
-            // Ready-made settings (size, quality, format in one click).
-            let (l, r) = row(y);
-            ui.text_left(l, "Preset", th.text_dim);
-            let mut x = r.x;
-            use crate::platform::hwenc::VideoCodec;
-            for (i, (label, tip, size, wav, loud)) in PRESETS.iter().enumerate() {
-                let cw = ui.measure(label) + 16 * s;
-                // Wraps onto another row in a narrow window.
-                if x > r.x && x + cw > r.right() {
-                    x = r.x;
-                    y += rh + 4 * s;
-                }
-                let on = self.loudness == *loud && if *wav { self.wav } else { !self.wav && self.size == *size && self.quality == Quality::High && self.codec == VideoCodec::H264 };
-                let cr = Rect::new(x, y, cw, rh);
-                ui.tip(cr, tip);
-                if chip(ui, id_n("exp-preset", i), cr, label, on) {
-                    self.loudness = *loud;
-                    if *wav {
+            y += step;
+            // Preset
+            {
+                let r = form.label(ui, y, rh, "Preset");
+                let labels: Vec<&str> = PRESETS.iter().map(|(n, ..)| *n).collect();
+                let tips: Vec<&str> = PRESETS.iter().map(|(_, t, ..)| *t).collect();
+                let cur = PRESETS.iter().position(|(_, _, size, wav, loud)| {
+                    self.loudness == *loud && if *wav { self.wav } else { !self.wav && self.size == *size && self.quality == Quality::High && self.codec == VideoCodec::H264 }
+                });
+                let face = if cur.is_none() { Some("Custom") } else { None };
+                let sel = cur.unwrap_or(0);
+                let shown = face.unwrap_or(labels[sel]);
+                let sw = form::select_w(ui, shown, r.w);
+                let sr = Rect::new(r.x, r.y, sw, rh);
+                if let Some(i) = form::select_face(ui, id("exp-preset"), sr, face, &labels, &tips, sel, &[]) {
+                    let (_, _, size, wav, loud) = PRESETS[i];
+                    self.loudness = loud;
+                    if wav {
                         self.wav = true;
                         self.path.set_extension("wav");
                     } else {
-                        (self.size, self.quality, self.codec, self.wav) = (*size, Quality::High, VideoCodec::H264, false);
-                        // Vertical: fill the frame (crop the sides) rather than a strip with bars.
-                        self.fill = SIZES[*size].1 > 0 && SIZES[*size].2 > SIZES[*size].1;
+                        (self.size, self.quality, self.codec, self.wav) = (size, Quality::High, VideoCodec::H264, false);
+                        self.fill = SIZES[size].1 > 0 && SIZES[size].2 > SIZES[size].1;
                         self.path.set_extension("mp4");
                     }
                 }
-                x += cw + 6 * s;
             }
-            y += rh + 6 * s;
-            let (l, r) = row(y);
-            ui.text_left(l, "Size", th.text_dim);
-            let mut x = r.x;
-            for (i, (label, ..)) in SIZES.iter().enumerate() {
-                let text = if i == 0 { format!("{label} {}x{}", ed.width, ed.height) } else { label.to_string() };
-                let cw = ui.measure(&text) + 16 * s;
-                // Wraps onto another row in a narrow window.
-                if x > r.x && x + cw > r.right() {
-                    x = r.x;
-                    y += rh + 4 * s;
-                }
-                let r = Rect::new(r.x, y, r.w, rh);
-                if i == 4 {
-                    ui.tip(Rect::new(x, r.y, cw, rh), "3840 x 2160 (YouTube 4K)");
-                } else if i == 5 {
-                    ui.tip(Rect::new(x, r.y, cw, rh), "1080 x 1920 for Shorts, Reels and TikTok (the picture is fitted, with bars above and below)");
-                }
-                if chip(ui, id_n("exp-size", i), Rect::new(x, r.y, cw, rh), &text, self.size == i) {
+            y += step;
+            // Size
+            {
+                let r = form.label(ui, y, rh, "Size");
+                let size_labels: Vec<String> = SIZES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (label, ..))| if i == 0 { format!("{label} {}x{}", ed.width, ed.height) } else { (*label).to_string() })
+                    .collect();
+                let refs: Vec<&str> = size_labels.iter().map(|s| s.as_str()).collect();
+                let tips = [
+                    "The sequence's own frame size",
+                    "1920 x 1080 (or sequence aspect at 1080 high)",
+                    "1280 x 720",
+                    "854 x 480",
+                    "3840 x 2160 (YouTube 4K)",
+                    "1080 x 1920 for Shorts, Reels and TikTok",
+                    "1080 x 1080 square",
+                    "1080 x 1350 portrait 4:5",
+                ];
+                let sw = form::select_w(ui, refs.get(self.size).copied().unwrap_or(""), r.w);
+                if let Some(i) = form::select_tips(ui, id("exp-size"), Rect::new(r.x, r.y, sw, rh), &refs, &tips, self.size, &[]) {
                     self.size = i;
                 }
-                x += cw + 6 * s;
             }
-            // A frame of another shape than the edit: fill it (crop) or fit it (bars).
+            y += step;
+            // Cropped / fill when the frame shape differs.
             let (fw_, fh_) = (SIZES[self.size].1, SIZES[self.size].2);
             let other_shape = fw_ > 0 && (fw_ as i64 * ed.height as i64 - fh_ as i64 * ed.width as i64).abs() > (fw_ as i64 * ed.height as i64) / 50;
             if other_shape {
-                let fl = "Fill (crop)";
-                let cw = ui.measure(fl) + 16 * s;
-                if x + cw > r.right() {
-                    x = r.x;
-                    y += rh + 4 * s;
+                let r = form.label(ui, y, rh, "Cropped");
+                let mut fill = self.fill;
+                ui.tip(r, "On: the picture fills the frame, its sides (or top and bottom) cropped. Off: the whole picture, with black bars.");
+                if ui.checkbox(id("exp-fill"), r, if fill { "true" } else { "false" }, &mut fill) {
+                    self.fill = fill;
                 }
-                let fr = Rect::new(x, y, cw, rh);
-                ui.tip(fr, "On: the picture fills the frame, its sides (or top and bottom) cropped. Off: the whole picture, with black bars.");
-                if chip(ui, id("exp-fill"), fr, fl, self.fill) {
-                    self.fill = !self.fill;
+                y += step;
+            }
+            // Loudness
+            {
+                let r = form.label(ui, y, rh, "Loudness");
+                let mut opts: Vec<(Option<f64>, String, String)> = vec![(None, "As mixed".into(), "The sound exactly as mixed (no change)".into())];
+                opts.extend(crate::app::export::LOUDNESS.iter().map(|(v, who)| {
+                    (Some(*v), format!("{v:.0} LUFS"), format!("The whole mix measured first, then raised or lowered to {v:.0} LUFS (where {who} play it); peaks kept under -1 dB"))
+                }));
+                let labels: Vec<&str> = opts.iter().map(|(_, l, _)| l.as_str()).collect();
+                let tips: Vec<&str> = opts.iter().map(|(_, _, t)| t.as_str()).collect();
+                let cur = opts.iter().position(|(v, ..)| self.loudness == *v).unwrap_or(0);
+                let sw = form::select_w(ui, labels[cur], r.w);
+                if let Some(i) = form::select_tips(ui, id("exp-loud"), Rect::new(r.x, r.y, sw, rh), &labels, &tips, cur, &[]) {
+                    self.loudness = opts[i].0;
                 }
             }
-            y += rh + 6 * s;
-            // Loudness: the whole mix raised or lowered to where a platform plays it.
-            let (l, r) = row(y);
-            ui.text_left(l, "Loudness", th.text_dim);
-            let mut x = r.x;
-            let mut opts: Vec<(Option<f64>, String, String)> = vec![(None, "As mixed".into(), "The sound exactly as mixed (no change)".into())];
-            opts.extend(crate::app::export::LOUDNESS.iter().map(|(v, who)| (Some(*v), format!("{v:.0} LUFS"), format!("The whole mix measured first, then raised or lowered to {v:.0} LUFS (where {who} play it); peaks kept under -1 dB"))));
-            for (i, (v, label, tip)) in opts.iter().enumerate() {
-                let cw = ui.measure(label) + 16 * s;
-                if x > r.x && x + cw > r.right() {
-                    x = r.x;
-                    y += rh + 4 * s;
+            y += step;
+            // Quality
+            {
+                let r = form.label(ui, y, rh, "Quality");
+                let labels: Vec<&str> = Quality::ALL.iter().map(|q| q.label()).collect();
+                let cur = Quality::ALL.iter().position(|q| *q == self.quality).unwrap_or(0);
+                let sw = form::select_w(ui, labels[cur], r.w);
+                if let Some(i) = form::select(ui, id("exp-q"), Rect::new(r.x, r.y, sw, rh), &labels, cur) {
+                    self.quality = Quality::ALL[i];
                 }
-                let cr = Rect::new(x, y, cw, rh);
-                ui.tip(cr, tip);
-                if chip(ui, id_n("exp-loud", i), cr, label, self.loudness == *v) {
-                    self.loudness = *v;
-                }
-                x += cw + 6 * s;
             }
-            y += rh + 6 * s;
-            let (l, r) = row(y);
-            ui.text_left(l, "Quality", th.text_dim);
-            let mut x = r.x;
-            for (i, q) in Quality::ALL.iter().enumerate() {
-                let cw = ui.measure(q.label()) + 16 * s;
-                if chip(ui, id_n("exp-q", i), Rect::new(x, r.y, cw, rh), q.label(), self.quality == *q) {
-                    self.quality = *q;
+            y += step;
+            // Format (codecs + WAV)
+            {
+                let r = form.label(ui, y, rh, "Format");
+                let mut labels = Vec::new();
+                let mut tips = Vec::new();
+                let mut enabled = Vec::new();
+                for c in VideoCodec::ALL.iter() {
+                    labels.push(c.label());
+                    tips.push(match c {
+                        VideoCodec::H264 => "H.264: plays everywhere (phones, browsers, every editor)",
+                        VideoCodec::Hevc => "HEVC: about a third smaller at the same look; needs a hardware encoder; most new devices play it",
+                        VideoCodec::Av1 => "AV1: about half the size at the same look; needs a hardware encoder (Intel Arc, AMD RX 7000, NVIDIA RTX 40); YouTube and modern browsers play it",
+                    });
+                    enabled.push(c.available());
                 }
-                x += cw + 6 * s;
-            }
-            y += rh + 6 * s;
-            let (l, r) = row(y);
-            ui.text_left(l, "Format", th.text_dim);
-            let mut x = r.x;
-            for (i, c) in crate::platform::hwenc::VideoCodec::ALL.iter().enumerate() {
-                let cw = ui.measure(c.label()) + 16 * s;
-                let cr = Rect::new(x, r.y, cw, rh);
-                if c.available() {
-                    if chip(ui, id_n("exp-codec", i), cr, c.label(), !self.wav && self.codec == *c) {
-                        self.codec = *c;
+                labels.push("WAV (sound only)");
+                tips.push("Just the sound: the whole mix as an uncompressed 16-bit 48 kHz stereo WAV file");
+                enabled.push(true);
+                let cur = if self.wav {
+                    labels.len() - 1
+                } else {
+                    VideoCodec::ALL.iter().position(|c| *c == self.codec).unwrap_or(0)
+                };
+                let sw = form::select_w(ui, labels[cur], (r.w - 120 * s).max(80 * s));
+                if let Some(i) = form::select_tips(ui, id("exp-format"), Rect::new(r.x, r.y, sw, rh), &labels, &tips, cur, &enabled) {
+                    if i == labels.len() - 1 {
+                        self.wav = true;
+                        self.path.set_extension("wav");
+                    } else {
+                        self.codec = VideoCodec::ALL[i];
                         self.wav = false;
                         self.path.set_extension("mp4");
                     }
+                }
+                if !self.wav && self.codec == VideoCodec::H264 {
+                    let ol = "Own encoder";
+                    let orr = Rect::new(r.x + sw + 8 * s, r.y, ui.measure(ol) + 16 * s, rh);
+                    if orr.right() <= r.right() {
+                        if chip(ui, id("exp-own"), orr, ol, self.own_encoder) {
+                            self.own_encoder = !self.own_encoder;
+                        }
+                        ui.tip(orr, "Make the H.264 with Tiephoid's own encoder instead of the graphics card's (it is used anyway where there is none). Slower than a graphics card, the same everywhere.");
+                    }
+                }
+            }
+            y += step;
+            // Range
+            {
+                let r = form.label(ui, y, rh, "Range");
+                let whole = format!("Whole {}", timecode(ed.content_end(), ed.fps));
+                if ed.mark_in.is_some() || ed.mark_out.is_some() {
+                    let (a, bb) = ed.in_out();
+                    let io = format!("In–Out {}", timecode(bb - a, ed.fps));
+                    if let Some(left) = form::pair(ui, id("exp-range"), r, &whole, &io, !self.in_out) {
+                        self.in_out = !left;
+                    }
                 } else {
-                    ui.c.fill_round_rect(cr, 4 * s, with_alpha(th.button, 110));
-                    ui.text_center(cr, c.label(), th.text_faint);
+                    ui.text_left(r, &whole, th.text);
+                    self.in_out = false;
                 }
-                ui.tip(cr, match c {
-                    crate::platform::hwenc::VideoCodec::H264 => "H.264: plays everywhere (phones, browsers, every editor)",
-                    crate::platform::hwenc::VideoCodec::Hevc => "HEVC: about a third smaller at the same look; needs a hardware encoder; most new devices play it",
-                    crate::platform::hwenc::VideoCodec::Av1 => "AV1: about half the size at the same look; needs a hardware encoder (Intel Arc, AMD RX 7000, NVIDIA RTX 40); YouTube and modern browsers play it",
-                });
-                x += cw + 6 * s;
             }
-            let wl = "WAV (sound only)";
-            let wr = Rect::new(x, r.y, ui.measure(wl) + 16 * s, rh);
-            if chip(ui, id("exp-wav"), wr, wl, self.wav) {
-                self.wav = true;
-                self.path.set_extension("wav");
-            }
-            ui.tip(wr, "Just the sound: the whole mix (levels, volume zones, fades, transition sounds) as an uncompressed 16-bit 48 kHz stereo WAV file, for podcasts or a sound editor");
-            // H.264 by Tiephoid's own encoder (beside the formats, where it fits).
-            if !self.wav && self.codec == crate::platform::hwenc::VideoCodec::H264 {
-                let ol = "Own encoder";
-                let orr = Rect::new(wr.right() + 12 * s, r.y, ui.measure(ol) + 16 * s, rh);
-                if orr.right() <= r.right() {
-                    if chip(ui, id("exp-own"), orr, ol, self.own_encoder) {
-                        self.own_encoder = !self.own_encoder;
+            y += step;
+            // Captions
+            {
+                let r = form.label(ui, y, rh, "Captions");
+                let n = ed.captions.len();
+                if n == 0 || self.wav {
+                    let why = if self.wav { "None (sound only)" } else { "None in this project" };
+                    ui.text_left(r, why, th.text_faint);
+                } else {
+                    let a = format!(".srt only ({n})");
+                    let b = "Burn into video";
+                    if let Some(left) = form::pair(ui, id("exp-burn"), r, &a, b, !self.burn) {
+                        self.burn = !left;
                     }
-                    ui.tip(orr, "Make the H.264 with Tiephoid's own encoder instead of the graphics card's (it is used anyway where there is none). Slower than a graphics card, the same everywhere.");
+                    ui.tip(r, "Burn: draw captions into the picture in the caption style; the .srt is written too. .srt only: players show them as subtitles that can be turned off.");
                 }
             }
-            y += rh + 6 * s;
-            let (l, r) = row(y);
-            ui.text_left(l, "Range", th.text_dim);
-            let whole = format!("Whole timeline {}", timecode(ed.content_end(), ed.fps));
-            let cw = ui.measure(&whole) + 16 * s;
-            if chip(ui, id("exp-whole"), Rect::new(r.x, r.y, cw, rh), &whole, !self.in_out) {
-                self.in_out = false;
-            }
-            if ed.mark_in.is_some() || ed.mark_out.is_some() {
-                let (a, bb) = ed.in_out();
-                let io = format!("In to Out {}", timecode(bb - a, ed.fps));
-                let cw2 = ui.measure(&io) + 16 * s;
-                if chip(ui, id("exp-io"), Rect::new(r.x + cw + 6 * s, r.y, cw2, rh), &io, self.in_out) {
-                    self.in_out = true;
-                }
-            }
-            y += rh + 6 * s;
-            let (l, r) = row(y);
-            ui.text_left(l, "Captions", th.text_dim);
-            let n = ed.captions.len();
-            if n == 0 || self.wav {
-                let why = if self.wav { "None (sound only)" } else { "None in this project" };
-                ui.text_left(r, why, th.text_faint);
-            } else {
-                let mut x = r.x;
-                for (k, label) in [(false, format!(".srt file only ({n} lines)")), (true, "Burn into the video too".to_string())] {
-                    let cw = ui.measure(&label) + 16 * s;
-                    let cr = Rect::new(x, r.y, cw, rh);
-                    if chip(ui, id_n("exp-burn", k as usize), cr, &label, self.burn == k) {
-                        self.burn = k;
-                    }
-                    ui.tip(cr, if k { "Draw the captions into the picture in the caption style (Transcript > Caption style); the .srt is written too" } else { "Only an .srt file next to the video (players show it as subtitles that can be turned off)" });
-                    x += cw + 6 * s;
-                }
-            }
-            y += rh + 6 * s;
-            // Sound: one mix, or several named tracks (e.g. one per language).
-            let (l, r) = row(y);
-            ui.text_left(l, "Sound", th.text_dim);
-            let mut x = r.x;
-            for (k, label) in [(false, "One mix"), (true, "Several tracks")] {
-                let cw = ui.measure(label) + 16 * s;
-                let cr = Rect::new(x, r.y, cw, rh);
-                if chip(ui, id_n("exp-sound", k as usize), cr, label, self.sound.on == k) {
-                    self.sound.on = k;
-                    if k && self.sound.names.is_empty() {
+            y += step;
+            // Sound
+            {
+                let r = form.label(ui, y, rh, "Sound");
+                let setup_w = if self.sound.on { ui.measure("Set up...") + 16 * s } else { 0 };
+                let pr = Rect::new(r.x, r.y, (r.w - setup_w - 8 * s).max(80 * s), rh);
+                if let Some(left) = form::pair(ui, id("exp-sound"), pr, "One mix", "Several tracks", !self.sound.on) {
+                    self.sound.on = !left;
+                    if self.sound.on && self.sound.names.is_empty() {
                         if self.sound.outs.len() != ed.tracks.len() {
                             self.sound.outs = ed.tracks.iter().map(|t| t.out).collect();
                         }
@@ -775,30 +767,23 @@ impl ExportDialog {
                         self.page = Page::Tracks;
                     }
                 }
-                ui.tip(cr, if k { "Several sound tracks in one file, each with its own name (e.g. English, Spanish): every one has the baseline channels (music, ambience, effects) and its own (its language's voice). Players offer them by name. As WAV: one file per track." } else { "Everything heard on the timeline, mixed into one sound track" });
-                x += cw + 6 * s;
-            }
-            if self.sound.on {
-                let su = "Set up...";
-                let sw = ui.measure(su) + 16 * s;
-                let sr = Rect::new(r.right() - sw, r.y, sw, rh);
-                if ui.button(id("exp-sound-setup"), sr, su) {
-                    self.page = Page::Tracks;
+                ui.tip(pr, if self.sound.on {
+                    "Several sound tracks in one file, each with its own name"
+                } else {
+                    "Everything heard on the timeline, mixed into one sound track"
+                });
+                if self.sound.on {
+                    let sr = Rect::new(r.right() - setup_w, r.y, setup_w, rh);
+                    if ui.button(id("exp-sound-setup"), sr, "Set up...") {
+                        self.page = Page::Tracks;
+                    }
+                    ui.tip(sr, "Name the sound tracks and choose the channels in each");
                 }
-                ui.tip(sr, "Name the sound tracks and choose the channels in each");
-                let names = self.sound.names();
-                let shown: Vec<String> = names.iter().enumerate().map(|(k, n)| if n.is_empty() { format!("Sound {}", k + 1) } else { n.clone() }).collect();
-                let lr = Rect::new(x + 4 * s, r.y, (sr.x - x - 12 * s).max(0), rh);
-                ui.c.push_clip(lr);
-                ui.text_left(lr, &format!("{}: {}", shown.len(), shown.join(", ")), th.text);
-                ui.c.pop_clip();
-                ui.tip(lr, &shown.join("\n"));
             }
-            y += rh + 6 * s;
+            y += step;
             // Queued exports.
             if !self.queue.is_empty() {
-                let (l, r) = row(y);
-                ui.text_left(l, "Queue", th.text_dim);
+                let r = form.label(ui, y, rh, "Queue");
                 let cl = "Clear";
                 let cw = ui.measure(cl) + 16 * s;
                 let names: Vec<String> = self.queue.iter().map(|j| file_name(&j.path)).collect();
@@ -806,15 +791,13 @@ impl ExportDialog {
                 ui.c.push_clip(lr);
                 ui.text_left(lr, &format!("{}: {}", names.len(), names.join(", ")), th.text);
                 ui.c.pop_clip();
-                ui.tip(lr, &format!("Waiting to export, in this order (each with the timeline as it was when added):
-{}", names.join("
-")));
+                ui.tip(lr, &format!("Waiting to export, in this order (each with the timeline as it was when added):\n{}", names.join("\n")));
                 let crr = Rect::new(r.right() - cw, r.y, cw, rh);
                 if ui.button(id("exp-qclear"), crr, cl) {
                     self.queue.clear();
                 }
                 ui.tip(crr, "Empty the queue");
-                y += rh + 6 * s;
+                y += step;
             }
             y += 6 * s;
             // Estimate.

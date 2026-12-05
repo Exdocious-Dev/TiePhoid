@@ -11,7 +11,6 @@
 
 use super::editor::areas::{merge, Area, MarkKind};
 use super::editor::{Editor, TrackKind};
-use super::timeline_popups::{chip, chip_w};
 use crate::gfx::{rgb, with_alpha, Rect};
 use crate::media::audio::Pcm;
 use crate::ui::{id, id_n, Ui};
@@ -747,34 +746,33 @@ impl QuietWindow {
         // Profile chips and the settings (changing them re-marks at once).
         let mut changed = false;
         let cur = profile_of(&ed.quiet.settings);
-        let mut cx = inner.x;
-        ui.text_left(Rect::new(cx, y, 60 * s, rh), "Profile", th.text);
-        cx += 60 * s;
-        for (i, (name, p)) in PROFILES.iter().enumerate() {
-            let cw = chip_w(ui, name);
-            if chip(ui, id_n("quiet-prof", i), Rect::new(cx, y, cw, rh), name, cur == Some(i)) {
-                ed.quiet.settings = *p;
-                changed = true;
-            }
-            cx += cw + 4 * s;
-        }
-        // Your presets (saved in Areas > Quiet times).
         let mine = user_profiles();
         let cur_mine = mine.iter().position(|(_, p)| *p == ed.quiet.settings);
-        for (i, (name, p)) in mine.iter().enumerate() {
-            let cw = chip_w(ui, name);
-            if cx + cw > inner.right() {
-                cx = inner.x + 60 * s;
-                y += rh + 4 * s;
+        {
+            let mut labels: Vec<String> = PROFILES.iter().map(|(n, _)| (*n).to_string()).collect();
+            for (name, _) in &mine {
+                labels.push(name.clone());
             }
-            if chip(ui, id_n("quiet-mine", i), Rect::new(cx, y, cw, rh), name, cur_mine == Some(i)) {
-                ed.quiet.settings = *p;
-                changed = true;
+            if cur.is_none() && cur_mine.is_none() {
+                labels.push("Custom".into());
             }
-            cx += cw + 4 * s;
-        }
-        if cur.is_none() && cur_mine.is_none() {
-            ui.text_left(Rect::new(cx + 4 * s, y, 70 * s, rh), "Custom", th.accent_hover);
+            let refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+            let sel = cur.or_else(|| cur_mine.map(|i| i + PROFILES.len())).unwrap_or(refs.len() - 1);
+            let face = if cur.is_none() && cur_mine.is_none() { Some("Custom") } else { None };
+            ui.text_right(Rect::new(inner.x, y, 70 * s, rh), "Profile", th.text_dim);
+            let sw = crate::ui::form::select_w(ui, refs.get(sel).copied().unwrap_or("Custom"), (inner.w - 78 * s).min(200 * s));
+            // Built-in + user presets only in the open list (drop trailing Custom).
+            let n_pick = PROFILES.len() + mine.len();
+            let pick_refs: Vec<&str> = refs.iter().copied().take(n_pick).collect();
+            if let Some(i) = crate::ui::form::select_face(ui, id("quiet-prof"), Rect::new(inner.x + 78 * s, y, sw, rh), face, &pick_refs, &[], sel.min(n_pick.saturating_sub(1)), &[]) {
+                if i < PROFILES.len() {
+                    ed.quiet.settings = PROFILES[i].1;
+                    changed = true;
+                } else if let Some((_, p)) = mine.get(i - PROFILES.len()) {
+                    ed.quiet.settings = *p;
+                    changed = true;
+                }
+            }
         }
         y += rh + 6 * s;
         let qs = &mut ed.quiet.settings;

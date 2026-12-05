@@ -15,6 +15,7 @@ use super::editor::Editor;
 use super::menu::Action;
 use super::timeline_popups::{chip, chip_w};
 use crate::gfx::{with_alpha, Rect};
+use crate::ui::form::{self, FormCol};
 use crate::ui::textfield::TextField;
 use crate::ui::{id, id_n, Ui};
 
@@ -31,9 +32,7 @@ pub struct TranscriptView {
     pub zoom: u8,
     /// Quiet times: the name being typed for a new preset (Save as preset).
     quiet_name: Option<crate::ui::textfield::TextField>,
-    /// The font list is open (Caption style), and its scroll.
-    fonts_open: bool,
-    font_scroll: i32,
+    /// Cached system fonts for the caption-style compact select.
     fonts: Option<Vec<(String, String)>>,
     pub tab: usize,
     scroll: i32,
@@ -960,39 +959,52 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
         x += w + 6 * s;
     }
     y += rh + 8 * s;
-    // Font.
-    let fname = if st.font.is_empty() { "Interface font".to_string() } else { super::design::file_name(&st.font) };
-    ui.text_left(Rect::new(r.x, y, 70 * s, rh), "Font", th.text_dim);
-    if ui.button(id("cs-font"), Rect::new(r.x + 70 * s, y, r.w - 70 * s, rh), &format!("{fname}  v")) {
-        tv.fonts_open = !tv.fonts_open;
+    let form = FormCol::new(ui, r.x, r.w, &["Font", "Size", "Text", "Background", "Outline", "Background opacity", "Box padding", "From the edge", "Longest line", "Karaoke"]);
+    // Font (compact select — visual reference for every multi-option dropdown).
+    {
         if tv.fonts.is_none() {
             tv.fonts = Some(super::design::system_fonts());
         }
+        let fonts = tv.fonts.as_ref().unwrap();
+        let mut names: Vec<String> = vec!["Interface font".into()];
+        let mut paths: Vec<String> = vec![String::new()];
+        for (n, p) in fonts {
+            names.push(n.clone());
+            paths.push(p.clone());
+        }
+        let cur = paths.iter().position(|p| *p == st.font).unwrap_or(0);
+        let refs: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+        let cr = form.label(ui, y, rh, "Font");
+        let sw = form::select_w(ui, refs[cur], cr.w.min(200 * s));
+        if let Some(i) = form::select(ui, id("cs-font"), Rect::new(cr.x, cr.y, sw, rh), &refs, cur) {
+            st.font = paths[i].clone();
+        }
     }
     y += rh + 4 * s;
-    let font_y = y;
     // Size.
-    ui.text_left(Rect::new(r.x, y, 70 * s, rh), "Size", th.text_dim);
-    let bw = 24 * s;
-    let plus = Rect::new(r.right() - bw, y, bw, rh);
-    let val = Rect::new(plus.x - 64 * s, y, 64 * s, rh);
-    let minus = Rect::new(val.x - bw, y, bw, rh);
-    ui.text_center(val, &format!("{:.1}%", st.size * 100.0), th.text);
-    if ui.button(id("cs-minus"), minus, "-") {
-        st.size = (st.size - 0.0025).max(0.015);
-    }
-    if ui.button(id("cs-plus"), plus, "+") {
-        st.size = (st.size + 0.0025).min(0.15);
+    {
+        let cr = form.label(ui, y, rh, "Size");
+        let bw = 24 * s;
+        let plus = Rect::new(cr.right() - bw, y, bw, rh);
+        let val = Rect::new(plus.x - 64 * s, y, 64 * s, rh);
+        let minus = Rect::new(val.x - bw, y, bw, rh);
+        ui.text_center(val, &format!("{:.1}%", st.size * 100.0), th.text);
+        if ui.button(id("cs-minus"), minus, "-") {
+            st.size = (st.size - 0.0025).max(0.015);
+        }
+        if ui.button(id("cs-plus"), plus, "+") {
+            st.size = (st.size + 0.0025).min(0.15);
+        }
     }
     y += rh + 4 * s;
     for (k, label) in [(0, "Text"), (1, "Background"), (2, "Outline")] {
-        ui.text_left(Rect::new(r.x, y, 80 * s, rh), label, th.text_dim);
+        let cr = form.label(ui, y, rh, label);
         let cur = match k {
             0 => st.color,
             1 => st.bg & 0xFF_FFFF | if st.bg == 0 { 0 } else { 0xFF00_0000 },
             _ => st.outline,
         };
-        if let Some(c) = swatch_row(ui, Rect::new(r.x + 80 * s, y, r.w - 80 * s, rh), &format!("cs-col{k}"), cur, k != 0) {
+        if let Some(c) = swatch_row(ui, cr, &format!("cs-col{k}"), cur, k != 0) {
             match k {
                 0 => st.color = c,
                 1 => st.bg = if c == 0 { 0 } else { (c & 0xFF_FFFF) | (st.bg & 0xFF00_0000).max(0x4000_0000) },
@@ -1003,8 +1015,9 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
     }
     if st.bg != 0 {
         let a = st.bg >> 24;
-        ui.text_left(Rect::new(r.x, y, 140 * s, rh), "Background opacity", th.text_dim);
-        let plus = Rect::new(r.right() - bw, y, bw, rh);
+        let cr = form.label(ui, y, rh, "Background opacity");
+        let bw = 24 * s;
+        let plus = Rect::new(cr.right() - bw, y, bw, rh);
         let val = Rect::new(plus.x - 64 * s, y, 64 * s, rh);
         let minus = Rect::new(val.x - bw, y, bw, rh);
         ui.text_center(val, &format!("{:.0}%", a as f32 / 2.55), th.text);
@@ -1035,9 +1048,10 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
     y = super::designer::shadow_controls(ui, r, y, 0, "Drop shadow", "Behind the letters, as if cast on a wall behind them", &mut st.shadow);
     y = super::designer::shadow_controls(ui, r, y, 1, "Inner shadow", "Inside the letters, cast from their edges", &mut st.inner);
     // Steppers: box padding, distance from the edge, longest line.
+    let bw = 24 * s;
     for (k, label) in [(0, "Box padding"), (1, "From the edge"), (2, "Longest line")] {
-        ui.text_left(Rect::new(r.x, y, 140 * s, rh), label, th.text_dim);
-        let plus = Rect::new(r.right() - bw, y, bw, rh);
+        let cr = form.label(ui, y, rh, label);
+        let plus = Rect::new(cr.right() - bw, y, bw, rh);
         let val = Rect::new(plus.x - 64 * s, y, 64 * s, rh);
         let minus = Rect::new(val.x - bw, y, bw, rh);
         let shown = match k {
@@ -1057,9 +1071,11 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
         y += rh + 2 * s;
     }
     // Karaoke: the colour words turn as they are spoken (none = off).
-    ui.text_left(Rect::new(r.x, y, 80 * s, rh), "Karaoke", th.text_dim);
-    if let Some(c) = swatch_row(ui, Rect::new(r.x + 80 * s, y, r.w - 80 * s, rh), "cs-kar", st.karaoke, true) {
-        st.karaoke = c;
+    {
+        let cr = form.label(ui, y, rh, "Karaoke");
+        if let Some(c) = swatch_row(ui, cr, "cs-kar", st.karaoke, true) {
+            st.karaoke = c;
+        }
     }
     y += rh + 6 * s;
     if ui.button(id("cs-reset"), Rect::new(r.x, y, 140 * s, rh), "Default style") {
@@ -1068,41 +1084,7 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
     ui.text_wrap(Rect::new(r.x, y + rh + 6 * s, r.w, 3 * rh), "Used when captions are burned into exports (Burn into exports). In the preview, captions read as text under the picture. Each line can go to the top (v) or take a speaker's colour (o) in the Transcript.", th.text_faint);
     tv.style_h = y + rh + 6 * s + 3 * rh - r.y;
     ui.c.pop_clip();
-    let r = panel;
-    // The font list, over the settings.
-    if tv.fonts_open {
-        // (Within the settings' box, from the Font row down.)
-        let top = font_y.clamp(view.y, view.bottom());
-        let fl = Rect::new(r.x, top, r.w, (view.bottom() - top).max(4 * rh));
-        ui.c.fill_round_rect(fl.shrink(-2 * s), 4 * s, th.border);
-        ui.c.fill_rect(fl, th.panel_alt);
-        let fonts = tv.fonts.clone().unwrap_or_default();
-        let fl = ui.vscroll(id("ts-font-bar"), fl, &mut tv.font_scroll, (fonts.len() as i32 + 1) * rh, rh * 3);
-        ui.c.push_clip(fl);
-        let mut fy = fl.y - tv.font_scroll;
-        let mut picked = None;
-        for (i, (name, path)) in std::iter::once(("Interface font".to_string(), String::new())).chain(fonts).enumerate() {
-            let rr = Rect::new(fl.x, fy, fl.w, rh);
-            if fy + rh >= fl.y && fy <= fl.bottom() {
-                let b = ui.behave(id_n("cs-fontrow", i), rr);
-                if b.hovered {
-                    ui.c.fill_rect(rr, th.tab_hover);
-                }
-                ui.text_left(rr.shrink_xy(8 * s, 0), &name, if path == st.font { th.accent_hover } else { th.text });
-                if b.clicked {
-                    picked = Some(path);
-                }
-            }
-            fy += rh;
-        }
-        ui.c.pop_clip();
-        if let Some(p) = picked {
-            st.font = p;
-            tv.fonts_open = false;
-        } else if ui.inp.pressed[0] && !fl.contains(ui.inp.mx, ui.inp.my) {
-            tv.fonts_open = false;
-        }
-    }
+    let _ = panel;
     if st != ed.cap_style {
         ed.cap_style = st;
         out.push(Action::Notify("Caption style changed (saved with the project)".into()));

@@ -636,14 +636,13 @@ fn grade_controls(ui: &mut Ui, inner: Rect, mut y: i32, fx: &mut videofx::VideoF
         ("Gain", fx.gain, 0.0, 2.0, 1.0),
     ];
     let lw = 80 * s;
-    let vw = 50 * s;
+    let vw = 56 * s;
     for (k, (label, v, lo, hi, def)) in rows.iter().enumerate() {
         let row = Rect::new(inner.x, y, inner.w, rh);
-        ui.text_left(Rect::new(row.x, y, lw, rh), label, if (v - def).abs() > 1e-4 { th.text } else { th.text_dim });
+        ui.text_right(Rect::new(row.x, y, lw, rh), label, if (v - def).abs() > 1e-4 { th.text } else { th.text_dim });
         let rr = Rect::new(row.right() - 22 * s, y + 2 * s, 20 * s, rh - 4 * s);
-        let sr = Rect::new(row.x + lw, y, row.w - lw - vw - 26 * s, rh);
+        let sr = Rect::new(row.x + lw + 8 * s, y, row.w - lw - vw - 34 * s, rh);
         let mut f = (v - lo) / (hi - lo);
-        let nv = if ui.slider(id_n("col-sl", k), sr, &mut f) { Some(lo + f * (hi - lo)) } else { None };
         let shown = if k == 8 {
             format!("{v:.0} px")
         } else if (1..=2).contains(&k) || k == 12 {
@@ -653,7 +652,8 @@ fn grade_controls(ui: &mut Ui, inner: Rect, mut y: i32, fx: &mut videofx::VideoF
         } else {
             format!("{:+.0}", v * 100.0)
         };
-        ui.text_right(Rect::new(sr.right(), y, vw, rh), &shown, th.text);
+        let moved = crate::ui::form::unit_slider(ui, id_n("col-sl", k), Rect::new(sr.x, sr.y, sr.w + vw, rh), &mut f, &shown, vw);
+        let nv = if moved { Some(lo + f * (hi - lo)) } else { None };
         ui.tip(rr, "Back to the default");
         let reset = (v - def).abs() > 1e-4 && ui.button(id_n("col-rs", k), rr, "o");
         let val = if reset { Some(*def) } else { nv };
@@ -725,21 +725,17 @@ fn grade_controls(ui: &mut Ui, inner: Rect, mut y: i32, fx: &mut videofx::VideoF
     {
         let lw = 80 * s;
         ui.text_left(Rect::new(inner.x, y, lw, rh), "Grade in", if fx.mask.is_some() { th.text } else { th.text_dim });
-        let mut bx = inner.x + lw;
+        let bx = inner.x + lw;
         let cur = fx.mask.map(|m| if m.ellipse { 2 } else { 1 }).unwrap_or(0);
-        for (k, label) in ["Everywhere", "Rectangle", "Ellipse"].iter().enumerate() {
-            let w = super::timeline_popups::chip_w(ui, label);
-            if bx + w > inner.right() && bx > inner.x + lw {
-                bx = inner.x + lw;
-                y += rh + 3 * s;
-            }
-            if super::timeline_popups::chip(ui, id_n("col-mask", k), Rect::new(bx, y, w, rh), label, cur == k) && cur != k {
+        let masks = ["Everywhere", "Rectangle", "Ellipse"];
+        let sw = crate::ui::form::select_w(ui, masks[cur], (inner.w - lw).min(160 * s));
+        if let Some(k) = crate::ui::form::select(ui, id("col-mask"), Rect::new(bx, y, sw, rh), &masks, cur) {
+            if k != cur {
                 fx.mask = match k {
                     0 => None,
                     _ => Some(fx.mask.map_or(super::compose::Mask { feather: 0.15, ..super::compose::Mask::new(k == 2) }, |m| super::compose::Mask { ellipse: k == 2, ..m })),
                 };
             }
-            bx += w + 4 * s;
         }
         y += rh + 3 * s;
         if let Some(m) = fx.mask {
@@ -1015,17 +1011,11 @@ fn colour_tab(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let mut y = inner.y;
     // The picture: the sample scene, or a scope of the clip's frame at the playhead (graded).
     {
-        let mut x = inner.x;
-        for (k, label) in ["Sample", "Waveform", "Vectorscope", "Histogram"].iter().enumerate() {
-            let w = super::timeline_popups::chip_w(ui, label);
-            if x + w > inner.right() && x > inner.x {
-                x = inner.x;
-                y += rh + 3 * s;
-            }
-            if super::timeline_popups::chip(ui, id_n("col-view", k), Rect::new(x, y, w, rh), label, ed.colour_view as usize == k) {
-                ed.colour_view = k as u8;
-            }
-            x += w + 4 * s;
+        let views = ["Sample", "Waveform", "Vectorscope", "Histogram"];
+        let cur = ed.colour_view as usize;
+        let sw = crate::ui::form::select_w(ui, views.get(cur).copied().unwrap_or("Sample"), (inner.w / 2).max(100 * s));
+        if let Some(i) = crate::ui::form::select(ui, id("col-view"), Rect::new(inner.x, y, sw, rh), &views, cur.min(3)) {
+            ed.colour_view = i as u8;
         }
         y += rh + 4 * s;
     }
@@ -1686,24 +1676,23 @@ pub fn inspector_effects(ui: &mut Ui, ed: &mut Editor, c: &Clip, kx: i32, kw: i3
         // Mask: none, a rectangle or an ellipse; its place, size and soft edge.
         {
             ui.text_left(Rect::new(kx, y, lw, rh), "Mask", if cc.xf.mask.is_some() { th.text } else { th.text_dim });
-            let mut bx = kx + lw;
+            let bx = kx + lw;
             // With keyframes, the mask shown (and changed) is the one at the playhead.
             let shown_mask = super::compose::keyed(&cc, now).mask;
             let mut new_mask: Option<Option<super::compose::Mask>> = None;
             let cur = shown_mask.map(|m| if m.n >= 3 { 3 } else if m.ellipse { 2 } else { 1 }).unwrap_or(0);
-            for (k, label) in ["None", "Rectangle", "Ellipse", "Path"].iter().enumerate() {
-                let w = super::timeline_popups::chip_w(ui, label);
-                if bx + w > kx + kw {
-                    break;
+            {
+                let masks = ["None", "Rectangle", "Ellipse", "Path"];
+                let sw = crate::ui::form::select_w(ui, masks[cur], (kw - lw).min(160 * s));
+                if let Some(k) = crate::ui::form::select(ui, id("insp-mask"), Rect::new(bx, y + s, sw, rh - 2 * s), &masks, cur) {
+                    if k != cur {
+                        new_mask = Some(match k {
+                            0 => None,
+                            3 => Some(super::compose::Mask { invert: shown_mask.is_some_and(|m| m.invert), feather: shown_mask.map_or(0.05, |m| m.feather), ..super::compose::Mask::path() }),
+                            _ => Some(shown_mask.map_or(super::compose::Mask::new(k == 2), |m| super::compose::Mask { ellipse: k == 2, n: 0, ..m })),
+                        });
+                    }
                 }
-                if super::timeline_popups::chip(ui, id_n("insp-mask", k), Rect::new(bx, y + s, w, rh - 2 * s), label, cur == k) && cur != k {
-                    new_mask = Some(match k {
-                        0 => None,
-                        3 => Some(super::compose::Mask { invert: shown_mask.is_some_and(|m| m.invert), feather: shown_mask.map_or(0.05, |m| m.feather), ..super::compose::Mask::path() }),
-                        _ => Some(shown_mask.map_or(super::compose::Mask::new(k == 2), |m| super::compose::Mask { ellipse: k == 2, n: 0, ..m })),
-                    });
-                }
-                bx += w + 4 * s;
             }
             y += rh;
             if let Some(m) = shown_mask {
@@ -1746,17 +1735,15 @@ pub fn inspector_effects(ui: &mut Ui, ed: &mut Editor, c: &Clip, kx: i32, kw: i3
                     // A second shape: add it, cut it out, or keep only the overlap.
                     y += rh;
                     ui.text_left(Rect::new(kx, y, lw, rh), "  Second", if mm.second.0 != 0 { th.text } else { th.text_dim });
-                    let mut sx = kx + lw;
-                    for (k, label) in ["None", "Add", "Cut out", "Overlap"].iter().enumerate() {
-                        let cw = super::timeline_popups::chip_w(ui, label);
-                        if sx + cw > kx + kw {
-                            break;
-                        }
-                        if super::timeline_popups::chip(ui, id_n("insp-mask2", k), Rect::new(sx, y + s, cw, rh - 2 * s), label, mm.second.0 as usize == k) {
+                    let sx = kx + lw;
+                    {
+                        let opts = ["None", "Add", "Cut out", "Overlap"];
+                        let cur2 = mm.second.0 as usize;
+                        let sw = crate::ui::form::select_w(ui, opts.get(cur2).copied().unwrap_or("None"), (kw - lw).min(160 * s));
+                        if let Some(k) = crate::ui::form::select(ui, id("insp-mask2"), Rect::new(sx, y + s, sw, rh - 2 * s), &opts, cur2.min(3)) {
                             mm.second.0 = k as u8;
                             new_mask = Some(Some(mm));
                         }
-                        sx += cw + 4 * s;
                     }
                     if mm.second.0 != 0 {
                         y += rh;

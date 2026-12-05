@@ -758,40 +758,29 @@ fn slider_row(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, key: &
     moved.then(|| ((lo + f * (hi - lo)) / step).round() * step)
 }
 
-/// A row of choice chips; returns true when the choice changed.
+/// A multi-option row: two choices stay as paired buttons; more use a compact select.
 fn choice(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, key: &str, labels: &[&str], v: &mut u8) -> bool {
     let s = ui.s();
-    let widths: Vec<i32> = labels.iter().map(|l| ui.measure(l) + 16 * s).collect();
-    let total: i32 = widths.iter().sum::<i32>() + 4 * s * (labels.len() as i32 - 1);
-    // Too many choices for beside the text: they go on their own line(s) under it.
-    let below = total > r.w / 2;
-    let cr = if below {
-        row_rects(ui, r, y, title, desc, 0);
-        Rect::new(r.x + 4 * s, *y - 2 * s, r.w - 14 * s, 24 * s)
+    let cur = (*v as usize).min(labels.len().saturating_sub(1));
+    let control_w = if labels.len() <= 2 {
+        labels.iter().map(|l| ui.measure(l) + 16 * s).sum::<i32>() + 4 * s
     } else {
-        row_rects(ui, r, y, title, desc, total)
+        crate::ui::form::select_w(ui, labels.get(cur).copied().unwrap_or(""), 200 * s)
     };
-    let mut x = cr.x;
-    let mut yy = cr.y;
+    let cr = row_rects(ui, r, y, title, desc, control_w.max(90 * s));
     let mut changed = false;
-    for (i, label) in labels.iter().enumerate() {
-        if below && x + widths[i] > cr.right() && x > cr.x {
-            x = cr.x;
-            yy += cr.h + 4 * s;
+    if labels.len() <= 2 {
+        if let Some(i) = crate::ui::form::choice(ui, id(key), cr, labels, cur) {
+            if i != cur {
+                *v = i as u8;
+                changed = true;
+            }
         }
-        let br = Rect::new(x, yy, widths[i], cr.h);
-        let bh = ui.behave(id(&format!("{key}-{i}")), br);
-        let sel = *v as usize == i;
-        let col = ui.choice_face(br, ui.radius(), sel, &bh);
-        ui.text_center(br, label, col);
-        if bh.clicked && !sel {
+    } else if let Some(i) = crate::ui::form::select(ui, id(key), Rect::new(cr.x, cr.y, control_w.min(cr.w), cr.h), labels, cur) {
+        if i != cur {
             *v = i as u8;
             changed = true;
         }
-        x += widths[i] + 4 * s;
-    }
-    if below {
-        *y = yy + cr.h + 10 * s;
     }
     changed
 }

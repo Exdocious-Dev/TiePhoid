@@ -162,6 +162,20 @@ impl Canvas {
         self.clip
     }
 
+    /// Drop every clip so an overlay can draw in front; pair with [`restore_clips`].
+    pub fn take_clips(&mut self) -> (Rect, Vec<Rect>) {
+        let cur = self.clip;
+        let stack = std::mem::take(&mut self.clip_stack);
+        self.clip = self.bounds();
+        (cur, stack)
+    }
+
+    /// Restore clips saved by [`take_clips`].
+    pub fn restore_clips(&mut self, cur: Rect, stack: Vec<Rect>) {
+        self.clip_stack = stack;
+        self.clip = cur;
+    }
+
     pub fn clear(&mut self, color: u32) {
         self.px.fill(color | 0xFF00_0000);
     }

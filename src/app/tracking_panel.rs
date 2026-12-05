@@ -228,10 +228,11 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
     // ---- subjects, what it drives, settings, buttons
     let mut y = ctrl.y + 4 * s;
-    let label_w = 84 * s;
+    let form = crate::ui::form::FormCol::new(ui, ctrl.x, ctrl.w, &["Subjects", "Drives", "Framing", "Smoothness", "Still zone", "Search", "Looks / s"]);
+    let label_w = form.label_w + form.gap;
     let row_step = rh + gap;
     // Subjects of this clip: pick one; New (the next box / point makes another); Remove.
-    ui.text_left(Rect::new(ctrl.x, y, label_w, rh), "Subjects", th.text_dim);
+    ui.text_right(Rect::new(ctrl.x, y, form.label_w, rh), "Subjects", th.text_dim);
     let mut x = ctrl.x + label_w;
     let base_id = base.as_ref().map_or(0, |b| b.id);
     let subs: Vec<(u64, String, bool)> = ed.subjects.iter().filter(|q| q.clip == base_id).map(|q| (q.id, q.name.clone(), q.path.is_empty())).collect();
@@ -259,23 +260,22 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         out.push(Action::Notify("Subject removed".into()));
     }
     y += row_step;
-    // What it drives.
-    ui.text_left(Rect::new(ctrl.x, y, label_w, rh), "Drives", th.text_dim);
-    let mut x = ctrl.x + label_w;
-    for (k, name, tip) in [
-        (0u8, "Overlay", "The selected clip (a sticker, logo or title above the subject's clip) follows the subject"),
-        (1, "Mask", "The clip's mask (e.g. a blur over a face) follows the subject"),
-        (2, "Vertical", "A vertical 9:16 crop of the clip follows the subject (for shorts; without a subject: the automatic reframe)"),
-        (4, "Zoom", "The clip zooms in and keeps the subject in the middle (a push-in from the start zoom to the end zoom)"),
-        (3, "Title", "The title at the playhead follows the subject (select the subject's video clip): each layer keeps its place relative to it"),
-    ] {
-        let bw = ui.measure(name) + 16 * s;
-        if x + bw > ctrl.right() {
-            break;
-        }
-        let br = Rect::new(x, y, bw, rh);
-        ui.tip(br, tip);
-        if super::timeline_popups::chip(ui, id_n("trk-drive", k as usize), br, name, ed.track_drive == k) {
+    // What it drives (compact select).
+    {
+        let cr = form.label(ui, y, rh, "Drives");
+        let drives: [(u8, &str, &str); 5] = [
+            (0, "Overlay", "The selected clip (a sticker, logo or title above the subject's clip) follows the subject"),
+            (1, "Mask", "The clip's mask (e.g. a blur over a face) follows the subject"),
+            (2, "Vertical", "A vertical 9:16 crop of the clip follows the subject (for shorts; without a subject: the automatic reframe)"),
+            (4, "Zoom", "The clip zooms in and keeps the subject in the middle (a push-in from the start zoom to the end zoom)"),
+            (3, "Title", "The title at the playhead follows the subject (select the subject's video clip): each layer keeps its place relative to it"),
+        ];
+        let labels: Vec<&str> = drives.iter().map(|(_, n, _)| *n).collect();
+        let tips: Vec<&str> = drives.iter().map(|(_, _, t)| *t).collect();
+        let cur = drives.iter().position(|(k, ..)| *k == ed.track_drive).unwrap_or(0);
+        let sw = crate::ui::form::select_w(ui, labels[cur], cr.w.min(160 * s));
+        if let Some(i) = crate::ui::form::select_tips(ui, id("trk-drive"), Rect::new(cr.x, cr.y, sw, rh), &labels, &tips, cur, &[]) {
+            let k = drives[i].0;
             ed.track_drive = k;
             match k {
                 2 => ed.track_frame = 1,
@@ -288,42 +288,35 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                 _ => {}
             }
         }
-        x += bw + 4 * s;
     }
     y += row_step;
-    // The framing shown on the preview, and the zoom from the start of the stretch to its end.
-    ui.text_left(Rect::new(ctrl.x, y, label_w, rh), "Framing", th.text_dim);
-    let mut x = ctrl.x + label_w;
-    for (k, (name, tip)) in [
-        ("Off", "Only the picture and the subjects"),
-        ("9:16", "What a vertical (short-form) crop following the subject keeps; the dimmed sides are cut away"),
-        ("Zoom", "What a full-screen zoom keeping the subject in the middle keeps; the dimmed edges are cut away"),
-    ]
-    .into_iter()
-    .enumerate()
+    // Framing preview + start/end zoom.
     {
-        let bw = ui.measure(name) + 16 * s;
-        if x + bw > ctrl.right() {
-            break;
+        let cr = form.label(ui, y, rh, "Framing");
+        let frames = [
+            ("Off", "Only the picture and the subjects"),
+            ("9:16", "What a vertical (short-form) crop following the subject keeps; the dimmed sides are cut away"),
+            ("Zoom", "What a full-screen zoom keeping the subject in the middle keeps; the dimmed edges are cut away"),
+        ];
+        let labels: Vec<&str> = frames.iter().map(|(n, _)| *n).collect();
+        let tips: Vec<&str> = frames.iter().map(|(_, t)| *t).collect();
+        let cur = (ed.track_frame as usize).min(2);
+        let sw = crate::ui::form::select_w(ui, labels[cur], (cr.w / 3).max(72 * s));
+        if let Some(i) = crate::ui::form::select_tips(ui, id("trk-frame"), Rect::new(cr.x, cr.y, sw, rh), &labels, &tips, cur, &[]) {
+            ed.track_frame = i as u8;
         }
-        let br = Rect::new(x, y, bw, rh);
-        ui.tip(br, tip);
-        if super::timeline_popups::chip(ui, id_n("trk-frame", k), br, name, ed.track_frame == k as u8) {
-            ed.track_frame = k as u8;
-        }
-        x += bw + 4 * s;
-    }
-    let zl = 44 * s;
-    if x + 8 * s + 2 * stepper_w(ui, zl) <= ctrl.right() {
-        let (d, x2) = stepper(ui, "trk-z0", x + 8 * s, y, "Start", zl, &format!("{:.2}x", ed.track_zoom), "The zoom where the tracked stretch starts: 1x keeps the whole height; more is a tighter shot (a far-away subject)");
-        let (d2, _) = stepper(ui, "trk-z1", x2 + 8 * s, y, "End", zl, &format!("{:.2}x", ed.track_zoom_end), "The zoom where the stretch ends: more than the start pushes in over the shot, less pulls out");
-        let was = ed.track_zoom;
-        ed.track_zoom = (ed.track_zoom + d as f32 * 0.25).clamp(1.0, 6.0);
-        // (The end follows the start while they are the same: one zoom for the stretch.)
-        if (ed.track_zoom_end - was).abs() < 1e-4 && d != 0 {
-            ed.track_zoom_end = ed.track_zoom;
-        } else {
-            ed.track_zoom_end = (ed.track_zoom_end + d2 as f32 * 0.25).clamp(1.0, 6.0);
+        let zl = 44 * s;
+        let x = cr.x + sw + 8 * s;
+        if x + 2 * stepper_w(ui, zl) <= ctrl.right() {
+            let (d, x2) = stepper(ui, "trk-z0", x, y, "Start", zl, &format!("{:.2}x", ed.track_zoom), "The zoom where the tracked stretch starts: 1x keeps the whole height; more is a tighter shot (a far-away subject)");
+            let (d2, _) = stepper(ui, "trk-z1", x2 + 8 * s, y, "End", zl, &format!("{:.2}x", ed.track_zoom_end), "The zoom where the stretch ends: more than the start pushes in over the shot, less pulls out");
+            let was = ed.track_zoom;
+            ed.track_zoom = (ed.track_zoom + d as f32 * 0.25).clamp(1.0, 6.0);
+            if (ed.track_zoom_end - was).abs() < 1e-4 && d != 0 {
+                ed.track_zoom_end = ed.track_zoom;
+            } else {
+                ed.track_zoom_end = (ed.track_zoom_end + d2 as f32 * 0.25).clamp(1.0, 6.0);
+            }
         }
     }
     y += row_step;

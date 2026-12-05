@@ -8,6 +8,7 @@
 pub mod color_wheel;
 #[cfg(test)]
 pub mod audit;
+pub mod form;
 pub mod textfield;
 pub mod theme;
 
@@ -144,6 +145,10 @@ pub struct UiState {
     pub typed_at: Option<std::time::Instant>,
     /// Tab / Shift+Tab between the text boxes of a popup or dialog.
     pub ring: TabRing,
+    /// Compact multi-option select list currently open (form controls).
+    pub select: Option<form::SelectOpen>,
+    /// Pick from last frame's open select list, consumed by [`form::select`].
+    pub select_pick: Option<(u64, usize)>,
 }
 
 /// Tab between text boxes (one rule for every popup and dialog): each
@@ -802,11 +807,13 @@ impl<'a> Ui<'a> {
         audit::label(wid, label);
         let th = self.th;
         let s = self.m.s;
-        let box_sz = 12 * s;
+        // Fixed box size so rows stay aligned; on = solid green + check.
+        let box_sz = 14 * s;
         let bx = Rect::new(r.x, r.cy() - box_sz / 2, box_sz, box_sz);
         if *value {
             self.c.fill_round_rect(bx, 3 * s, if b.hovered { th.accent_hover } else { th.accent });
-            self.icon(bx, Icon::Check, th.on_accent);
+            self.outline(bx, 3 * s, true);
+            self.icon(bx.shrink(1 * s), Icon::Check, th.on_accent);
         } else {
             self.c.fill_round_rect(bx, 3 * s, if b.hovered { th.button_hover } else { th.panel_alt });
             self.outline(bx, 3 * s, b.hovered);
