@@ -30,6 +30,12 @@ pub fn list_cached() -> Vec<String> {
             return v.clone();
         }
     }
+    // New built-in sounds reach the folder once per run (see ensure_builtins).
+    static ADDED: OnceLock<()> = OnceLock::new();
+    if ADDED.get().is_none() {
+        let _ = ADDED.set(());
+        ensure_builtins();
+    }
     let mut v = list();
     if v.is_empty() {
         ensure_builtins();
@@ -232,19 +238,42 @@ pub fn hit(name: &str) -> f64 {
 }
 
 /// Writes the built-in sounds into the sounds folder when it has none.
+/// Writes the built-in sounds the folder hasn't had yet: all of them into an
+/// empty folder, later only ones added in a newer Tiephoid (the names given
+/// so far are kept in `.builtins`, so a sound you deleted stays deleted).
 pub fn ensure_builtins() {
     let Some(d) = dir() else { return };
-    if !list().is_empty() {
-        return;
-    }
     if std::fs::create_dir_all(&d).is_err() {
         return;
     }
-    for (name, samples) in builtins() {
-        // A cache: when it can't be written the sound is made again next time.
-        let _ = write_wav(&d.join(format!("{name}.wav")), &samples);
+    let marker = d.join(".builtins");
+    let empty = list().is_empty();
+    let mut given: Vec<String> = if empty { Vec::new() } else { std::fs::read_to_string(&marker).map(|s| s.lines().map(str::to_string).collect()).unwrap_or_default() };
+    // (A folder from before the list existed: its original sounds count as given.)
+    if !empty && given.is_empty() {
+        given = ORIGINAL.iter().map(|s| s.to_string()).collect();
     }
+    let names: Vec<&str> = BUILTIN_NAMES.iter().copied().filter(|n| !given.iter().any(|g| g == n)).collect();
+    if names.is_empty() {
+        return;
+    }
+    for (name, samples) in builtins().into_iter().filter(|(n, _)| names.contains(n)) {
+        let p = d.join(format!("{name}.wav"));
+        // A cache: when it can't be written the sound is made again next time.
+        if !p.exists() && write_wav(&p, &samples).is_ok() {
+            given.push(name.to_string());
+        } else if p.exists() {
+            given.push(name.to_string());
+        }
+    }
+    let _ = std::fs::write(&marker, given.join("\n"));
 }
+
+/// The built-in sounds of the first versions (folders made before `.builtins`).
+const ORIGINAL: [&str; 11] = ["Whoosh", "Whoosh fast", "Whoosh deep", "Riser", "Impact boom", "Reverse cymbal", "Glitch", "Shimmer", "Zap", "Pop", "Power down"];
+
+/// Every built-in sound's name (as in `builtins`).
+const BUILTIN_NAMES: [&str; 16] = ["Whoosh", "Whoosh fast", "Whoosh deep", "Riser", "Impact boom", "Reverse cymbal", "Glitch", "Shimmer", "Zap", "Pop", "Power down", "Page slide", "Page slide soft", "Rub", "Blow", "Suck"];
 
 const SRATE: u32 = 48000;
 
@@ -487,7 +516,125 @@ pub fn builtins() -> Vec<(&'static str, Vec<(f64, f64)>)> {
         ("Zap", normalise(zap(0.35, 1800.0, 90.0))),
         ("Pop", normalise(zap(0.12, 500.0, 140.0))),
         ("Power down", normalise(power_down(0.9))),
+        // Subtle cues: paper and air.
+        ("Page slide", quiet(normalise(page_slide(0.5, 3400.0, 1.0, 21)), 0.7)),
+        ("Page slide soft", quiet(normalise(page_slide(0.75, 2200.0, 0.55, 22)), 0.55)),
+        ("Rub", quiet(normalise(rub(0.7)), 0.6)),
+        ("Blow", quiet(normalise(air(0.7, false)), 0.6)),
+        ("Suck", quiet(normalise(air(0.55, true)), 0.6)),
     ]
+}
+
+/// A sound at `g` of full scale (the subtle cues sit under speech).
+fn quiet(s: Vec<(f64, f64)>, g: f64) -> Vec<(f64, f64)> {
+    s.into_iter().map(|(l, r)| (l * g, r * g)).collect()
+}
+
+/// Rough "grain": a wobbling level from noise smoothed to about `hz` (paper
+/// fibres catching, a breath's turbulence), between 1 - `depth` and 1.
+struct Grain {
+    noise: Noise,
+    v: f64,
+    hz: f64,
+    depth: f64,
+}
+impl Grain {
+    fn next(&mut self) -> f64 {
+        let a = (2.0 * PI * self.hz / SRATE as f64).min(1.0);
+        self.v += a * (self.noise.next() - self.v);
+        (1.0 - self.depth * 0.5 + self.depth * 2.2 * self.v).clamp(0.0, 1.6)
+    }
+}
+
+/// Paper sliding over paper (only the slide, no landing): bright friction
+/// noise around `centre` Hz, rough with fibre grain and the odd tiny catch,
+/// a quick start and a long fade, drifting a little left to right.
+fn page_slide(secs: f64, centre: f64, rough: f64, seed: u64) -> Vec<(f64, f64)> {
+    let n = n_samples(secs);
+    let (mut nl, mut nr) = (Noise(seed), Noise(seed ^ 0xA5A5));
+    let mut g = Grain { noise: Noise(seed + 7), v: 0.0, hz: 140.0, depth: 0.8 * rough };
+    let mut catches = Noise(seed + 13);
+    let (mut hl, mut hr, mut bl, mut br, mut body) = (Svf::default(), Svf::default(), Svf::default(), Svf::default(), Svf::default());
+    let mut click = 0.0;
+    (0..n)
+        .map(|i| {
+            let x = i as f64 / n as f64;
+            // Fast in (25 ms), then easing away.
+            let att = (x * secs / 0.025).min(1.0);
+            let env = att * (1.0 - x).powf(1.3) * (1.0 + 0.25 * (PI * x).sin());
+            // The odd fibre catching: a tiny click.
+            if catches.next() > 1.0 - 0.0016 * rough {
+                click = 0.8;
+            }
+            click *= 0.93;
+            let gr = g.next();
+            let f = centre * (1.1 - 0.2 * x);
+            let (_, _, xl) = hl.run(nl.next(), 900.0, 0.7);
+            let (_, _, xr) = hr.run(nr.next(), 900.0, 0.7);
+            let (_, sl, _) = bl.run(xl + click, f, 0.9);
+            let (_, sr, _) = br.run(xr + click, f * 1.06, 0.9);
+            let (lo, _, _) = body.run(nl.next(), 280.0, 0.7);
+            let (pl, pr) = pan(1.0, -0.35 + 0.7 * x);
+            let v = env * gr;
+            ((sl + lo * 0.25) * v * pl, (sr + lo * 0.25) * v * pr)
+        })
+        .collect()
+}
+
+/// A rub: two soft strokes of fabric or a hand over a surface, lower and
+/// coarser than paper, the pitch of the friction following each stroke.
+fn rub(secs: f64) -> Vec<(f64, f64)> {
+    let n = n_samples(secs);
+    let (mut nl, mut nr) = (Noise(31), Noise(32));
+    let mut g = Grain { noise: Noise(33), v: 0.0, hz: 45.0, depth: 0.9 };
+    let (mut bl, mut br, mut body) = (Svf::default(), Svf::default(), Svf::default());
+    (0..n)
+        .map(|i| {
+            let x = i as f64 / n as f64;
+            // Two strokes, the second a little weaker; each a smooth push.
+            let k = (x * 2.0).min(1.999);
+            let p = k.fract();
+            let stroke = (PI * p).sin().powf(1.4) * if k < 1.0 { 1.0 } else { 0.75 };
+            let f = 1300.0 + 500.0 * (PI * p).sin() * if k < 1.0 { 1.0 } else { -0.6 };
+            let gr = g.next();
+            let (_, sl, _) = bl.run(nl.next(), f, 1.1);
+            let (_, sr, _) = br.run(nr.next(), f * 1.05, 1.1);
+            let (lo, _, _) = body.run(nl.next(), 220.0, 0.8);
+            let v = stroke * gr;
+            let side = if k < 1.0 { -0.2 } else { 0.2 };
+            let (pl, pr) = pan(1.0, side);
+            ((sl + lo * 0.4) * v * pl, (sr + lo * 0.4) * v * pr)
+        })
+        .collect()
+}
+
+/// Air: a soft blow (out: swells and fades, the breath's colour opening then
+/// closing) or a suck (in: builds with the colour rising, then stops short).
+fn air(secs: f64, inhale: bool) -> Vec<(f64, f64)> {
+    let n = n_samples(secs);
+    let (mut nl, mut nr) = (Noise(41), Noise(42));
+    let mut g = Grain { noise: Noise(43), v: 0.0, hz: 11.0, depth: 0.35 };
+    let (mut ll, mut lr, mut bl, mut br) = (Svf::default(), Svf::default(), Svf::default(), Svf::default());
+    (0..n)
+        .map(|i| {
+            let x = i as f64 / n as f64;
+            let (env, f) = if inhale {
+                // Builds, then the last 6 % closes off quickly.
+                let e = x.powf(1.7) * ((1.0 - x) / 0.06).min(1.0);
+                (e, 600.0 + 2200.0 * x.powf(1.3))
+            } else {
+                (swell(x, 0.3), 500.0 + 1100.0 * (PI * x.min(0.8) / 0.8).sin() * (1.0 - 0.4 * x))
+            };
+            let gr = g.next();
+            let (l1, _, _) = ll.run(nl.next(), 3200.0, 0.6);
+            let (r1, _, _) = lr.run(nr.next(), 3200.0, 0.6);
+            let (_, sl, _) = bl.run(l1, f, 0.8);
+            let (_, sr, _) = br.run(r1, f * 1.03, 0.8);
+            // Mostly the band, a little of the plain breath around it.
+            let v = env * gr;
+            ((sl * 0.85 + l1 * 0.15) * v, (sr * 0.85 + r1 * 0.15) * v)
+        })
+        .collect()
 }
 
 /// The sound a transition gets by default: the chosen one, a random
@@ -508,6 +655,28 @@ pub fn pick(chosen: &str, favs: &[String], seed: u64) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    /// Every built-in sound is in BUILTIN_NAMES (the list new folders are filled from).
+    #[test]
+    fn builtin_names_match() {
+        let names: Vec<&str> = super::builtins().iter().map(|b| b.0).collect();
+        assert_eq!(names, super::BUILTIN_NAMES.to_vec());
+        // Each is sound, not silence or clipping.
+        for (n, s) in super::builtins() {
+            let peak = s.iter().fold(0f64, |m, (l, r)| m.max(l.abs()).max(r.abs()));
+            assert!(peak > 0.3 && peak <= 0.91, "{n}: peak {peak}");
+        }
+    }
+
+    /// TIEPHOID_SOUNDS_OUT=<folder>: every built-in sound written there as WAV, to listen to.
+    #[test]
+    fn write_builtins_for_listening() {
+        let Ok(d) = std::env::var("TIEPHOID_SOUNDS_OUT") else { return };
+        std::fs::create_dir_all(&d).unwrap();
+        for (n, s) in super::builtins() {
+            super::write_wav(&std::path::Path::new(&d).join(format!("{n}.wav")), &s).unwrap();
+        }
+    }
+
     /// A sound placed in a title changes what plays (the player rebuilds its mix):
     /// placing, moving or giving a title a sound changes the audio signature, and
     /// the sound is among the sources.
@@ -561,7 +730,8 @@ mod tests {
 
     #[test]
     fn builtins_are_loud_enough() {
-        for (name, s) in builtins() {
+        // (The subtle cues, paper and air, sit lower on purpose.)
+        for (name, s) in builtins().into_iter().filter(|b| ORIGINAL.contains(&b.0)) {
             let peak = s.iter().fold(0f64, |m, (l, r)| m.max(l.abs()).max(r.abs()));
             assert!(peak > 0.8 && peak <= 0.9001, "{name}: {peak}");
             assert!(s.iter().all(|(l, r)| l.is_finite() && r.is_finite()), "{name}");
