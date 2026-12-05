@@ -17,6 +17,26 @@ const RATE: f64 = 12.0;
 /// How far (pixels of a 320-wide copy) the subject may move between looks.
 const REACH: i32 = 14;
 
+/// Extra zoom so subject `(u,v)` (shares of the picture) can sit at the centre
+/// of a filled window of width `wv` (share of the frame) without letterboxing.
+fn center_fill_zoom(u: f32, v: f32, fit_w: f32, fit_h: f32, wv: f32) -> f32 {
+    let mut z = 1.0f32;
+    let dx = (0.5 - u).abs();
+    let dy = (0.5 - v).abs();
+    let edge = 0.02f32;
+    if dx < 0.5 - 1e-4 {
+        z = z.max(wv / (fit_w * (1.0 - 2.0 * dx)).max(1e-4));
+    } else {
+        z = z.max(wv / (fit_w * edge).max(1e-4));
+    }
+    if dy < 0.5 - 1e-4 {
+        z = z.max(1.0 / (fit_h * (1.0 - 2.0 * dy)).max(1e-4));
+    } else {
+        z = z.max(1.0 / (fit_h * edge).max(1e-4));
+    }
+    z
+}
+
 /// Something followed in a clip's picture: a subject (a box) or a point,
 /// with its tracked path. Saved with the project.
 #[derive(Clone, Debug, PartialEq)]
@@ -317,10 +337,14 @@ impl Editor {
         m
     }
 
+    /// A selected video clip that can be an Overlay drive target (above `base`), if any.
+    fn overlay_sel(&self, base: u64) -> Option<u64> {
+        self.selected.iter().copied().find(|&i| i != base && self.clip(i).is_some_and(|c| c.kind == TrackKind::Video))
+    }
+
     /// What the panel's Drives choice moves with subject `sid` (in clip `base`):
     /// the mode and the clip that gets the keyframes.
     fn drive_target(&self, base: &Clip, t: f64) -> Result<(TrackMode, u64), String> {
-        let sel = self.selected.iter().copied().find(|i| self.clip(*i).is_some_and(|c| c.kind == TrackKind::Video));
         match self.track_drive {
             1 => {
                 if super::compose::keyed_fx(base, t).mask.is_none() {
@@ -334,18 +358,20 @@ impl Editor {
                 let index = self.titles.iter().position(|ti| t >= ti.start && t < ti.end).ok_or("Put the playhead on the title that should follow")?;
                 Ok((TrackMode::Title { index }, base.id))
             }
-            _ => {
-                let o = sel.ok_or("Select the overlay (a sticker, logo or title clip above the subject's clip) to make it follow")?;
-                if o == base.id {
-                    return Err("Select the overlay (a sticker, logo or title clip above the subject's clip) to make it follow".into());
-                }
-                Ok((TrackMode::Follow { base: base.id }, o))
-            }
+            _ => match self.overlay_sel(base.id) {
+                Some(o) => Ok((TrackMode::Follow { base: base.id }, o)),
+                None => Err(
+                    "Overlay needs a sticker, logo or picture clip selected on a track above this video. To lock onto someone in the video itself, pick Vertical or Zoom under Drives"
+                        .into(),
+                ),
+            },
         }
     }
 
     pub fn start_subject(&mut self, t: f64, backwards: bool) -> String {
-        let Some(b) = self.subject_base(t) else { return "Select a clip: an overlay over the subject's clip, or the clip itself".into() };
+        let Some(b) = self.subject_base(t) else {
+            return "Select the video clip on the timeline (the one with the person or object to follow)".into();
+        };
         if b.speed <= 0.0 || b.reverse {
             return "Tracking works on clips playing forwards".into();
         }
@@ -415,8 +441,9 @@ impl Editor {
         format!("The title follows the subject over {:.1} s ({} keyframes per layer)", t1 - t0, pts.len())
     }
 
-    /// The clip whose picture the panel shows and tracks: the selected clip's
-    /// clip below (overlay mode), else the selected clip itself.
+    /// The clip whose picture the panel shows and tracks: when Drives is Overlay
+    /// and the selection is a clip above another video, the picture below;
+    /// otherwise the selected video itself.
     pub fn subject_base(&self, t: f64) -> Option<Clip> {
         let o = self.selected.iter().filter_map(|i| self.clip(*i)).find(|c| c.kind == TrackKind::Video)?.clone();
         if self.track_drive == 0 {
@@ -582,12 +609,18 @@ impl Editor {
             return "The subject's path doesn't go on past the playhead".into();
         }
         let Some(before) = self.clip(target).cloned() else { return String::new() };
-        let was = keyed(&before, t);
+        let social = matches!(mode, TrackMode::Frame { .. });
+        let was = if social {
+            super::compose::with_social_keys(true, || keyed(&before, t))
+        } else {
+            keyed(&before, t)
+        };
         let msg = self.apply_mode(mode, target, &from);
         // Eased in from where it was (a whip from one subject to the next).
         if let Some(i) = self.clips.iter().position(|c| c.id == target) {
             let c = self.clips[i].clone();
-            for key in self.clips[i].keys.iter_mut() {
+            let keys = if social { &mut self.clips[i].social_keys } else { &mut self.clips[i].keys };
+            for key in keys.iter_mut() {
                 let d = c.t_at(key.src) - t;
                 if (0.0..ease).contains(&d) {
                     let k = (d / ease) as f32;
@@ -620,50 +653,84 @@ impl Editor {
         }
     }
 
+    /// Clears Vertical / Zoom tracking (blue social keys) on the clip. The
+    /// clip stays; orange keys and subjects are untouched. One undo step.
+    pub fn clear_social_keys(&mut self, id: u64) -> String {
+        let Some(i) = self.clips.iter().position(|c| c.id == id) else { return "That clip is gone".into() };
+        let n = self.clips[i].social_keys.len();
+        if n == 0 {
+            return "That clip has no social (blue) keyframes".into();
+        }
+        self.record_edit("Remove vertical / zoom tracking");
+        self.clips[i].social_keys.clear();
+        format!("Removed {n} social (blue) keyframe{}; the clip stays — Ctrl+Z brings them back", if n == 1 { "" } else { "s" })
+    }
+
     /// The clip framed around the subject (source time, x, y as shares of its
-    /// picture): `kind` 1 a vertical 9:16 crop (in a wide sequence the middle a
-    /// vertical export keeps; in a vertical one the frame), 2 a zoom in the
-    /// sequence's own shape. The zoom goes from `z0` to `z1` over the stretch
-    /// (a push-in), divided by the subject's size when sizes are followed (it
-    /// stays the same size on screen). Its placement keyframes over the
-    /// stretch are replaced (one undo step).
+    /// picture): `kind` 1 a vertical 9:16 crop, 2 a zoom in the sequence's own
+    /// shape. Writes **social (blue)** keys only — normal export ignores them;
+    /// exporting a shot compounds orange + blue. The subject is always centred;
+    /// when it sits near the edge the zoom grows so the frame stays filled
+    /// (no letterbox bars). One undo step.
     pub fn apply_frame(&mut self, id: u64, path: &[(f64, f32, f32)], sizes: &[f32], kind: u8, z0: f32, z1: f32) -> String {
         let Some(i) = self.clips.iter().position(|c| c.id == id) else { return "The clip went while it was being tracked".into() };
         let c = self.clips[i].clone();
         let Some(v) = self.media_item(c.media).and_then(|m| m.info.video()).cloned() else { return "That clip has no picture".into() };
+        // When a shot is the tracking source, only keys inside that span.
+        let owned: Vec<(f64, f32, f32)>;
+        let path: &[(f64, f32, f32)] = if let Some(sh) = self.shot_sel.and_then(|sid| self.shots.iter().find(|s| s.id == sid)).cloned() {
+            owned = path
+                .iter()
+                .copied()
+                .filter(|&(s, _, _)| {
+                    let t = c.t_at(s);
+                    t >= sh.start - 1e-6 && t <= sh.end + 1e-6
+                })
+                .collect();
+            &owned
+        } else {
+            path
+        };
         if path.len() < 2 {
             return "Too little of a path to frame by".into();
         }
         let seq = self.width as f32 / self.height.max(1) as f32;
         let ca = v.width as f32 / v.height.max(1) as f32;
+        // Vertical: always a 9:16 window (crop; never preserve a wide frame with bars).
         let view = if kind == 1 { super::reframe::VERTICAL.min(seq) } else { seq };
         let (fit_scale, fit_w, _) = super::reframe::framing(ca, seq, view);
-        // The clip's height as a share of the frame at the fit scale.
         let fit_h = fit_w * seq / ca;
         let (a, b) = (path[0].0.min(path[path.len() - 1].0), path[0].0.max(path[path.len() - 1].0));
-        let mut keys: Vec<XfKey> = c.keys.iter().filter(|k| k.src < a - 1e-6 || k.src > b + 1e-6).cloned().collect();
+        let mut keys: Vec<XfKey> = c.social_keys.iter().filter(|k| k.src < a - 1e-6 || k.src > b + 1e-6).cloned().collect();
         let fx = c.vfx.clone();
         let span = (b - a).max(1e-6);
         let wv = view / seq;
         for (k, &(s, u, vv)) in path.iter().enumerate() {
             let tl = c.t_at(s);
             let mut x = keyed(&c, tl);
-            let z = ((z0 + (z1 - z0) * ((s - a) / span) as f32) / sizes.get(k).copied().unwrap_or(1.0).max(0.2)).max(1.0);
+            let z_want = ((z0 + (z1 - z0) * ((s - a) / span) as f32) / sizes.get(k).copied().unwrap_or(1.0).max(0.2)).max(1.0);
+            // Zoom up until the subject can sit dead-centre with the window still filled.
+            let z = z_want.max(center_fill_zoom(u, vv, fit_w, fit_h, wv)).min(16.0);
             let (w, h) = (fit_w * z, fit_h * z);
             x.scale = fit_scale * z;
             x.crop = [0.0; 4];
-            // The subject in the middle of the window, as far as the picture covers it.
+            x.x = (0.5 - u) * w;
+            x.y = (0.5 - vv) * h;
+            // Safety: if still short of coverage (extreme edge), clamp without bars.
             let (rx, ry) = (((w - wv) / 2.0).max(0.0), ((h - 1.0) / 2.0).max(0.0));
-            x.x = ((0.5 - u) * w).clamp(-rx, rx);
-            x.y = ((0.5 - vv) * h).clamp(-ry, ry);
+            x.x = x.x.clamp(-rx, rx);
+            x.y = x.y.clamp(-ry, ry);
             keys.push(XfKey::of(s, &x, &fx));
         }
         keys.sort_by(|p, q| p.src.total_cmp(&q.src));
         let n = path.len();
-        self.record_edit(if kind == 1 { "Vertical crop follows the subject" } else { "Zoom follows the subject" });
-        self.clips[i].keys = keys;
-        let note = if kind == 1 && seq > super::reframe::VERTICAL + 0.01 { " (export with a vertical size and Fill the frame, e.g. the Shorts / Reels / TikTok preset)" } else { "" };
-        format!("{} follows the subject over {:.1} s: {n} keyframes{note}; one undo takes them back", if kind == 1 { "The vertical crop" } else { "The zoom" }, b - a)
+        self.record_edit(if kind == 1 { "Vertical crop follows the subject (social)" } else { "Zoom follows the subject (social)" });
+        self.clips[i].social_keys = keys;
+        format!(
+            "{} follows the subject over {:.1} s: {n} social (blue) keyframes — export a shot / social area to use them; normal export ignores them; one undo takes them back",
+            if kind == 1 { "The vertical crop" } else { "The zoom" },
+            b - a
+        )
     }
 
     /// `apply_track` with the shape growing and shrinking with the subject,
@@ -807,30 +874,62 @@ mod tests {
         path.iter().map(|&(t, x, y)| TrackPt { t, x, y, sure: 1.0, size: 1.0, turn: 0.0 }).collect()
     }
 
-    /// The zoom keeps the subject in the middle (as far as the picture goes),
-    /// pushing in from the start zoom to the end zoom; undo takes it back.
+    /// The zoom keeps the subject in the middle, pushing in from start to end
+    /// zoom; keys go on the social (blue) lane; undo takes them back.
     #[test]
     fn the_zoom_follows_and_pushes_in() {
         let mut e = Editor::default();
         let c = subject_clip(&mut e);
         let path: Vec<(f64, f32, f32)> = (0..13).map(|k| (1.0 + k as f64 / 12.0, 0.4, 0.45)).collect();
         let msg = e.apply_frame(c.id, &path, &[1.0; 13], 2, 2.0, 3.0);
-        assert!(msg.contains("13 keyframes"), "{msg}");
-        let k = &e.clip(c.id).unwrap().keys;
+        assert!(msg.contains("13 social"), "{msg}");
+        assert!(e.clip(c.id).unwrap().keys.is_empty(), "orange lane untouched");
+        let k = &e.clip(c.id).unwrap().social_keys;
         assert_eq!(k.len(), 13);
-        // (The test clip fills the frame: the zoom's own scale, the subject moved to the middle.)
         let (f, l) = (&k[0], &k[12]);
         assert!(l.scale / f.scale > 1.45 && l.scale / f.scale < 1.55, "{} {}", f.scale, l.scale);
         let fit = f.scale / 2.0;
         assert!((f.x - (0.5 - 0.4) * 2.0 * fit).abs() < 0.02 && (f.y - 0.05 * 2.0 * fit).abs() < 0.02, "{} {}", f.x, f.y);
-        // A subject at the edge: the picture's edge stops it (no black shows).
+        // Near the edge: zoom grows so the subject stays centred and the frame stays filled.
         let edge: Vec<(f64, f32, f32)> = (0..3).map(|k| (1.0 + k as f64, 0.99, 0.5)).collect();
         e.apply_frame(c.id, &edge, &[1.0; 3], 2, 2.0, 2.0);
-        let k = &e.clip(c.id).unwrap().keys;
+        let k = &e.clip(c.id).unwrap().social_keys;
         assert!(k.iter().all(|q| q.x.abs() <= (q.scale - 1.0) / 2.0 + 0.01), "{:?}", k.iter().map(|q| q.x).collect::<Vec<_>>());
+        assert!(k.iter().all(|q| q.scale >= 2.0 - 1e-3), "edge subject zooms in enough to centre");
         e.undo();
         e.undo();
+        assert!(e.clip(c.id).unwrap().social_keys.is_empty());
         assert!(e.clip(c.id).unwrap().keys.is_empty());
+    }
+
+    /// Clear framing keys removes blue keys and leaves the clip; undo restores.
+    #[test]
+    fn clear_social_keys_keeps_the_clip() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let path: Vec<(f64, f32, f32)> = (0..5).map(|k| (1.0 + k as f64, 0.4, 0.5)).collect();
+        e.apply_frame(c.id, &path, &[1.0; 5], 1, 1.0, 1.0);
+        assert!(!e.clip(c.id).unwrap().social_keys.is_empty());
+        let msg = e.clear_social_keys(c.id);
+        assert!(msg.contains("Removed"), "{msg}");
+        assert!(e.clip(c.id).is_some(), "clip stays");
+        assert!(e.clip(c.id).unwrap().social_keys.is_empty());
+        e.undo();
+        assert_eq!(e.clip(c.id).unwrap().social_keys.len(), 5);
+    }
+
+    #[test]
+    fn social_keys_ignored_unless_compose_social() {
+        use super::super::compose::{keyed, with_social_keys};
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let path: Vec<(f64, f32, f32)> = (0..3).map(|k| (1.0 + k as f64, 0.3, 0.5)).collect();
+        e.apply_frame(c.id, &path, &[1.0; 3], 2, 2.0, 2.0);
+        let clip = e.clip(c.id).unwrap().clone();
+        let normal = keyed(&clip, 2.0);
+        assert!((normal.x).abs() < 0.02 && (normal.scale - 1.0).abs() < 0.05, "normal ignores blue: {:?}", normal);
+        let social = with_social_keys(true, || keyed(&clip, 2.0));
+        assert!(social.scale > 1.5 && social.x.abs() > 0.1, "social uses blue: {:?}", social);
     }
 
     /// Picking, correcting and removing subjects; undo brings a removed one back.
@@ -881,6 +980,24 @@ mod tests {
         );
     }
 
+    /// Overlay with only the subject video selected: clear error, Drives unchanged
+    /// (no silent switch to Vertical). Default Drives is Vertical for the common case.
+    #[test]
+    fn overlay_without_a_sticker_explains_and_does_not_switch() {
+        let mut e = Editor::default();
+        assert_eq!(e.track_drive, 2, "default Drives is Vertical");
+        let c = subject_clip(&mut e);
+        e.selected = vec![c.id];
+        e.track_drive = 0;
+        let a = e.pick_subject(c.id, 0.0, (0.4, 0.5, 0.1, 0.1), false);
+        e.subjects.iter_mut().find(|q| q.id == a).unwrap().path = pts(&(0..24).map(|k| (k as f64 / 12.0, 0.4, 0.5)).collect::<Vec<_>>());
+        let msg = e.apply_subject(0.0);
+        assert!(msg.contains("Overlay needs"), "{msg}");
+        assert!(msg.contains("Vertical") || msg.contains("Zoom"), "{msg}");
+        assert_eq!(e.track_drive, 0, "Drives stays Overlay — no silent switch");
+        assert!(e.clip(c.id).unwrap().keys.is_empty());
+    }
+
     /// Switching: the zoom follows the second subject from the playhead on,
     /// eased from where it was; before it keeps following the first.
     #[test]
@@ -899,7 +1016,7 @@ mod tests {
         let msg = e.switch_subject(2.0, 0.5);
         assert!(msg.starts_with("Switched"), "{msg}");
         let cl = e.clip(c.id).unwrap().clone();
-        let at = |t: f64| keyed(&cl, t).x;
+        let at = |t: f64| super::super::compose::with_social_keys(true, || keyed(&cl, t)).x;
         assert!(at(1.0) > 0.05, "before: the first subject (left of centre: the picture moves right) {}", at(1.0));
         assert!(at(3.0) < -0.05, "after: the second {}", at(3.0));
         assert!(at(2.0) > at(2.25) && at(2.25) > at(2.6), "eased: {} {} {}", at(2.0), at(2.25), at(2.6));
@@ -937,7 +1054,7 @@ mod tests {
             let (tx, ty) = ((110.0 + 90.0 * q.t) / 640.0, (130.0 + 25.0 * q.t) / 360.0);
             assert!((q.x as f64 - tx).abs() < 0.01 && (q.y as f64 - ty).abs() < 0.015, "{q:?} vs {tx:.3} {ty:.3}");
         }
-        assert!(e.clip(c.id).unwrap().keys.len() >= path.len());
+        assert!(e.clip(c.id).unwrap().social_keys.len() >= path.len(), "Vertical/Zoom writes blue social keys");
         // A second subject picked in the middle, followed both ways.
         e.subject_sel = 0;
         let (x2, y2) = ((110.0 + 180.0) / 640.0, (130.0 + 50.0) / 360.0);

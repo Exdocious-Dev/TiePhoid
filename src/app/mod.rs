@@ -31,6 +31,7 @@ pub mod export_dialog;
 pub mod fades;
 pub mod fxregion;
 pub mod highlights;
+pub mod shots;
 pub mod import_dialog;
 pub mod library;
 pub mod menu;
@@ -403,6 +404,7 @@ impl Tiephoid {
             (Tool::Suggest, Cmd::ToolSuggest),
             (Tool::Duck, Cmd::ToolDuck),
             (Tool::Highlight, Cmd::ToolHighlight),
+            (Tool::Shot, Cmd::ToolSocial),
             (Tool::Speed, Cmd::ToolSpeed),
             (Tool::Keyframe, Cmd::ToolKeyframe),
             (Tool::Crop, Cmd::ToolCrop),
@@ -600,6 +602,7 @@ impl Tiephoid {
             Cmd::ToolSlip => tool(self, Tool::Slip),
             Cmd::ToolDuck => tool(self, Tool::Duck),
             Cmd::ToolHighlight => tool(self, Tool::Highlight),
+            Cmd::ToolSocial => tool(self, Tool::Shot),
             Cmd::Highlight => actions.push(Action::HighlightAround),
             Cmd::Fullscreen => {
                 let src = self.focused_is_source();
@@ -1471,6 +1474,26 @@ impl Tiephoid {
                     None => "Nothing to highlight there".into(),
                 };
             }
+            Action::ShotAround => {
+                self.status = match self.editor.add_shot_around_playhead() {
+                    Some(_) => "Social added — blue strip on the ruler; Vertical / Zoom tracking writes blue keys for that Social's export".into(),
+                    None => "Nothing to mark as a Social there (need at least 0.2 s)".into(),
+                };
+            }
+            Action::ShotFitInOut => {
+                let ed = &mut self.editor;
+                self.status = match ed.shot_sel.filter(|_| ed.mark_in.is_some() && ed.mark_out.is_some()) {
+                    Some(id) => {
+                        let (a, b) = ed.in_out();
+                        if ed.set_shot_span(id, a, b) {
+                            "Selected Social fitted to In–Out".into()
+                        } else {
+                            "Social already matches In–Out (or is too short)".into()
+                        }
+                    }
+                    None => "Select a Social and set In / Out first".into(),
+                };
+            }
             Action::PlaceHighlight(id, insert) => {
                 let t = self.editor.program.position;
                 let n = self.editor.place_highlight(id, t, insert);
@@ -2159,6 +2182,12 @@ impl Tiephoid {
             if self.editor.marker_menu.is_none() {
                 timeline_popups::draw_marker_naming(&mut ui, &mut self.editor);
             }
+            ui.blocked = was;
+        }
+        if self.editor.shot_naming.is_some() {
+            let was = ui.blocked;
+            ui.blocked = false;
+            timeline_popups::draw_shot_naming(&mut ui, &mut self.editor);
             ui.blocked = was;
         }
         if self.editor.title_menu.is_some() {
@@ -5229,7 +5258,7 @@ mod tests {
         // (window w, h, UI scale)
         let sizes = [(800, 500, 1), (1024, 640, 1), (1280, 720, 1), (1366, 768, 1), (1440, 860, 1), (1600, 900, 1), (1920, 1080, 1), (2560, 1440, 2), (3840, 2160, 2)];
         let mut found: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-        let states: Vec<&str> = vec!["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking"];
+        let states: Vec<&str> = vec!["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots"];
         for state in &states {
             // Set the state up.
             app.home = None;
@@ -5333,6 +5362,20 @@ mod tests {
                     }
                     app.editor.subject_sel = a;
                     app.editor.program.position = c.start + 1.0;
+                })),
+                "shots" => variants.push(Box::new(|app: &mut Tiephoid| {
+                    // Shot strip + blue social keys + export Media picking that shot.
+                    let Some(c) = app.editor.clips.iter().find(|c| c.kind == crate::app::editor::TrackKind::Video).cloned() else { return };
+                    app.editor.selected = vec![c.id];
+                    if let Some(sid) = app.editor.add_shot(c.start, (c.start + 2.0).min(c.end())) {
+                        app.editor.shot_sel = Some(sid);
+                    }
+                    let path: Vec<(f64, f32, f32)> = (0..8).map(|k| (c.in_point + k as f64 * 0.2, 0.4, 0.5)).collect();
+                    let _ = app.editor.apply_frame(c.id, &path, &[1.0; 8], 1, 1.0, 1.5);
+                    app.editor.tool = crate::app::editor::Tool::Shot;
+                    let mut d = ExportDialog::new(&app.editor, &app.prefs);
+                    d.pick_first_shot(&app.editor);
+                    app.export_dialog = Some(d);
                 })),
                 "areas-quiet" => variants.push(Box::new(|app: &mut Tiephoid| {
                     app.dock.show(crate::app::panels::PanelId::Areas);

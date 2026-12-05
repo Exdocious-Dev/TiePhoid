@@ -254,11 +254,21 @@ impl PrefsDialog {
 
     fn page_general(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
         heading(ui, r, y, "General");
+        {
+            let th = ui.th;
+            let s = ui.s();
+            ui.text_wrap(
+                Rect::new(r.x + 4 * s, *y, r.w - 14 * s, 2 * ui.m.row_h),
+                "Look and feel for Tiephoid itself. Changes apply when you press Apply or OK (Interface scale may need a moment to redraw).",
+                th.text_faint,
+            );
+            *y += 2 * ui.m.row_h + 4 * s;
+        }
         let p = &mut self.draft;
         let themes = crate::ui::theme::THEMES;
         let names: Vec<&str> = themes.iter().map(|t| t.name).collect();
         let mut ti = themes.iter().position(|t| t.id == p.theme).unwrap_or(0) as u8;
-        if choice(ui, r, y, "Theme", "Neon Dark or Neon Light: green to orange outlines on dark or light panels.", "p-theme", &names, &mut ti) {
+        if choice(ui, r, y, "Theme", "Neon Dark (default) or Neon Light: every outline fades green to orange; hovered / selected controls reverse that fade.", "p-theme", &names, &mut ti) {
             p.theme = themes[ti as usize].id.to_string();
         }
         let mut sc = p.ui_scale;
@@ -343,6 +353,16 @@ impl PrefsDialog {
         toggle(ui, r, y, "Invert vertical scroll", "Turn the direction the track rows move with the mouse wheel around.", "p-invv", &mut p.invert_scroll_v);
         choice(ui, r, y, "Scroll speed", "How far one wheel step moves the timeline.", "p-speed", &["Slow", "Normal", "Fast"], &mut p.scroll_speed);
         heading(ui, r, y, "Editing");
+        {
+            let th = ui.th;
+            let s = ui.s();
+            ui.text_wrap(
+                Rect::new(r.x + 4 * s, *y, r.w - 14 * s, 3 * ui.m.row_h),
+                "Socials (Tools > Social, or Mark > Social Around the Playhead): blue strips on the ruler for Shorts / Reels / vertical export. Vertical / Zoom tracking writes blue keys used only when you export that Social; ordinary Whole / In–Out export ignores them.",
+                th.text_faint,
+            );
+            *y += 3 * ui.m.row_h + 4 * s;
+        }
         toggle(ui, r, y, "Snapping on at start", "Moved, trimmed and dropped clips pull to clip edges, the playhead and markers.", "p-snap", &mut p.snap_default);
         let dists = [4u8, 8, 12, 16, 24];
         let mut i = dists.iter().position(|v| *v == p.snap_px).unwrap_or(1) as u8;
@@ -442,9 +462,29 @@ impl PrefsDialog {
     fn page_export(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
         let p = &mut self.draft;
         heading(ui, r, y, "Export defaults");
-        choice(ui, r, y, "Quality", "Starting choice in the Export window.", "p-q", &["High", "Medium", "Small file"], &mut p.export_quality);
-        choice(ui, r, y, "Size", "Starting output size.", "p-size", &["Sequence", "1080p", "720p", "480p"], &mut p.export_size);
-        choice(ui, r, y, "Save to", "Where a new export starts out; Change... in the Export window picks any folder.", "p-dest", &["Next to the first clip", "Videos folder", "Last used folder"], &mut p.export_folder);
+        {
+            let th = ui.th;
+            let s = ui.s();
+            ui.text_wrap(
+                Rect::new(r.x + 4 * s, *y, r.w - 14 * s, 2 * ui.m.row_h),
+                "These are the starting choices in File > Export. Presets (YouTube, Shorts / Reels, Instagram, Podcast) and the Range (Whole, In–Out, or a Social) still override size and fill when you pick them.",
+                th.text_faint,
+            );
+            *y += 2 * ui.m.row_h + 4 * s;
+        }
+        choice(ui, r, y, "Quality", "Starting bitrate / file-size trade-off in the Export window (High looks best; Small file is for drafts and uploads with a tight limit).", "p-q", &["High", "Medium", "Small file"], &mut p.export_quality);
+        // Indices match ExportDialog::SIZES (Sequence, 1080p, 720p, 480p, 4K, Vertical, Square, Portrait).
+        choice(
+            ui,
+            r,
+            y,
+            "Size",
+            "Starting output frame. Vertical / Square / Portrait are for social posts; Sequence keeps the project's own shape. Exporting a Social forces Vertical 9:16 with Fill.",
+            "p-size",
+            &["Sequence", "1080p", "720p", "480p", "4K", "Vertical 9:16", "Square 1:1", "Portrait 4:5"],
+            &mut p.export_size,
+        );
+        choice(ui, r, y, "Save to", "Where a new export's file path starts; Change... in the Export window picks any folder. Social exports name the file after the Social so queued ones do not overwrite each other.", "p-dest", &["Next to the first clip", "Videos folder", "Last used folder"], &mut p.export_folder);
         toggle(ui, r, y, "Tell me when a long export is done", "An export that took more than 20 seconds plays a short chime when it finishes and the taskbar button flashes (useful when working in another program meanwhile).", "p-expnotice", &mut p.export_notice);
     }
 

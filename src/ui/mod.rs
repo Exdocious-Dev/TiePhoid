@@ -261,6 +261,8 @@ pub enum Icon {
     AreaSuggest,
     /// The Highlight tool (a star).
     Star,
+    /// The Social tool (vertical phone frame for Shorts / Reels ranges).
+    Social,
     /// The Speed ramp tool (a gauge), the Keyframe tool (a diamond), the Crop tool (two corners).
     Gauge,
     Diamond,
@@ -1023,6 +1025,12 @@ impl<'a> Ui<'a> {
                 }
             }
             Icon::Star => p.poly(&[(12.0, 3.5), (14.2, 9.4), (20.6, 9.7), (15.6, 13.7), (17.3, 19.8), (12.0, 16.3), (6.7, 19.8), (8.4, 13.7), (3.4, 9.7), (9.8, 9.4)]),
+            Icon::Social => {
+                // Portrait phone: body, screen, home bar — reads as vertical / Shorts.
+                p.rrect(7.0, 2.0, 10.0, 20.0, 2.2);
+                p.rrect(8.5, 4.5, 7.0, 13.5, 1.0);
+                p.rrect(10.0, 19.0, 4.0, 1.4, 0.6);
+            }
             Icon::Fullscreen | Icon::FullscreenExit => {
                 // Four corners: pointing out (enter) or in (leave).
                 let out = icon == Icon::Fullscreen;

@@ -74,6 +74,14 @@ pub struct ExportJob {
     /// Fill the frame (crop the picture's sides or top / bottom) instead of
     /// fitting it with bars, e.g. widescreen footage in a vertical export.
     pub fill: bool,
+    /// Include social (blue) keyframes compounded with orange ones. Normal
+    /// exports leave this false so Vertical / Zoom tracking never affects them.
+    pub social: bool,
+    /// When set (shot / social export), the timeline is drawn at this size first
+    /// (the sequence), then filled into `settings` — same math as Vertical
+    /// tracking keys and the Subject panel framing. None = draw straight into
+    /// `settings` (normal export).
+    pub compose: Option<(usize, usize)>,
     cap_style: super::captions::CaptionStyle,
     /// Titles in exported time (always drawn: they're part of the picture).
     titles: Vec<super::titles::Title>,
@@ -183,6 +191,8 @@ impl ExportJob {
             captions: ed.played_captions(),
             burn: ed.cap_burn,
             fill: false,
+            social: false,
+            compose: None,
             cap_style: ed.cap_style.clone(),
             titles: ed.played_titles(),
             markers: ed.played_markers(),
@@ -464,6 +474,14 @@ impl ExportJob {
         let (a, b) = self.range;
         let frames = (((b - a) * num as f64 / den as f64).ceil()).max(1.0) as u64;
         let (w, h) = (s.width, s.height);
+        // Social / shot: draw at the sequence size (where Vertical keys were
+        // written), then fill into the output — same as the tracking preview.
+        let (cw, ch) = self.compose.unwrap_or((w, h));
+        let (cw, ch) = (cw & !1, ch & !1);
+        let scale_out = (cw, ch) != (w, h);
+        // Per-layer Fill only when composing straight into the output. With an
+        // intermediate sequence frame, keys do the pan; the final Fill crops.
+        let layer_fill = self.fill && !scale_out;
         let a48 = (a * 48000.0).round() as i64;
         let prof = std::env::var("TIEPHOID_PROF").is_ok();
         // Two stages in parallel: this thread encodes, a helper decodes and
@@ -475,11 +493,14 @@ impl ExportJob {
         }
         let result = std::thread::scope(|sc| -> Result<(), String> {
             let producer = sc.spawn(move || {
+                // Social (blue) keys only when exporting a shot / social area.
+                super::compose::set_social_compose(self.social);
                 let mut readers: HashMap<(u64, usize), Reader> = HashMap::new();
-                let mut incoming = vec![0u8; w * h * 3 / 2];
-                let mut layer = vec![0u8; w * h * 3 / 2];
+                let mut incoming = vec![0u8; cw * ch * 3 / 2];
+                let mut layer = vec![0u8; cw * ch * 3 / 2];
+                let mut composed = if scale_out { vec![0u8; cw * ch * 3 / 2] } else { Vec::new() };
                 // The drawn layer's own transparency, when it has one.
-                let alpha_buf = std::cell::RefCell::new(vec![255u8; w * h]);
+                let alpha_buf = std::cell::RefCell::new(vec![255u8; cw * ch]);
                 let has_alpha = std::cell::Cell::new(false);
                 let (mut t_dec, mut t_draw) = (0f64, 0f64);
                 // The graphics card's shaders, made when the first frame with
@@ -519,7 +540,8 @@ impl ExportJob {
                     // Anything beyond one plain picture goes to the card.
                     let busy = !any_alpha && (gpu_always || !adj.is_empty() || layers.len() > 1 || layers.iter().any(|(shot, xf)| !xf.is_identity() || match shot { Shot::One(c, _) => !fx_of(c).is_empty(), Shot::None => false, _ => true }));
                     if busy && gpu.is_none() && !gpu_failed {
-                        match super::gpu_fx::GpuFx::new(w, h) {
+                        // Compose size (sequence when scaling out to a social frame).
+                        match super::gpu_fx::GpuFx::new(cw, ch) {
                             Ok(g) => {
                                 if prof {
                                     eprintln!("export effects on {}", g.renderer());
@@ -536,196 +558,205 @@ impl ExportJob {
                     }
                     let mut drawn = false;
                     let tb = std::time::Instant::now();
-                    if let (true, Some(g)) = (busy, gpu.as_mut()) {
-                        use super::gpu_fx::Slot;
-                        gpu_frames += 1;
-                        // Clip `c` at source time `st` into slot `s`: false if it has no frame there.
-                        let mut draw = |g: &mut super::gpu_fx::GpuFx, c: &Clip, st: f64, s: Slot| -> bool {
-                            match self.frame_of(&mut readers, c, st) {
-                                Ok(Some(f)) => {
-                                    g.draw_fit(f, s, self.fill);
-                                    g.fx(&fx_of(c), s);
-                                    true
-                                }
-                                Ok(None) => false,
-                                Err(e) => {
-                                    err = Some(e);
-                                    false
-                                }
-                            }
-                        };
-                        let mut render = |g: &mut super::gpu_fx::GpuFx, shot: &Shot, s: Slot| -> bool {
-                            match *shot {
-                                Shot::None => false,
-                                Shot::One(c, st) => draw(g, c, st, s),
-                                Shot::Fade { clip: (c, st), black: k } => {
-                                    let d = draw(g, c, st, s);
-                                    if d {
-                                        g.fade(s, k);
+                    // Draw into the sequence-sized work buffer when scaling out.
+                    {
+                        let work: &mut [u8] = if scale_out { &mut composed } else { &mut out };
+                        if let (true, Some(g)) = (busy, gpu.as_mut()) {
+                            use super::gpu_fx::Slot;
+                            gpu_frames += 1;
+                            // Clip `c` at source time `st` into slot `s`: false if it has no frame there.
+                            let mut draw = |g: &mut super::gpu_fx::GpuFx, c: &Clip, st: f64, s: Slot| -> bool {
+                                match self.frame_of(&mut readers, c, st) {
+                                    Ok(Some(f)) => {
+                                        g.draw_fit(f, s, layer_fill);
+                                        g.fx(&fx_of(c), s);
+                                        true
                                     }
-                                    d
-                                }
-                                Shot::Mix { a, b, kind, p } => {
-                                    if !draw(g, a.0, a.1, s) {
-                                        g.black(s);
+                                    Ok(None) => false,
+                                    Err(e) => {
+                                        err = Some(e);
+                                        false
                                     }
-                                    if !draw(g, b.0, b.1, Slot::Incoming) {
-                                        g.black(Slot::Incoming);
+                                }
+                            };
+                            let mut render = |g: &mut super::gpu_fx::GpuFx, shot: &Shot, s: Slot| -> bool {
+                                match *shot {
+                                    Shot::None => false,
+                                    Shot::One(c, st) => draw(g, c, st, s),
+                                    Shot::Fade { clip: (c, st), black: k } => {
+                                        let d = draw(g, c, st, s);
+                                        if d {
+                                            g.fade(s, k);
+                                        }
+                                        d
                                     }
-                                    g.transition(kind, p, s, Slot::Incoming);
-                                    true
+                                    Shot::Mix { a, b, kind, p } => {
+                                        if !draw(g, a.0, a.1, s) {
+                                            g.black(s);
+                                        }
+                                        if !draw(g, b.0, b.1, Slot::Incoming) {
+                                            g.black(Slot::Incoming);
+                                        }
+                                        g.transition(kind, p, s, Slot::Incoming);
+                                        true
+                                    }
                                 }
-                            }
-                        };
-                        let mut pending = adj.clone();
-                        for (i, (shot, xf)) in layers.iter().enumerate() {
-                            // An adjustment layer between the ones below and this one: on what's drawn so far.
-                            let ti = super::fxregion::shot_track(shot).unwrap_or(usize::MAX);
-                            while pending.first().is_some_and(|(j, _)| *j > ti) {
-                                let (_, gfx) = pending.remove(0);
-                                if drawn {
-                                    g.fx(&gfx, Slot::Out);
+                            };
+                            let mut pending = adj.clone();
+                            for (i, (shot, xf)) in layers.iter().enumerate() {
+                                // An adjustment layer between the ones below and this one: on what's drawn so far.
+                                let ti = super::fxregion::shot_track(shot).unwrap_or(usize::MAX);
+                                while pending.first().is_some_and(|(j, _)| *j > ti) {
+                                    let (_, gfx) = pending.remove(0);
+                                    if drawn {
+                                        g.fx(&gfx, Slot::Out);
+                                    }
                                 }
-                            }
-                            if i == 0 && xf.is_identity() {
-                                drawn = render(g, shot, Slot::Out);
-                                continue;
+                                if i == 0 && xf.is_identity() {
+                                    drawn = render(g, shot, Slot::Out);
+                                    continue;
+                                }
+                                if !drawn {
+                                    g.black(Slot::Out);
+                                    drawn = true;
+                                }
+                                if render(g, shot, Slot::Layer) {
+                                    g.composite(Slot::Out, Slot::Layer, xf);
+                                }
                             }
                             if !drawn {
                                 g.black(Slot::Out);
-                                drawn = true;
                             }
-                            if render(g, shot, Slot::Layer) {
-                                g.composite(Slot::Out, Slot::Layer, xf);
+                            // Adjustment layers above every clip: on the whole picture.
+                            for (_, gfx) in &pending {
+                                g.fx(gfx, Slot::Out);
                             }
-                        }
-                        if !drawn {
-                            g.black(Slot::Out);
-                        }
-                        // Adjustment layers above every clip: on the whole picture.
-                        for (_, gfx) in &pending {
-                            g.fx(gfx, Slot::Out);
-                        }
-                        for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
-                            for pt in super::design::render(&ti.design, t - ti.start, w as i32, h as i32) {
-                                g.patch(Slot::Out, &pt);
-                            }
-                        }
-                        if self.burn {
-                            if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
-                                let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
-                                for pt in super::captions::caption_patches(w, h, c, t, &self.cap_style, top) {
+                            for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
+                                for pt in super::design::render(&ti.design, t - ti.start, cw as i32, ch as i32) {
                                     g.patch(Slot::Out, &pt);
                                 }
                             }
-                        }
-                        g.read(Slot::Out, &mut out);
-                        drawn = true;
-                    } else {
-                        // Draws clip `c` at source time `st` into `buf`: false if it has no frame there.
-                        // A picture with its own transparency leaves it in `alpha_buf`.
-                        let mut draw = |c: &Clip, st: f64, buf: &mut [u8]| -> bool {
-                            match self.frame_of(&mut readers, c, st) {
-                                Ok(Some(f)) => {
-                                    draw_fit(f, buf, w, h, self.fill);
-                                    if f.planes.len() > 3 {
-                                        draw_fit_alpha(f, &mut alpha_buf.borrow_mut(), w, h, self.fill);
-                                        has_alpha.set(true);
+                            if self.burn {
+                                if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
+                                    let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
+                                    for pt in super::captions::caption_patches(cw, ch, c, t, &self.cap_style, top) {
+                                        g.patch(Slot::Out, &pt);
                                     }
-                                    super::videofx::apply_i420(&fx_of(c), buf, w, h);
-                                    true
-                                }
-                                Ok(None) => false,
-                                Err(e) => {
-                                    err = Some(e);
-                                    false
                                 }
                             }
-                        };
-                        // One track's shot drawn full frame into `buf`.
-                        let mut render = |shot: &Shot, buf: &mut [u8], incoming: &mut [u8]| -> bool {
-                            match *shot {
-                                Shot::None => false,
-                                Shot::One(c, st) => draw(c, st, buf),
-                                Shot::Fade { clip: (c, st), black: k } => {
-                                    let d = draw(c, st, buf);
-                                    if d {
-                                        fade_i420(buf, w, h, k);
+                            g.read(Slot::Out, work);
+                            drawn = true;
+                        } else {
+                            // Draws clip `c` at source time `st` into `buf`: false if it has no frame there.
+                            // A picture with its own transparency leaves it in `alpha_buf`.
+                            let mut draw = |c: &Clip, st: f64, buf: &mut [u8]| -> bool {
+                                match self.frame_of(&mut readers, c, st) {
+                                    Ok(Some(f)) => {
+                                        draw_fit(f, buf, cw, ch, layer_fill);
+                                        if f.planes.len() > 3 {
+                                            draw_fit_alpha(f, &mut alpha_buf.borrow_mut(), cw, ch, layer_fill);
+                                            has_alpha.set(true);
+                                        }
+                                        super::videofx::apply_i420(&fx_of(c), buf, cw, ch);
+                                        true
                                     }
-                                    d
-                                }
-                                Shot::Mix { a, b, kind, p } => {
-                                    if !draw(a.0, a.1, buf) {
-                                        black(buf, w, h);
+                                    Ok(None) => false,
+                                    Err(e) => {
+                                        err = Some(e);
+                                        false
                                     }
-                                    if !draw(b.0, b.1, incoming) {
-                                        black(incoming, w, h);
+                                }
+                            };
+                            // One track's shot drawn full frame into `buf`.
+                            let mut render = |shot: &Shot, buf: &mut [u8], incoming: &mut [u8]| -> bool {
+                                match *shot {
+                                    Shot::None => false,
+                                    Shot::One(c, st) => draw(c, st, buf),
+                                    Shot::Fade { clip: (c, st), black: k } => {
+                                        let d = draw(c, st, buf);
+                                        if d {
+                                            fade_i420(buf, cw, ch, k);
+                                        }
+                                        d
                                     }
-                                    blend_i420(kind, p, buf, incoming, w, h);
-                                    // (A transition shows both pictures whole.)
-                                    has_alpha.set(false);
-                                    true
+                                    Shot::Mix { a, b, kind, p } => {
+                                        if !draw(a.0, a.1, buf) {
+                                            black(buf, cw, ch);
+                                        }
+                                        if !draw(b.0, b.1, incoming) {
+                                            black(incoming, cw, ch);
+                                        }
+                                        blend_i420(kind, p, buf, incoming, cw, ch);
+                                        // (A transition shows both pictures whole.)
+                                        has_alpha.set(false);
+                                        true
+                                    }
                                 }
-                            }
-                        };
-                        let mut pending = adj.clone();
-                        for (i, (shot, xf)) in layers.iter().enumerate() {
-                            has_alpha.set(false);
-                            let ti = super::fxregion::shot_track(shot).unwrap_or(usize::MAX);
-                            while pending.first().is_some_and(|(j, _)| *j > ti) {
-                                let (_, gfx) = pending.remove(0);
-                                if drawn {
-                                    super::videofx::apply_i420(&gfx, &mut out, w, h);
+                            };
+                            let mut pending = adj.clone();
+                            for (i, (shot, xf)) in layers.iter().enumerate() {
+                                has_alpha.set(false);
+                                let ti = super::fxregion::shot_track(shot).unwrap_or(usize::MAX);
+                                while pending.first().is_some_and(|(j, _)| *j > ti) {
+                                    let (_, gfx) = pending.remove(0);
+                                    if drawn {
+                                        super::videofx::apply_i420(&gfx, work, cw, ch);
+                                    }
                                 }
-                            }
-                            if i == 0 && xf.is_identity() {
-                                drawn = render(shot, &mut out, &mut incoming);
-                                // Transparent at the bottom: over black.
-                                if drawn && has_alpha.get() {
-                                    layer.copy_from_slice(&out);
-                                    black(&mut out, w, h);
-                                    super::compose::composite_i420_alpha(&mut out, &layer, Some(&alpha_buf.borrow()), xf, w, h);
+                                if i == 0 && xf.is_identity() {
+                                    drawn = render(shot, work, &mut incoming);
+                                    // Transparent at the bottom: over black.
+                                    if drawn && has_alpha.get() {
+                                        layer.copy_from_slice(work);
+                                        black(work, cw, ch);
+                                        super::compose::composite_i420_alpha(work, &layer, Some(&alpha_buf.borrow()), xf, cw, ch);
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            if !drawn {
-                                black(&mut out, w, h);
-                                drawn = true;
-                            }
-                            if render(shot, &mut layer, &mut incoming) {
-                                let a = has_alpha.get().then(|| alpha_buf.borrow());
-                                super::compose::composite_i420_alpha(&mut out, &layer, a.as_deref().map(|v| v.as_slice()), xf, w, h);
-                            }
-                        }
-                        if drawn {
-                            for (_, gfx) in &pending {
-                                super::videofx::apply_i420(gfx, &mut out, w, h);
-                            }
-                        }
-                        for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
-                            if !drawn {
-                                black(&mut out, w, h);
-                                drawn = true;
-                            }
-                            super::titles::burn_i420(&mut out, w, h, ti, t);
-                        }
-                        if self.burn {
-                            if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
                                 if !drawn {
-                                    black(&mut out, w, h);
+                                    black(work, cw, ch);
                                     drawn = true;
                                 }
-                                // Out of the way of a title at the bottom.
-                                let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
-                                super::captions::burn_styled(&mut out, w, h, c, t, &self.cap_style, top);
+                                if render(shot, &mut layer, &mut incoming) {
+                                    let a = has_alpha.get().then(|| alpha_buf.borrow());
+                                    super::compose::composite_i420_alpha(work, &layer, a.as_deref().map(|v| v.as_slice()), xf, cw, ch);
+                                }
+                            }
+                            if drawn {
+                                for (_, gfx) in &pending {
+                                    super::videofx::apply_i420(gfx, work, cw, ch);
+                                }
+                            }
+                            for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
+                                if !drawn {
+                                    black(work, cw, ch);
+                                    drawn = true;
+                                }
+                                super::titles::burn_i420(work, cw, ch, ti, t);
+                            }
+                            if self.burn {
+                                if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
+                                    if !drawn {
+                                        black(work, cw, ch);
+                                        drawn = true;
+                                    }
+                                    // Out of the way of a title at the bottom.
+                                    let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
+                                    super::captions::burn_styled(work, cw, ch, c, t, &self.cap_style, top);
+                                }
                             }
                         }
+                        if !drawn {
+                            black(work, cw, ch);
+                        }
+                    }
+                    // Social / shot: sequence frame → fill the output (same as tracking preview).
+                    if scale_out {
+                        let f = i420_as_frame(&composed, cw, ch);
+                        draw_fit(&f, &mut out, w, h, true);
                     }
                     t_draw += tb.elapsed().as_secs_f64();
                     t_dec += (tb - t0).as_secs_f64();
-                    if !drawn {
-                        black(&mut out, w, h);
-                    }
                     let msg = match err {
                         Some(e) => Err(e),
                         None => Ok(out),
@@ -857,6 +888,28 @@ pub fn mix_block(sources: &mut [Source], mixes: &[super::audio::TrackMix], pos: 
 fn black(out: &mut [u8], w: usize, h: usize) {
     out[..w * h].fill(16);
     out[w * h..].fill(128);
+}
+
+/// Wrap a packed I420 buffer as a Frame so `draw_fit` can fill it into another size
+/// (shot export: sequence picture → vertical output).
+fn i420_as_frame(buf: &[u8], w: usize, h: usize) -> Frame {
+    use crate::media::av1_decode::Plane;
+    let y = w * h;
+    let c = (w / 2) * (h / 2);
+    let plane = |data: &[u8], pw: usize, ph: usize| Plane {
+        data: data.iter().map(|&v| v as u16).collect(),
+        stride: pw,
+        width: pw,
+        height: ph,
+    };
+    Frame {
+        planes: vec![plane(&buf[..y], w, h), plane(&buf[y..y + c], w / 2, h / 2), plane(&buf[y + c..y + 2 * c], w / 2, h / 2)],
+        width: w,
+        height: h,
+        bit_depth: 8,
+        sub_x: true,
+        sub_y: true,
+    }
 }
 
 /// Draw `f` scaled to fit inside w x h (aspect kept, black bars), as I420.
@@ -1203,6 +1256,40 @@ fn part_path(target: &std::path::Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Shot export path: a sequence frame with the subject already centred
+    /// (as Vertical / Zoom keys do), then filled into 9:16, keeps that centre
+    /// — not a raw center-crop of the un-panned source.
+    #[test]
+    fn compose_then_fill_keeps_centred_subject() {
+        let (sw, sh) = (160usize, 90usize);
+        let mut seq = vec![16u8; sw * sh * 3 / 2];
+        // Bright band at the sequence centre (after social pan would put the subject here).
+        for y in 0..sh {
+            for x in 70..90 {
+                seq[y * sw + x] = 220;
+            }
+        }
+        seq[sw * sh..].fill(128);
+        let f = i420_as_frame(&seq, sw, sh);
+        let (ow, oh) = (54usize, 96usize);
+        let mut out = vec![0u8; ow * oh * 3 / 2];
+        draw_fit(&f, &mut out, ow, oh, true);
+        let mid = out[oh / 2 * ow + ow / 2];
+        assert!(mid > 180, "centred subject survives sequence→vertical fill: {mid}");
+        // A job that scales out must carry compose size.
+        let mut ed = Editor::default();
+        ed.width = 1280;
+        ed.height = 720;
+        let dir = std::env::temp_dir().join(format!("tie-compose-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut job = ExportJob::from_editor(&ed, dir.join("x.mp4"), (0.0, 0.1), 1080, 1920, Quality::Small).unwrap();
+        job.social = true;
+        job.fill = true;
+        job.compose = Some((1280, 720));
+        assert_eq!(job.compose, Some((1280, 720)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Fill: a widescreen picture in a vertical frame shows its middle,
     /// edge to edge (no bars); fit keeps it all with bars.

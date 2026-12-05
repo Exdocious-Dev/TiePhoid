@@ -763,6 +763,8 @@ pub fn draw_ruler_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Acti
         ("Add cut area In to Out".into(), has_marks),
         ("Add editor's recommendation".into(), true),
         ("Add editor's recommendation In to Out".into(), has_marks),
+        ("Add Social here".into(), true),
+        ("Add Social In to Out".into(), has_marks),
         ("Quiet times...".into(), true),
         (match &ed.scenes {
             Some(j) => format!("Finding scene cuts ({} / {} clips)...", j.done.load(std::sync::atomic::Ordering::Relaxed), j.total),
@@ -802,8 +804,25 @@ pub fn draw_ruler_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Acti
                 5 => {
                     ed.add_area(a, bb, MarkKind::Review, "", false);
                 }
-                6 => act = Some(Action::OpenQuiet),
+                6 => {
+                    ed.program.position = ed.snap_frame(t);
+                    if let Some(id) = ed.add_shot_around_playhead() {
+                        ed.shot_sel = Some(id);
+                        act = Some(Action::Notify("Social added — Vertical / Zoom tracking writes blue keys for that Social's export".into()));
+                    }
+                }
                 7 => {
+                    if let Some(id) = ed.add_shot(a, bb) {
+                        ed.shot_sel = Some(id);
+                        act = Some(Action::Notify("Social from In to Out".into()));
+                    } else if let Some(sid) = ed.shot_sel {
+                        if ed.set_shot_span(sid, a, bb) {
+                            act = Some(Action::Notify("Selected Social fitted to In to Out".into()));
+                        }
+                    }
+                }
+                8 => act = Some(Action::OpenQuiet),
+                9 => {
                     act = Some(Action::Notify(match ed.start_scenes() {
                         Ok(m) | Err(m) => m,
                     }))
@@ -844,6 +863,37 @@ pub fn draw_marker_menu(ui: &mut Ui, ed: &mut Editor) {
             ed.remove_marker(i);
         }
         _ => {}
+    }
+}
+
+/// The small box naming a Social (double-click its strip): Enter or OK keeps
+/// the name; Escape or a click elsewhere leaves it as it was.
+pub fn draw_shot_naming(ui: &mut Ui, ed: &mut Editor) {
+    let s = ui.s();
+    let Some((ax, ay, sid)) = ed.shot_naming else { return };
+    if !ed.shots.iter().any(|sh| sh.id == sid) {
+        ed.shot_naming = None;
+        return;
+    }
+    let full = ui.c.bounds();
+    let (w, rh) = (300 * s, ui.m.row_h + 4 * s);
+    let h = rh * 2 + 22 * s;
+    let b = Rect::new(ax.min(full.right() - w - 4 * s).max(full.x + 2 * s), ay.min(full.bottom() - ui.m.status_h - h - 4 * s).max(full.y + ui.m.menu_h), w, h);
+    panel_box(ui, b);
+    let inner = b.shrink_xy(10 * s, 8 * s);
+    ui.text_left(Rect::new(inner.x, inner.y, inner.w, rh), "Name this Social", ui.th.keyframe_social);
+    let fr = Rect::new(inner.x, inner.y + rh + 4 * s, inner.w - 64 * s, rh);
+    ed.naming_field.focused = true;
+    let ev = ed.naming_field.ui(ui, fr, "Its name");
+    let ok = ui.button(id("shot-name-ok"), Rect::new(fr.right() + 6 * s, fr.y, 58 * s, rh), "OK");
+    if ev.enter || ok {
+        let name = ed.naming_field.text.trim().to_string();
+        if !name.is_empty() {
+            ed.rename_shot(sid, name);
+        }
+        ed.shot_naming = None;
+    } else if ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape) || (ui.inp.pressed[0] && !b.contains(ui.inp.mx, ui.inp.my)) {
+        ed.shot_naming = None;
     }
 }
 
@@ -1156,6 +1206,9 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
             None => rows.push((MItem::act("Stabilize (steady a shaky shot)", true), "stab")),
         }
     }
+    if c.kind == TrackKind::Video && !c.social_keys.is_empty() {
+        rows.push((MItem::act(format!("Remove vertical / zoom tracking ({} blue keys)", c.social_keys.len()), true), "unsocial"));
+    }
     rows.push((MItem::sep(), ""));
     // Volume zones: on the audio track right-clicked; with more audio tracks
     // selected, on all of them.
@@ -1278,6 +1331,7 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
             Ok(m) | Err(m) => m,
         }),
         "unstab" => note(ed.remove_stabilize(cid)),
+        "unsocial" => note(ed.clear_social_keys(cid)),
         "link" => Some(if group.len() > 1 { Action::Unlink } else { Action::Link }),
         "tr_in" => note(match ed.drop_effect(fav_tr.id, cid, c.start) {
             Ok(m) | Err(m) => m,

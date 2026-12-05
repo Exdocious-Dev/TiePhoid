@@ -59,6 +59,8 @@ pub enum Cmd {
     ToolSlip,
     ToolDuck,
     ToolHighlight,
+    /// Social tool: mark a range for Shorts / Reels / vertical export.
+    ToolSocial,
     Fullscreen,
     Highlight,
     ToolArea,
@@ -166,6 +168,7 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::ToolSlip, "tool_slip", "Slip tool", "Tools", &["W"]),
     c(Cmd::ToolDuck, "tool_duck", "Volume tool", "Tools", &["V"]),
     c(Cmd::ToolHighlight, "tool_highlight", "Highlight tool", "Tools", &["H"]),
+    c(Cmd::ToolSocial, "tool_social", "Social tool (Shorts / vertical ranges)", "Tools", &["B"]),
     c(Cmd::Highlight, "highlight", "Highlight 1 s each side of the playhead", "Editing", &["Shift+H"]),
     c(Cmd::Fullscreen, "fullscreen", "Full screen preview", "Playback", &["F11"]),
     c(Cmd::ToolArea, "tool_area", "Cut area tool", "Tools", &["F"]),
@@ -506,7 +509,7 @@ pub struct Prefs {
     // Export
     /// 0 High, 1 Medium, 2 Small.
     pub export_quality: u8,
-    /// 0 sequence size, 1 1080p, 2 720p, 3 480p.
+    /// Index into Export dialog sizes: Sequence, 1080p, 720p, 480p, 4K, Vertical 9:16, Square 1:1, Portrait 4:5.
     pub export_size: u8,
     /// false = next to the first clip's file, true = the Videos folder.
     /// Export folder: 0 next to the first clip, 1 Videos, 2 the last one used.
@@ -782,7 +785,7 @@ impl Prefs {
                 "import.tracks" => p.import_tracks = v.to_string(),
                 "import.ask" => p.import_ask = b(v),
                 "export.quality" => p.export_quality = num(2).map(|n| n as u8).unwrap_or(p.export_quality),
-                "export.size" => p.export_size = num(5).map(|n| n as u8).unwrap_or(p.export_size),
+                "export.size" => p.export_size = num(7).map(|n| n as u8).unwrap_or(p.export_size),
                 // (older settings files)
                 "export.to_videos" => p.export_folder = if b(v) { 1 } else { 0 },
                 "export.folder" => p.export_folder = num(2).map(|n| n as u8).unwrap_or(p.export_folder),

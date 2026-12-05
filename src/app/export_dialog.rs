@@ -29,6 +29,14 @@ const PRESETS: [(&str, &str, usize, bool, Option<f64>); 5] = [
     ("Podcast (WAV)", "The sound only, as a WAV file, at -16 LUFS (where podcast apps play it)", 0, true, Some(-16.0)),
 ];
 
+/// What timeline span the export uses (shot is by id so deleting another shot cannot retarget it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaSel {
+    Whole,
+    InOut,
+    Shot(u64),
+}
+
 pub struct ExportDialog {
     pub path: PathBuf,
     /// Free space where it goes: (for which path, looked at when, bytes).
@@ -42,7 +50,7 @@ pub struct ExportDialog {
     wav: bool,
     /// The mix brought to this loudness (LUFS) when exporting; None = as mixed.
     loudness: Option<f64>,
-    in_out: bool,
+    media: MediaSel,
     /// Fill a frame of another shape (crop) instead of bars.
     fill: bool,
     /// Draw the captions into the picture (remembered in the project).
@@ -317,7 +325,7 @@ impl ExportDialog {
             own_encoder: false,
             wav: false,
             loudness: None,
-            in_out: ed.mark_in.is_some() || ed.mark_out.is_some(),
+            media: if ed.mark_in.is_some() || ed.mark_out.is_some() { MediaSel::InOut } else { MediaSel::Whole },
             fill: false,
             burn: ed.cap_burn,
             detached: false,
@@ -413,17 +421,69 @@ impl ExportDialog {
         self.page = Page::Settings;
     }
 
+    /// Usability audit: Media = first shot (vertical + fill + social keys).
+    #[cfg(test)]
+    pub fn pick_first_shot(&mut self, ed: &Editor) {
+        self.page = Page::Settings;
+        if let Some(s) = ed.shots.first() {
+            self.select_shot(ed, s.id);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn test_range(&self, ed: &Editor) -> (f64, f64) {
+        self.range(ed)
+    }
+
+    #[cfg(test)]
+    pub fn test_social_defaults(&self) -> (bool, bool, usize, usize) {
+        let (w, h) = if self.size < SIZES.len() { (SIZES[self.size].1, SIZES[self.size].2) } else { (0, 0) };
+        (self.exporting_shot(), self.fill, w, h)
+    }
+
+    /// Pick a shot for social export (vertical + fill + blue keys).
+    fn select_shot(&mut self, ed: &Editor, id: u64) {
+        self.media = MediaSel::Shot(id);
+        self.size = 5; // Vertical 9:16
+        self.fill = true;
+        self.wav = false;
+        self.path.set_extension("mp4");
+        if let Some(sh) = ed.shots.iter().find(|s| s.id == id) {
+            // Name the file after the shot so queued exports of several shots don't collide.
+            let stem = self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "export".into());
+            let base = stem.split("_Social_").next().or_else(|| stem.split("_Shot_").next()).unwrap_or(&stem);
+            let safe: String = sh.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+            let parent = self.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            self.path = parent.join(format!("{base}_Social_{safe}.mp4"));
+        }
+    }
+
+    /// True when the chosen media is a shot (social area).
+    fn exporting_shot(&self) -> bool {
+        matches!(self.media, MediaSel::Shot(_))
+    }
+
     /// The export the settings describe, for `range`.
     fn job(&self, ed: &Editor, range: (f64, f64), ow: usize, oh: usize) -> Result<ExportJob, String> {
         // The file type follows the format (a browsed name may have come back as .mp4).
         let path = self.path.with_extension(if self.wav { "wav" } else { "mp4" });
+        let social = self.exporting_shot();
         ExportJob::from_editor(ed, path, range, ow, oh, self.quality).map(|mut j| {
             j.set_sound_sets(ed.sound_sets_with(self.sound.on, &self.sound.names(), &self.sound.outs));
             j.settings.codec = self.codec;
             j.settings.own_encoder |= self.own_encoder && self.codec == crate::platform::hwenc::VideoCodec::H264;
             j.settings.video_bitrate = self.codec.bitrate_for(j.settings.video_bitrate);
             j.burn = self.burn;
-            j.fill = self.fill;
+            // Shots: compound orange + blue keys; compose at the sequence size
+            // then fill into the vertical frame (same as the tracking preview).
+            j.social = social;
+            j.fill = self.fill || social;
+            if social {
+                let (sw, sh) = (ed.width.max(2) as usize & !1, ed.height.max(2) as usize & !1);
+                if sw != ow || sh != oh {
+                    j.compose = Some((sw, sh));
+                }
+            }
             j.loudness = self.loudness;
             j
         })
@@ -454,10 +514,15 @@ impl ExportDialog {
     }
 
     fn range(&self, ed: &Editor) -> (f64, f64) {
-        if self.in_out {
-            ed.in_out()
-        } else {
-            (0.0, ed.content_end())
+        match self.media {
+            MediaSel::Whole => (0.0, ed.content_end()),
+            MediaSel::InOut => ed.in_out(),
+            MediaSel::Shot(id) => ed
+                .shots
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| (s.start, s.end))
+                .unwrap_or((0.0, ed.content_end())),
         }
     }
 
@@ -719,20 +784,42 @@ impl ExportDialog {
                 }
             }
             y += step;
-            // Range
+            // Range: whole timeline, In–Out, or a Social (vertical export range).
             {
                 let r = form.label(ui, y, rh, "Range");
+                if let MediaSel::Shot(id) = self.media {
+                    if !ed.shots.iter().any(|s| s.id == id) {
+                        self.media = MediaSel::Whole;
+                    }
+                }
                 let whole = format!("Whole {}", timecode(ed.content_end(), ed.fps));
+                let mut labels: Vec<String> = vec![whole];
+                let mut tips: Vec<String> = vec!["The whole edit from the start to the end of content".into()];
+                let mut kinds: Vec<MediaSel> = vec![MediaSel::Whole];
                 if ed.mark_in.is_some() || ed.mark_out.is_some() {
                     let (a, bb) = ed.in_out();
-                    let io = format!("In–Out {}", timecode(bb - a, ed.fps));
-                    if let Some(left) = form::pair(ui, id("exp-range"), r, &whole, &io, !self.in_out) {
-                        self.in_out = !left;
-                    }
-                } else {
-                    ui.text_left(r, &whole, th.text);
-                    self.in_out = false;
+                    labels.push(format!("In–Out {}", timecode(bb - a, ed.fps)));
+                    tips.push("Only between the In and Out marks".into());
+                    kinds.push(MediaSel::InOut);
                 }
+                for sh in &ed.shots {
+                    labels.push(format!("{} {}", sh.name, timecode(sh.len(), ed.fps)));
+                    tips.push("Export this Social only: vertical + fill, orange and blue keyframes together. Normal Whole / In–Out export never uses blue social keys.".into());
+                    kinds.push(MediaSel::Shot(sh.id));
+                }
+                let cur = kinds.iter().position(|k| *k == self.media).unwrap_or(0);
+                let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
+                let tip_refs: Vec<&str> = tips.iter().map(|s| s.as_str()).collect();
+                let sw = form::select_w(ui, label_refs[cur], r.w);
+                if kinds.len() == 1 {
+                    ui.text_left(r, label_refs[0], th.text);
+                } else if let Some(i) = form::select_tips(ui, id("exp-range"), Rect::new(r.x, r.y, sw, rh), &label_refs, &tip_refs, cur, &[]) {
+                    match kinds[i] {
+                        MediaSel::Shot(id) => self.select_shot(ed, id),
+                        other => self.media = other,
+                    }
+                }
+                ui.tip(r, "Whole / In–Out leave blue social keys unused. A Social range uses them and defaults to vertical 9:16 with Fill.");
             }
             y += step;
             // Captions

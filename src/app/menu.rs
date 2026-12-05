@@ -126,6 +126,10 @@ pub enum Action {
     HighlightAround,
     HighlightSelected,
     PlaceHighlight(u64, bool),
+    /// Social around the playhead / selection / In–Out.
+    ShotAround,
+    /// Resize the selected Social to In–Out (when both marks are set).
+    ShotFitInOut,
     /// Open the Title designer: for title `n` on the timeline, or a new one.
     OpenTitleDesigner(Option<usize>),
     /// Put a title preset at the playhead (Titles tab).
@@ -243,6 +247,8 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             Entry::Separator,
             item("Highlight 1 s Around the Playhead", k(Cmd::Highlight), Action::HighlightAround),
             item("Highlight the Selected Clips", "", Action::HighlightSelected),
+            item("Social Around the Playhead", "", Action::ShotAround),
+            item("Fit Selected Social to In–Out", "", Action::ShotFitInOut),
             item("Transitions on Every Cut (or the selected clips)", "", Action::TransitionCuts),
             item("Save Selection as Template...", k(Cmd::SaveTemplate), Action::SaveTemplate),
             item("Make Multicam from the Selected Clips", k(Cmd::MakeMulticam), Action::MakeMulticam),

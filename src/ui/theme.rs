@@ -73,8 +73,10 @@ pub struct Theme {
     pub zone_volume: u32,
     /// Speed zone line and points.
     pub zone_speed: u32,
-    /// Keyframe diamonds and fade handles.
+    /// Keyframe diamonds and fade handles (orange / normal lane).
     pub keyframe: u32,
+    /// Social (blue) keyframe diamonds — Vertical / Zoom tracking for shots.
+    pub keyframe_social: u32,
     /// Areas to cut.
     pub mark_area: u32,
     /// An area mark under the pointer.
@@ -158,6 +160,7 @@ pub static NEON_DARK: Theme = Theme {
     zone_volume: rgb(110, 200, 255),
     zone_speed: rgb(255, 170, 60),
     keyframe: rgb(255, 210, 80),
+    keyframe_social: rgb(70, 160, 255),
     mark_area: rgb(230, 70, 80),
     mark_area_hot: rgb(255, 90, 90),
     mark_highlight: rgb(250, 210, 60),
@@ -228,6 +231,7 @@ pub static NEON_LIGHT: Theme = Theme {
     zone_volume: rgb(110, 200, 255),
     zone_speed: rgb(255, 170, 60),
     keyframe: rgb(255, 210, 80),
+    keyframe_social: rgb(40, 120, 220),
     mark_area: rgb(230, 70, 80),
     mark_area_hot: rgb(255, 90, 90),
     mark_highlight: rgb(250, 210, 60),
