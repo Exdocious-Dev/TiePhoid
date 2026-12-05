@@ -3,6 +3,7 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Added:** the Subject / tracking panel's preview shows what following does: the followed subject's box moving along its path, the part a vertical 9:16 crop or a zoom (1x to 6x) around it keeps (the rest dimmed), lines and arrows showing which way and how far the frame moves, and how much the kept part is enlarged. Only on the panel's own preview; the program monitor stays clean.
 - **Fixed:** HEVC pictures the stream marks as not to be shown (pic_output_flag, no_output_of_prior_pics) no longer appear as extra frames, and parameter sets may now come in any order: all 147 ITU HEVC version 1 conformance streams decode bit for bit, with the right pictures shown.
 - **Added:** every HEVC range extension tool (RDPCM, cross-component prediction, transform skip rotation and contexts, extended precision, persistent Rice adaptation, CABAC bypass alignment, chroma QP offset lists, high precision weighted prediction, larger transform skip) and HEVC up to 16-bit, also with chroma at another depth than luma: all 49 ITU range extension conformance streams decode bit for bit.
 - **Fixed:** HEVC with wavefront parallel processing and tiles together could not be decoded.

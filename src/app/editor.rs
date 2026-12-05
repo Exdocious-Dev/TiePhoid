@@ -624,6 +624,10 @@ pub struct Editor {
     pub track_set: super::track::TrackSettings,
     pub track_path: (u64, Vec<(f64, f32, f32, f32)>),
     pub track_drag: Option<(f32, f32)>,
+    /// What the tracking panel's preview shows of the framing around the
+    /// subject (0 off, 1 vertical 9:16, 2 zoom) and the zoom (1 = the whole height).
+    pub track_frame: u8,
+    pub track_zoom: f32,
     /// A clip being reframed for vertical.
     pub reframe: Option<super::reframe::ReframeJob>,
     /// A colour match being worked out (Match colours).
@@ -946,6 +950,8 @@ impl Default for Editor {
             track_set: Default::default(),
             track_path: (0, Vec::new()),
             track_drag: None,
+            track_frame: 1,
+            track_zoom: 1.0,
             multicam: Vec::new(),
             compounds: Vec::new(),
             multicam_view: false,
