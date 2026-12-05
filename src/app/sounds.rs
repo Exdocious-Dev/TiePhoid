@@ -260,9 +260,7 @@ pub fn ensure_builtins() {
     for (name, samples) in builtins().into_iter().filter(|(n, _)| names.contains(n)) {
         let p = d.join(format!("{name}.wav"));
         // A cache: when it can't be written the sound is made again next time.
-        if !p.exists() && write_wav(&p, &samples).is_ok() {
-            given.push(name.to_string());
-        } else if p.exists() {
+        if p.exists() || write_wav(&p, &samples).is_ok() {
             given.push(name.to_string());
         }
     }
