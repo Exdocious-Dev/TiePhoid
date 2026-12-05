@@ -3,6 +3,8 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Added:** every HEVC range extension tool (RDPCM, cross-component prediction, transform skip rotation and contexts, extended precision, persistent Rice adaptation, CABAC bypass alignment, chroma QP offset lists, high precision weighted prediction, larger transform skip) and HEVC up to 16-bit, also with chroma at another depth than luma: all 49 ITU range extension conformance streams decode bit for bit.
+- **Fixed:** HEVC with wavefront parallel processing and tiles together could not be decoded.
 - **Added:** 4:2:2 H.264 (High 4:2:2, 8 and 10-bit, as many pro and mirrorless cameras record), progressive and interlaced, decoded by Tiephoid itself bit for bit against ffmpeg and the ITU conformance streams.
 - **Fixed:** interlaced H.264 (MBAFF) with constrained intra prediction could show wrong colour in a few blocks; every ITU conformance stream in the set now decodes bit for bit (44 of 44).
 - **Added:** AV1 film grain (the grain an encoder took out is put back, as the stream asks) and AV1 superres (frames coded narrower and widened on decode), bit for bit against ffmpeg. Every other AV1 tool was checked the same way with streams that force it on.

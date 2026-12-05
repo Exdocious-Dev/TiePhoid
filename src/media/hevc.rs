@@ -367,9 +367,30 @@ pub struct Sps {
     pub long_term: Option<Vec<(u32, bool)>>,
     pub temporal_mvp: bool,
     pub strong_intra_smoothing: bool,
-    /// Range extension tools turned on (sps_range_extension, 7.3.2.2.2), by
-    /// name: none of them is decoded yet, so a stream using one is refused.
-    pub range_tools: Vec<&'static str>,
+    /// sps_range_extension (7.3.2.2.2).
+    pub rext: RangeExt,
+}
+
+/// The range extension tools of an SPS (7.3.2.2.2; all off without the extension).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RangeExt {
+    pub ts_rotation: bool,
+    pub ts_context: bool,
+    pub implicit_rdpcm: bool,
+    pub explicit_rdpcm: bool,
+    pub extended_precision: bool,
+    pub intra_smoothing_off: bool,
+    pub high_precision_offsets: bool,
+    pub persistent_rice: bool,
+    pub bypass_alignment: bool,
+}
+
+impl Sps {
+    /// log2TransformRange (8-300 / 8-304) of component `c`: 15, or more with extended precision.
+    pub fn log2_range(&self, c: usize) -> u32 {
+        let bd = if c == 0 { self.bit_depth } else { self.bit_depth_c };
+        if self.rext.extended_precision { 15.max(bd + 6) } else { 15 }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -492,7 +513,7 @@ pub fn parse_sps(d: &[u8]) -> HResult<Sps> {
     }
     // VUI (nothing in it changes decoding), then the extensions: the range
     // extension's tools are noted. (A VUI we can't read leaves them unknown.)
-    let mut range_tools = Vec::new();
+    let mut rext = RangeExt::default();
     let vui = r.flag();
     let vui_ok = !vui || skip_vui(&mut r, max_sub);
     let ext = vui_ok && !r.overrun() && r.flag();
@@ -500,15 +521,24 @@ pub fn parse_sps(d: &[u8]) -> HResult<Sps> {
         let range = r.flag();
         r.skip(3 + 4); // multilayer, 3D, SCC extension flags, sps_extension_4bits
         if range {
-            const NAMES: [&str; 9] = ["transform skip rotation", "transform skip contexts", "implicit RDPCM", "explicit RDPCM", "extended precision", "intra smoothing off", "high precision offsets", "persistent Rice adaptation", "CABAC bypass alignment"];
-            for name in NAMES {
-                if r.flag() {
-                    range_tools.push(name);
-                }
+            let mut f = [false; 9];
+            for v in f.iter_mut() {
+                *v = r.flag();
             }
             if r.overrun() {
-                range_tools.clear();
+                return Err("SPS range extension cut short".into());
             }
+            rext = RangeExt {
+                ts_rotation: f[0],
+                ts_context: f[1],
+                implicit_rdpcm: f[2],
+                explicit_rdpcm: f[3],
+                extended_precision: f[4],
+                intra_smoothing_off: f[5],
+                high_precision_offsets: f[6],
+                persistent_rice: f[7],
+                bypass_alignment: f[8],
+            };
         }
     }
     Ok(Sps {
@@ -536,7 +566,7 @@ pub fn parse_sps(d: &[u8]) -> HResult<Sps> {
         long_term,
         temporal_mvp,
         strong_intra_smoothing,
-        range_tools,
+        rext,
     })
 }
 
@@ -667,8 +697,11 @@ pub struct Pps {
     pub slice_header_extension_present: bool,
     /// log2_sao_offset_scale_luma / _chroma (pps_range_extension).
     pub log2_sao_scale: [u32; 2],
-    /// A range extension tool of this PPS that isn't decoded yet.
-    pub range_tool: Option<&'static str>,
+    /// Log2MaxTransformSkipSize (2 without the range extension).
+    pub log2_max_ts: u32,
+    pub cross_component_prediction: bool,
+    /// Chroma QP offset lists: Log2MinCuChromaQpOffsetSize and the (cb, cr) entries.
+    pub chroma_qp_offset_list: Option<(u32, Vec<(i32, i32)>)>,
 }
 
 /// `spss` gives the picture size for uniformly spaced tiles.
@@ -740,23 +773,26 @@ pub fn parse_pps(d: &[u8], spss: &HashMap<u32, Sps>) -> HResult<Pps> {
         return Err("PPS cut short".into());
     }
     // pps_range_extension (7.3.2.3.2).
-    let (mut log2_sao_scale, mut range_tool) = ([0, 0], None);
+    let (mut log2_sao_scale, mut log2_max_ts, mut cross_component_prediction, mut chroma_qp_offset_list) = ([0, 0], 2, false, None);
     if r.flag() {
         let range = r.flag();
         r.skip(3 + 4);
         if range {
-            if transform_skip && ue(&mut r) != 0 {
-                range_tool = Some("transform skip above 4x4");
+            if transform_skip {
+                log2_max_ts = ue(&mut r) + 2;
             }
+            cross_component_prediction = r.flag();
             if r.flag() {
-                range_tool = Some("cross-component prediction");
+                let depth = ue(&mut r);
+                let n = ue(&mut r) + 1;
+                if n > 6 || depth > sps.log2_ctb {
+                    return Err("bad chroma QP offset list".into());
+                }
+                let list = (0..n).map(|_| (se(&mut r), se(&mut r))).collect();
+                chroma_qp_offset_list = Some((sps.log2_ctb - depth, list));
             }
-            if r.flag() {
-                range_tool = Some("chroma QP offset lists");
-            } else {
-                log2_sao_scale = [ue(&mut r), ue(&mut r)];
-            }
-            if r.overrun() || log2_sao_scale.iter().any(|&v| v > 6) {
+            log2_sao_scale = [ue(&mut r), ue(&mut r)];
+            if r.overrun() || log2_sao_scale.iter().any(|&v| v > 10) || log2_max_ts > 5 {
                 return Err("bad PPS range extension".into());
             }
         }
@@ -795,7 +831,9 @@ pub fn parse_pps(d: &[u8], spss: &HashMap<u32, Sps>) -> HResult<Pps> {
         log2_parallel_merge_level,
         slice_header_extension_present,
         log2_sao_scale,
-        range_tool,
+        log2_max_ts,
+        cross_component_prediction,
+        chroma_qp_offset_list,
     })
 }
 
@@ -844,6 +882,8 @@ pub struct SliceHeader {
     pub qp: i32,
     pub cb_qp_offset: i32,
     pub cr_qp_offset: i32,
+    /// cu_chroma_qp_offset_enabled_flag.
+    pub cu_chroma_qp_offset: bool,
     pub deblocking_disabled: bool,
     pub beta_offset: i32,
     pub tc_offset: i32,
@@ -874,7 +914,10 @@ impl SliceHeader {
     }
 }
 
-fn parse_pred_weight(r: &mut BitReader, sh: &SliceHeader, chroma: bool) -> HResult<PredWeight> {
+fn parse_pred_weight(r: &mut BitReader, sh: &SliceHeader, sps: &Sps) -> HResult<PredWeight> {
+    let chroma = sps.chroma_array_type() != 0;
+    // WpOffsetHalfRangeC (7-34): 128, or half the chroma range with high precision offsets.
+    let half_c = 1i32 << if sps.rext.high_precision_offsets { sps.bit_depth_c - 1 } else { 7 };
     let luma_log2_denom = ue(r);
     if luma_log2_denom > 7 {
         return Err("bad luma_log2_weight_denom".into());
@@ -899,8 +942,8 @@ fn parse_pred_weight(r: &mut BitReader, sh: &SliceHeader, chroma: bool) -> HResu
                     let dw = se(r);
                     let w = (1 << chroma_log2_denom) + dw;
                     let doff = se(r);
-                    // (7-56): offset predicted from the weight, 8-bit range (high-precision off).
-                    let o = (doff - ((128 * w) >> chroma_log2_denom) + 128).clamp(-128, 127);
+                    // (7-58): offset predicted from the weight.
+                    let o = (half_c + doff - ((half_c * w) >> chroma_log2_denom)).clamp(-half_c, half_c - 1);
                     *cc = (w, o);
                 }
             }
@@ -965,6 +1008,7 @@ pub fn parse_slice_header(d: &[u8], nal_type: u8, spss: &HashMap<u32, Sps>, ppss
             qp: pps.init_qp,
             cb_qp_offset: 0,
             cr_qp_offset: 0,
+            cu_chroma_qp_offset: false,
             deblocking_disabled: pps.deblocking_disabled,
             beta_offset: pps.beta_offset,
             tc_offset: pps.tc_offset,
@@ -1065,7 +1109,7 @@ pub fn parse_slice_header(d: &[u8], nal_type: u8, spss: &HashMap<u32, Sps>, ppss
                 }
             }
             if (pps.weighted_pred && s.slice_type == SliceType::P) || (pps.weighted_bipred && s.slice_type == SliceType::B) {
-                s.weights = Some(parse_pred_weight(&mut r, &s, sps.chroma_array_type() != 0)?);
+                s.weights = Some(parse_pred_weight(&mut r, &s, sps)?);
             }
             s.max_num_merge_cand = 5u32.checked_sub(ue(&mut r)).filter(|v| *v >= 1).ok_or("bad five_minus_max_num_merge_cand")?;
         }
@@ -1073,6 +1117,9 @@ pub fn parse_slice_header(d: &[u8], nal_type: u8, spss: &HashMap<u32, Sps>, ppss
         if pps.slice_chroma_qp_offsets_present {
             s.cb_qp_offset = se(&mut r);
             s.cr_qp_offset = se(&mut r);
+        }
+        if pps.chroma_qp_offset_list.is_some() {
+            s.cu_chroma_qp_offset = r.flag();
         }
         let mut override_ = false;
         if pps.deblocking_override_enabled {
@@ -1176,7 +1223,16 @@ pub enum Ctx {
     SigCoeff = 83,
     Greater1 = 127,
     Greater2 = 151,
-    End = 157,
+    /// Range extension: explicit_rdpcm_flag / _dir_flag (luma, chroma),
+    /// log2_res_scale_abs_plus1 (4 * c + bin), res_scale_sign_flag (c),
+    /// cu_chroma_qp_offset_flag / _idx (tables 9-32 .. 9-37).
+    ExplicitRdpcm = 157,
+    ExplicitRdpcmDir = 159,
+    Log2ResScaleAbs = 161,
+    ResScaleSign = 169,
+    CuChromaQpOffsetFlag = 171,
+    CuChromaQpOffsetIdx = 172,
+    End = 173,
 }
 
 pub const NUM_CTX: usize = Ctx::End as usize;
@@ -1308,6 +1364,12 @@ pub static INIT_VALUES: [[u8; NUM_CTX]; 3] = {
             v[151 + i] = s[i];
             i += 1;
         }
+        // explicit_rdpcm_flag / _dir_flag: 139 (the rest of the range extension's: 154)
+        let mut i = 157;
+        while i < 161 {
+            v[i] = 139;
+            i += 1;
+        }
         v
     }
     [build(0), build(1), build(2)]
@@ -1406,12 +1468,17 @@ pub struct Cabac<'a> {
     range: u32,
     offset: u32,
     pub ctx: [(u8, u8); NUM_CTX],
+    /// StatCoeff[0..3]: the Rice parameter initialization states (9.3.3.11).
+    pub stat: [u32; 4],
 }
+
+/// Contexts and Rice states saved for wavefronts / dependent slice segments (9.3.2.4).
+pub type CtxSave = (Vec<(u8, u8)>, [u32; 4]);
 
 impl<'a> Cabac<'a> {
     /// Engine at the start of `data` (9.3.2.5) with contexts for `init_type` at `qp`.
     pub fn new(data: &'a [u8], init_type: usize, qp: i32) -> Cabac<'a> {
-        let mut c = Cabac { r: BitReader::new(data), range: 510, offset: 0, ctx: [(0, 0); NUM_CTX] };
+        let mut c = Cabac { r: BitReader::new(data), range: 510, offset: 0, ctx: [(0, 0); NUM_CTX], stat: [0; 4] };
         c.init_contexts(init_type, qp);
         c.init_engine();
         c
@@ -1421,6 +1488,21 @@ impl<'a> Cabac<'a> {
         for i in 0..NUM_CTX {
             self.ctx[i] = init_state(INIT_VALUES[init_type][i], qp);
         }
+        self.stat = [0; 4];
+    }
+
+    pub fn save(&self) -> CtxSave {
+        (self.ctx.to_vec(), self.stat)
+    }
+
+    pub fn restore(&mut self, s: &CtxSave) {
+        self.ctx.copy_from_slice(&s.0);
+        self.stat = s.1;
+    }
+
+    /// The alignment before aligned bypass decoding (9.3.4.3.6).
+    pub fn align(&mut self) {
+        self.range = 256;
     }
 
     pub fn init_engine(&mut self) {
@@ -1555,9 +1637,11 @@ pub fn chroma_qp_420(qpi: i32) -> i32 {
 
 /// Scales coefficient levels (raster, n x n) to transform input (8.6.3);
 /// `m` gives the scaling factor at (x, y) (16 when lists are off).
-pub fn dequant(levels: &mut [i32], log2n: u32, qp: i32, bit_depth: u32, m: &dyn Fn(usize, usize) -> i32) {
+/// `log2_range`: log2TransformRange (15, or more with extended precision).
+pub fn dequant(levels: &mut [i32], log2n: u32, qp: i32, bit_depth: u32, log2_range: u32, m: &dyn Fn(usize, usize) -> i32) {
     let n = 1usize << log2n;
-    let bd_shift = bit_depth as i32 + log2n as i32 - 5;
+    let bd_shift = bit_depth as i32 + log2n as i32 + 10 - log2_range as i32;
+    let (lo, hi) = (-(1i64 << log2_range), (1i64 << log2_range) - 1);
     // (Damaged quantiser deltas can push it out of range: kept within it.
     // QP' reaches 51 + 6 * (bit depth - 8): 75 at 12 bits.)
     let qp = qp.clamp(0, 51 + 48);
@@ -1568,7 +1652,7 @@ pub fn dequant(levels: &mut [i32], log2n: u32, qp: i32, bit_depth: u32, m: &dyn 
             let v = levels[y * n + x];
             if v != 0 {
                 let s = (v as i64 * m(x, y) as i64 * ls as i64 + add) >> bd_shift;
-                levels[y * n + x] = s.clamp(-32768, 32767) as i32;
+                levels[y * n + x] = s.clamp(lo, hi) as i32;
             }
         }
     }
@@ -1706,6 +1790,27 @@ fn idct_pass(inp: &[i32], s: usize, n: usize, used: usize, w: usize, out: &mut [
     }
 }
 
+/// The inverse transform (8.6.4) in 64-bit sums, for extended precision
+/// (coefficients wider than 16 bits): columns, clip to the transform range, rows.
+fn transform_wide(d: &mut [i32], n: usize, dst: bool, log2_range: u32, bd_shift: i32) {
+    let (lo, hi) = (-(1i64 << log2_range), (1i64 << log2_range) - 1);
+    let step = 32 / n;
+    let coef = |k: usize, i: usize| -> i64 { if dst { DST4[k][i] as i64 } else { dct_coef(k * step, i) as i64 } };
+    let mut mid = vec![0i64; n * n];
+    for x in 0..n {
+        for y in 0..n {
+            let s: i64 = (0..n).map(|j| d[j * n + x] as i64 * coef(j, y)).sum();
+            mid[y * n + x] = ((s + 64) >> 7).clamp(lo, hi);
+        }
+    }
+    for y in 0..n {
+        for x in 0..n {
+            let s: i64 = (0..n).map(|j| mid[y * n + j] * coef(j, x)).sum();
+            d[y * n + x] = ((s + (1i64 << (bd_shift - 1))) >> bd_shift) as i32;
+        }
+    }
+}
+
 fn idst_1d(src: &[i32], stride: usize, out: &mut [i32]) {
     for (i, o) in out.iter_mut().enumerate().take(4) {
         let mut s = 0i64;
@@ -1718,15 +1823,21 @@ fn idst_1d(src: &[i32], stride: usize, out: &mut [i32]) {
 
 /// Scaled coefficients (raster n x n) to residual samples (8.6.4.2), in place.
 /// `dst` = the 4x4 DST (intra luma 4x4); `skip` = transform skip.
-pub fn inverse_transform(d: &mut [i32], log2n: u32, bit_depth: u32, dst: bool, skip: bool) {
+/// `log2_range` / `ext`: log2TransformRange and extended_precision_processing_flag.
+pub fn inverse_transform(d: &mut [i32], log2n: u32, bit_depth: u32, log2_range: u32, ext: bool, dst: bool, skip: bool) {
     let n = 1usize << log2n;
-    let bd_shift = 20 - bit_depth as i32;
+    // bdShift (8-295) and tsShift (8-296).
+    let bd_shift = (20 - bit_depth as i32).max(if ext { 11 } else { 0 });
     let rnd = 1i64 << (bd_shift - 1);
     if skip {
+        let ts = 5 + log2n;
         for v in d.iter_mut().take(n * n) {
-            *v = ((((*v as i64) << 7) + rnd) >> bd_shift) as i32;
+            *v = ((((*v as i64) << ts) + rnd) >> bd_shift) as i32;
         }
         return;
+    }
+    if log2_range > 15 {
+        return transform_wide(d, n, dst, log2_range, bd_shift);
     }
     if !dst {
         return idct_fast(d, n, bd_shift);
@@ -1855,8 +1966,8 @@ mod tests {
             let n = 1 << log2n;
             let mut d = vec![0i32; n * n];
             d[0] = 10;
-            dequant(&mut d, log2n, 22, 8, &|_, _| 16);
-            inverse_transform(&mut d, log2n, 8, false, false);
+            dequant(&mut d, log2n, 22, 8, 15, &|_, _| 16);
+            inverse_transform(&mut d, log2n, 8, 15, false, false, false);
             assert!(d.iter().all(|&v| v == d[0]), "size {n}");
             assert!(d[0] > 0);
         }
@@ -1880,7 +1991,7 @@ mod tests {
         assert_eq!(init_state(154, 51), (0, 1));
         // initValue 139 (slope 8, offset 11: m -5, n 72) at QP 26: pre = (-130 >> 4) + 72 = 63 -> state 0, MPS 0.
         assert_eq!(init_state(139, 26), (0, 0));
-        assert_eq!(NUM_CTX, 157);
+        assert_eq!(NUM_CTX, 173);
     }
 
     #[test]

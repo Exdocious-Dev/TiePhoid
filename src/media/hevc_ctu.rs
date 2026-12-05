@@ -5,7 +5,7 @@
 //! (the internal HEVC notes).
 
 
-use super::hevc::{chroma_qp_420, dequant, inverse_transform, Cabac, Ctx, HResult, Pps, SliceHeader, SliceType, Sps};
+use super::hevc::{chroma_qp_420, dequant, inverse_transform, Cabac, Ctx, CtxSave, HResult, Pps, SliceHeader, SliceType, Sps};
 use super::hevc_intra::{chroma_mode, filter_refs, intra_predict, luma_mode, mpm_candidates, substitute, Refs};
 use super::hevc_residual::{intra_scan_idx, residual_coding, ResidualParams};
 use super::hevc_inter::{amvp, interpolate, merge, weighted, Motion, MvEnv, RefPic, Stored, Weights};
@@ -20,6 +20,8 @@ pub struct Picture {
     pub ch: usize,
     pub planes: [Vec<u16>; 3],
     pub bit_depth: u32,
+    /// Chroma sample depth (the range extension lets it differ from luma's).
+    pub bit_depth_c: u32,
     /// Conformance window (luma samples): left, right, top, bottom.
     pub crop: [usize; 4],
     pub fmt: u32,
@@ -40,7 +42,8 @@ impl Picture {
         let (w, h) = (sps.width as usize, sps.height as usize);
         let fmt = sps.chroma_array_type();
         let (cw, ch) = Picture::chroma_size(fmt, w, h);
-        Picture { w, h, cw, ch, planes: [vec![fill; w * h], vec![fill; cw * ch], vec![fill; cw * ch]], bit_depth: sps.bit_depth, crop: [0; 4], fmt }
+        let fill_c = if fill == 0 { 0 } else { 1u16 << (sps.bit_depth_c - 1) };
+        Picture { w, h, cw, ch, planes: [vec![fill; w * h], vec![fill_c; cw * ch], vec![fill_c; cw * ch]], bit_depth: sps.bit_depth, bit_depth_c: sps.bit_depth_c, crop: [0; 4], fmt }
     }
 
     /// Chroma plane size of a w x h picture in format `fmt` (0 x 0 for grey).
@@ -180,8 +183,8 @@ pub struct PicState {
     rs_to_ts: Vec<u32>,
     ts_to_rs: Vec<u32>,
     /// Contexts stored for wavefronts and dependent slice segments.
-    wpp_ctx: Option<Vec<(u8, u8)>>,
-    ds_ctx: Option<Vec<(u8, u8)>>,
+    wpp_ctx: Option<CtxSave>,
+    ds_ctx: Option<CtxSave>,
     /// QpY of the last coding unit (for dependent slice segments).
     ds_qp: i32,
     /// The CTB size `zs` was made for.
@@ -214,7 +217,9 @@ enum Op {
     /// the picture) plus its residual (`res` = offset, u32::MAX: none). With
     /// `xf`, `res` holds the coefficients and the scaling / inverse transform
     /// happen here (on the reconstruction threads) instead of while parsing.
-    Tu { c: u8, x: u32, y: u32, log2: u8, mode: u8, inter: bool, buf: u16, res: u32, xf: Option<Xform> },
+    /// `bypass`: cu_transquant_bypass (with implicit RDPCM it turns off the
+    /// intra edge filters of modes 10 / 26).
+    Tu { c: u8, x: u32, y: u32, log2: u8, mode: u8, inter: bool, bypass: bool, buf: u16, res: u32, xf: Option<Xform> },
 }
 
 /// How a transform block's coefficients become its residual (8.6.2 - 8.6.4).
@@ -226,6 +231,14 @@ struct Xform {
     dst: bool,
     /// Scaling matrix id (0..5).
     matrix: u8,
+    /// cu_transquant_bypass: the levels are the residual.
+    bypass: bool,
+    /// Range extension: transform-skip / bypass rotation (8-297, 8-298),
+    /// residual DPCM (8.6.5: 0 none, 1 horizontal, 2 vertical) and the
+    /// cross-component ResScaleVal (8.6.6, chroma; 0 none).
+    rotate: bool,
+    rdpcm: u8,
+    ccp: i8,
 }
 
 impl PicState {
@@ -347,7 +360,7 @@ impl PicState {
             _ => [vec![0; w * h], vec![0; cw * ch], vec![0; cw * ch]],
         };
         let crop = [sps.crop[0] as usize, sps.crop[1] as usize, sps.crop[2] as usize, sps.crop[3] as usize];
-        self.pic = Picture { w, h, cw, ch, planes, bit_depth: sps.bit_depth, crop, fmt };
+        self.pic = Picture { w, h, cw, ch, planes, bit_depth: sps.bit_depth, bit_depth_c: sps.bit_depth_c, crop, fmt };
         self.ct_depth.fill(0);
         self.intra.fill(false);
         self.skip.fill(false);
@@ -467,7 +480,12 @@ struct Slice<'a, 'b> {
     /// Intra chroma prediction modes of the coding unit's four quarters (one
     /// each only for NxN in 4:4:4), and the coding unit's corner and half size.
     c_modes: [u32; 4],
+    /// intra_chroma_pred_mode equal to 4 (derived from luma) per quarter (cross-component prediction).
+    c_dm: [bool; 4],
     cu_half: (usize, usize, usize),
+    /// CuQpOffsetCb / Cr and IsCuChromaQpOffsetCoded (chroma QP offset lists).
+    cu_qp_off: (i32, i32),
+    cqo_coded: bool,
     /// Which residual buffer this slice (or wavefront row) writes.
     res_buf: usize,
 }
@@ -487,11 +505,9 @@ pub fn unsupported(sps: &Sps, pps: &Pps) -> Option<String> {
     if sps.separate_colour_plane {
         return Some("HEVC with separately coded colour planes is not decoded yet".into());
     }
-    if sps.bit_depth > 12 || (sps.chroma_array_type() != 0 && sps.bit_depth_c != sps.bit_depth) {
-        return Some(format!("{}-bit HEVC (chroma {}-bit) is not decoded yet (8 to 12-bit are)", sps.bit_depth, sps.bit_depth_c));
-    }
-    if let Some(t) = sps.range_tools.first().copied().or(pps.range_tool) {
-        return Some(format!("this HEVC stream uses a range extension tool not decoded yet ({t})"));
+    let _ = pps;
+    if sps.bit_depth > 16 || sps.bit_depth_c > 16 {
+        return Some(format!("{}-bit HEVC is beyond the format (16 bits at most)", sps.bit_depth.max(sps.bit_depth_c)));
     }
     None
 }
@@ -529,7 +545,10 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
         inter: if sh.slice_type == SliceType::I { None } else { inter },
         cu_inter: false,
         c_modes: [0; 4],
+        c_dm: [false; 4],
         cu_half: (0, 0, 1),
+        cu_qp_off: (0, 0),
+        cqo_coded: false,
         res_buf: 0,
     };
     if s.st.defer.res.is_empty() {
@@ -537,7 +556,7 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
     }
     if sh.dependent {
         if let Some(saved) = &s.st.ds_ctx {
-            s.c.ctx.copy_from_slice(saved);
+            s.c.restore(saved);
         }
         s.qp_y = s.st.ds_qp;
         s.qp_prev = s.st.ds_qp;
@@ -569,17 +588,19 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
         let rs = s.st.ts_to_rs[ts] as usize;
         let (cx, cy) = (rs % wc, rs / wc);
         let (x0, y0) = (cx << lc, cy << lc);
-        // Contexts at a tile start / wavefront row start (9.3.1).
+        // Contexts at a tile start / wavefront row start (9.3.1): a row starts
+        // at the picture's left edge or at a tile's.
         let tile_start = ts > 0 && s.st.ctb_tile[rs] != s.st.ctb_tile[s.st.ts_to_rs[ts - 1] as usize];
-        if !first || !sh.dependent || tile_start || (pps.entropy_coding_sync && cx == 0) {
+        let row_start = cx == 0 || s.st.ctb_tile[rs] != s.st.ctb_tile[rs - 1];
+        if !first || !sh.dependent || tile_start || (pps.entropy_coding_sync && row_start) {
             if tile_start {
                 s.c.init_contexts(sh.init_type(), sh.qp);
                 s.qp_prev = sh.qp;
-            } else if pps.entropy_coding_sync && cx == 0 {
+            } else if pps.entropy_coding_sync && row_start {
                 s.st.ctb_slice[rs] = slice_addr; // so the availability test below sees this CTB
                 let tr = s.st.available(sps, x0, y0, (x0 + (1 << lc)) as isize, y0 as isize - 1);
                 match (&s.st.wpp_ctx, tr) {
-                    (Some(saved), true) => s.c.ctx.copy_from_slice(saved),
+                    (Some(saved), true) => s.c.restore(saved),
                     _ => s.c.init_contexts(sh.init_type(), sh.qp),
                 }
                 s.qp_prev = sh.qp;
@@ -593,14 +614,15 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
         }
         coding_quadtree(&mut s, x0, y0, lc, 0)?;
         let end = s.c.terminate() == 1;
-        // Wavefronts keep the contexts after the second CTB of a row.
-        if pps.entropy_coding_sync && (cx == 1 || (wc == 1 && cx == 0)) {
-            s.st.wpp_ctx = Some(s.c.ctx.to_vec());
+        // Wavefronts keep the contexts after the second CTB of a row (of a
+        // tile: 9.3.2.2's storage condition).
+        if pps.entropy_coding_sync && (rs % wc == 1 || (wc == 1 && cx == 0) || (rs > 1 && s.st.ctb_tile[rs] != s.st.ctb_tile[rs - 2])) {
+            s.st.wpp_ctx = Some(s.c.save());
         }
         ts += 1;
         if end {
             if pps.dependent_slice_segments {
-                s.st.ds_ctx = Some(s.c.ctx.to_vec());
+                s.st.ds_ctx = Some(s.c.save());
                 s.st.ds_qp = s.qp_y;
             }
             break;
@@ -609,7 +631,9 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
             return Err("slice runs past the picture".into());
         }
         let next = s.st.ts_to_rs[ts] as usize;
-        if (pps.tiles && s.st.ctb_tile[next] != s.st.ctb_tile[rs]) || (pps.entropy_coding_sync && (next.is_multiple_of(wc) || s.st.ctb_tile[next] != s.st.ctb_tile[rs])) {
+        // A subset ends with each tile, and (wavefronts) with each CTB row of a tile.
+        let next_row_start = next.is_multiple_of(wc) || s.st.ctb_tile[next] != s.st.ctb_tile[next - 1];
+        if (pps.tiles && s.st.ctb_tile[next] != s.st.ctb_tile[rs]) || (pps.entropy_coding_sync && (next_row_start || s.st.ctb_tile[next] != s.st.ctb_tile[rs])) {
             // end_of_subset_one_bit, byte alignment, fresh engine.
             if s.c.terminate() != 1 {
                 return Err("missing end_of_subset_one_bit".into());
@@ -679,7 +703,7 @@ fn decode_rows_parallel(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], ep:
         st.defer.res.push(Vec::new());
     }
     let done: Vec<AtomicUsize> = (0..nrows).map(|_| AtomicUsize::new(0)).collect();
-    let saved: Vec<std::sync::Mutex<Option<Vec<(u8, u8)>>>> = (0..nrows).map(|_| std::sync::Mutex::new(None)).collect();
+    let saved: Vec<std::sync::Mutex<Option<CtxSave>>> = (0..nrows).map(|_| std::sync::Mutex::new(None)).collect();
     let failed = AtomicBool::new(false);
     let error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
     let next = AtomicUsize::new(0);
@@ -707,7 +731,10 @@ fn decode_rows_parallel(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], ep:
             inter: if sh.slice_type == SliceType::I { None } else { inter },
             cu_inter: false,
             c_modes: [0; 4],
+            c_dm: [false; 4],
             cu_half: (0, 0, 1),
+            cu_qp_off: (0, 0),
+            cqo_coded: false,
             res_buf: 1 + cy,
         };
         for cx in 0..wc {
@@ -734,7 +761,7 @@ fn decode_rows_parallel(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], ep:
                 let tr = s.st.available(sps, x0, y0, (x0 + (1 << lc)) as isize, y0 as isize - 1);
                 let above = if k > 0 && tr { saved[k - 1].lock().unwrap_or_else(|e| e.into_inner()).clone() } else { None };
                 match above {
-                    Some(ctx) => s.c.ctx.copy_from_slice(&ctx),
+                    Some(ctx) => s.c.restore(&ctx),
                     None => s.c.init_contexts(sh.init_type(), sh.qp),
                 }
                 s.qp_prev = sh.qp;
@@ -747,7 +774,7 @@ fn decode_rows_parallel(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8], ep:
             coding_quadtree(&mut s, x0, y0, lc, 0)?;
             let end = s.c.terminate() == 1;
             if cx == 1 || (wc == 1 && cx == 0) {
-                *saved[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(s.c.ctx.to_vec());
+                *saved[k].lock().unwrap_or_else(|e| e.into_inner()) = Some(s.c.save());
             }
             done[k].store(cx + 1, Ordering::Release);
             if end {
@@ -887,6 +914,9 @@ fn coding_quadtree(s: &mut Slice, x0: usize, y0: usize, log2: u32, depth: u8) ->
             s.cu_qp_delta = 0;
         }
     }
+    if s.sh.cu_chroma_qp_offset && s.pps.chroma_qp_offset_list.as_ref().is_some_and(|l| log2 >= l.0) {
+        s.cqo_coded = false;
+    }
     if split {
         let half = size / 2;
         for (dx, dy) in [(0, 0), (half, 0), (0, half), (half, half)] {
@@ -932,7 +962,8 @@ fn coding_unit(s: &mut Slice, x0: usize, y0: usize, log2: u32, depth: u8) -> HRe
         let ts = s.st.rs_to_ts[rs] as usize;
         let ctb_first_of_slice = ts == s.st.rs_to_ts[s.sh.address as usize] as usize;
         let tile_first = ts == 0 || s.st.ctb_tile[s.st.ts_to_rs[ts - 1] as usize] != s.st.ctb_tile[rs];
-        let row_first = s.pps.entropy_coding_sync && (x0 >> lc) == 0;
+        // (A CTB row starts at the picture's left edge or at a tile's.)
+        let row_first = s.pps.entropy_coding_sync && ((x0 >> lc) == 0 || s.st.ctb_tile[rs] != s.st.ctb_tile[rs - 1]);
         if first_in_ctb && ((ctb_first_of_slice && !s.sh.dependent) || tile_first || row_first) {
             s.qp_prev = s.sh.qp;
         } else {
@@ -1235,7 +1266,10 @@ fn record_inter(s: &mut Slice, x_pb: usize, y_pb: usize, w: usize, h: usize, m: 
             for l in 0..2 {
                 if m.pred[l] {
                     if let Some(&(lw, lo, c)) = pw.w[l].get(m.ref_idx[l] as usize) {
-                        wts[l] = Some(Weights { w: [lw, c[0].0, c[1].0], o: [lo, c[0].1, c[1].1], log2_denom: [pw.luma_log2_denom, pw.chroma_log2_denom, pw.chroma_log2_denom] });
+                        // Offsets at the sample depth (8-268 .. 8-274): << (bitDepth - 8), or as
+                        // they are with high precision offsets.
+                        let (sy, sc) = if s.sps.rext.high_precision_offsets { (0, 0) } else { (s.sps.bit_depth - 8, s.sps.bit_depth_c - 8) };
+                        wts[l] = Some(Weights { w: [lw, c[0].0, c[1].0], o: [lo << sy, c[0].1 << sc, c[1].1 << sc], log2_denom: [pw.luma_log2_denom, pw.chroma_log2_denom, pw.chroma_log2_denom] });
                     }
                 }
             }
@@ -1336,7 +1370,10 @@ fn reconstruct_picture(st: &mut PicState, sps: &Sps, pps: &Pps) {
     let (wc, hc) = (sps.pic_w_ctb() as usize, sps.pic_h_ctb() as usize);
     let st_ro: &PicState = st;
     let d = &defer;
+    let ccp_on = pps.cross_component_prediction;
     let run_ctb = |rs: usize| {
+        // The last luma residual (cross-component prediction reads it for the chroma of the same block).
+        let mut last_luma = [0i32; 32 * 32];
         for op in &d.ops[rs] {
             match *op {
                 Op::Inter { x, y, w, h, ref m, wts, slice } => {
@@ -1344,22 +1381,30 @@ fn reconstruct_picture(st: &mut PicState, sps: &Sps, pps: &Pps) {
                     mc_block(&pl, &d.slices[slice as usize], sps, x as usize, y as usize, w as usize, h as usize, m, wts);
                     prof(0, t0);
                 }
-                Op::Tu { c, x, y, log2, mode, inter, buf: rbuf, res, xf } => {
+                Op::Tu { c, x, y, log2, mode, inter, bypass, buf: rbuf, res, xf } => {
                     let n2 = 1usize << (2 * log2);
                     let mut buf = [0i32; 32 * 32];
-                    let r = if res == u32::MAX {
-                        None
-                    } else if let Some(xf) = xf {
-                        let t0 = tick();
-                        let coeffs = &mut buf[..n2];
-                        coeffs.copy_from_slice(&d.res[rbuf as usize][res as usize..res as usize + n2]);
-                        to_residual(coeffs, sps, pps, c as usize, log2 as u32, xf);
-                        prof(2, t0);
-                        Some(&buf[..n2])
-                    } else {
-                        Some(&d.res[rbuf as usize][res as usize..res as usize + n2])
+                    let r = match xf {
+                        Some(xf) => {
+                            let t0 = tick();
+                            let coeffs = &mut buf[..n2];
+                            if res != u32::MAX {
+                                coeffs.copy_from_slice(&d.res[rbuf as usize][res as usize..res as usize + n2]);
+                            }
+                            to_residual(coeffs, res != u32::MAX, sps, pps, c as usize, log2 as u32, xf, &last_luma[..n2]);
+                            prof(2, t0);
+                            Some(&buf[..n2])
+                        }
+                        None if res != u32::MAX => Some(&d.res[rbuf as usize][res as usize..res as usize + n2]),
+                        None => None,
                     };
-                    predict_and_add(&pl, st_ro, sps, pps, c as usize, x as usize, y as usize, log2 as u32, mode as u32, inter, r);
+                    if ccp_on && c == 0 {
+                        match r {
+                            Some(r) => last_luma[..n2].copy_from_slice(r),
+                            None => last_luma[..n2].fill(0),
+                        }
+                    }
+                    predict_and_add(&pl, st_ro, sps, pps, c as usize, x as usize, y as usize, log2 as u32, mode as u32, inter, bypass, r);
                 }
             }
         }
@@ -1483,12 +1528,14 @@ fn intra_cu(s: &mut Slice, x0: usize, y0: usize, log2: u32) -> HResult<()> {
     let n_c = if cat == 3 && nxn { 4 } else if cat != 0 { 1 } else { 0 };
     for i in 0..n_c {
         let code = if s.c.decision(Ctx::IntraChromaPredMode as usize) == 0 { 4 } else { s.c.bypass_bits(2) };
+        s.c_dm[i] = code == 4;
         let m = chroma_mode(code, modes[i]);
         // 4:2:2 (8.4.3, table 8-3): the mode is mapped for the half-width chroma.
         s.c_modes[i] = if cat == 2 { MODE_422[m as usize] as u32 } else { m };
     }
     if n_c == 1 {
         s.c_modes = [s.c_modes[0]; 4];
+        s.c_dm = [s.c_dm[0]; 4];
     }
     s.cu_half = (x0, y0, size / 2);
     // Transform tree (rqt_root_cbf is 1 for intra).
@@ -1587,10 +1634,23 @@ fn transform_unit(s: &mut Slice, x0: usize, y0: usize, xb: usize, yb: usize, log
         let pred = qp_pred(s, s.qg.0, s.qg.1);
         update_qp(s, pred);
     }
+    // chroma_qp_offset() (7.3.8.10): an entry of the PPS lists for this CU's chroma.
+    if (cbf_l || any_c) && any_c && s.sh.cu_chroma_qp_offset && !s.cu_transquant_bypass && !s.cqo_coded {
+        let list = s.pps.chroma_qp_offset_list.as_ref().map(|l| l.1.clone()).unwrap_or_default();
+        let on = s.c.decision(Ctx::CuChromaQpOffsetFlag as usize) == 1;
+        let mut idx = 0;
+        if on && list.len() > 1 {
+            while idx < list.len() - 1 && s.c.decision(Ctx::CuChromaQpOffsetIdx as usize) == 1 {
+                idx += 1;
+            }
+        }
+        s.cu_qp_off = if on { list.get(idx).copied().unwrap_or((0, 0)) } else { (0, 0) };
+        s.cqo_coded = true;
+    }
     mark_tu(s.st, x0, y0, 1 << log2, cbf_l);
     // Luma: predict, then add the residual.
     let mode = s.st.luma_mode[s.st.at(x0, y0)] as u32;
-    reconstruct(s, 0, x0, y0, log2, mode, cbf_l)?;
+    reconstruct(s, 0, x0, y0, log2, mode, cbf_l, 0)?;
     if cat == 0 {
         return Ok(());
     }
@@ -1607,10 +1667,24 @@ fn transform_unit(s: &mut Slice, x0: usize, y0: usize, xb: usize, yb: usize, log
     let (cx, cy, half) = s.cu_half;
     let quarter = (x0 >= cx + half) as usize + 2 * (y0 >= cy + half) as usize;
     let c_mode = s.c_modes[quarter.min(3)];
+    // Cross-component prediction (4:4:4): chroma residual from the luma one,
+    // for inter CUs and chroma modes taken from luma (7.3.8.12).
+    let ccp_here = s.pps.cross_component_prediction && cbf_l && (s.cu_inter || s.c_dm[quarter.min(3)]) && (log2 > 2 || cat == 3);
     for k in 0..2 {
+        let mut ccp = 0i8;
+        if ccp_here {
+            let mut v = 0;
+            while v < 4 && s.c.decision(Ctx::Log2ResScaleAbs as usize + 4 * k + v as usize) == 1 {
+                v += 1;
+            }
+            if v > 0 {
+                let neg = s.c.decision(Ctx::ResScaleSign as usize + k) == 1;
+                ccp = ((1 << (v - 1)) * if neg { -1 } else { 1 }) as i8;
+            }
+        }
         // 4:2:2: two square blocks, one above the other.
         for t in 0..(if cat == 2 { 2 } else { 1 }) {
-            reconstruct(s, 1 + k, xc, yc + (t << lc), lc, c_mode, cbf_c[k][t])?;
+            reconstruct(s, 1 + k, xc, yc + (t << lc), lc, c_mode, cbf_c[k][t], ccp)?;
         }
     }
     Ok(())
@@ -1634,36 +1708,55 @@ fn mark_tu(st: &mut PicState, x0: usize, y0: usize, n: usize, cbf: bool) {
 
 /// Intra prediction of one block of component `c` at (x, y) in that
 /// component's samples, then its residual (when coded) added on.
-fn reconstruct(s: &mut Slice, c: usize, x: usize, y: usize, log2: u32, mode: u32, cbf: bool) -> HResult<()> {
+/// `ccp`: the cross-component ResScaleVal for this chroma block (0: none).
+#[allow(clippy::too_many_arguments)]
+fn reconstruct(s: &mut Slice, c: usize, x: usize, y: usize, log2: u32, mode: u32, cbf: bool, ccp: i8) -> HResult<()> {
     let n = 1usize << log2;
     let bd = if c == 0 { s.sps.bit_depth } else { s.sps.bit_depth_c };
     let t_res = tick();
+    let rx = s.sps.rext;
+    let intra = !s.cu_inter;
+    let bypass = s.cu_transquant_bypass;
     let mut res = u32::MAX;
-    let mut xf = None;
+    let base = Xform { qp: 0, skip: false, dst: false, matrix: 0, bypass, rotate: rx.ts_rotation && n == 4 && intra, rdpcm: 0, ccp };
+    let mut xf = (ccp != 0).then_some(base);
     if cbf {
         let scan_idx = if s.cu_inter { 0 } else { intra_scan_idx(log2, c as u32, mode, s.sps.chroma_array_type() == 3) };
+        let implicit = intra && rx.implicit_rdpcm && (mode == 10 || mode == 26);
         let p = ResidualParams {
             log2_size: log2,
             c_idx: c as u32,
             scan_idx,
             transform_skip_enabled: s.pps.transform_skip,
-            transquant_bypass: s.cu_transquant_bypass,
+            transquant_bypass: bypass,
             sign_data_hiding: s.pps.sign_data_hiding,
+            log2_max_ts: s.pps.log2_max_ts,
+            ts_context: rx.ts_context,
+            explicit_rdpcm: s.cu_inter && rx.explicit_rdpcm,
+            implicit_rdpcm: implicit,
+            persistent_rice: rx.persistent_rice,
+            bypass_alignment: rx.bypass_alignment,
+            ext_range: if rx.extended_precision { s.sps.log2_range(c) } else { 0 },
         };
         let mut coeffs = std::mem::take(&mut s.coeffs);
-        let skip = residual_coding(&mut s.c, &p, &mut coeffs);
-        if !s.cu_transquant_bypass {
-            let qp = if c == 0 {
-                s.qp_y + 6 * (bd as i32 - 8)
-            } else {
-                let off = if c == 1 { s.pps.cb_qp_offset + s.sh.cb_qp_offset } else { s.pps.cr_qp_offset + s.sh.cr_qp_offset };
-                let qpi = (s.qp_y + off).clamp(-6 * (bd as i32 - 8), 57);
-                // QpC (8.6.1): the table for 4:2:0, else Min(qPi, 51).
-                let qpc = if s.sps.chroma_array_type() == 1 { chroma_qp_420(qpi) } else { qpi.min(51) };
-                qpc + 6 * (bd as i32 - 8)
-            };
-            xf = Some(Xform { qp: qp as i16, skip, dst: c == 0 && n == 4 && !s.cu_inter, matrix: (if s.cu_inter { 3 + c } else { c }) as u8 });
-        }
+        let coded = residual_coding(&mut s.c, &p, &mut coeffs);
+        let skip = coded.transform_skip;
+        let qp = if c == 0 {
+            s.qp_y + 6 * (bd as i32 - 8)
+        } else {
+            let off = if c == 1 { s.pps.cb_qp_offset + s.sh.cb_qp_offset + s.cu_qp_off.0 } else { s.pps.cr_qp_offset + s.sh.cr_qp_offset + s.cu_qp_off.1 };
+            let qpi = (s.qp_y + off).clamp(-6 * (bd as i32 - 8), 57);
+            // QpC (8.6.1): the table for 4:2:0, else Min(qPi, 51).
+            let qpc = if s.sps.chroma_array_type() == 1 { chroma_qp_420(qpi) } else { qpi.min(51) };
+            qpc + 6 * (bd as i32 - 8)
+        };
+        // Residual DPCM: explicit (inter), or implicit for intra modes 10 / 26 (8.4.4.1).
+        let rdpcm = match coded.explicit_rdpcm {
+            Some(d) => 1 + d,
+            None if implicit && (skip || bypass) => 1 + (mode == 26) as u8,
+            None => 0,
+        };
+        xf = Some(Xform { qp: qp as i16, skip, dst: c == 0 && n == 4 && intra, matrix: (if s.cu_inter { 3 + c } else { c }) as u8, rdpcm, ..base });
         let rb = &mut s.st.defer.res[s.res_buf];
         res = rb.len() as u32;
         rb.extend_from_slice(&coeffs[..n * n]);
@@ -1671,21 +1764,65 @@ fn reconstruct(s: &mut Slice, c: usize, x: usize, y: usize, log2: u32, mode: u32
     }
     prof(2, t_res);
     // Inter blocks without a residual keep their prediction as it is.
-    if s.cu_inter && res == u32::MAX {
+    if s.cu_inter && xf.is_none() {
         return Ok(());
     }
     let (sx, sy) = s.st.pic.shift(c);
     let rs = ctb_of(s.sps, x << sx, y << sy);
     let Some(ops) = s.st.defer.ops.get_mut(rs) else { return Err("block outside the picture".into()) };
-    ops.push(Op::Tu { c: c as u8, x: x as u32, y: y as u32, log2: log2 as u8, mode: mode as u8, inter: s.cu_inter, buf: s.res_buf as u16, res, xf });
+    ops.push(Op::Tu { c: c as u8, x: x as u32, y: y as u32, log2: log2 as u8, mode: mode as u8, inter: s.cu_inter, bypass, buf: s.res_buf as u16, res, xf });
     Ok(())
 }
 
 /// Scaling (dequantisation) and the inverse transform of a block's
 /// coefficients, in place (8.6.2 - 8.6.4).
-fn to_residual(coeffs: &mut [i32], sps: &Sps, pps: &Pps, c: usize, log2: u32, xf: Xform) {
+/// `coded`: levels are present (else the residual is only the cross-component
+/// part); `luma`: the luma residual of the same block (for `xf.ccp`).
+#[allow(clippy::too_many_arguments)]
+fn to_residual(coeffs: &mut [i32], coded: bool, sps: &Sps, pps: &Pps, c: usize, log2: u32, xf: Xform, luma: &[i32]) {
     let n = 1usize << log2;
     let bd = if c == 0 { sps.bit_depth } else { sps.bit_depth_c };
+    if coded {
+        if xf.bypass {
+            if xf.rotate {
+                coeffs[..n * n].reverse();
+            }
+        } else {
+            scale_and_transform(coeffs, sps, pps, c, log2, bd, xf);
+        }
+        // Residual DPCM (8.6.5): each sample adds the one before it.
+        match xf.rdpcm {
+            1 => {
+                for y in 0..n {
+                    for x in 1..n {
+                        coeffs[y * n + x] += coeffs[y * n + x - 1];
+                    }
+                }
+            }
+            2 => {
+                for y in 1..n {
+                    for x in 0..n {
+                        coeffs[y * n + x] += coeffs[(y - 1) * n + x];
+                    }
+                }
+            }
+            _ => {}
+        }
+    } else {
+        coeffs[..n * n].fill(0);
+    }
+    // Cross-component prediction (8-324).
+    if xf.ccp != 0 && c > 0 {
+        let (bdy, bdc) = (sps.bit_depth, sps.bit_depth_c);
+        for (r, &ly) in coeffs[..n * n].iter_mut().zip(luma) {
+            *r += (xf.ccp as i32 * (((ly as i64) << bdc) >> bdy) as i32) >> 3;
+        }
+    }
+}
+
+/// Scaling (8.6.3) and the inverse transform or transform skip (8.6.2, 8.6.4).
+fn scale_and_transform(coeffs: &mut [i32], sps: &Sps, pps: &Pps, c: usize, log2: u32, bd: u32, xf: Xform) {
+    let n = 1usize << log2;
     let scaling = if sps.scaling_list.is_some() { pps.scaling_list.as_ref().or(sps.scaling_list.as_ref()) } else { None };
     let size_id = (log2 - 2) as usize;
     let matrix = xf.matrix as usize;
@@ -1706,13 +1843,18 @@ fn to_residual(coeffs: &mut [i32], sps: &Sps, pps: &Pps, c: usize, log2: u32, xf
             }
         }
     };
-    dequant(coeffs, log2, xf.qp as i32, bd, &m);
-    inverse_transform(coeffs, log2, bd, xf.dst, skip);
+    let range = sps.log2_range(c);
+    dequant(coeffs, log2, xf.qp as i32, bd, range, &m);
+    if skip && xf.rotate {
+        coeffs[..n * n].reverse();
+    }
+    inverse_transform(coeffs, log2, bd, range, sps.rext.extended_precision, xf.dst, skip);
 }
 
 /// A transform block's samples: intra prediction from its neighbours (or the
 /// inter prediction already there) plus its residual (8.4.4.1, 8.6.7).
-fn predict_and_add(pl: &Planes, st: &PicState, sps: &Sps, pps: &Pps, c: usize, x: usize, y: usize, log2: u32, mode: u32, inter: bool, res: Option<&[i32]>) {
+#[allow(clippy::too_many_arguments)]
+fn predict_and_add(pl: &Planes, st: &PicState, sps: &Sps, pps: &Pps, c: usize, x: usize, y: usize, log2: u32, mode: u32, inter: bool, bypass: bool, res: Option<&[i32]>) {
     let n = 1usize << log2;
     let (pw, ph) = (pl.w[c], pl.h[c]);
     let bd = if c == 0 { sps.bit_depth } else { sps.bit_depth_c };
@@ -1750,11 +1892,15 @@ fn predict_and_add(pl: &Planes, st: &PicState, sps: &Sps, pps: &Pps, c: usize, x
             top[1 + i] = sample((x + i) as isize, y as isize - 1);
         }
         let mut refs: Refs = substitute(&left[..2 * n + 1], &top[..2 * n + 1], bd);
-        // Reference smoothing: luma, and 4:4:4 chroma (strong smoothing luma only).
-        if c == 0 || sps.chroma_array_type() == 3 {
+        // Reference smoothing: luma, and 4:4:4 chroma (strong smoothing luma
+        // only), unless the range extension turns it off.
+        if (c == 0 || sps.chroma_array_type() == 3) && !sps.rext.intra_smoothing_off {
             filter_refs(&mut refs, n, mode, c == 0 && sps.strong_intra_smoothing, bd);
         }
-        intra_predict(&refs, n, mode, c == 0 && n < 32, bd, pred);
+        // Edge filters (luma, below 32x32); implicit RDPCM with bypass turns off
+        // those of the horizontal and vertical modes (disableIntraBoundaryFilter).
+        let no_edge = sps.rext.implicit_rdpcm && bypass && (mode == 10 || mode == 26);
+        intra_predict(&refs, n, mode, c == 0 && n < 32 && !no_edge, bd, pred);
     }
     prof(1, t_pred);
     if let Some(r) = res {

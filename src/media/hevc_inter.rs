@@ -352,7 +352,7 @@ fn interpolate_body(pic: &Picture, c: usize, x: i32, y: i32, mv: [i32; 2], w: us
     }
     let (pw, ph) = if c == 0 { (pic.w as i32, pic.h as i32) } else { (pic.cw as i32, pic.ch as i32) };
     let plane = &pic.planes[c];
-    let bd = pic.bit_depth as i32;
+    let bd = if c == 0 { pic.bit_depth } else { pic.bit_depth_c } as i32;
     let shift1 = (bd - 8).min(4);
     let shift3 = (14 - bd).max(2);
     let (fb, ntaps) = if c == 0 { (2, 8usize) } else { (3, 4usize) };
@@ -488,19 +488,20 @@ unsafe fn weighted_avx2(p0: Option<&[i32]>, p1: Option<&[i32]>, wt: [Option<Weig
 #[inline(always)]
 fn weighted_body(p0: Option<&[i32]>, p1: Option<&[i32]>, wt: [Option<Weights>; 2], c: usize, bd: u32, out: &mut [u16]) {
     let max = (1i32 << bd) - 1;
-    let shift1 = 14 - bd as i32;
+    // shift1 / shift2 (8.5.3.3.4.2 / .3): Max(2, 14 - bitDepth), Max(3, 15 - bitDepth).
+    let shift1 = (14 - bd as i32).max(2);
     match (p0, p1) {
         (Some(a), Some(b)) => match (wt[0], wt[1]) {
             (Some(w0), Some(w1)) => {
                 let log2wd = w0.log2_denom[c] as i32 + shift1;
-                let (o0, o1) = (w0.o[c] << (bd - 8), w1.o[c] << (bd - 8));
+                let (o0, o1) = (w0.o[c], w1.o[c]);
                 for i in 0..out.len() {
                     let v = (a[i] * w0.w[c] + b[i] * w1.w[c] + ((o0 + o1 + 1) << log2wd)) >> (log2wd + 1);
                     out[i] = v.clamp(0, max) as u16;
                 }
             }
             _ => {
-                let shift2 = 15 - bd as i32;
+                let shift2 = (15 - bd as i32).max(3);
                 let off = 1 << (shift2 - 1);
                 for i in 0..out.len() {
                     out[i] = ((a[i] + b[i] + off) >> shift2).clamp(0, max) as u16;
@@ -512,7 +513,7 @@ fn weighted_body(p0: Option<&[i32]>, p1: Option<&[i32]>, wt: [Option<Weights>; 2
             match w {
                 Some(w) => {
                     let log2wd = w.log2_denom[c] as i32 + shift1;
-                    let o = w.o[c] << (bd - 8);
+                    let o = w.o[c];
                     for i in 0..out.len() {
                         let v = if log2wd >= 1 { ((a[i] * w.w[c] + (1 << (log2wd - 1))) >> log2wd) + o } else { a[i] * w.w[c] + o };
                         out[i] = v.clamp(0, max) as u16;
@@ -544,7 +545,7 @@ mod tests {
 
     #[test]
     fn interpolation_of_a_flat_picture_is_flat() {
-        let pic = Picture { w: 32, h: 32, cw: 16, ch: 16, planes: [vec![100; 1024], vec![60; 256], vec![60; 256]], bit_depth: 8, crop: [0; 4], fmt: 1 };
+        let pic = Picture { w: 32, h: 32, cw: 16, ch: 16, planes: [vec![100; 1024], vec![60; 256], vec![60; 256]], bit_depth: 8, bit_depth_c: 8, crop: [0; 4], fmt: 1 };
         let mut out = vec![0; 64];
         for mv in [[0, 0], [1, 0], [0, 3], [5, 7], [-9, 2]] {
             interpolate(&pic, 0, 4, 4, mv, 8, 8, &mut out);

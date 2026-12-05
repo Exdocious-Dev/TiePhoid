@@ -7,6 +7,7 @@
 use super::hevc::{scan, Cabac, Ctx};
 
 /// What residual_coding needs from the coding unit and parameter sets.
+#[derive(Default)]
 pub struct ResidualParams {
     pub log2_size: u32,
     /// 0 luma, 1 cb, 2 cr.
@@ -16,6 +17,28 @@ pub struct ResidualParams {
     pub transform_skip_enabled: bool,
     pub transquant_bypass: bool,
     pub sign_data_hiding: bool,
+    // Range extension (all off in version 1 streams):
+    /// Log2MaxTransformSkipSize (2 without the range extension).
+    pub log2_max_ts: u32,
+    /// transform_skip_context_enabled_flag.
+    pub ts_context: bool,
+    /// An inter CU with explicit_rdpcm_enabled_flag: the flags may follow.
+    pub explicit_rdpcm: bool,
+    /// An intra CU with implicit_rdpcm_enabled_flag and mode 10 or 26 (no sign
+    /// hiding when its residual is transform-skipped or bypassed).
+    pub implicit_rdpcm: bool,
+    pub persistent_rice: bool,
+    pub bypass_alignment: bool,
+    /// log2TransformRange when extended precision is on (limited EGk), else 0.
+    pub ext_range: u32,
+}
+
+/// What residual_coding found besides the levels.
+#[derive(Clone, Copy, Default)]
+pub struct Coded {
+    pub transform_skip: bool,
+    /// explicit_rdpcm_flag set: Some(explicit_rdpcm_dir_flag).
+    pub explicit_rdpcm: Option<u8>,
 }
 
 /// scanIdx for an intra TU (7.4.9.11): modes 6..14 vertical, 22..30 horizontal,
@@ -57,31 +80,47 @@ fn last_pos(c: &mut Cabac, prefix: u32) -> u32 {
     }
 }
 
-/// coeff_abs_level_remaining (9.3.3.11): Rice prefix up to 3, then Exp-Golomb.
-fn abs_level_remaining(c: &mut Cabac, rice: u32) -> u32 {
+/// coeff_abs_level_remaining (9.3.3.11): Rice prefix up to 3, then Exp-Golomb
+/// of order rice + 1 (limited, 9.3.3.4, when `ext_range` (extended precision) is set).
+fn abs_level_remaining(c: &mut Cabac, rice: u32, ext_range: u32) -> u32 {
+    // Ones: 4 for the TR prefix, then the EGk prefix extension (limited to
+    // 28 - log2TransformRange with extended precision, where no 0 ends it).
+    let max_ones = if ext_range > 0 { 4 + 28 - ext_range } else { 32 };
     let mut prefix = 0;
-    while prefix < 32 && c.bypass() == 1 {
+    while prefix < max_ones && c.bypass() == 1 {
         prefix += 1;
     }
     if prefix <= 3 {
-        (prefix << rice) + c.bypass_bits(rice)
-    } else {
-        let n = prefix - 3 + rice;
-        (((1u32 << (prefix - 3)) + 3 - 1) << rice) + c.bypass_bits(n)
+        return (prefix << rice) + c.bypass_bits(rice);
     }
+    let pel = prefix - 4;
+    let k = rice + 1;
+    let len = if ext_range > 0 && prefix == max_ones { ext_range } else { pel + k };
+    let base = (4u64 << rice) + ((((1u64 << pel) - 1) << k) as u64);
+    (base + c.bypass_bits(len) as u64).min(u32::MAX as u64) as u32
 }
 
 /// Decodes one transform block's coefficient levels into `out` (raster,
 /// n x n, n = 1 << log2_size). Returns transform_skip_flag.
-pub fn residual_coding(c: &mut Cabac, p: &ResidualParams, out: &mut [i32]) -> bool {
+pub fn residual_coding(c: &mut Cabac, p: &ResidualParams, out: &mut [i32]) -> Coded {
     let log2 = p.log2_size;
     let n = 1usize << log2;
     out[..n * n].iter_mut().for_each(|v| *v = 0);
     let chroma = p.c_idx > 0;
     let mut transform_skip = false;
-    if p.transform_skip_enabled && !p.transquant_bypass && log2 == 2 {
+    if p.transform_skip_enabled && !p.transquant_bypass && log2 <= p.log2_max_ts.max(2) {
         transform_skip = c.decision(if chroma { Ctx::TransformSkipChroma } else { Ctx::TransformSkipLuma } as usize) == 1;
     }
+    // explicit_rdpcm_flag / _dir_flag (inter CUs, transform skip or bypass).
+    let mut explicit_rdpcm = None;
+    if p.explicit_rdpcm && (transform_skip || p.transquant_bypass) && c.decision(Ctx::ExplicitRdpcm as usize + chroma as usize) == 1 {
+        explicit_rdpcm = Some(c.decision(Ctx::ExplicitRdpcmDir as usize + chroma as usize) as u8);
+    }
+    // Transform skip contexts: one sig_coeff_flag context for such blocks (9-40).
+    let ts_ctx = p.ts_context && (transform_skip || p.transquant_bypass);
+    // Rice state (persistent Rice adaptation): sbType (9-20, 9-21).
+    let sb_type = 2 * (!chroma) as usize + (transform_skip || p.transquant_bypass) as usize;
+    let no_hiding = p.transquant_bypass || (p.implicit_rdpcm && transform_skip) || explicit_rdpcm.is_some();
     // Last significant position.
     let px = last_prefix(c, Ctx::LastXPrefix as usize, log2, p.c_idx);
     let py = last_prefix(c, Ctx::LastYPrefix as usize, log2, p.c_idx);
@@ -143,7 +182,9 @@ pub fn residual_coding(c: &mut Cabac, p: &ResidualParams, out: &mut [i32]) -> bo
                 let (xp, yp) = pos_scan[ku];
                 let (xc, yc) = (xs * 4 + xp, ys * 4 + yp);
                 if ku > 0 || !infer_dc {
-                    let sig_ctx = if log2 == 2 {
+                    let sig_ctx = if ts_ctx {
+                        if chroma { 16 } else { 42 }
+                    } else if log2 == 2 {
                         CTX_IDX_MAP[(yc << 2) + xc]
                     } else if xc + yc == 0 {
                         0
@@ -200,6 +241,8 @@ pub fn residual_coding(c: &mut Cabac, p: &ResidualParams, out: &mut [i32]) -> bo
         let mut g2 = [false; 16];
         let mut num_g1 = 0;
         let mut last_g1_pos: i32 = -1;
+        // escapeDataPresent: a coeff_abs_level_remaining will follow (for bypass alignment).
+        let mut escape = false;
         let (mut first_sig, mut last_sig) = (16i32, -1i32);
         for k in (0..16).rev() {
             if !sig[k] {
@@ -217,18 +260,26 @@ pub fn residual_coding(c: &mut Cabac, p: &ResidualParams, out: &mut [i32]) -> bo
                     g1ctx = 0;
                     if last_g1_pos < 0 {
                         last_g1_pos = k as i32;
+                    } else {
+                        escape = true;
                     }
                 } else if g1ctx > 0 {
                     g1ctx += 1;
                 }
+            } else {
+                escape = true;
             }
         }
         greater1_ctx_state = g1ctx;
         if last_g1_pos >= 0 {
             let inc = ctx_set + if chroma { 4 } else { 0 };
             g2[last_g1_pos as usize] = c.decision(Ctx::Greater2 as usize + inc as usize) == 1;
+            escape |= g2[last_g1_pos as usize];
         }
-        let sign_hidden = p.sign_data_hiding && !p.transquant_bypass && last_sig - first_sig > 3;
+        if p.bypass_alignment && escape {
+            c.align();
+        }
+        let sign_hidden = p.sign_data_hiding && !no_hiding && last_sig - first_sig > 3;
         let mut signs = [false; 16];
         for k in (0..16).rev() {
             if sig[k] && (!sign_hidden || k as i32 != first_sig) {
@@ -237,7 +288,8 @@ pub fn residual_coding(c: &mut Cabac, p: &ResidualParams, out: &mut [i32]) -> bo
         }
         let mut num_sig = 0;
         let mut sum_abs = 0i64;
-        let mut rice = 0u32;
+        let mut rice = if p.persistent_rice { (c.stat[sb_type] / 4).min(24) } else { 0 };
+        let mut first_rem = true;
         for k in (0..16).rev() {
             if !sig[k] {
                 continue;
@@ -246,10 +298,21 @@ pub fn residual_coding(c: &mut Cabac, p: &ResidualParams, out: &mut [i32]) -> bo
             let threshold = if num_sig < 8 { if k as i32 == last_g1_pos { 3 } else { 2 } } else { 1 };
             let mut abs = base;
             if base == threshold {
-                let rem = abs_level_remaining(c, rice);
-                abs = base + rem;
-                if abs > 3 * (1 << rice) {
-                    rice = (rice + 1).min(4);
+                let rem = abs_level_remaining(c, rice, p.ext_range);
+                abs = base.saturating_add(rem);
+                if p.persistent_rice && first_rem {
+                    // StatCoeff update on the sub-block's first remaining level (9-23).
+                    let st = &mut c.stat[sb_type];
+                    if rem >= (3 << (*st / 4)) {
+                        *st += 1;
+                    } else if 2 * rem < (1 << (*st / 4)) && *st > 0 {
+                        *st -= 1;
+                    }
+                }
+                first_rem = false;
+                if abs > 3 * (1u32 << rice) {
+                    // (Unbounded with persistent Rice adaptation; levels stay below 2^22.)
+                    rice = if p.persistent_rice { (rice + 1).min(24) } else { (rice + 1).min(4) };
                 }
             }
             let (xp, yp) = pos_scan[k];
@@ -266,7 +329,7 @@ pub fn residual_coding(c: &mut Cabac, p: &ResidualParams, out: &mut [i32]) -> bo
             num_sig += 1;
         }
     }
-    transform_skip
+    Coded { transform_skip, explicit_rdpcm }
 }
 
 #[cfg(test)]
@@ -298,7 +361,7 @@ mod tests {
                 }
                 let mut c = Cabac::new(&data, 0, 30);
                 let mut out = vec![0; 1024];
-                let p = ResidualParams { log2_size: log2, c_idx, scan_idx: 0, transform_skip_enabled: true, transquant_bypass: false, sign_data_hiding: true };
+                let p = ResidualParams { log2_size: log2, c_idx, scan_idx: 0, transform_skip_enabled: true, transquant_bypass: false, sign_data_hiding: true, ..Default::default() };
                 residual_coding(&mut c, &p, &mut out);
                 assert!(out[(1 << (2 * log2))..].iter().all(|&v| v == 0));
             }

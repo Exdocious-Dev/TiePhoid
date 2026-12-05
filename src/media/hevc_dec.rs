@@ -98,7 +98,7 @@ impl Finisher {
                 // it got (its slot must be filled, and this worker must live on).
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| j.st.finish(&j.sps, &j.pps)));
                 prof_add(1, t0);
-                let pic = Arc::new(std::mem::replace(&mut j.st.pic, Picture { w: 0, h: 0, cw: 0, ch: 0, planes: [Vec::new(), Vec::new(), Vec::new()], bit_depth: 8, crop: [0; 4], fmt: 1 }));
+                let pic = Arc::new(std::mem::replace(&mut j.st.pic, Picture { w: 0, h: 0, cw: 0, ch: 0, planes: [Vec::new(), Vec::new(), Vec::new()], bit_depth: 8, bit_depth_c: 8, crop: [0; 4], fmt: 1 }));
                 j.slot.set(pic.clone());
                 j.st.motion_shared = None;
                 if done_tx.send((seq, Decoded { pic, poc: j.poc, cvs: j.cvs }, j.st)).is_err() {
@@ -391,7 +391,9 @@ mod tests {
         // TIEPHOID_HEVC_REF=crc: prints each picture's adler32 in display order
         // instead (8-bit; compare with ffmpeg -f framecrc; no big reference file).
         let crc = rf == "crc";
-        let reference = if crc { Vec::new() } else { std::fs::read(rf).unwrap() };
+        // TIEPHOID_HEVC_REF=none: no comparison (with TIEPHOID_HEVC_DUMP, for references given as an MD5).
+        let none = rf == "none";
+        let reference = if crc || none { Vec::new() } else { std::fs::read(rf).unwrap() };
         let mut dec = HevcDecoder::default();
         let mut out = Vec::new();
         let t0 = std::time::Instant::now();
@@ -441,11 +443,15 @@ mod tests {
             for p in &out {
                 for c in 0..p.pic.comps() {
                     for x in p.pic.cropped(c).2 {
-                        if p.pic.bit_depth > 8 { v.extend_from_slice(&x.to_le_bytes()) } else { v.push(x as u8) }
+                        if p.pic.bit_depth.max(p.pic.bit_depth_c) > 8 { v.extend_from_slice(&x.to_le_bytes()) } else { v.push(x as u8) }
                     }
                 }
             }
             std::fs::write(dump, v).unwrap();
+        }
+        if none {
+            eprintln!("{} pictures", out.len());
+            return;
         }
         let mut off = 0;
         let mut bad_pics = 0;

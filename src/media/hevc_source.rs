@@ -26,7 +26,13 @@ pub struct HevcSource {
 pub fn to_frame(p: &super::hevc_ctu::Picture) -> Frame {
     let mut planes: Vec<Plane> = (0..p.comps())
         .map(|c| {
-            let (w, h, data) = p.cropped(c);
+            let (w, h, mut data) = p.cropped(c);
+            // Chroma at another depth than luma (range extension): brought to luma's.
+            if c > 0 && p.bit_depth_c != p.bit_depth {
+                for v in data.iter_mut() {
+                    *v = if p.bit_depth > p.bit_depth_c { *v << (p.bit_depth - p.bit_depth_c) } else { *v >> (p.bit_depth_c - p.bit_depth) };
+                }
+            }
             Plane { data, stride: w, width: w, height: h }
         })
         .collect();
