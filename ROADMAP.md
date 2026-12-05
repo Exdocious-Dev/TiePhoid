@@ -4,26 +4,32 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Next
 
-1. **Tools, the rest of the clean-up**: a Speed tool (draw and shape speed ramps like volume zones), a Keyframe
-   tool and a Crop / position tool on the preview; Finish as a dialog that also trims music running past the end.
-2. **Subject tracking panel**: pick the subject with a box on its own preview, see the tracked path and how sure
-   the tracker is, and set how smoothly things follow it (masks, overlays, vertical reframing, later titles).
+1. **Tracking for shorts**: a follow zoom that keeps a subject framed (also tight shots of something far away),
+   points you can pin things to, and tracking that holds small, distant or briefly hidden subjects.
+2. **Tidying and speed**: VP9 on several cores, quick code clean-ups.
 3. **More formats in Tiephoid's own decoders**: 4:4:4 H.264.
-4. **Linux**: hardware decoding, and release builds that start on older Linux systems.
-5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
+4. **Tracking, the rest**: following a subject's size and turn, several subjects with switching, fixing a track
+   by hand.
+5. **Linux**: hardware decoding.
+6. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
 
 ## Later
 
 - **Better speech-to-text**: more accurate captions and fillers, once there's more correctly transcribed training
   speech.
-- **Compound clips**; titles that follow a subject; adjustment layers graded as one picture.
-- **Faster VP9** on several cores, and E-AC-3 enhanced coupling if people ask for it.
 - **Creator art packs**: transparent ProRes 4444 video, glowing and outlined text, a 9:16 safe-zone guide.
 - **A faster own encoder**, then HEVC and AV1 ones.
 - **Faster 4K without a graphics card**, and frames straight from the graphics card's decoder to its encoder.
+- E-AC-3 enhanced coupling if people ask for it.
 
 ## Done
 
+- **Subject tracking panel**: pick the subject with a box on its own preview, see the tracked path and how sure the
+  tracker was, set how smoothly overlays, masks, vertical reframing and titles follow it.
+- **Compound clips**, titles that follow a subject, adjustment layers graded as one picture; Speed, Keyframe and
+  Crop tools; Finish as a dialog.
+- **More formats read by Tiephoid itself**: 10-bit and 4:2:2 H.264, every HEVC range extension (4:2:2, 4:4:4, up to
+  16-bit), AV1 film grain and superres, all checked bit for bit against the official test streams.
 - **Interlaced H.264** (1080i from camcorders and TV): field pictures and MBAFF, decoded by Tiephoid itself and
   checked bit for bit against the official test streams.
 - **Speed ramps, reworked**: drawn like volume zones; the timeline stretches where a ramp plays, so nothing moves
