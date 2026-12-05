@@ -3,11 +3,20 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+
+## [0.2.1] (pre-release)
+- **Added:** Switch tracked subject here has a shortcut (T by default; changeable in Preferences > Keyboard).
+- **Fixed:** tracked subjects stay on both pieces after a Razor or Split (the right piece gets its own copies).
+- **Changed:** Follow its turn also turns titles and path-mask points with the subject (box / ellipse masks stay upright); a title layer keeps its own rotation animation.
+- **Changed:** the tracking panel's zoom readout warns when enlargement asks for more than the source holds sharply against the edit's frame; vertical 9:16 uses its own enlargement bands so a plain 1080p short is not marked soft.
+- **Changed:** each tracking look's coarse search can use several cores.
+- **Fixed:** Open folder in the file manager only accepts a real folder (a file or missing path is refused), so a shared-office path cannot be handed to Explorer as a file.
 - **Added:** tracking points and several subjects: on the tracking preview drag a box around a subject or click a point; each clip keeps its subjects and their paths (saved with the project, undoable). Their paths show on the preview, live while tracking.
 - **Added:** the vertical 9:16 crop and a new Zoom follow the tracked subject, with a push-in from a start zoom to an end zoom; Switch here hands the framing from one subject to another at the playhead (eased).
 - **Added:** correcting a track: drag the subject's marker where it should be, then Apply or track again from there; a strip under the preview shows how sure the track was over the clip (green, orange, red where it lost the subject).
-- **Improved:** a new tracker: follows small and distant subjects, finds a subject again after it was hidden, can follow its size and its turn (an overlay grows and turns with it), with a Looks per second setting; tracking can be stopped.
+- **Changed:** a new tracker: follows small and distant subjects, finds a subject again after it was hidden, can follow its size and its turn (an overlay grows and turns with it), with a Looks per second setting; tracking can be stopped.
 - **Fixed:** tracking back from the playhead found no pictures.
+- **Changed:** README rewritten for newcomers: why Tiephoid, clearer getting started, and what you can do.
 
 ## [0.2.0] (pre-release)
 - **Fixed:** cutting a clip with the Razor or Split (S) no longer puts a transition on the cut: the clip's own transitions stay at its ends.

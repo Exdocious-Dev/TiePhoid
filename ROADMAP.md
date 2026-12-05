@@ -6,7 +6,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 1. **Tidying and speed**: VP9 on several cores, quick code clean-ups.
 2. **More formats in Tiephoid's own decoders**: 4:4:4 H.264.
-3. **Tracking, finishing touches**: tracking on several cores, a key for switching subjects.
+3. **Tracking, finishing touches**: optional Mask.rot for box/ellipse (path masks and titles already turn); decode-ahead if tracking is still decode-bound.
 4. **Linux**: hardware decoding.
 5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
 
@@ -23,6 +23,8 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 - **Auto transitions** per kind of cut, each with its own sound level, random but the same every time
   (seeded per project); razor and split cuts stay plain. Subtle cue sounds: page slide, rub, blow, suck.
+- **Tracking for shorts** (v0.2.1): points and several subjects, Zoom / vertical follow with push-in, Switch here (T),
+  corrections, multi-core coarse search, subjects kept across Razor / Split; framing only on the tracking preview.
 - **Tracking preview**: what a vertical crop or a zoom around the subject keeps, and how far it moves.
 - **Subject tracking panel**: pick the subject with a box on its own preview, see the tracked path and how sure the
   tracker was, set how smoothly overlays, masks, vertical reframing and titles follow it.
@@ -47,4 +49,4 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 - **Formats read by Tiephoid itself**: Opus, Vorbis, AC-3, E-AC-3, MP2, VP9, HEVC in transport streams.
 - **Smooth playback without a graphics card**, real graphics-card decoding, and export effects on the card.
 
-See the [features](README.md#-features) and [what's in each version](CHANGELOG.md).
+See [what you can do](README.md#what-you-can-do) and [what's in each version](CHANGELOG.md).

@@ -3,6 +3,8 @@
 # Internal: kept on this PC only, never on GitHub
 /CLAUDE.md
 /RULES.md
+/cursor.md
 /docs/internal/
+/.cursor/
 # Speech model trained partly on private recordings (users add their own speech.tiem)
 /assets/speech.tiem

@@ -871,13 +871,38 @@ pub fn export_path(o: &Office, ep: &EpisodeInfo, project: &Path, ext: &str) -> O
 }
 
 /// Opens a folder in the file manager.
+///
+/// The path must already be a directory. Explorer / xdg-open must not be given a
+/// file (or a missing path): on Windows especially, a file argument is unsafe if
+/// the path ever came from a shared office or another machine's listing.
 pub fn open_folder(d: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(d).map_err(|e| format!("couldn't open that folder: {e}"))?;
+    if !meta.is_dir() {
+        return Err("that path isn't a folder".into());
+    }
     let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
     std::process::Command::new(prog).arg(d).spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
+    /// A file (or a missing path) must not be handed to the file manager.
+    #[test]
+    fn open_folder_refuses_a_file() {
+        let f = std::env::temp_dir().join(format!("tiephoid-not-a-folder-{}", std::process::id()));
+        std::fs::write(&f, b"x").unwrap();
+        let err = super::open_folder(&f).unwrap_err();
+        assert!(err.contains("isn't a folder"), "{err}");
+        let _ = std::fs::remove_file(&f);
+        assert!(super::open_folder(&f).is_err());
+        let d = std::env::temp_dir().join(format!("tiephoid-is-a-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        // Spawning the file manager is enough; we only need the path check to pass.
+        let r = super::open_folder(&d);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(r.is_ok(), "{r:?}");
+    }
+
     /// Network folders are told from local ones; each user's own file lists
     /// them (newest first), refreshed rather than duplicated.
     #[test]

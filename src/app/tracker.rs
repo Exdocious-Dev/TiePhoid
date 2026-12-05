@@ -181,18 +181,62 @@ impl Tracker {
             stride = (r / 48.0).ceil();
         }
         let n = (r / stride).ceil() as i32;
-        let mut best = (px, py, f32::MAX);
-        let mut all = Vec::with_capacity(((2 * n + 1) * (2 * n + 1)) as usize);
-        for j in -n..=n {
-            for i in -n..=n {
-                let (cx, cy) = inside(px + i as f32 * stride / self.k, py + j as f32 * stride / self.k);
-                let s = self.sad(img, cx, cy, self.size);
-                all.push(s);
-                if s < best.2 {
-                    best = (cx, cy, s);
+        // Coarse search on several cores when the window is large (each look is
+        // independent of the others; the next look still waits on this one).
+        let rows: Vec<i32> = (-n..=n).collect();
+        let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1).clamp(1, 8);
+        let use_par = workers > 1 && rows.len() >= 8;
+        let (mut best, mut all) = if use_par {
+            let chunk = (rows.len() + workers - 1) / workers;
+            let mut parts = Vec::with_capacity(workers);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for chunk_rows in rows.chunks(chunk) {
+                    let chunk_rows = chunk_rows.to_vec();
+                    handles.push(scope.spawn(|| {
+                        let mut local_best = (px, py, f32::MAX);
+                        let mut local_all = Vec::with_capacity(chunk_rows.len() * (2 * n as usize + 1));
+                        for j in chunk_rows {
+                            for i in -n..=n {
+                                let (cx, cy) = inside(px + i as f32 * stride / self.k, py + j as f32 * stride / self.k);
+                                let s = self.sad(img, cx, cy, self.size);
+                                local_all.push(s);
+                                if s < local_best.2 {
+                                    local_best = (cx, cy, s);
+                                }
+                            }
+                        }
+                        (local_best, local_all)
+                    }));
+                }
+                for h in handles {
+                    parts.push(h.join().unwrap());
+                }
+            });
+            let mut best = (px, py, f32::MAX);
+            let mut all = Vec::new();
+            for (b, a) in parts {
+                if b.2 < best.2 {
+                    best = b;
+                }
+                all.extend(a);
+            }
+            (best, all)
+        } else {
+            let mut best = (px, py, f32::MAX);
+            let mut all = Vec::with_capacity(((2 * n + 1) * (2 * n + 1)) as usize);
+            for j in -n..=n {
+                for i in -n..=n {
+                    let (cx, cy) = inside(px + i as f32 * stride / self.k, py + j as f32 * stride / self.k);
+                    let s = self.sad(img, cx, cy, self.size);
+                    all.push(s);
+                    if s < best.2 {
+                        best = (cx, cy, s);
+                    }
                 }
             }
-        }
+            (best, all)
+        };
         // How well things around match in general (the median): a real match is far better.
         let mid = all.len() / 2;
         let typical = *all.select_nth_unstable_by(mid, f32::total_cmp).1;

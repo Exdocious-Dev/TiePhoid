@@ -235,6 +235,22 @@ impl Editor {
         id
     }
 
+    /// After a clip is cut in two, the right piece gets its own copies of the
+    /// subjects that lived on the left (same paths in source time), so the
+    /// panel and follow still see them there. Subjects stay keyed by clip id.
+    pub fn carry_subjects_across_split(&mut self, left: u64, right: u64) {
+        let copies: Vec<Subject> = self
+            .subjects
+            .iter()
+            .filter(|s| s.clip == left)
+            .map(|s| Subject { id: 0, clip: right, ..s.clone() })
+            .collect();
+        for mut s in copies {
+            s.id = self.new_id();
+            self.subjects.push(s);
+        }
+    }
+
     /// Takes the panel's subject away. Undoable.
     pub fn delete_subject(&mut self, id: u64) -> bool {
         if !self.subjects.iter().any(|s| s.id == id) {
@@ -361,17 +377,19 @@ impl Editor {
     /// A title follows a tracked subject (source time, x, y as shares of clip
     /// `base`'s picture): each of its layers keeps its offset from the subject
     /// at the first tracked moment; their keyframes in the tracked stretch are
-    /// replaced (one undo step).
-    pub fn apply_title_follow(&mut self, index: usize, base: u64, path: &[(f64, f32, f32)]) -> String {
+    /// replaced (one undo step). `turns` (degrees) turn each layer with the
+    /// subject when Follow its turn is on.
+    pub fn apply_title_follow(&mut self, index: usize, base: u64, path: &[(f64, f32, f32)], turns: &[f32]) -> String {
         let Some(b) = self.clip(base).cloned() else { return "The subject's clip is gone".into() };
         let Some(title) = self.titles.get(index).cloned() else { return "The title is gone".into() };
         // The subject on the frame, at title time.
-        let pts: Vec<(f64, f32, f32)> = path
+        let pts: Vec<(f64, f32, f32, f32)> = path
             .iter()
-            .map(|&(s, u, v)| {
+            .enumerate()
+            .map(|(k, &(s, u, v))| {
                 let t = b.t_at(s);
                 let x = keyed(&b, t);
-                (t - title.start, 0.5 + x.x + (u - 0.5) * x.scale, 0.5 + x.y + (v - 0.5) * x.scale)
+                (t - title.start, 0.5 + x.x + (u - 0.5) * x.scale, 0.5 + x.y + (v - 0.5) * x.scale, turns.get(k).copied().unwrap_or(0.0))
             })
             .filter(|p| p.0 >= 0.0 && p.0 <= title.end - title.start)
             .collect();
@@ -381,14 +399,16 @@ impl Editor {
         self.record_edit("Title follows the subject");
         let (t0, t1) = (pts[0].0.min(pts[pts.len() - 1].0), pts[0].0.max(pts[pts.len() - 1].0));
         let first = pts.iter().min_by(|a, c| a.0.total_cmp(&c.0)).copied().unwrap_or(pts[0]);
+        let turn0 = first.3;
         let ti = &mut self.titles[index];
         for layer in &mut ti.design.layers {
             let s0 = layer.state(first.0);
             let (ox, oy) = (s0.x - first.1, s0.y - first.2);
-            let states: Vec<_> = pts.iter().map(|p| (p.0, layer.state(p.0), p.1, p.2)).collect();
+            let states: Vec<_> = pts.iter().map(|p| (p.0, layer.state(p.0), p.1, p.2, p.3)).collect();
             layer.keys.retain(|k| k.t < t0 - 1e-6 || k.t > t1 + 1e-6);
-            for (tt, st, x, y) in states {
-                layer.keys.push(super::design::Key { t: tt, x: x + ox, y: y + oy, ..st });
+            for (tt, st, x, y, turn) in states {
+                // Keep the layer's own rotation at each moment; add the subject's turn on top.
+                layer.keys.push(super::design::Key { t: tt, x: x + ox, y: y + oy, rot: st.rot + (turn - turn0), ..st });
             }
             layer.keys.sort_by(|a, c| a.t.total_cmp(&c.t));
         }
@@ -593,9 +613,9 @@ impl Editor {
         let sizes = if set.size { smooth_sizes(raw) } else { vec![1.0; raw.len()] };
         let turns = if set.turn { smooth_turns(raw) } else { vec![0.0; raw.len()] };
         match mode {
-            TrackMode::Mask => self.apply_track_sized(target, &path, &sizes),
+            TrackMode::Mask => self.apply_track_sized(target, &path, &sizes, &turns),
             TrackMode::Follow { base } => self.apply_follow_sized(target, base, &path, &sizes, &turns),
-            TrackMode::Title { index } => self.apply_title_follow(index, target, &path),
+            TrackMode::Title { index } => self.apply_title_follow(index, target, &path, &turns),
             TrackMode::Frame { kind, z0, z1 } => self.apply_frame(target, &path, &sizes, kind, z0, z1),
         }
     }
@@ -646,20 +666,38 @@ impl Editor {
         format!("{} follows the subject over {:.1} s: {n} keyframes{note}; one undo takes them back", if kind == 1 { "The vertical crop" } else { "The zoom" }, b - a)
     }
 
-    /// `apply_track` with the shape growing and shrinking with the subject.
-    pub fn apply_track_sized(&mut self, id: u64, path: &[(f64, f32, f32)], sizes: &[f32]) -> String {
+    /// `apply_track` with the shape growing and shrinking with the subject,
+    /// and a path mask's points turning with it (`turns`: degrees).
+    pub fn apply_track_sized(&mut self, id: u64, path: &[(f64, f32, f32)], sizes: &[f32], turns: &[f32]) -> String {
         let msg = self.apply_track(id, path);
-        if sizes.iter().all(|s| (s - 1.0).abs() < 1e-3) {
+        let size_on = !sizes.iter().all(|s| (s - 1.0).abs() < 1e-3);
+        let turn_on = !turns.iter().all(|a| a.abs() < 1e-3);
+        if !size_on && !turn_on {
             return msg;
         }
+        let t0 = turns.first().copied().unwrap_or(0.0);
         if let Some(i) = self.clips.iter().position(|c| c.id == id) {
             let (a, b) = (path[0].0.min(path[path.len() - 1].0), path[0].0.max(path[path.len() - 1].0));
             let keys = &mut self.clips[i].keys;
             for (k, key) in keys.iter_mut().filter(|key| key.src >= a - 1e-6 && key.src <= b + 1e-6).enumerate() {
                 let s = sizes.get(k).copied().unwrap_or(1.0);
+                let deg = turns.get(k).copied().unwrap_or(t0) - t0;
                 if let Some(m) = key.mask.as_mut() {
-                    m.w *= s;
-                    m.h *= s;
+                    if size_on {
+                        m.w *= s;
+                        m.h *= s;
+                    }
+                    // Path masks: turn the points about the centre. Box / ellipse
+                    // masks stay upright (no rot field on Mask; GPU packs 30 floats).
+                    if turn_on && m.n >= 3 && deg.abs() > 1e-3 {
+                        let (cx, cy) = (m.cx, m.cy);
+                        let r = deg.to_radians();
+                        let (sn, cs) = r.sin_cos();
+                        for p in m.pts.iter_mut().take(m.n as usize) {
+                            let (dx, dy) = (p.0 - cx, p.1 - cy);
+                            *p = (cx + dx * cs - dy * sn, cy + dx * sn + dy * cs);
+                        }
+                    }
                 }
             }
         }
@@ -822,6 +860,25 @@ mod tests {
         assert_eq!(e.subjects.len(), 1);
         e.undo();
         assert_eq!(e.subjects.len(), 2);
+    }
+
+    /// A razor / split gives the right piece its own copies of the subjects.
+    #[test]
+    fn subjects_carry_across_a_razor() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let sid = e.pick_subject(c.id, 1.0, (0.4, 0.5, 0.1, 0.1), false);
+        e.subjects.iter_mut().find(|q| q.id == sid).unwrap().path = pts(&(0..24).map(|k| (k as f64 / 12.0, 0.4, 0.5)).collect::<Vec<_>>());
+        assert!(e.razor_at(c.id, 2.0));
+        let left = c.id;
+        let rights: Vec<u64> = e.clips.iter().filter(|q| q.id != left).map(|q| q.id).collect();
+        assert!(e.subjects.iter().any(|q| q.clip == left && q.path.len() >= 2));
+        assert!(
+            e.subjects.iter().any(|q| rights.contains(&q.clip) && q.path.len() >= 2),
+            "right piece sees subjects: subjects on {:?} rights {:?}",
+            e.subjects.iter().map(|q| q.clip).collect::<Vec<_>>(),
+            rights
+        );
     }
 
     /// Switching: the zoom follows the second subject from the playhead on,
@@ -991,7 +1048,7 @@ mod tests {
         let keys_before = e.titles[0].design.layers[0].keys.clone();
         // The subject goes from the middle to 0.2 further right between 3 s and 5 s.
         let path: Vec<(f64, f32, f32)> = (0..=20).map(|i| (3.0 + i as f64 * 0.1, 0.5 + 0.01 * i as f32, 0.5)).collect();
-        let msg = e.apply_title_follow(0, v, &path);
+        let msg = e.apply_title_follow(0, v, &path, &[]);
         assert!(msg.starts_with("The title follows"), "{msg}");
         // (Title time: the track covers 1..3 s of the title, which starts at 2 s.)
         let l = &e.titles[0].design.layers[0];
@@ -1000,5 +1057,28 @@ mod tests {
         assert!((l.state(2.0).x - (x0 + 0.1)).abs() < 1e-3, "in between too");
         e.undo();
         assert_eq!(e.titles[0].design.layers[0].keys, keys_before, "undo puts it back");
+    }
+
+    /// Following with turn off keeps a layer's own rotation keys (0 → 90 over the stretch).
+    #[test]
+    fn a_title_keeps_its_own_rotation_when_followed() {
+        use crate::app::design::{Ease, Key};
+        use crate::app::editor::{tests_support, TrackKind};
+        let mut e = Editor::default();
+        let a = tests_support::add(&mut e, 1, 10.0);
+        e.insert_media(a, 0.0, None);
+        let v = e.clips.iter().find(|c| c.kind == TrackKind::Video).unwrap().id;
+        let mut design = crate::app::design::builtin_presets()[0].clone();
+        design.layers[0].keys = vec![
+            Key { t: 1.0, x: 0.5, y: 0.5, scale: 1.0, opacity: 1.0, rot: 0.0, ease: Ease::Linear, color: 0, sx: 1.0, sy: 1.0 },
+            Key { t: 3.0, x: 0.5, y: 0.5, scale: 1.0, opacity: 1.0, rot: 90.0, ease: Ease::Linear, color: 0, sx: 1.0, sy: 1.0 },
+        ];
+        e.titles.push(crate::app::titles::Title { start: 2.0, end: 6.0, design });
+        let path: Vec<(f64, f32, f32)> = (0..=20).map(|i| (3.0 + i as f64 * 0.1, 0.5, 0.5)).collect();
+        assert!(e.apply_title_follow(0, v, &path, &[]).starts_with("The title follows"));
+        let l = &e.titles[0].design.layers[0];
+        assert!((l.state(1.0).rot - 0.0).abs() < 1e-3, "start rot kept: {}", l.state(1.0).rot);
+        assert!((l.state(3.0).rot - 90.0).abs() < 1e-3, "end rot kept: {}", l.state(3.0).rot);
+        assert!((l.state(2.0).rot - 45.0).abs() < 1e-2, "mid rot kept: {}", l.state(2.0).rot);
     }
 }

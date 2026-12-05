@@ -620,6 +620,7 @@ impl Tiephoid {
             Cmd::AdjustmentLayer => actions.push(Action::AdjustmentLayer),
             Cmd::TrackShape => actions.push(Action::TrackShape),
             Cmd::FollowUnder => actions.push(Action::FollowUnder),
+            Cmd::SwitchSubject => actions.push(Action::SwitchSubject),
             Cmd::Angle1 => actions.push(Action::MulticamAngle(0)),
             Cmd::Angle2 => actions.push(Action::MulticamAngle(1)),
             Cmd::Angle3 => actions.push(Action::MulticamAngle(2)),
@@ -1065,6 +1066,11 @@ impl Tiephoid {
                     Some(id) => self.editor.start_follow(id, t, false),
                     None => "Select the clip that should follow (a sticker, picture or title clip over another clip)".into(),
                 };
+            }
+            Action::SwitchSubject => {
+                self.menu.close();
+                let t = self.editor.program.position;
+                self.status = self.editor.switch_subject(t, 0.5);
             }
             Action::AdjustmentLayer => {
                 self.menu.close();

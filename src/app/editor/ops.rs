@@ -755,6 +755,7 @@ impl Editor {
             new_link.insert(*g, id);
         }
         let mut added = Vec::new();
+        let mut subject_pairs = Vec::new();
         for i in 0..self.clips.len() {
             let c = self.clips[i].clone();
             if !cut_groups.contains(&c.link) || !targeted(self, &c) {
@@ -775,12 +776,17 @@ impl Editor {
                 self.clips[i].dur = left;
                 self.clips[i].in_point = c.piece_in(c.start, t);
                 self.clips[i].tout = None;
-                added.push(right);
+                // New id assigned when pushed; remember the left id for subjects.
+                added.push((c.id, right));
             }
         }
-        for mut c in added {
+        for (left_id, mut c) in added {
             c.id = self.new_id();
+            subject_pairs.push((left_id, c.id));
             self.clips.push(c);
+        }
+        for (left, right) in subject_pairs {
+            self.carry_subjects_across_split(left, right);
         }
         true
     }

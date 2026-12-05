@@ -2443,6 +2443,7 @@ impl Editor {
         let in_compound = self.compound_of(clip).is_some();
         let new_link = if in_compound { self.clip(clip).map_or(0, |c| c.link) } else { self.new_id() };
         let mut new_clips = Vec::new();
+        let mut subject_pairs = Vec::new();
         for id in targets {
             let nid = self.new_id();
             if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
@@ -2457,10 +2458,15 @@ impl Editor {
                 c.in_point = c.piece_in(c.start, t);
                 c.dur = t - c.start;
                 c.tout = None;
+                subject_pairs.push((id, nid));
                 new_clips.push(r);
             }
         }
         self.clips.extend(new_clips);
+        // Tracked subjects stay with the clip id: the right piece gets its own copies.
+        for (left, right) in subject_pairs {
+            self.carry_subjects_across_split(left, right);
+        }
         true
     }
 

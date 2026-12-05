@@ -108,7 +108,15 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                 if let Some(a) = active {
                     let (x, y, _, size) = a.at_time(src_t);
                     let z = zoom_at(ed, a, src_t) / if ed.track_set.size { size.max(0.2) } else { 1.0 };
-                    draw_framing(ui, pic, ed.track_frame, z.max(1.0), (vw.max(1) as f32, vh.max(1) as f32), Some((x, y)));
+                    draw_framing(
+                        ui,
+                        pic,
+                        ed.track_frame,
+                        z.max(1.0),
+                        (vw.max(1) as f32, vh.max(1) as f32),
+                        (ed.width.max(1) as f32, ed.height.max(1) as f32),
+                        Some((x, y)),
+                    );
                 }
                 // Every subject's path and where it is now (the panel's one bright, the rest faint).
                 for q in &subs {
@@ -353,7 +361,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let mut turn = ed.track_set.turn;
     let tb = Rect::new(cb.right() + 16 * s, y, ui.measure("Follow its turn") + rh + 16 * s, rh);
     if tb.right() <= ctrl.right() {
-        ui.tip(tb, "Follow the subject turning: an overlay turns with it (shapes and the framing stay upright)");
+        ui.tip(tb, "Follow the subject turning: overlays and titles turn with it; a path mask's points turn; a box or ellipse mask and the framing stay upright");
         if ui.checkbox(id("trk-turn"), tb, "Follow its turn", &mut turn) {
             ed.track_set.turn = turn;
         }
@@ -429,8 +437,9 @@ pub fn crop_window(kind: u8, zoom: f32, aspect: f32, s: (f32, f32)) -> (f32, f32
 /// preview): the cut-away parts dimmed, the kept window outlined, a line at
 /// each edge the frame moved away from (an arrow the way it moves, how far),
 /// a line from the picture's centre to the subject, and a readout.
-/// `src`: the source picture's size in pixels.
-pub fn draw_framing(ui: &mut Ui, pic: Rect, kind: u8, zoom: f32, src: (f32, f32), subject: Option<(f32, f32)>) {
+/// `src`: the source picture's size in pixels. `seq`: the edit's frame size
+/// (so the readout can warn when a zoom asks for more than the source holds sharply).
+pub fn draw_framing(ui: &mut Ui, pic: Rect, kind: u8, zoom: f32, src: (f32, f32), seq: (f32, f32), subject: Option<(f32, f32)>) {
     let th = ui.th;
     let s = ui.s();
     let Some(subj) = subject else { return };
@@ -488,16 +497,30 @@ pub fn draw_framing(ui: &mut Ui, pic: Rect, kind: u8, zoom: f32, src: (f32, f32)
     if stuck {
         ui.c.line(px(kx), py(ky), px(subj.0), py(subj.1), s.max(1), th.warn_text);
     }
-    // Readout: the kept part in source pixels and how much it is enlarged
-    // (a vertical short is 1080 x 1920; a zoom fills the source's own size).
+    // Readout: kept source pixels and enlargement. Zoom warns when it asks for
+    // more than the source holds sharply vs the edit's frame (e.g. 4K in 1080p → 2x).
+    // Vertical already measures against a 1920-tall short (`up`); don't compare that to src/seq.
     let (cw, ch) = (w * src.0, h * src.1);
     let up = if kind == 1 { 1920.0 / ch.max(1.0) } else { zoom.max(1.0) };
+    let sharp = if kind == 1 { 1.0 } else { (src.0 / seq.0.max(1.0)).min(src.1 / seq.1.max(1.0)).max(1.0) };
+    let soft = if kind == 1 { up > 2.0 } else { up > sharp + 0.01 };
     let name = if kind == 1 { "Vertical 9:16" } else { "Zoom" };
     let mut msg = format!("{name}: keeps {:.0} x {:.0} px, enlarged {up:.1}x", cw, ch);
+    if kind != 1 && soft {
+        msg += &format!(" (soft past {sharp:.1}x for this source)");
+    }
     if stuck {
         msg += ", the picture's edge keeps the subject off centre";
     }
-    let col = if stuck || up > 2.0 { th.warn_text } else if up > 1.2 { th.caution_text } else { th.ok_text };
+    let col = if stuck || soft {
+        th.warn_text
+    } else if kind == 1 && up > 1.2 {
+        th.caution_text
+    } else if kind != 1 && up > sharp * 0.85 {
+        th.caution_text
+    } else {
+        th.ok_text
+    };
     let strip = Rect::new(pic.x, pic.bottom() - ui.m.row_h - 4 * s, pic.w, ui.m.row_h + 4 * s);
     ui.c.fill_rect(strip, with_alpha(th.dark_ink, 200));
     ui.text_center(strip, &msg, col);
@@ -550,7 +573,7 @@ mod tests {
                     }
                 }
                 let mut ui = Ui { c: &mut c, inp: &inp, st: &mut st, th, m: crate::ui::Metrics::new(1), blocked: false };
-                draw_framing(&mut ui, pic, kind, zoom, (1920.0, 1080.0), Some(subj));
+                draw_framing(&mut ui, pic, kind, zoom, (1920.0, 1080.0), (1920.0, 1080.0), Some(subj));
                 let (sx, sy) = (pic.x + (subj.0 * 800.0) as i32, pic.y + (subj.1 * 450.0) as i32);
                 ui.c.stroke_rect(Rect::new(sx - 30, sy - 30, 60, 60), 2, th.accent);
             }

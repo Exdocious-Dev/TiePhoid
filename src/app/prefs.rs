@@ -82,6 +82,8 @@ pub enum Cmd {
     AdjustmentLayer,
     TrackShape,
     FollowUnder,
+    /// Several subjects: what Drives says follows the picked subject from the playhead on.
+    SwitchSubject,
     Angle1,
     Angle2,
     Angle3,
@@ -182,6 +184,7 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::RampFast, "ramp_fast", "Speed ramp up to 2x at the playhead", "Editing", &[]),
     c(Cmd::FollowUnder, "follow_under", "The selected clip follows what is under it (from the playhead)", "Editing", &[]),
     c(Cmd::TrackShape, "track_shape", "Track the selected clip's shape (its blur / mask follows the subject)", "Editing", &[]),
+    c(Cmd::SwitchSubject, "switch_subject", "Switch tracked subject here (from the playhead)", "Editing", &["T"]),
     c(Cmd::AdjustmentLayer, "adjustment_layer", "Add an adjustment layer (its look grades every clip under it)", "Editing", &[]),
     c(Cmd::ReframeVertical, "reframe_vertical", "Reframe the selected clip for vertical (follow the subject)", "Editing", &[]),
     c(Cmd::MakeMulticam, "make_multicam", "Make a multicam from the selected clips (one per camera)", "Multicam", &[]),

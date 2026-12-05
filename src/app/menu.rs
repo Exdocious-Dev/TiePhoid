@@ -49,6 +49,8 @@ pub enum Action {
     AdjustmentLayer,
     TrackShape,
     FollowUnder,
+    /// Several subjects: Drives follows the picked subject from the playhead on.
+    SwitchSubject,
     /// Cut the multicam to angle k (0 = angle 1) at the playhead.
     MulticamAngle(usize),
     /// Import a file, then clip (id) plays it instead (Replace media > Choose a file).
