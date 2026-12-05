@@ -35,10 +35,11 @@ pub(super) struct Half {
     pub frame_num: u32,
 }
 
-/// `cf`: chroma rows per 8 of a macroblock's (1 4:2:0, 2 4:2:2).
+/// `cf`: chroma_format_idc (1 4:2:0, 2 4:2:2, 3 4:4:4).
 #[allow(clippy::too_many_arguments)]
 fn new_ref(id: i32, w: usize, h: usize, cf: usize, poc: i32, frame_num: u32, parity: u8) -> RefPic {
     let n4 = w * h * 16;
+    let (cmw, cmh) = (if cf == 3 { 16 } else { 8 }, if cf == 1 { 8 } else { 16 });
     RefPic {
         id,
         poc,
@@ -46,7 +47,7 @@ fn new_ref(id: i32, w: usize, h: usize, cf: usize, poc: i32, frame_num: u32, par
         parity,
         w_mbs: w,
         h_mbs: h,
-        planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * 8 * h * 8 * cf]), Buf::new(vec![128; w * 8 * h * 8 * cf])],
+        planes: [Buf::new(vec![0; w * 16 * h * 16]), Buf::new(vec![128; w * cmw * h * cmh]), Buf::new(vec![128; w * cmw * h * cmh])],
         mv: Buf::new(vec![[[0; 2]; 2]; n4]),
         refi: Buf::new(vec![[-1; 2]; n4]),
         refid: Buf::new(vec![[-1; 2]; n4]),
@@ -64,8 +65,9 @@ fn split(f: &Arc<RefPic>, p: usize, id: i32, poc: i32) -> RefPic {
     f.ready.wait(usize::MAX);
     let mut r = new_ref(id, f.w_mbs, f.h_mbs / 2, f.cf(), poc, f.frame_num, p as u8 + 1);
     r.src = ColSrc::Frame(f.clone());
+    let cmw = if f.cf() == 3 { 16 } else { 8 };
     for (i, src) in [f.y(), f.u(), f.v()].into_iter().enumerate() {
-        let w = if i == 0 { f.w_mbs * 16 } else { f.w_mbs * 8 };
+        let w = if i == 0 { f.w_mbs * 16 } else { f.w_mbs * cmw };
         // SAFETY: the new picture isn't shared yet.
         let dst = unsafe { r.planes[i].slice_mut() };
         for (y, row) in dst.chunks_exact_mut(w).enumerate() {
@@ -84,8 +86,9 @@ fn weave(t: &Arc<RefPic>, b: &Arc<RefPic>, id: i32, poc: i32) -> RefPic {
     b.ready.wait(usize::MAX);
     let mut r = new_ref(id, t.w_mbs, t.h_mbs * 2, t.cf(), poc, t.frame_num, 0);
     r.src = ColSrc::Fields([t.clone(), b.clone()]);
+    let cmw = if t.cf() == 3 { 16 } else { 8 };
     for i in 0..3 {
-        let w = if i == 0 { t.w_mbs * 16 } else { t.w_mbs * 8 };
+        let w = if i == 0 { t.w_mbs * 16 } else { t.w_mbs * cmw };
         let (st, sb) = match i {
             0 => (t.y(), b.y()),
             1 => (t.u(), b.u()),
