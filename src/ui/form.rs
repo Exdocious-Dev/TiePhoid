@@ -4,6 +4,9 @@
 //! label in the group sets the offset). Multi-option picks with more than two
 //! choices use a compact dropdown (tight border, limited height and width) so
 //! panels stay readable. Two-option picks may stay as a paired choice.
+//!
+//! Faces and lists use the same neon chrome as the rest of the UI (`button_face`,
+//! `outline`, `popup_box` — green-to-orange fade, inverted when hot / open).
 
 use super::{id_n, Ui};
 use crate::gfx::{with_alpha, Rect};
@@ -67,6 +70,9 @@ pub struct SelectOpen {
     /// Which options are enabled (same length as labels; default all true).
     pub enabled: Vec<bool>,
     pub scroll: i32,
+    /// Ignore outside-press closes until this frame's press is gone (the click
+    /// that opened the list must not close it in the same press/release).
+    pub ignore_outside: bool,
 }
 
 /// Ideal closed-select width for `label` (capped so it does not dominate a panel).
@@ -84,28 +90,32 @@ fn select_button(ui: &mut Ui, wid: u64, r: Rect, label: &str) -> bool {
     let b = ui.behave(wid, r);
     #[cfg(test)]
     super::audit::label(wid, label);
-    let rad = (4 * s).min(r.h / 3);
+    let rad = ui.radius().min(r.h / 3);
+    // Same face chrome as ordinary buttons (RULES 22–23); open inverts the fade.
+    let hot = b.hovered || b.held || open;
     let bg = if b.held {
         th.button_press
     } else if b.hovered || open {
         th.button_hover
     } else {
-        th.panel_alt
+        th.button
     };
     ui.c.fill_round_rect(r, rad, bg);
-    // Tighter than a normal button: thin fade outline.
-    let (a, c) = if b.hovered || b.held || open { (th.orange, th.accent) } else { (th.accent, th.orange) };
-    ui.c.outline_fade(r, rad as f32, 1.0 * s as f32, a, c, if open { 255 } else { 200 });
+    ui.outline(r, rad, hot);
     let pad = SELECT_PAD_X * s;
     let text_r = Rect::new(r.x + pad, r.y, (r.w - pad - SELECT_CARET * s).max(0), r.h);
     ui.c.push_clip(text_r);
     ui.text_left(text_r, label, th.text);
     ui.c.pop_clip();
-    ui.text_right(Rect::new(r.right() - SELECT_CARET * s - 2 * s, r.y, SELECT_CARET * s, r.h), "v", if open { th.accent_hover } else { th.text_dim });
+    ui.text_right(
+        Rect::new(r.right() - SELECT_CARET * s - 2 * s, r.y, SELECT_CARET * s, r.h),
+        "v",
+        if open { th.accent_hover } else { th.text_dim },
+    );
     b.clicked
 }
 
-fn refresh_open(ui: &mut Ui, wid: u64, anchor: Rect, labels: &[&str], tips: &[&str], selected: usize, enabled: &[bool]) {
+fn refresh_open(ui: &mut Ui, wid: u64, anchor: Rect, labels: &[&str], tips: &[&str], selected: usize, enabled: &[bool], just_opened: bool) {
     let s = ui.s();
     let labels_v: Vec<String> = labels.iter().map(|l| (*l).to_string()).collect();
     let tips_v: Vec<String> = if tips.is_empty() {
@@ -120,7 +130,10 @@ fn refresh_open(ui: &mut Ui, wid: u64, anchor: Rect, labels: &[&str], tips: &[&s
     };
     let prefer_w = labels_v.iter().map(|l| ui.measure(l)).max().unwrap_or(anchor.w) + SELECT_PAD_X * s * 2;
     let prefer_w = prefer_w.max(anchor.w).min(anchor.w.max(220 * s));
-    let scroll = ui.st.select.as_ref().filter(|o| o.wid == wid).map(|o| o.scroll).unwrap_or(0);
+    let (scroll, ignore_outside) = match ui.st.select.as_ref().filter(|o| o.wid == wid) {
+        Some(o) => (o.scroll, o.ignore_outside && (ui.inp.down[0] || just_opened)),
+        None => (0, just_opened),
+    };
     ui.st.select = Some(SelectOpen {
         wid,
         ax: anchor.x,
@@ -131,6 +144,7 @@ fn refresh_open(ui: &mut Ui, wid: u64, anchor: Rect, labels: &[&str], tips: &[&s
         selected,
         enabled: enabled_v,
         scroll,
+        ignore_outside: ignore_outside || just_opened,
     });
 }
 
@@ -176,11 +190,11 @@ pub fn select_face(
         if open {
             ui.st.select = None;
         } else if !was {
-            // Only open when the panel itself was interactive.
-            refresh_open(ui, wid, r, options, tips, selected, enabled);
+            // Only open when the panel / dialog itself was interactive.
+            refresh_open(ui, wid, r, options, tips, selected, enabled, true);
         }
     } else if open {
-        refresh_open(ui, wid, r, options, tips, selected, enabled);
+        refresh_open(ui, wid, r, options, tips, selected, enabled, false);
     }
     ui.blocked = was;
     picked
@@ -193,7 +207,10 @@ pub fn draw_select(ui: &mut Ui) {
         return;
     }
     let (cur, stack) = ui.c.take_clips();
+    let was = ui.blocked;
+    ui.blocked = false;
     let result = draw_select_inner(ui);
+    ui.blocked = was;
     ui.c.restore_clips(cur, stack);
     if let Some(pick) = result {
         ui.st.select_pick = Some(pick);
@@ -220,9 +237,8 @@ fn draw_select_inner(ui: &mut Ui) -> Option<(u64, usize)> {
         open.ay
     };
     let box_r = Rect::new(ax, ay, list_w, list_h);
-    let rad = 3 * s;
-    ui.c.fill_round_rect(box_r, rad, th.panel_alt);
-    ui.c.outline_fade(box_r, rad as f32, 1.0 * s as f32, th.accent, th.orange, 220);
+    // Same raised popup chrome as menus (RULES 22).
+    ui.popup_box_r(box_r, 4 * s, true);
 
     let inner = Rect::new(box_r.x + pad, box_r.y + pad, box_r.w - 2 * pad, box_r.h - 2 * pad);
     let mut scroll = open.scroll;
@@ -244,7 +260,7 @@ fn draw_select_inner(ui: &mut Ui) -> Option<(u64, usize)> {
             let b = ui.behave(id_n("form-sel-row", (open.wid as usize) ^ (i * 9973)), rr);
             let on = i == open.selected;
             if b.hovered && enabled {
-                ui.c.fill_rect(rr, th.tab_hover);
+                ui.c.fill_rect(rr, th.menu_hover);
             } else if on {
                 ui.c.fill_rect(rr, with_alpha(th.accent, if th.dark { 40 } else { 28 }));
             }
@@ -267,9 +283,14 @@ fn draw_select_inner(ui: &mut Ui) -> Option<(u64, usize)> {
     }
     ui.c.pop_clip();
 
+    // After the opening click's button is released, outside presses close the list.
+    if open.ignore_outside && !ui.inp.down[0] {
+        open.ignore_outside = false;
+    }
     let on_button = ui.st.active == open.wid;
+    let outside = ui.inp.pressed[0] && !box_r.contains(ui.inp.mx, ui.inp.my) && !on_button;
     let close = picked.is_some()
-        || (ui.inp.pressed[0] && !box_r.contains(ui.inp.mx, ui.inp.my) && !on_button)
+        || (outside && !open.ignore_outside)
         || ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape);
 
     if let Some(i) = picked {
@@ -297,7 +318,8 @@ pub fn pair(ui: &mut Ui, wid_base: u64, r: Rect, a: &str, b: &str, left_on: bool
         #[cfg(test)]
         super::audit::label(wid_base.wrapping_add(i as u64 + 1), label);
         let sel = left_on == on;
-        let col = ui.choice_face(br, (4 * s).min(br.h / 3), sel, &bh);
+        let rad = ui.radius().min(br.h / 3);
+        let col = ui.choice_face(br, rad, sel, &bh);
         ui.text_center(br, label, col);
         if bh.clicked && !sel {
             out = Some(on);
@@ -332,7 +354,8 @@ pub fn unit_slider(ui: &mut Ui, wid: u64, r: Rect, v: &mut f32, shown: &str, val
 mod tests {
     use super::*;
     use crate::gfx::Canvas;
-    use crate::ui::{theme, Input, Metrics, UiState};
+    use crate::platform::MouseButton;
+    use crate::ui::{id, theme, Input, Metrics, UiState};
 
     #[test]
     fn form_col_uses_longest_label() {
@@ -356,5 +379,60 @@ mod tests {
         let w = select_w(&ui, "A very long font name that would dominate the panel", 120);
         assert_eq!(w, 120);
         assert!(select_w(&ui, "Hi", 200) < 200);
+    }
+
+    #[test]
+    fn select_opens_and_picks() {
+        let mut c = Canvas::new(400, 300);
+        let mut st = UiState::default();
+        let opts = ["One", "Two", "Three", "Four"];
+        let r = Rect::new(40, 40, 120, 20);
+        let wid = id("t-sel");
+        // Press then release on the closed face to open.
+        let mut inp = Input::default();
+        inp.inside = true;
+        inp.mx = r.cx();
+        inp.my = r.cy();
+        inp.button_event(MouseButton::Left, true, r.cx(), r.cy());
+        {
+            let mut ui = Ui { c: &mut c, inp: &inp, st: &mut st, th: &theme::NEON_DARK, m: Metrics::new(1), blocked: false };
+            assert!(select(&mut ui, wid, r, &opts, 0).is_none());
+        }
+        inp.end_frame();
+        inp.button_event(MouseButton::Left, false, r.cx(), r.cy());
+        {
+            let mut ui = Ui { c: &mut c, inp: &inp, st: &mut st, th: &theme::NEON_DARK, m: Metrics::new(1), blocked: false };
+            assert!(select(&mut ui, wid, r, &opts, 0).is_none());
+            draw_select(&mut ui);
+        }
+        assert!(st.select.is_some(), "list stays open after the opening click");
+        // App clears active on release at end of frame.
+        st.active = 0;
+        inp.end_frame();
+        // Click the third row (index 2) under the face.
+        let row_y = r.bottom() + 2 + 3 + 20 * 2 + 10;
+        inp.mx = r.x + 20;
+        inp.my = row_y;
+        inp.button_event(MouseButton::Left, true, inp.mx, inp.my);
+        {
+            let mut ui = Ui { c: &mut c, inp: &inp, st: &mut st, th: &theme::NEON_DARK, m: Metrics::new(1), blocked: false };
+            let _ = select(&mut ui, wid, r, &opts, 0);
+            draw_select(&mut ui);
+        }
+        inp.end_frame();
+        inp.button_event(MouseButton::Left, false, inp.mx, inp.my);
+        {
+            let mut ui = Ui { c: &mut c, inp: &inp, st: &mut st, th: &theme::NEON_DARK, m: Metrics::new(1), blocked: false };
+            let _ = select(&mut ui, wid, r, &opts, 0);
+            draw_select(&mut ui);
+        }
+        assert_eq!(st.select_pick, Some((wid, 2)));
+        st.active = 0;
+        // Next face draw consumes the pick.
+        inp.end_frame();
+        {
+            let mut ui = Ui { c: &mut c, inp: &inp, st: &mut st, th: &theme::NEON_DARK, m: Metrics::new(1), blocked: false };
+            assert_eq!(select(&mut ui, wid, r, &opts, 0), Some(2));
+        }
     }
 }

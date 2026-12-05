@@ -2130,8 +2130,8 @@ impl Tiephoid {
         if !popped {
             if let Some(d) = self.designer.as_mut() {
                 let was = ui.blocked;
-                // (Blocked under a dialog, its own file browser included.)
-                ui.blocked = overlay;
+                // (Blocked under a dialog, its own file browser, or an open form select.)
+                ui.blocked = overlay || ui.st.select.is_some();
                 d.detached = false;
                 let res = d.draw(&mut ui);
                 if !matches!(res, designer::DesignerUi::None) {
@@ -2144,13 +2144,6 @@ impl Tiephoid {
             let was = ui.blocked;
             ui.blocked = false;
             timeline_popups::draw_cuts_dropdown(&mut ui, &mut self.editor, &mut actions);
-            ui.blocked = was;
-        }
-        // Compact form selects (export, caption style, tracking, …) in front of everything.
-        {
-            let was = ui.blocked;
-            ui.blocked = false;
-            crate::ui::form::draw_select(&mut ui);
             ui.blocked = was;
         }
         if self.editor.lib.menu.is_some() || self.editor.lib.hl_menu.is_some() {
@@ -2188,7 +2181,7 @@ impl Tiephoid {
         // The Quiet times window (over the panels, not blocking them; or in its own window).
         if let Some(w) = self.quiet_win.as_mut().filter(|_| !self.pop_windows) {
             let was = ui.blocked;
-            ui.blocked = overlay;
+            ui.blocked = overlay || ui.st.select.is_some();
             match w.draw(&mut ui, &mut self.editor) {
                 quiet::QuietUi::None => {}
                 quiet::QuietUi::Close => self.quiet_win = None,
@@ -2592,6 +2585,8 @@ impl Tiephoid {
                 answer = Some((q, i));
             }
         }
+        // Compact form selects in front of panels and dialogs (after their content).
+        crate::ui::form::draw_select(&mut ui);
         // A long export done (in the Export window or hidden): a chime and the taskbar.
         let exporting = self.export_bg.is_some() || self.export_dialog.as_ref().is_some_and(|d| d.is_running());
         match (exporting, self.export_since) {
@@ -3921,6 +3916,7 @@ impl App for Tiephoid {
                 POP_QUIET => {
                     if let Some(w) = self.quiet_win.as_mut() {
                         w.detached = true;
+                        ui.blocked = ui.st.select.is_some();
                         match w.draw(&mut ui, &mut self.editor) {
                             quiet::QuietUi::None => {}
                             quiet::QuietUi::Close => self.quiet_win = None,
@@ -3936,17 +3932,20 @@ impl App for Tiephoid {
                                 actions.push(Action::PlaySoundDb(n, db));
                             }
                         }
+                        ui.blocked = false;
                     }
                 }
                 POP_PREFS => {
                     if let Some(d) = self.prefs_dialog.as_mut() {
                         d.detached = true;
+                        ui.blocked = ui.st.select.is_some();
                         match d.draw(&mut ui, &self.prefs) {
                             PrefsResult::None => {}
                             PrefsResult::Apply(p) => actions.push(Action::ApplyPrefs(Box::new(p), false)),
                             PrefsResult::Ok(p) => actions.push(Action::ApplyPrefs(Box::new(p), true)),
                             PrefsResult::Cancel => self.prefs_dialog = None,
                         }
+                        ui.blocked = false;
                     }
                 }
                 POP_DESIGNER => {
@@ -3954,7 +3953,7 @@ impl App for Tiephoid {
                     let browsing = self.browser.as_ref().is_some_and(|b| b.for_designer);
                     if let Some(d) = self.designer.as_mut() {
                         d.detached = true;
-                        ui.blocked = browsing;
+                        ui.blocked = browsing || ui.st.select.is_some();
                         let res = d.draw(&mut ui);
                         ui.blocked = false;
                         if !matches!(res, designer::DesignerUi::None) {
@@ -3970,6 +3969,8 @@ impl App for Tiephoid {
                 POP_EXPORT => {
                     if let Some(d) = self.export_dialog.as_mut() {
                         d.detached = true;
+                        // Open compact select lists sit in front of the dialog.
+                        ui.blocked = ui.st.select.is_some();
                         match d.draw(&mut ui, &self.editor) {
                             ExportUi::None => {}
                             ExportUi::Browse => self.browser = Some(FileBrowser::export_target(&d.path)),
@@ -3981,10 +3982,13 @@ impl App for Tiephoid {
                                 self.status = "Exporting in the background".into();
                             }
                         }
+                        ui.blocked = false;
                     }
                 }
                 _ => {}
             }
+            // Compact form selects (Export / Prefs / Designer / Quiet) in front.
+            crate::ui::form::draw_select(&mut ui);
             ui.draw_tip();
             if inp.released[0] {
                 ui.st.active = 0;
