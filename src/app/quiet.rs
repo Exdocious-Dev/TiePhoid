@@ -129,6 +129,7 @@ pub fn delete_profile(name: &str) -> Result<(), String> {
 /// transition where it joins; Confirm / Finish makes them real.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SmoothCuts {
+    /// Auto transitions at all.
     pub enabled: bool,
     /// Transition id, or "*" = a random favourite (none: Cross dissolve).
     pub kind: String,
@@ -136,11 +137,42 @@ pub struct SmoothCuts {
     /// Sound with each: "" none, "*" a random favourite sound, or a file name.
     pub sound: String,
     pub sound_db: f32,
+    /// Per source (transitions::AUTO_SOURCES): transition, sound, its level.
+    pub src: [AutoSrc; 9],
+}
+
+/// One kind of cut's auto transition settings.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AutoSrc {
+    pub tr: bool,
+    pub snd: bool,
+    pub db: f32,
 }
 
 impl Default for SmoothCuts {
     fn default() -> Self {
-        SmoothCuts { enabled: false, kind: "*".into(), dur: 0.5, sound: String::new(), sound_db: -6.0 }
+        let src = std::array::from_fn(|i| {
+            let d = super::transitions::AUTO_SOURCES[i];
+            AutoSrc { tr: d.3, snd: d.4, db: d.5 }
+        });
+        SmoothCuts { enabled: false, kind: "*".into(), dur: 0.5, sound: "*".into(), sound_db: -6.0, src }
+    }
+}
+
+impl SmoothCuts {
+    /// The settings as text (saved with the project): "tr,snd,dB" per source, ";" between.
+    pub fn src_text(&self) -> String {
+        self.src.iter().map(|s| format!("{},{},{}", s.tr as u8, s.snd as u8, s.db)).collect::<Vec<_>>().join(";")
+    }
+    pub fn set_src_text(&mut self, t: &str) {
+        for (s, part) in self.src.iter_mut().zip(t.split(';')) {
+            let v: Vec<&str> = part.split(',').collect();
+            if v.len() == 3 {
+                s.tr = v[0] == "1";
+                s.snd = v[1] == "1";
+                s.db = v[2].parse().unwrap_or(s.db).clamp(-40.0, 6.0);
+            }
+        }
     }
 }
 
@@ -899,15 +931,21 @@ impl QuietWindow {
             }
             y += rh + 8 * s;
 
-            // Smooth the cuts: a transition on every cut (shown while playing).
+            // Transitions on these cuts: Auto transitions' Quiet times setting (shown while playing).
             let before = ed.smooth.clone();
+            let qi = super::transitions::src::QUIET;
             let sc = &mut ed.smooth;
-            let mut on = sc.enabled;
-            if ui.checkbox(id("quiet-smooth"), Rect::new(inner.x, y, inner.w, rh), "Add transitions to the cuts", &mut on) {
-                sc.enabled = on;
+            let mut on = sc.enabled && sc.src[qi].tr;
+            let cbr = Rect::new(inner.x, y, inner.w, rh);
+            if ui.checkbox(id("quiet-smooth"), cbr, "Add transitions to the cuts", &mut on) {
+                sc.src[qi].tr = on;
+                if on {
+                    sc.enabled = true;
+                }
             }
+            ui.tip(cbr, "Auto transitions for quiet-time cuts (the rest of Auto transitions is in the Transitions panel)");
             y += rh + 2 * s;
-            if sc.enabled {
+            if sc.enabled && sc.src[qi].tr {
                 // Dropdowns: every transition / sound, favourites on top.
                 let kind_label = if sc.kind == "*" { "Random favourite".to_string() } else { super::transitions::info(&sc.kind).map_or(sc.kind.clone(), |k| k.label.to_string()) };
                 let snd_label = match sc.sound.as_str() {
@@ -928,19 +966,20 @@ impl QuietWindow {
                 ui.text_left(Rect::new(inner.x, y, lw, rh), "Sound level", th.text);
                 let lb = Rect::new(inner.right() - 60 * s, y, 60 * s, rh);
                 let sr = Rect::new(inner.x + lw, y, inner.w - lw - vw - 66 * s, rh);
-                let mut f = (ed.smooth.sound_db + 30.0) / 36.0;
+                let mut f = (ed.smooth.src[qi].db + 30.0) / 36.0;
                 if ui.slider(id("quiet-snd-db"), sr, &mut f) {
-                    ed.smooth.sound_db = (f * 36.0 - 30.0).round();
+                    ed.smooth.src[qi].db = (f * 36.0 - 30.0).round();
+                    ed.smooth.src[qi].snd = true;
                 }
-                ui.text_right(Rect::new(sr.right(), y, vw, rh), &format!("{:+.0} dB", ed.smooth.sound_db), th.text_dim);
-                ui.tip(sr, "How loud transition sounds play; every new transition sound starts at this level");
+                ui.text_right(Rect::new(sr.right(), y, vw, rh), &format!("{:+.0} dB", ed.smooth.src[qi].db), th.text_dim);
+                ui.tip(sr, "How loud the sounds on quiet-time cuts play");
                 let snd = match ed.smooth.sound.as_str() {
                     "" | "*" => ed.fav_fx.iter().find_map(|f| f.strip_prefix("snd:").map(|s| s.to_string())),
                     n => Some(n.to_string()),
                 };
                 if ui.button(id("quiet-snd-listen"), lb, "Listen") {
                     if let Some(n) = snd {
-                        res = QuietUi::PlaySoundDb(n, ed.smooth.sound_db);
+                        res = QuietUi::PlaySoundDb(n, ed.smooth.src[qi].db);
                     }
                 }
                 y += rh + 2 * s;

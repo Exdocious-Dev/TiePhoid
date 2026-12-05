@@ -782,7 +782,7 @@ mod tests {
             xf: Default::default(),
         };
         let mut b = mk(2, 4.0);
-        b.tin = Some(super::super::transitions::Transition { kind: "dissolve".into(), dur: 1.0, sound: Some("hit.wav".into()), sound_db: -6.0, align: 0 });
+        b.tin = Some(super::super::transitions::Transition { kind: "dissolve".into(), dur: 1.0, sound: Some("hit.wav".into()), sound_db: -6.0, align: 0, auto: 0 });
         let s = sources(&[mk(1, 0.0), b], 30.0);
         assert_eq!(s.len(), 1);
         // A steady tone: its loudest 20 ms is at the very start (first window).

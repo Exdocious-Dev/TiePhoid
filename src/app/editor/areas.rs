@@ -242,6 +242,22 @@ pub fn transition_cuts(clips: &mut [Clip], points: &[f64], half_frame: f64, mut 
     n
 }
 
+/// Which Auto transitions source an area's cut belongs to (by its kind and label).
+pub fn area_source(q: &Area) -> usize {
+    use crate::app::transitions::src;
+    if q.label.starts_with("Filler") {
+        src::FILLER
+    } else if q.label.starts_with("Cut by text") {
+        src::TEXT
+    } else {
+        match q.kind {
+            MarkKind::Quiet => src::QUIET,
+            MarkKind::Review => src::SUGGEST,
+            MarkKind::Cut => src::CUT,
+        }
+    }
+}
+
 impl Editor {
     /// Closed flags as merged (start, end) ranges, in order: what playback and
     /// export leave out.
@@ -314,28 +330,32 @@ impl Editor {
     }
 
     /// The transition at each merged range's cut: an area's own (the first one
-    /// in the range that has one), else the "Add transitions to the cuts" choice.
+    /// in the range that has one), else Auto transitions' pick for the kind of
+    /// area it is (at the cut's place in what plays: the same in the preview and after Finish).
     fn range_transitions(&self, ranges: &[(f64, f64)], pick: impl Fn(&Area) -> bool) -> Vec<Option<Transition>> {
         ranges
             .iter()
-            .enumerate()
-            .map(|(i, &(a, b))| {
-                let own = self.areas.iter().filter(|q| pick(q) && q.start >= a - 1e-3 && q.end <= b + 1e-3).find_map(|q| q.tr.clone());
-                own.or_else(|| self.smooth.enabled.then(|| self.smooth_pick(i)))
+            .map(|&(a, b)| {
+                let inside: Vec<&Area> = self.areas.iter().filter(|q| pick(q) && q.start >= a - 1e-3 && q.end <= b + 1e-3).collect();
+                let own = inside.iter().find_map(|q| q.tr.clone());
+                own.or_else(|| {
+                    let src = inside.first().map_or(crate::app::transitions::src::CUT, |q| area_source(q));
+                    self.auto_pick(src, map_to_play(ranges, a), false)
+                })
             })
             .collect()
     }
 
-    /// A transition for area `i` from the defaults (kind and length from
-    /// Quiet times > Add transitions to the cuts); `with_sound` always gives it
-    /// a sound (the chosen one, a random favourite, or any).
+    /// A transition for area `i` from the Auto transitions settings (its kind
+    /// of area's sound level); `with_sound` always gives it a sound.
     pub fn default_transition(&self, i: usize, with_sound: bool) -> Transition {
-        let mut t = self.smooth_pick(i);
+        let (src, at) = self.areas.get(i).map_or((crate::app::transitions::src::CUT, 0.0), |q| (area_source(q), q.start));
+        let mut t = self.auto_pick(src, at, true).unwrap_or_default();
         if with_sound && t.sound.is_none() {
-            let favs: Vec<String> = self.fav_fx.iter().filter_map(|f| f.strip_prefix("snd:").map(|s| s.to_string())).collect();
-            t.sound = super::super::sounds::pick(&self.smooth.sound, &favs, self.smooth_seed ^ (i as u64 * 31 + 7));
-            t.sound_db = self.smooth.sound_db;
+            t.sound = self.auto_sound(src, at, true);
+            t.sound_db = self.smooth.src[src].db;
         }
+        t.auto = 0;
         t
     }
 
@@ -347,41 +367,59 @@ impl Editor {
         }
     }
 
-    /// The transition "Add transitions to the cuts" puts on cut number `i`.
-    pub fn smooth_pick(&self, i: usize) -> Transition {
+    /// A number for the cut at `at` that stays the same while other cuts come
+    /// and go (its frame), mixed with the project's seed and the source.
+    fn cut_key(&self, src: usize, at: f64) -> u64 {
+        let frame = (at * self.fps.max(1.0)).round().max(0.0) as u64;
+        (frame.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ self.smooth_seed ^ ((src as u64 + 1) << 56)).wrapping_mul(0xD6E8_FEB8_6659_FD93)
+    }
+
+    /// The auto transition for a cut made by `src` at `at` (None when Auto
+    /// transitions or that source is off; `force`: from the settings anyway).
+    /// Random choices are seeded by the project and the cut's place: the same
+    /// every time (preview = export), different from cut to cut.
+    pub fn auto_pick(&self, src: usize, at: f64, force: bool) -> Option<Transition> {
+        let set = self.smooth.src.get(src).copied()?;
+        if !force && !(self.smooth.enabled && set.tr) {
+            return None;
+        }
+        let key = self.cut_key(src, at);
         let kind = if self.smooth.kind == "*" {
             let favs: Vec<&str> = crate::app::transitions::KINDS.iter().filter(|k| self.fav_fx.iter().any(|f| f == k.id)).map(|k| k.id).collect();
-            if favs.is_empty() {
-                "dissolve".to_string()
-            } else {
-                // Spread over the favourites (stable for a given cut).
-                let h = (i as u64 ^ self.smooth_seed).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
-                favs[h as usize % favs.len()].to_string()
-            }
+            if favs.is_empty() { "dissolve".to_string() } else { favs[(key >> 33) as usize % favs.len()].to_string() }
         } else {
             self.smooth.kind.clone()
         };
-        // The sound: none, a random favourite sound, or a chosen one.
-        let sound = match self.smooth.sound.as_str() {
-            "" => None,
-            "*" => {
-                let favs: Vec<&str> = self.fav_fx.iter().filter_map(|f| f.strip_prefix("snd:")).collect();
-                if favs.is_empty() {
-                    None
-                } else {
-                    let h = ((i as u64 + 7) ^ self.smooth_seed).wrapping_mul(0xD6E8_FEB8_6659_FD93) >> 33;
-                    Some(favs[h as usize % favs.len()].to_string())
-                }
-            }
-            n => Some(n.to_string()),
-        };
-        Transition { kind, dur: self.smooth.dur, sound, sound_db: self.smooth.sound_db, align: 0 }
+        let sound = if set.snd || force { self.auto_sound(src, at, false) } else { None };
+        Some(Transition { kind, dur: self.smooth.dur, sound, sound_db: set.db, align: 0, auto: src as u8 + 1 })
+    }
+
+    /// The sound for that cut: the chosen one, else a seeded random favourite
+    /// (any sound when there are no favourites); None when set to none (`any`: one regardless).
+    fn auto_sound(&self, src: usize, at: f64, any: bool) -> Option<String> {
+        let chosen = if self.smooth.sound.is_empty() && any { "*" } else { self.smooth.sound.as_str() };
+        if chosen.is_empty() {
+            return None;
+        }
+        let favs: Vec<String> = self.fav_fx.iter().filter_map(|f| f.strip_prefix("snd:").map(|s| s.to_string())).collect();
+        super::super::sounds::pick(chosen, &favs, self.cut_key(src, at) >> 7)
+    }
+
+    /// Puts `src`'s auto transition (if it is on) on the video cuts at `points`
+    /// that have none. Part of the caller's edit; returns how many.
+    pub fn auto_at(&mut self, src: usize, points: &[f64]) -> usize {
+        if !self.smooth.enabled || !self.smooth.src.get(src).is_some_and(|s| s.tr) || points.is_empty() {
+            return 0;
+        }
+        let half = 0.5 / self.fps.max(1.0);
+        let picks: Vec<Option<Transition>> = points.iter().map(|&p| self.auto_pick(src, p, false)).collect();
+        transition_cuts(&mut self.clips, points, half, |i| picks.get(i).cloned().flatten())
     }
 
     /// Puts a transition on every video cut (one clip ending where the next
-    /// on its track starts) that has none, within `range` (None = all): the
-    /// "Add transitions to the cuts" choice (random favourite or one kind), at
-    /// the new-transition length. One undo step; returns how many.
+    /// on its track starts) that has none, within `range` (None = all), from
+    /// the Auto transitions settings (kind, length, sound) whether they are on
+    /// or not. One undo step; returns how many.
     pub fn transition_all_cuts(&mut self, range: Option<(f64, f64)>) -> usize {
         let half = 0.5 / self.fps.max(1.0);
         let mut points: Vec<f64> = self
@@ -396,10 +434,50 @@ impl Editor {
         if points.is_empty() {
             return 0;
         }
-        let dur = self.tr_dur;
-        let picks: Vec<Transition> = (0..points.len()).map(|i| Transition { dur, ..self.smooth_pick(i) }).collect();
+        // (As a split's would be: the split source's sound setting and level.)
+        let picks: Vec<Transition> = points.iter().map(|&p| self.auto_pick(crate::app::transitions::src::SPLIT, p, true).unwrap_or_default()).collect();
         self.begin_edit("Transitions on the cuts");
         transition_cuts(&mut self.clips, &points, half, |i| picks.get(i).cloned())
+    }
+
+    /// Takes every transition off (clips' and areas' own; Auto transitions
+    /// still give the flagged areas theirs while it is on). One undo step; returns how many.
+    pub fn remove_all_transitions(&mut self) -> usize {
+        let n = self.clips.iter().filter(|c| c.tin.is_some() || c.tout.is_some()).count() + self.areas.iter().filter(|q| q.tr.is_some()).count();
+        if n > 0 {
+            self.begin_edit("Remove all transitions");
+            for c in &mut self.clips {
+                c.tin = None;
+                c.tout = None;
+            }
+            for q in &mut self.areas {
+                q.tr = None;
+            }
+        }
+        n
+    }
+
+    /// A new random seed for the project: the auto transitions placed so far
+    /// (and the flagged areas') get new picks. One undo step.
+    pub fn reseed_transitions(&mut self) {
+        self.begin_edit("New transition seed");
+        let mut x = self.smooth_seed ^ std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.smooth_seed = x;
+        let picks: Vec<(usize, Option<Transition>)> = self
+            .clips
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.tin.as_ref().filter(|t| t.auto > 0).map(|t| (i, t.auto as usize - 1, c.start, t.clone())))
+            .map(|(i, src, at, old)| (i, self.auto_pick(src, at, true).map(|n| Transition { dur: old.dur, align: old.align, sound: if old.sound.is_some() { n.sound } else { None }, sound_db: old.sound_db, ..n })))
+            .collect();
+        for (i, t) in picks {
+            if t.is_some() {
+                self.clips[i].tin = t;
+            }
+        }
     }
 
     /// Adds an area over `a..b` (snapped to frames, at least MIN_SPAN).
@@ -936,6 +1014,81 @@ mod tests {
         assert_eq!(f.transitions, 1);
     }
 
+    /// Razor and Split never carry a clip's transition onto the cut they make;
+    /// they add one only when their Auto transitions source is on.
+    #[test]
+    fn splits_make_no_transition_unless_asked() {
+        use crate::app::transitions::src;
+        let mut e = Editor::default();
+        let v = e.add_track(TrackKind::Video, "V1");
+        let mut c = clip(1, v, 0.0, 10.0, 1);
+        c.tin = Some(Transition { kind: "dissolve".into(), dur: 1.0, ..Default::default() });
+        c.tout = Some(Transition { kind: "wipe_left".into(), dur: 1.0, ..Default::default() });
+        e.clips = vec![c];
+        assert!(e.razor_at(1, 4.0));
+        let left = e.clips.iter().find(|c| c.start < 1.0).unwrap();
+        let right = e.clips.iter().find(|c| c.start > 3.0).unwrap();
+        assert!(left.tin.is_some() && left.tout.is_none(), "the left piece keeps its start's transition only");
+        assert!(right.tin.is_none() && right.tout.is_some(), "the right piece keeps its end's only: none on the cut");
+        // Split (S) the same way.
+        assert!(e.split_all(7.0, None));
+        assert!(e.clips.iter().filter(|c| c.tin.is_some()).count() == 1, "still only the first clip's");
+        // Asked for: the razor's own setting gives the cut one.
+        e.smooth.enabled = true;
+        e.smooth.kind = "wind_left".into();
+        e.smooth.src[src::RAZOR].tr = true;
+        let id = e.clips.iter().find(|c| c.start > 6.0).unwrap().id;
+        assert!(e.razor_at(id, 8.5));
+        let t = e.clips.iter().find(|c| (c.start - 8.5).abs() < 0.05).and_then(|c| c.tin.clone()).expect("an auto transition");
+        assert_eq!((t.kind.as_str(), t.auto), ("wind_left", src::RAZOR as u8 + 1));
+        // Split stays off.
+        assert!(e.split_all(9.0, None));
+        assert!(e.clips.iter().find(|c| (c.start - 9.0).abs() < 0.05).unwrap().tin.is_none());
+    }
+
+    /// Random picks: the same for a cut every time (whatever other cuts come
+    /// and go), per source sound level, and a new seed changes only the auto ones.
+    #[test]
+    fn auto_picks_are_seeded_and_per_source() {
+        use crate::app::transitions::src;
+        let mut e = Editor::default();
+        e.fav_fx = vec!["dissolve".into(), "wipe_left".into(), "wind_left".into(), "iris_open".into(), "snd:A.wav".into(), "snd:B.wav".into()];
+        e.smooth.enabled = true;
+        e.smooth.src[src::QUIET].db = -14.0;
+        e.smooth.src[src::CUT].db = -5.0;
+        let a = e.auto_pick(src::QUIET, 3.0, false).unwrap();
+        assert_eq!(a, e.auto_pick(src::QUIET, 3.0, false).unwrap(), "the same cut, the same pick");
+        assert_eq!(a.sound_db, -14.0);
+        assert_eq!(e.auto_pick(src::CUT, 3.0, false).unwrap().sound_db, -5.0);
+        // Different cuts get different picks (some of many differ).
+        let kinds: std::collections::HashSet<String> = (0..40).map(|i| e.auto_pick(src::QUIET, i as f64, false).unwrap().kind).collect();
+        assert!(kinds.len() > 1, "{kinds:?}");
+        // Off sources give none; sound off gives no sound.
+        assert!(e.auto_pick(src::RAZOR, 3.0, false).is_none());
+        e.smooth.src[src::QUIET].snd = false;
+        assert!(e.auto_pick(src::QUIET, 3.0, false).unwrap().sound.is_none());
+        // A new seed: auto transitions re-picked, yours kept.
+        let v = e.add_track(TrackKind::Video, "V1");
+        let mut b1 = clip(2, v, 2.0, 2.0, 2);
+        let mut b2 = clip(3, v, 4.0, 2.0, 3);
+        b1.tin = Some(Transition { kind: "push_left".into(), dur: 0.5, ..Default::default() });
+        b2.tin = Some(Transition { kind: "dissolve".into(), dur: 0.5, auto: src::CUT as u8 + 1, ..Default::default() });
+        e.clips = vec![clip(1, v, 0.0, 2.0, 1), b1, b2];
+        let mut changed = false;
+        for _ in 0..8 {
+            e.reseed_transitions();
+            changed |= e.clips[2].tin.as_ref().unwrap().kind != "dissolve";
+            assert_eq!(e.clips[1].tin.as_ref().unwrap().kind, "push_left", "placed by hand: kept");
+        }
+        assert!(changed, "the auto one got new picks");
+        // Saved with the project: settings and seed.
+        e.smooth.src[src::FILLER].tr = true;
+        let mut back = Editor::default();
+        back.load_project_text(&e.project_text(None, false), None).unwrap();
+        assert_eq!(back.smooth, e.smooth);
+        assert_eq!(back.smooth_seed, e.smooth_seed);
+    }
+
     #[test]
     fn transitions_go_on_every_cut_once() {
         let mut e = Editor::default();
@@ -950,7 +1103,7 @@ mod tests {
     fn an_area_keeps_its_own_transition_and_sound() {
         let mut e = Editor::default();
         e.clips = vec![clip(1, 1, 0.0, 10.0, 7)];
-        let tr = Transition { kind: "wind_left".into(), dur: 0.8, sound: Some("Whoosh.wav".into()), sound_db: -3.0, align: 0 };
+        let tr = Transition { kind: "wind_left".into(), dur: 0.8, sound: Some("Whoosh.wav".into()), sound_db: -3.0, align: 0, auto: 0 };
         e.areas.push(Area { start: 2.0, end: 4.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: Some(tr.clone()) });
         // Plays with it (no "Add transitions to the cuts" needed)...
         let p = e.played_clips();

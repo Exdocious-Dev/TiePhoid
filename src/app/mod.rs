@@ -452,7 +452,7 @@ impl Tiephoid {
         ed.add_ask = p.import_ask;
         ed.add_all_audio = p.import_all_audio;
         ed.quiet.settings = quiet::QuietSettings { threshold_db: p.quiet_threshold, keep_around: p.quiet_keep, min_speech: p.quiet_min_speech, min_quiet: p.quiet_min_quiet };
-        ed.smooth = quiet::SmoothCuts { enabled: p.smooth_cuts, kind: p.smooth_kind.clone(), dur: p.smooth_dur, sound: p.smooth_sound.clone(), sound_db: p.tr_sound_db };
+        ed.smooth = quiet::SmoothCuts { enabled: p.smooth_cuts, kind: p.smooth_kind.clone(), dur: p.smooth_dur, sound: p.smooth_sound.clone(), sound_db: p.tr_sound_db, ..Default::default() };
         ed.fav_fx = p.fav_fx.clone();
         ed.tr_dur = p.tr_dur;
         ed.hold_secs = p.hold_secs;
@@ -1592,7 +1592,7 @@ impl Tiephoid {
                 let range = if sel.is_empty() { None } else { Some((sel.iter().map(|c| c.start).fold(f64::MAX, f64::min), sel.iter().map(|c| c.end()).fold(0.0, f64::max))) };
                 let n = ed.transition_all_cuts(range);
                 let what = if ed.smooth.kind == "*" { "random favourites".to_string() } else { effects_panel::label_of(&ed.smooth.kind) };
-                self.status = if n > 0 { format!("{n} transition(s) on the cuts ({what}, {:.1} s). Ctrl+Z to undo.", ed.tr_dur) } else { "No cuts without a transition here".into() };
+                self.status = if n > 0 { format!("{n} transition(s) on the cuts ({what}, {:.1} s). Ctrl+Z to undo.", ed.smooth.dur) } else { "No cuts without a transition here".into() };
             }
         }
     }
@@ -5561,6 +5561,12 @@ mod tests {
                 app.editor.program.position = 5.0;
                 app.editor.selected = vec![ids[0]];
                 app.editor.multicam_view = true;
+            }
+            // TIEPHOID_SHOT_AUTOTR=1: the Transitions panel with Auto transitions open and on.
+            if std::env::var_os("TIEPHOID_SHOT_AUTOTR").is_some() {
+                app.dock.show(crate::app::panels::PanelId::Transitions);
+                app.editor.auto_tr_open = true;
+                app.editor.smooth.enabled = true;
             }
             // TIEPHOID_SHOT_SPEED=1: the first video clip with a speed zone (fast,
             // a step into slow motion, back to normal), selected (the Inspector's rows).

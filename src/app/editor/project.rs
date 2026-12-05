@@ -41,7 +41,11 @@ pub struct LoadReport {
 
 /// A transition as "kind:seconds", plus ":sound dB:sound file" when it has a sound.
 fn tr_text(t: &crate::app::transitions::Transition) -> String {
-    let kind = if t.align == 0 { t.kind.clone() } else { format!("{}@{}", t.kind, t.align) };
+    let mut kind = if t.align == 0 { t.kind.clone() } else { format!("{}@{}", t.kind, t.align) };
+    // Put there by Auto transitions: "#source".
+    if t.auto > 0 {
+        kind = format!("{kind}#{}", t.auto);
+    }
     match &t.sound {
         Some(n) => format!("{}:{}:{}:{}", kind, t.dur, t.sound_db, n),
         None => format!("{}:{}", kind, t.dur),
@@ -51,6 +55,10 @@ fn tr_text(t: &crate::app::transitions::Transition) -> String {
 fn parse_tr(s: &str) -> Option<crate::app::transitions::Transition> {
     let mut it = s.splitn(4, ':');
     let head = it.next()?;
+    let (head, auto) = match head.split_once('#') {
+        Some((h, a)) => (h, a.parse::<u8>().unwrap_or(0).min(9)),
+        None => (head, 0),
+    };
     let (k, align) = match head.split_once('@') {
         Some((k, a)) => (k, a.parse::<i8>().unwrap_or(0).clamp(-1, 1)),
         None => (head, 0),
@@ -58,7 +66,7 @@ fn parse_tr(s: &str) -> Option<crate::app::transitions::Transition> {
     let dur: f64 = it.next()?.parse().ok()?;
     let sound_db: f32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let sound = it.next().filter(|n| !n.is_empty()).map(|n| n.to_string());
-    (!k.is_empty() && dur > 0.0).then(|| crate::app::transitions::Transition { kind: k.to_string(), dur, sound, sound_db, align })
+    (!k.is_empty() && dur > 0.0).then(|| crate::app::transitions::Transition { kind: k.to_string(), dur, sound, sound_db, align, auto })
 }
 
 /// Audio effects as "gain,fade in,fade out,high-pass,low-pass,gate,comp threshold,comp ratio,limiter" ("-" = off).
@@ -436,6 +444,17 @@ impl Editor {
             .f("rate", self.sample_rate)
             .f("adopted", self.adopted_format as u8)
             .end();
+        // Auto transitions: the settings and the project's seed (random picks stay the same).
+        let sm = &self.smooth;
+        Rec::new(&mut o, "auto_tr")
+            .f("on", sm.enabled as u8)
+            .s("kind", &sm.kind)
+            .f("dur", sm.dur)
+            .s("sound", &sm.sound)
+            .f("db", sm.sound_db)
+            .f("seed", self.smooth_seed)
+            .s("src", &sm.src_text())
+            .end();
         let base = project_path.and_then(Path::parent);
         for m in &self.media {
             let en: Vec<&str> = m.enabled.iter().map(|e| if *e { "1" } else { "0" }).collect();
@@ -698,6 +717,8 @@ impl Editor {
             snapping: self.snapping,
             follow: self.follow,
             gpu: self.gpu,
+            // (Projects from before Auto transitions were saved keep the current settings.)
+            smooth: self.smooth.clone(),
             ..Editor::default()
         };
         fresh.video.cpu_rgb = self.video.cpu_rgb;
@@ -735,6 +756,19 @@ impl Editor {
                     fresh.height = (f.u64("height", fresh.height as u64) as u32).clamp(16, 16384);
                     fresh.sample_rate = (f.u64("rate", 48_000) as u32).clamp(8_000, 384_000);
                     fresh.adopted_format = f.b("adopted", true);
+                }
+                "auto_tr" => {
+                    let sm = &mut fresh.smooth;
+                    sm.enabled = f.b("on", false);
+                    sm.kind = f.s("kind");
+                    if sm.kind.is_empty() {
+                        sm.kind = "*".into();
+                    }
+                    sm.dur = f.f64("dur", 0.5).clamp(0.1, 10.0);
+                    sm.sound = f.s("sound");
+                    sm.sound_db = f.f64("db", -6.0).clamp(-40.0, 6.0) as f32;
+                    sm.set_src_text(&f.s("src"));
+                    fresh.smooth_seed = f.u64("seed", fresh.smooth_seed);
                 }
                 "media" => {
                     let id = f.u64("id", 0);
@@ -1041,8 +1075,11 @@ mod tests {
     fn transition_placement_is_saved_and_old_ones_are_centred() {
         use crate::app::transitions::Transition;
         for align in [-1i8, 0, 1] {
-            let t = Transition { kind: "wipe_left".into(), dur: 0.75, sound: Some("Whoosh.wav".into()), sound_db: -4.0, align };
+            let t = Transition { kind: "wipe_left".into(), dur: 0.75, sound: Some("Whoosh.wav".into()), sound_db: -4.0, align, auto: 0 };
             assert_eq!(super::parse_tr(&super::tr_text(&t)), Some(t.clone()));
+            // Put there by Auto transitions: the source survives saving.
+            let ta = Transition { auto: 4, ..t.clone() };
+            assert_eq!(parse_tr(&tr_text(&ta)), Some(ta));
             let t2 = Transition { sound: None, sound_db: 0.0, ..t };
             assert_eq!(super::parse_tr(&super::tr_text(&t2)), Some(t2.clone()));
         }

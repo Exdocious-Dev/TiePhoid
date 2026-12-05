@@ -475,29 +475,7 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
                 out.push(Action::FxPrefsChanged);
             }
             y += rh + 2 * s;
-            // Which transition and sound "every cut" uses (shared with Quiet times).
-            let kind_label = if ed.smooth.kind == "*" { "Random favourite".to_string() } else { super::transitions::info(&ed.smooth.kind).map_or(ed.smooth.kind.clone(), |k| k.label.to_string()) };
-            let snd_label = match ed.smooth.sound.as_str() {
-                "" => "No sound".to_string(),
-                "*" => "Random favourite sound".to_string(),
-                n => n.rsplit_once('.').map_or(n, |(a, _)| a).to_string(),
-            };
-            let lw = 80 * s;
-            for (k, label, value) in [(0u8, "Transition", kind_label), (1, "Sound", snd_label)] {
-                ui.text_left(Rect::new(x0, y, lw, rh), label, th.text_dim);
-                let dr = Rect::new(x0 + lw, y, inner_w - lw, rh);
-                if ui.button(id_n("fx-cuts-dd", k as usize), dr, &format!("{value}  v")) {
-                    ed.cuts_dd = if ed.cuts_dd.is_some_and(|d| d.0 == k) { None } else { Some((k, dr.x, dr.bottom())) };
-                }
-                ui.tip(dr, if k == 0 { "The transition \"every cut\" (and Quiet times) puts on the cuts; favourites (the star) are on top" } else { "A sound with each of those transitions; favourites are on top" });
-                y += rh + 2 * s;
-            }
-            let br = Rect::new(x0, y, inner_w, rh);
-            if ui.button(id("fx-all-cuts"), br, "Put transitions on every cut") {
-                out.push(Action::TransitionCuts);
-            }
-            ui.tip(br, "The transition (and sound) chosen above on every cut that has none (only within the selected clips, if any). Ctrl+Z undoes it.");
-            y += rh + 6 * s;
+            y = auto_section(ui, ed, x0, y, inner_w, list.w, list.x, out);
         }
         let key = format!("{tab_key}:{name}");
         let mut open = !ed.fx_closed.contains(&key);
@@ -2215,4 +2193,148 @@ mod tests {
         assert_ne!(thumb("p_multiply", TileKind::Position, false, 0.0).0, thumb("p_normal", TileKind::Position, false, 0.0).0);
         assert_ne!(thumb("k_green", TileKind::Position, false, 0.0).0, thumb("p_normal", TileKind::Position, false, 0.0).0);
     }
+}
+
+/// The Auto transitions section (closed by default): whether cuts get
+/// transitions by themselves, which kinds of cut do (each with its own sound
+/// and level), the transition, sound and length used, the project's seed,
+/// and buttons to add transitions to every cut or remove them all. Returns
+/// where the next row goes.
+#[allow(clippy::too_many_arguments)]
+fn auto_section(ui: &mut Ui, ed: &mut Editor, x0: i32, mut y: i32, inner_w: i32, list_w: i32, list_x: i32, out: &mut Vec<Action>) -> i32 {
+    let th = ui.th;
+    let s = ui.s();
+    let rh = ui.m.row_h;
+    let mut open = ed.auto_tr_open;
+    ui.section(id("fx-auto-head"), Rect::new(list_x, y, list_w, rh), "Auto transitions", &mut open);
+    ed.auto_tr_open = open;
+    y += rh + 2 * s;
+    if !open {
+        return y + 4 * s;
+    }
+    let before = (ed.smooth.clone(), ed.smooth_seed);
+    let mut on = ed.smooth.enabled;
+    let cr = Rect::new(x0, y, inner_w, rh);
+    if ui.checkbox(id("fx-auto-on"), cr, "Auto transitions", &mut on) {
+        ed.record_edit(if on { "Auto transitions on" } else { "Auto transitions off" });
+        ed.smooth.enabled = on;
+    }
+    ui.tip(cr, "On: the kinds of cut ticked below get a transition (and sound) by themselves. What the preview plays is what exports.");
+    y += rh + 4 * s;
+    if ed.smooth.enabled {
+        // The transition and sound used (favourites on top in the lists).
+        let kind_label = if ed.smooth.kind == "*" { "Random favourite".to_string() } else { super::transitions::info(&ed.smooth.kind).map_or(ed.smooth.kind.clone(), |k| k.label.to_string()) };
+        let snd_label = match ed.smooth.sound.as_str() {
+            "" => "No sound".to_string(),
+            "*" => "Random favourite sound".to_string(),
+            n => n.rsplit_once('.').map_or(n, |(a, _)| a).to_string(),
+        };
+        let lw = 80 * s;
+        for (k, label, value) in [(0u8, "Transition", kind_label), (1, "Sound", snd_label)] {
+            ui.text_left(Rect::new(x0, y, lw, rh), label, th.text_dim);
+            let dr = Rect::new(x0 + lw, y, inner_w - lw, rh);
+            if ui.button(id_n("fx-cuts-dd", k as usize), dr, &format!("{value}  v")) {
+                ed.cuts_dd = if ed.cuts_dd.is_some_and(|d| d.0 == k) { None } else { Some((k, dr.x, dr.bottom())) };
+            }
+            ui.tip(dr, if k == 0 { "The transition auto transitions use; a random favourite (the star) is picked per cut, the same every time" } else { "The sound with them, for the kinds of cut whose sound is on below" });
+            y += rh + 2 * s;
+        }
+        // Length and the seed.
+        let bw = rh;
+        ui.text_left(Rect::new(x0, y, lw, rh), "Length", th.text_dim);
+        let lx = x0 + lw;
+        if ui.button(id("fx-auto-len-m"), Rect::new(lx, y + s, bw, rh - 2 * s), "-") {
+            ed.record_edit("Auto transition length");
+            ed.smooth.dur = ((ed.smooth.dur - 0.1) * 10.0).round().max(1.0) / 10.0;
+        }
+        ui.text_center(Rect::new(lx + bw, y, 54 * s, rh), &format!("{:.1} s", ed.smooth.dur), th.text);
+        if ui.button(id("fx-auto-len-p"), Rect::new(lx + bw + 54 * s, y + s, bw, rh - 2 * s), "+") {
+            ed.record_edit("Auto transition length");
+            ed.smooth.dur = ((ed.smooth.dur + 0.1) * 10.0).round().min(40.0) / 10.0;
+        }
+        y += rh + 2 * s;
+        ui.text_left(Rect::new(x0, y, lw, rh), "Seed", th.text_dim);
+        let sr = Rect::new(x0 + lw, y, inner_w - lw - 100 * s, rh);
+        ui.text_left(sr, &format!("{:08X}", (ed.smooth_seed >> 32) as u32 ^ ed.smooth_seed as u32), th.text);
+        ui.tip(sr, "Random picks (which favourite, which sound) come from this: made with the project and saved with it, so they stay the same every time you open it");
+        let nb = Rect::new(x0 + inner_w - 96 * s, y, 96 * s, rh);
+        if ui.button(id("fx-auto-seed"), nb, "New seed") {
+            ed.reseed_transitions();
+            out.push(Action::Notify("A new seed: auto transitions got new random picks (Ctrl+Z puts the old ones back)".into()));
+        }
+        ui.tip(nb, "Not happy with the random picks? New ones for every auto transition (yours placed by hand stay)");
+        y += rh + 6 * s;
+        // Per kind of cut: transition on, sound on, sound level. Narrow panels
+        // put each name on its own line, the switches under it.
+        let (cw, lvw) = (56 * s, 2 * bw + 50 * s);
+        let longest = super::transitions::AUTO_SOURCES.iter().map(|a| ui.measure(a.1)).max().unwrap_or(0) + 8 * s;
+        let controls = 2 * (cw + 4 * s) + lvw;
+        let stacked = longest + controls > inner_w;
+        let name_w = if stacked { inner_w } else { inner_w - controls };
+        let col_t = if stacked { x0 + 12 * s } else { x0 + name_w };
+        let col_s = col_t + cw + 4 * s;
+        let col_l = col_s + cw + 4 * s;
+        if !stacked {
+            ui.text_left(Rect::new(x0, y, name_w, rh), "Cut made by", th.text_faint);
+        }
+        ui.text_center(Rect::new(col_t, y, cw, rh), "Transition", th.text_faint);
+        ui.text_center(Rect::new(col_s, y, cw, rh), "Sound", th.text_faint);
+        ui.text_center(Rect::new(col_l, y, lvw, rh), "Level", th.text_faint);
+        y += rh + 2 * s;
+        for (i, (_, name, what, _, _, _)) in super::transitions::AUTO_SOURCES.iter().enumerate() {
+            let nr = Rect::new(x0, y, name_w, rh);
+            ui.text_left(nr, name, th.text);
+            ui.tip(nr, what);
+            if stacked {
+                y += rh;
+            }
+            let set = ed.smooth.src[i];
+            let tr_r = Rect::new(col_t, y, cw, rh);
+            if super::timeline_popups::chip(ui, id_n("fx-auto-tr", i), tr_r, if set.tr { "On" } else { "Off" }, set.tr) {
+                ed.record_edit("Auto transition on / off");
+                ed.smooth.src[i].tr = !set.tr;
+            }
+            ui.tip(tr_r, "A transition on these cuts by itself");
+            let sn_r = Rect::new(col_s, y, cw, rh);
+            if super::timeline_popups::chip(ui, id_n("fx-auto-snd", i), sn_r, if set.snd { "On" } else { "Off" }, set.snd) {
+                ed.record_edit("Auto transition sound on / off");
+                ed.smooth.src[i].snd = !set.snd;
+            }
+            ui.tip(sn_r, "A sound with those transitions (at the level beside it)");
+            let mb = Rect::new(col_l, y + s, bw, rh - 2 * s);
+            let vb = Rect::new(col_l + bw, y, 50 * s, rh);
+            let pb = Rect::new(col_l + bw + 50 * s, y + s, bw, rh - 2 * s);
+            ui.text_center(vb, &format!("{:+.0} dB", set.db), if set.snd { th.text } else { th.text_faint });
+            ui.tip(vb, "How loud this kind of cut's sound plays (subtle ones lower)");
+            let (minus, plus) = (ui.button(id_n("fx-auto-dbm", i), mb, "-"), ui.button(id_n("fx-auto-dbp", i), pb, "+"));
+            if minus || plus {
+                ed.record_edit("Auto transition sound level");
+                ed.smooth.src[i].db = (set.db + if plus { 1.0 } else { -1.0 }).clamp(-40.0, 6.0);
+            }
+            y += rh + if stacked { 6 * s } else { 2 * s };
+        }
+        if ed.smooth.sound.is_empty() && ed.smooth.src.iter().any(|a| a.tr && a.snd) {
+            ui.text_left(Rect::new(x0, y, inner_w, rh), "Sound is set to No sound: pick one above to hear them", th.caution_text);
+            y += rh;
+        }
+        y += 4 * s;
+    }
+    // Whole-project buttons (on or off).
+    let half = (inner_w - 4 * s) / 2;
+    let ab = Rect::new(x0, y, half, rh);
+    if ui.button(id("fx-all-cuts"), ab, "Add to every cut") {
+        out.push(Action::TransitionCuts);
+    }
+    ui.tip(ab, "The transition (and sound) set above on every place two clips meet that has none (only within the selected clips, if any). Ctrl+Z undoes it.");
+    let rb = Rect::new(x0 + half + 4 * s, y, inner_w - half - 4 * s, rh);
+    if ui.button(id("fx-remove-all-tr"), rb, "Remove all transitions") {
+        let n = ed.remove_all_transitions();
+        out.push(Action::Notify(if n > 0 { format!("Removed {n} transition(s). Ctrl+Z puts them back{}", if ed.smooth.enabled { " (auto transitions on flagged areas stay while Auto transitions is on)" } else { "" }) } else { "No transitions to remove".into() }));
+    }
+    ui.tip(rb, "Takes every transition off the clips (yours and auto ones). One undo step.");
+    y += rh + 6 * s;
+    if (ed.smooth.clone(), ed.smooth_seed) != before {
+        out.push(Action::FxPrefsChanged);
+    }
+    y
 }

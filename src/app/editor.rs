@@ -486,6 +486,9 @@ struct Snapshot {
     titles: Vec<super::titles::Title>,
     highlights: Vec<super::highlights::Highlight>,
     compounds: Vec<super::compound::Compound>,
+    /// Auto transitions settings and the project seed (picks follow them).
+    smooth: super::quiet::SmoothCuts,
+    smooth_seed: u64,
 }
 
 /// A transport (play head + play state) - used by both monitors.
@@ -855,6 +858,8 @@ pub struct Editor {
     pub quiet_dd: Option<(u8, i32, i32)>,
     /// The Transitions panel's "every cut" dropdown open: (0 = transition, 1 = sound, x, y).
     pub cuts_dd: Option<(u8, i32, i32)>,
+    /// The Transitions panel's Auto transitions section is open (closed by default).
+    pub auto_tr_open: bool,
     /// A level point being dragged: (track, index).
     pub level_drag: Option<(usize, usize)>,
     /// A duck handle being dragged: (track, duck, part 0 start / 1 end / 2 level, fades with Ctrl).
@@ -1082,6 +1087,7 @@ impl Default for Editor {
             clip_sub: None,
             quiet_dd: None,
             cuts_dd: None,
+            auto_tr_open: false,
             smooth: Default::default(),
             smooth_seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             fav_fx: Vec::new(),
@@ -1318,6 +1324,8 @@ impl Editor {
             compounds: self.compounds.clone(),
             titles: self.titles.clone(),
             highlights: self.highlights.clone(),
+            smooth: self.smooth.clone(),
+            smooth_seed: self.smooth_seed,
         }
     }
 
@@ -1335,6 +1343,8 @@ impl Editor {
         self.compounds = s.compounds;
         self.titles = s.titles;
         self.highlights = s.highlights;
+        self.smooth = s.smooth;
+        self.smooth_seed = s.smooth_seed;
     }
 
     /// An undo step for an edit made by the caller (panels, effects).
@@ -2389,6 +2399,16 @@ impl Editor {
         self.delete_clips(&sel)
     }
 
+    /// The Razor tool's cut: `split_at`, plus the Razor's auto transition when that is on.
+    pub fn razor_at(&mut self, clip: u64, t: f64) -> bool {
+        if !self.split_at(clip, t) {
+            return false;
+        }
+        let t = self.snap_frame(t);
+        self.auto_at(crate::app::transitions::src::RAZOR, &[t]);
+        true
+    }
+
     /// Split the clip group under `clip` at time `t`.
     pub fn split_at(&mut self, clip: u64, t: f64) -> bool {
         let t = self.snap_frame(t);
@@ -2418,8 +2438,11 @@ impl Editor {
                 r.in_point = c.piece_in(t, c.end());
                 r.dur = c.end() - t;
                 r.start = t;
+                // The pieces keep only their own ends' transitions: the cut itself has none.
+                r.tin = None;
                 c.in_point = c.piece_in(c.start, t);
                 c.dur = t - c.start;
+                c.tout = None;
                 new_clips.push(r);
             }
         }

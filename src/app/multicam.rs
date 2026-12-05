@@ -173,6 +173,8 @@ impl Editor {
         self.clips.push(n);
         // Two pieces of the same angle side by side become one.
         self.join_multicam_pieces(track);
+        // The switch is a cut: an auto transition there if that's on.
+        self.auto_at(crate::app::transitions::src::MULTICAM, &[t]);
         self.update_duration_pub();
         format!("Angle {} ({name}) from {}", k + 1, self.timecode(t))
     }

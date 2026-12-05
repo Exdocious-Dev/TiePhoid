@@ -723,7 +723,12 @@ impl Editor {
     /// Cuts the clips under `t` (only those in `only`, if given; never on
     /// locked tracks). Each cut group becomes two linked groups.
     pub fn split_all(&mut self, t: f64, only: Option<&[u64]>) -> bool {
-        self.split_all_inner(t, only, true)
+        if !self.split_all_inner(t, only, true) {
+            return false;
+        }
+        let t = self.snap_frame(t);
+        self.auto_at(crate::app::transitions::src::SPLIT, &[t]);
+        true
     }
 
     /// `split_all`, recording its own undo step or not (when part of a bigger edit).
@@ -765,8 +770,11 @@ impl Editor {
                 right.in_point = c.piece_in(t, c.end());
                 right.dur -= left;
                 right.link = nl;
+                // The pieces keep only their own ends' transitions: the cut itself has none.
+                right.tin = None;
                 self.clips[i].dur = left;
                 self.clips[i].in_point = c.piece_in(c.start, t);
+                self.clips[i].tout = None;
                 added.push(right);
             }
         }
@@ -803,6 +811,8 @@ impl Editor {
                 }
                 self.shift_marks_after(b, d);
             }
+            // Where the stretch closed up: a cut (an auto transition if that's on).
+            self.auto_at(crate::app::transitions::src::DELETE, &[a]);
         }
         self.selected.clear();
         self.update_duration();
@@ -859,7 +869,28 @@ impl Editor {
         }
         self.begin_edit(&format!("Ripple delete {} clip(s)", ids.len()));
         self.clips.retain(|c| !ids.contains(&c.id));
+        // Where each stretch closes up (each moved back by the stretches before it).
+        let mut merged: Vec<(f64, f64)> = Vec::new();
+        let mut sorted = spans.clone();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (a, b) in sorted {
+            match merged.last_mut() {
+                Some(l) if a <= l.1 + EPS => l.1 = l.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        let mut gone = 0.0;
+        let points: Vec<f64> = merged
+            .iter()
+            .map(|&(a, b)| {
+                let p = a - gone;
+                gone += b - a;
+                p
+            })
+            .collect();
         self.close_spans(spans);
+        // A cut at each (an auto transition if that's on; only where two clips now meet).
+        self.auto_at(crate::app::transitions::src::DELETE, &points);
         self.selected.clear();
         self.update_duration();
         ids.len()

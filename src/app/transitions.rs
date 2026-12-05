@@ -22,6 +22,36 @@ pub struct Transition {
     /// Where it sits on a cut: -1 before it (ends on the cut), 0 centred,
     /// 1 after it (starts on the cut).
     pub align: i8,
+    /// Put there by Auto transitions: 1 + the source (AUTO_SOURCES); 0 placed by hand.
+    pub auto: u8,
+}
+
+/// What makes cuts that Auto transitions can give a transition (and sound):
+/// (id, name, what it is, transition on by default, sound on by default, sound dB).
+/// Razor and split are manual edits: off unless asked for.
+pub const AUTO_SOURCES: [(&str, &str, &str, bool, bool, f32); 9] = [
+    ("razor", "Razor slices", "Cuts made with the Razor tool (R)", false, false, -8.0),
+    ("split", "Split at playhead", "Cuts made with Split (S)", false, false, -8.0),
+    ("quiet", "Quiet times", "Where quiet stretches are cut out", true, true, -10.0),
+    ("cut", "Cut areas", "Areas you marked to cut (Cut area tool, F)", true, true, -8.0),
+    ("filler", "Filler words", "Where Cut fillers takes out \"um\", \"uh\"...", false, true, -16.0),
+    ("text", "Edit by text", "Words deleted in the Transcript, cut from the video", false, true, -14.0),
+    ("suggest", "Suggested cuts", "Retakes, foul words and reviewers' suggestions, when cut", true, true, -12.0),
+    ("delete", "Delete In to Out / ripple", "Where a deleted stretch closes up", false, false, -8.0),
+    ("multicam", "Multicam switches", "Cuts between camera angles", false, false, -10.0),
+];
+
+/// Source numbers (indexes into AUTO_SOURCES).
+pub mod src {
+    pub const RAZOR: usize = 0;
+    pub const SPLIT: usize = 1;
+    pub const QUIET: usize = 2;
+    pub const CUT: usize = 3;
+    pub const FILLER: usize = 4;
+    pub const TEXT: usize = 5;
+    pub const SUGGEST: usize = 6;
+    pub const DELETE: usize = 7;
+    pub const MULTICAM: usize = 8;
 }
 
 impl Transition {

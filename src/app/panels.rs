@@ -2388,7 +2388,7 @@ Put the file back, or use Replace media."));
                         }
                     }
                     ui.c.pop_clip();
-                    if pressed && ed.split_at(cid, t) {
+                    if pressed && ed.razor_at(cid, t) {
                         out.push(Action::Notify(format!("Split at {}", ed.timecode(t))));
                     }
                 }
@@ -5006,7 +5006,7 @@ mod tests {
         }
         save("captions.png", &c, 600, 560);
         // An area's menu (with its own transition) and a transition's menu.
-        h.ed.areas[0].tr = Some(crate::app::transitions::Transition { kind: "wind_left".into(), dur: 0.5, sound: Some("Whoosh.wav".into()), sound_db: -6.0, align: 0 });
+        h.ed.areas[0].tr = Some(crate::app::transitions::Transition { kind: "wind_left".into(), dur: 0.5, sound: Some("Whoosh.wav".into()), sound_db: -6.0, align: 0, auto: 0 });
         for (name, which) in [("areamenu.png", 0), ("trmenu.png", 1)] {
             let mut c = Canvas::new(700, 520);
             if which == 0 {
