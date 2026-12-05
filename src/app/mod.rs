@@ -5209,7 +5209,7 @@ mod tests {
         // (window w, h, UI scale)
         let sizes = [(800, 500, 1), (1024, 640, 1), (1280, 720, 1), (1366, 768, 1), (1440, 860, 1), (1600, 900, 1), (1920, 1080, 1), (2560, 1440, 2), (3840, 2160, 2)];
         let mut found: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-        let states: Vec<&str> = vec!["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "library-view", "library-prompt", "team", "save-conflict"];
+        let states: Vec<&str> = vec!["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking"];
         for state in &states {
             // Set the state up.
             app.home = None;
@@ -5294,6 +5294,25 @@ mod tests {
                         f.set("Too long, trim");
                         app.editor.area_note = Some((i, f));
                     }
+                })),
+                "tracking" => variants.push(Box::new(|app: &mut Tiephoid| {
+                    // The tracking panel with two tracked subjects (a box and a point), the Zoom drive.
+                    use crate::app::tracker::TrackPt;
+                    app.dock.show(crate::app::panels::PanelId::Tracking);
+                    let Some(c) = app.editor.clips.iter().find(|c| c.kind == crate::app::editor::TrackKind::Video).cloned() else { return };
+                    app.editor.selected = vec![c.id];
+                    app.editor.track_drive = 4;
+                    app.editor.track_frame = 2;
+                    app.editor.subjects.clear();
+                    app.editor.subject_sel = 0;
+                    let a = app.editor.pick_subject(c.id, c.in_point, (0.3, 0.5, 0.12, 0.2), false);
+                    app.editor.subject_sel = 0;
+                    app.editor.pick_subject(c.id, c.in_point, (0.7, 0.3, 0.0, 0.0), true);
+                    for q in app.editor.subjects.iter_mut() {
+                        q.path = (0..48).map(|k| TrackPt { t: c.in_point + k as f64 / 12.0, x: q.at.0 + k as f32 * 0.002, y: q.at.1, sure: if k % 7 == 0 { 0.2 } else { 0.9 }, size: 1.0, turn: 0.0 }).collect();
+                    }
+                    app.editor.subject_sel = a;
+                    app.editor.program.position = c.start + 1.0;
                 })),
                 "areas-quiet" => variants.push(Box::new(|app: &mut Tiephoid| {
                     app.dock.show(crate::app::panels::PanelId::Areas);
