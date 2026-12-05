@@ -5,7 +5,7 @@
 **A video editor for creators, written from scratch.**<br>
 One download, nothing to install, every format read by its own code.
 
-`v0.1.4` · `pre-release` · `Windows` · `Linux (in progress)` · `0 dependencies` · `GPL-3.0`
+`v0.2.0` · `pre-release` · `Windows` · `Linux (in progress)` · `0 dependencies` · `GPL-3.0`
 
 <br>
 
@@ -60,9 +60,11 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 - **Speed ramps** drawn like volume zones: the timeline stretches where a ramp plays, so nothing moves under the
   pointer and everything on the footage stays with it; speed 0.25x to 4x, freeze frames, Reverse, keep pitch
 - **Edit by text** (delete words in the transcript to cut them), **cut fillers**, multicam, hold the last frame
+- **Compound clips** (several clips folded into one block that edits as one), adjustment layers graded as one picture
 - Position, size, crop, turn, opacity and blend modes, all keyframed; adjustment layers
 - Masks (rectangle, ellipse, path), chroma key, **subject tracking** with its own panel and preview (an overlay,
-  a mask or the vertical crop follows the subject, smoothly)
+  a mask, a title or the vertical crop follows the subject, smoothly); the preview shows what a vertical 9:16 crop
+  or a zoom around the subject keeps and how far it moves
 - **Reframe for vertical**, stabilization, scene detection; scrubbing with sound, J / L shuttle
 
 </td>
@@ -76,7 +78,9 @@ Your work stays yours: projects (`.tieproj`) are plain files, never encrypted. S
 - Scopes: waveform, vectorscope, histogram
 - **Match colours** to the clip before; picture and sound effects placed over part of a clip
 - Colour floaters for a flash, a dream or a blurry wake-up
-- 35 transitions, each with an optional sound
+- 35 transitions, each with an optional sound; subtle cue sounds (page slide, rub, blow, suck)
+- **Auto transitions** per kind of cut (quiet times, cut areas, fillers, razor, split...), each with its own sound
+  level; random picks seeded per project, so the preview is always the export
 
 </td>
 <td valign="top">

@@ -3,6 +3,8 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+
+## [0.2.0] (pre-release)
 - **Fixed:** cutting a clip with the Razor or Split (S) no longer puts a transition on the cut: the clip's own transitions stay at its ends.
 - **Added:** Auto transitions (Transitions panel, a section closed until you open it): on / off for the whole project, then per kind of cut (Razor slices, Split, Quiet times, Cut areas, Filler words, Edit by text, Suggested cuts, Delete In to Out / ripple delete, Multicam switches) whether it gets a transition and a sound, each with its own sound level. Razor and Split are off by default. Random picks come from a seed made with the project and saved with it, so they stay the same (the preview is the export); New seed re-rolls them. Add to every cut and Remove all transitions work on the whole project.
 - **Added:** five subtle transition sounds for small changes: Page slide, Page slide soft, Rub, Blow and Suck (quieter than the others, to sit under speech). Folders from before get new built-in sounds once; one you delete stays deleted.

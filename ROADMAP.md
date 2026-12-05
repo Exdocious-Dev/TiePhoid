@@ -24,6 +24,9 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Done
 
+- **Auto transitions** per kind of cut, each with its own sound level, random but the same every time
+  (seeded per project); razor and split cuts stay plain. Subtle cue sounds: page slide, rub, blow, suck.
+- **Tracking preview**: what a vertical crop or a zoom around the subject keeps, and how far it moves.
 - **Subject tracking panel**: pick the subject with a box on its own preview, see the tracked path and how sure the
   tracker was, set how smoothly overlays, masks, vertical reframing and titles follow it.
 - **Compound clips**, titles that follow a subject, adjustment layers graded as one picture; Speed, Keyframe and
