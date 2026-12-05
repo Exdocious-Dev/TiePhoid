@@ -1,8 +1,14 @@
 //! The Subject / tracking panel: the subject's clip at the playhead on its
-//! own preview, where a box is drawn around the subject; the tracked path over
-//! it (green where the tracker was sure, orange where not, a dot per keyframe);
-//! what the track drives (an overlay's place, the clip's mask, or the vertical
-//! reframe), how smoothly it follows, and track forward / back / both ways.
+//! own preview, where boxes are dragged around subjects or points clicked
+//! (several per clip; the panel works on one at a time). Each tracked path is
+//! drawn over it (green where the tracker was sure, orange where unsure, red
+//! where it lost the subject), live while tracking; dragging a subject's
+//! marker corrects its path there, and tracking again from the playhead
+//! re-tracks from the corrected place. A strip under the picture shows how
+//! sure the track was over the whole clip. What the track drives: an
+//! overlay's place, the clip's mask, a title, a vertical 9:16 crop or a zoom
+//! (with a push-in from a start to an end zoom); Switch here hands the
+//! framing over to another subject from the playhead on.
 //!
 //! The preview also shows the framing that following gives (only here: the
 //! program monitor shows nothing but the picture): the followed subject's
@@ -12,8 +18,40 @@
 
 use super::editor::Editor;
 use super::menu::Action;
+use super::track::Subject;
+use super::tracker::{TrackPt, LOST};
 use crate::gfx::{with_alpha, Rect};
 use crate::ui::{id, id_n, Ui};
+
+/// A look's colour by how sure the tracker was.
+fn sure_col(ui: &Ui, sure: f32) -> u32 {
+    if sure < LOST {
+        ui.th.warn_text
+    } else if sure < 0.6 {
+        ui.th.orange
+    } else {
+        ui.th.accent
+    }
+}
+
+/// A [-] value [+] stepper at `x` (label first); returns -1, 0 or +1 and the right edge.
+fn stepper(ui: &mut Ui, wid: &str, x: i32, y: i32, label: &str, label_w: i32, val: &str, tip: &str) -> (i32, i32) {
+    let (s, rh) = (ui.s(), ui.m.row_h);
+    let th = ui.th;
+    ui.text_left(Rect::new(x, y, label_w, rh), label, th.text_dim);
+    let mb = Rect::new(x + label_w, y, rh, rh);
+    let vb = Rect::new(mb.right() + 2 * s, y, 50 * s, rh);
+    let pb = Rect::new(vb.right() + 2 * s, y, rh, rh);
+    ui.tip(Rect::new(x, y, pb.right() - x, rh), tip);
+    ui.text_center(vb, val, th.text);
+    let (m, p) = (ui.button(id_n(wid, 0), mb, "-"), ui.button(id_n(wid, 1), pb, "+"));
+    (p as i32 - m as i32, pb.right())
+}
+
+/// Width a stepper takes.
+fn stepper_w(ui: &Ui, label_w: i32) -> i32 {
+    label_w + 2 * ui.m.row_h + 54 * ui.s()
+}
 
 pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let th = ui.th;
@@ -26,24 +64,32 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         return;
     }
     let t = ed.program.position;
-    // Settings and buttons take the bottom; the preview the rest.
-    let ctrl_h = 6 * (rh + 4 * s) + 8 * s;
+    // Settings and buttons take the bottom; the preview (and its sureness strip) the rest.
+    let gap = 4 * s;
+    let ctrl_h = 7 * (rh + gap) + 8 * s;
     let (view, ctrl) = if inner.h > ctrl_h + 60 * s { (Rect::new(inner.x, inner.y, inner.w, inner.h - ctrl_h), Rect::new(inner.x, inner.bottom() - ctrl_h, inner.w, ctrl_h)) } else { (Rect::default(), inner) };
     let base = ed.subject_base(t);
+    // The live path while this clip is being tracked.
+    let live: Vec<TrackPt> = match (&ed.tracking, &base) {
+        (Some(j), Some(b)) if j.base == b.id => j.live.lock().map(|l| l.clone()).unwrap_or_default(),
+        _ => Vec::new(),
+    };
     // ---- the preview
     if view.h > 20 * s {
-        ui.c.fill_round_rect(view, 4 * s, th.panel_alt);
+        let strip_h = 8 * s;
+        let pv = Rect::new(view.x, view.y, view.w, view.h - strip_h - gap);
+        ui.c.fill_round_rect(pv, 4 * s, th.panel_alt);
         match &base {
-            None => ui.text_center(view, "Select a clip: an overlay over the subject's clip, or the clip itself", th.text_faint),
+            None => ui.text_center(pv, "Select a clip: an overlay over the subject's clip, or the clip itself", th.text_faint),
             Some(b) => {
                 let m = ed.media_item(b.media).cloned();
                 let (vw, vh) = m.as_ref().and_then(|m| m.info.video().map(|v| (v.width as i32, v.height as i32))).unwrap_or((16, 9));
-                let (mut w, mut h) = (view.w - 8 * s, (view.w - 8 * s) * vh.max(1) / vw.max(1));
-                if h > view.h - 8 * s {
-                    h = view.h - 8 * s;
+                let (mut w, mut h) = (pv.w - 8 * s, (pv.w - 8 * s) * vh.max(1) / vw.max(1));
+                if h > pv.h - 8 * s {
+                    h = pv.h - 8 * s;
                     w = h * vw.max(1) / vh.max(1);
                 }
-                let pic = view.center_sized(w.max(1), h.max(1));
+                let pic = pv.center_sized(w.max(1), h.max(1));
                 let src_t = b.src_at(t.clamp(b.start, b.end() - 1e-3));
                 if let Some(m) = &m {
                     if let super::video::FrameState::Ready(f) | super::video::FrameState::Pending(Some(f)) = ed.video.frame_at(b.media, b.stream, &m.info.path, src_t) {
@@ -54,97 +100,195 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                     }
                 }
                 let to_px = |x: f32, y: f32| (pic.x + (x * pic.w as f32) as i32, pic.y + (y * pic.h as f32) as i32);
-                // The subject now (on the tracked path, else the box drawn) and the framing around it.
-                let subject = subject_at(ed, b.id, src_t);
-                draw_framing(ui, pic, ed.track_frame, ed.track_zoom, (vw.max(1) as f32, vh.max(1) as f32), subject.map(|s| (s.0, s.1)));
-                // The last track on this clip: its path, coloured by how sure it was.
-                if ed.track_path.0 == b.id {
-                    let pts = &ed.track_path.1;
-                    for w2 in pts.windows(2) {
-                        let ((x0, y0), (x1, y1)) = (to_px(w2[0].1, w2[0].2), to_px(w2[1].1, w2[1].2));
-                        let col = if w2[1].3 > 0.6 { th.accent } else { th.orange };
+                let share = |mx: i32, my: i32| (((mx - pic.x) as f32 / pic.w.max(1) as f32).clamp(0.0, 1.0), ((my - pic.y) as f32 / pic.h.max(1) as f32).clamp(0.0, 1.0));
+                let subs: Vec<Subject> = ed.subjects.iter().filter(|q| q.clip == b.id).cloned().collect();
+                let sel = ed.subject_sel;
+                // The framing around the panel's subject (zoom at this point of a push-in).
+                let active = subs.iter().find(|q| q.id == sel);
+                if let Some(a) = active {
+                    let (x, y, _, size) = a.at_time(src_t);
+                    let z = zoom_at(ed, a, src_t) / if ed.track_set.size { size.max(0.2) } else { 1.0 };
+                    draw_framing(ui, pic, ed.track_frame, z.max(1.0), (vw.max(1) as f32, vh.max(1) as f32), Some((x, y)));
+                }
+                // Every subject's path and where it is now (the panel's one bright, the rest faint).
+                for q in &subs {
+                    let on = q.id == sel;
+                    for w2 in q.path.windows(2) {
+                        if w2[1].t - w2[0].t > 0.5 {
+                            continue; // (a gap: not tracked between)
+                        }
+                        let ((x0, y0), (x1, y1)) = (to_px(w2[0].x, w2[0].y), to_px(w2[1].x, w2[1].y));
+                        let col = if on { sure_col(ui, w2[1].sure) } else { with_alpha(th.text_faint, 160) };
                         ui.c.line(x0, y0, x1, y1, s.max(1), col);
                     }
-                    for p in pts.iter().step_by(3) {
-                        let (x, y) = to_px(p.1, p.2);
-                        ui.c.fill_rect(Rect::new(x - s, y - s, 2 * s, 2 * s), th.keyframe);
+                    let (x, y, sure, size) = q.at_time(src_t);
+                    let col = if !on { th.text_faint } else if q.path.is_empty() { th.accent } else { sure_col(ui, sure) };
+                    let (cx, cy) = to_px(x, y);
+                    if q.point {
+                        let rr = 6 * s;
+                        ui.c.stroke_rect(Rect::new(cx - rr, cy - rr, 2 * rr, 2 * rr), s.max(1), col);
+                    } else {
+                        let (bw, bh) = (q.at.2 * size, q.at.3 * size);
+                        let (x0, y0) = to_px(x - bw / 2.0, y - bh / 2.0);
+                        let (x1, y1) = to_px(x + bw / 2.0, y + bh / 2.0);
+                        let br = Rect::new(x0, y0, (x1 - x0).max(2), (y1 - y0).max(2));
+                        if on && q.path.is_empty() {
+                            ui.c.fill_rect(br, with_alpha(th.accent, 40));
+                        }
+                        ui.c.stroke_rect(br, (if on { 2 * s } else { s }).max(1), col);
                     }
-                    // The followed subject now: the box at its place on the path.
-                    if let Some((sx, sy, sure)) = subject {
-                        let (bw, bh) = ed.track_box.map(|b| (b.2, b.3)).unwrap_or((0.08, 0.08));
-                        let (x0, y0) = to_px(sx - bw / 2.0, sy - bh / 2.0);
-                        let (x1, y1) = to_px(sx + bw / 2.0, sy + bh / 2.0);
-                        let col = if sure > 0.6 { th.accent } else { th.orange };
-                        ui.c.stroke_rect(Rect::new(x0, y0, (x1 - x0).max(2), (y1 - y0).max(2)), (2 * s).max(1), col);
-                        let (cx, cy) = to_px(sx, sy);
-                        ui.c.line(cx - 4 * s, cy, cx + 4 * s, cy, s.max(1), col);
-                        ui.c.line(cx, cy - 4 * s, cx, cy + 4 * s, s.max(1), col);
+                    ui.c.line(cx - 4 * s, cy, cx + 4 * s, cy, s.max(1), col);
+                    ui.c.line(cx, cy - 4 * s, cx, cy + 4 * s, s.max(1), col);
+                    ui.text_left(Rect::new(cx + 8 * s, cy - rh, 120 * s, rh), &q.name, th.clip_ink);
+                }
+                // The live path (being tracked now).
+                for w2 in live.windows(2) {
+                    let ((x0, y0), (x1, y1)) = (to_px(w2[0].x, w2[0].y), to_px(w2[1].x, w2[1].y));
+                    ui.c.line(x0, y0, x1, y1, (2 * s).max(1), sure_col(ui, w2[1].sure));
+                }
+                if let Some(p) = live.last() {
+                    let (cx, cy) = to_px(p.x, p.y);
+                    ui.c.stroke_rect(Rect::new(cx - 5 * s, cy - 5 * s, 10 * s, 10 * s), (2 * s).max(1), sure_col(ui, p.sure));
+                }
+                // Mouse: press on a subject's marker picks it (and drags it to
+                // correct its path here); elsewhere a drag makes a box, a click a point.
+                let pb = ui.behave(id("trk-pic"), pic);
+                if pb.hovered && ui.inp.pressed[0] && ed.tracking.is_none() {
+                    let (mx, my) = (ui.inp.mx, ui.inp.my);
+                    let near = subs.iter().map(|q| {
+                        let (x, y, _, _) = q.at_time(src_t);
+                        let (cx, cy) = to_px(x, y);
+                        (q.id, (cx - mx).abs().max((cy - my).abs()))
+                    }).filter(|&(_, d)| d <= 8 * s).min_by_key(|&(_, d)| d);
+                    if let Some((sid, _)) = near {
+                        ed.subject_sel = sid;
+                        ed.record_edit("Correct a tracked path");
+                        ed.track_fix = Some(sid);
+                    } else {
+                        ed.track_drag = Some(share(mx, my));
                     }
                 }
-                // The subject box (drawn by dragging on the picture).
-                let pb = ui.behave(id("trk-pic"), pic);
-                let share = |mx: i32, my: i32| (((mx - pic.x) as f32 / pic.w.max(1) as f32).clamp(0.0, 1.0), ((my - pic.y) as f32 / pic.h.max(1) as f32).clamp(0.0, 1.0));
-                if pb.hovered && ui.inp.pressed[0] {
-                    ed.track_drag = Some(share(ui.inp.mx, ui.inp.my));
+                if let Some(sid) = ed.track_fix {
+                    let (x, y) = share(ui.inp.mx, ui.inp.my);
+                    ed.correct_subject(sid, src_t, x, y);
+                    if !ui.inp.down[0] {
+                        ed.track_fix = None;
+                        out.push(Action::Notify("Corrected here: Apply writes it again, or Track forward / back re-tracks from this place".into()));
+                    }
                 }
                 if let Some((x0, y0)) = ed.track_drag {
                     let (x1, y1) = share(ui.inp.mx, ui.inp.my);
                     let (bw, bh) = ((x1 - x0).abs(), (y1 - y0).abs());
-                    if bw > 0.01 && bh > 0.01 {
-                        ed.track_box = Some(((x0 + x1) / 2.0, (y0 + y1) / 2.0, bw, bh));
-                    }
+                    let (a, b2) = (to_px(x0.min(x1), y0.min(y1)), to_px(x0.max(x1), y0.max(y1)));
+                    let br = Rect::new(a.0, a.1, (b2.0 - a.0).max(1), (b2.1 - a.1).max(1));
+                    ui.c.fill_rect(br, with_alpha(th.accent, 40));
+                    ui.c.stroke_rect(br, s.max(1), th.accent);
                     if !ui.inp.down[0] {
                         ed.track_drag = None;
+                        let point = bw < 0.015 && bh < 0.015;
+                        let at = if point { (x0, y0, super::track::POINT_SIZE, super::track::POINT_SIZE * 16.0 / 9.0) } else { ((x0 + x1) / 2.0, (y0 + y1) / 2.0, bw.max(0.02), bh.max(0.02)) };
+                        ed.pick_subject(b.id, src_t, at, point);
                     }
                 }
-                // The box drawn (the subject picked), while there is no path to show it moving.
-                if let Some((cx, cy, bw, bh)) = ed.track_box.filter(|_| ed.track_path.0 != b.id || ed.track_drag.is_some()) {
-                    let (x0, y0) = to_px(cx - bw / 2.0, cy - bh / 2.0);
-                    let (x1, y1) = to_px(cx + bw / 2.0, cy + bh / 2.0);
-                    let br = Rect::new(x0, y0, (x1 - x0).max(2), (y1 - y0).max(2));
-                    ui.c.fill_rect(br, with_alpha(th.accent, 40));
-                    ui.c.stroke_rect(br, (2 * s).max(1), th.accent);
-                } else if ed.track_box.is_none() {
-                    ui.text_center(Rect::new(pic.x, pic.bottom() - rh - 4 * s, pic.w, rh), "Drag a box around the subject", th.clip_ink);
+                if subs.is_empty() && ed.track_drag.is_none() {
+                    ui.text_center(Rect::new(pic.x, pic.bottom() - rh - 4 * s, pic.w, rh), "Drag a box around the subject, or click a point to follow", th.clip_ink);
                 }
-                ui.tip(pic, "Drag a box around what to follow. After tracking, its path shows here: green where the tracker was sure, orange where it wasn't (check those)");
+                ui.tip(pic, "Drag a box around what to follow, or click a point. Drag a subject's marker to correct its path there. The path is green where the tracker was sure, orange where unsure, red where it lost it");
+                // The sureness strip: the panel's subject over the clip, the playhead on it.
+                let sr = Rect::new(view.x, pv.bottom() + gap, view.w, strip_h);
+                ui.c.fill_round_rect(sr, 2 * s, th.panel_alt);
+                let (a0, a1) = (b.in_point, b.src_end().max(b.in_point + 1e-3));
+                let sx = |src: f64| sr.x + (((src - a0) / (a1 - a0)).clamp(0.0, 1.0) * sr.w as f64) as i32;
+                let path: &[TrackPt] = if live.is_empty() { active.map_or(&[], |a| &a.path[..]) } else { &live };
+                for w2 in path.windows(2) {
+                    if w2[1].t - w2[0].t > 0.5 {
+                        continue;
+                    }
+                    let (x0, x1) = (sx(w2[0].t.min(w2[1].t)), sx(w2[0].t.max(w2[1].t)));
+                    ui.c.fill_rect(Rect::new(x0, sr.y + s, (x1 - x0).max(1), sr.h - 2 * s), sure_col(ui, w2[1].sure));
+                }
+                let ph = sx(src_t);
+                ui.c.fill_rect(Rect::new(ph - s / 2, sr.y - s, s.max(1), sr.h + 2 * s), th.text);
+                let sb = ui.behave(id("trk-strip"), sr);
+                ui.tip(sr, "How sure the track was over the clip (green sure, orange unsure, red lost). Click to go there");
+                if sb.hovered && ui.inp.down[0] {
+                    let k = ((ui.inp.mx - sr.x) as f64 / sr.w.max(1) as f64).clamp(0.0, 1.0);
+                    ed.program.position = b.t_at(a0 + k * (a1 - a0)).clamp(b.start, b.end() - 1e-3);
+                }
             }
         }
     }
-    // ---- what it drives, settings, buttons
+    // ---- subjects, what it drives, settings, buttons
     let mut y = ctrl.y + 4 * s;
-    let label_w = 96 * s;
-    let row = |y: i32| Rect::new(ctrl.x, y, ctrl.w, rh);
-    ui.text_left(Rect::new(ctrl.x, y, label_w, rh), "Drives", th.text_dim);
+    let label_w = 84 * s;
+    let row_step = rh + gap;
+    // Subjects of this clip: pick one; New (the next box / point makes another); Remove.
+    ui.text_left(Rect::new(ctrl.x, y, label_w, rh), "Subjects", th.text_dim);
     let mut x = ctrl.x + label_w;
-    let drives_y = y;
-    for (k, (name, tip)) in [
-        ("Overlay", "The selected clip (a sticker, logo or title above the subject's clip) follows the subject"),
-        ("Mask", "The selected clip's mask (e.g. a blur over a face) follows the subject"),
-        ("Reframe", "The vertical 9:16 crop follows the subject (Reframe for vertical)"),
-        ("Title", "The title at the playhead follows the subject (select the subject's video clip): each layer keeps its place relative to it"),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let base_id = base.as_ref().map_or(0, |b| b.id);
+    let subs: Vec<(u64, String, bool)> = ed.subjects.iter().filter(|q| q.clip == base_id).map(|q| (q.id, q.name.clone(), q.path.is_empty())).collect();
+    let tail = ui.measure("New") + ui.measure("Remove") + 40 * s;
+    for (k, (sid, name, fresh)) in subs.iter().enumerate() {
         let bw = ui.measure(name) + 16 * s;
-        if x + bw > ctrl.right() {
-            break; // (a narrow panel: the rest stay as they are)
+        if x + bw > ctrl.right() - tail {
+            break;
         }
-        let br = Rect::new(x, drives_y, bw, rh);
-        ui.tip(br, tip);
-        if super::timeline_popups::chip(ui, id_n("trk-drive", k), br, name, ed.track_drive == k as u8) {
-            ed.track_drive = k as u8;
+        let br = Rect::new(x, y, bw, rh);
+        ui.tip(br, if *fresh { "Not tracked yet" } else { "Tracked: its path shows on the preview" });
+        if super::timeline_popups::chip(ui, id_n("trk-sub", k), br, name, ed.subject_sel == *sid) {
+            ed.subject_sel = *sid;
         }
         x += bw + 4 * s;
     }
-    y += rh + 4 * s;
-    // What the preview shows of the framing: off, vertical 9:16, zoom; the zoom.
-    ui.text_left(Rect::new(ctrl.x, y, label_w, rh), "Preview", th.text_dim);
+    let nb = Rect::new(x, y, ui.measure("New") + 16 * s, rh);
+    ui.tip(nb, "The next box or point makes a new subject (the others stay)");
+    if ui.button(id("trk-new"), nb, "New") {
+        ed.subject_sel = 0;
+    }
+    let db = Rect::new(nb.right() + 4 * s, y, ui.measure("Remove") + 16 * s, rh);
+    ui.tip(db, "Remove the picked subject and its path (keyframes already written stay; Ctrl+Z brings it back)");
+    if ui.button(id("trk-del"), db, "Remove") && ed.delete_subject(ed.subject_sel) {
+        out.push(Action::Notify("Subject removed".into()));
+    }
+    y += row_step;
+    // What it drives.
+    ui.text_left(Rect::new(ctrl.x, y, label_w, rh), "Drives", th.text_dim);
+    let mut x = ctrl.x + label_w;
+    for (k, name, tip) in [
+        (0u8, "Overlay", "The selected clip (a sticker, logo or title above the subject's clip) follows the subject"),
+        (1, "Mask", "The clip's mask (e.g. a blur over a face) follows the subject"),
+        (2, "Vertical", "A vertical 9:16 crop of the clip follows the subject (for shorts; without a subject: the automatic reframe)"),
+        (4, "Zoom", "The clip zooms in and keeps the subject in the middle (a push-in from the start zoom to the end zoom)"),
+        (3, "Title", "The title at the playhead follows the subject (select the subject's video clip): each layer keeps its place relative to it"),
+    ] {
+        let bw = ui.measure(name) + 16 * s;
+        if x + bw > ctrl.right() {
+            break;
+        }
+        let br = Rect::new(x, y, bw, rh);
+        ui.tip(br, tip);
+        if super::timeline_popups::chip(ui, id_n("trk-drive", k as usize), br, name, ed.track_drive == k) {
+            ed.track_drive = k;
+            match k {
+                2 => ed.track_frame = 1,
+                4 => {
+                    ed.track_frame = 2;
+                    if ed.track_zoom < 1.25 && ed.track_zoom_end < 1.25 {
+                        (ed.track_zoom, ed.track_zoom_end) = (2.0, 2.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        x += bw + 4 * s;
+    }
+    y += row_step;
+    // The framing shown on the preview, and the zoom from the start of the stretch to its end.
+    ui.text_left(Rect::new(ctrl.x, y, label_w, rh), "Framing", th.text_dim);
     let mut x = ctrl.x + label_w;
     for (k, (name, tip)) in [
-        ("Off", "Only the picture and the subject"),
-        ("Vertical 9:16", "What a vertical (short-form) crop following the subject keeps; the dimmed sides are cut away"),
+        ("Off", "Only the picture and the subjects"),
+        ("9:16", "What a vertical (short-form) crop following the subject keeps; the dimmed sides are cut away"),
         ("Zoom", "What a full-screen zoom keeping the subject in the middle keeps; the dimmed edges are cut away"),
     ]
     .into_iter()
@@ -158,61 +302,74 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         ui.tip(br, tip);
         if super::timeline_popups::chip(ui, id_n("trk-frame", k), br, name, ed.track_frame == k as u8) {
             ed.track_frame = k as u8;
-            if k == 2 && ed.track_zoom < 1.25 {
-                ed.track_zoom = 2.0;
-            }
         }
         x += bw + 4 * s;
     }
-    if ed.track_frame > 0 && x + 2 * rh + 60 * s <= ctrl.right() {
-        let mb = Rect::new(x + 8 * s, y, rh, rh);
-        let vb = Rect::new(mb.right() + 4 * s, y, 52 * s, rh);
-        let pb2 = Rect::new(vb.right() + 4 * s, y, rh, rh);
-        ui.text_center(vb, &format!("{:.2}x", ed.track_zoom), th.text);
-        ui.tip(vb, "Zoom: 1x keeps the whole height; more is a tighter shot (for a far-away subject)");
-        let (minus, plus) = (ui.button(id("trk-zm"), mb, "-"), ui.button(id("trk-zp"), pb2, "+"));
-        let step = (plus as i32 - minus as i32) as f32 * 0.25;
-        ed.track_zoom = (ed.track_zoom + step).clamp(1.0, 6.0);
-    }
-    y += rh + 4 * s;
-    // Smoothness, still zone and reach: [-] value [+].
-    let set = ed.track_set;
-    let rows: [(&str, String, &str); 3] = [
-        ("Smoothness", format!("{:.0}%", set.smooth * 100.0), "How softly it follows: low snaps to every look, high eases (no jumps). Changes the next track"),
-        ("Still zone", format!("{:.1}%", set.dead * 100.0), "Moves smaller than this share of the picture are held still (no jitter)"),
-        ("Search", format!("{} px", set.reach), "How far the subject may move between looks (12 a second): larger for fast subjects, smaller is steadier"),
-    ];
-    for (k, (name, val, tip)) in rows.iter().enumerate() {
-        let rr = row(y);
-        ui.text_left(Rect::new(rr.x, y, label_w, rh), name, th.text_dim);
-        ui.tip(rr, tip);
-        let mb = Rect::new(rr.x + label_w, y, rh, rh);
-        let vb = Rect::new(mb.right() + 4 * s, y, 60 * s, rh);
-        let pb2 = Rect::new(vb.right() + 4 * s, y, rh, rh);
-        ui.text_center(vb, val, th.text);
-        let (minus, plus) = (ui.button(id_n("trk-m", k), mb, "-"), ui.button(id_n("trk-p", k), pb2, "+"));
-        let st = &mut ed.track_set;
-        let step = (plus as i32 - minus as i32) as f32;
-        match k {
-            0 => st.smooth = (st.smooth + step * 0.1).clamp(0.0, 1.0),
-            1 => st.dead = (st.dead + step * 0.0025).clamp(0.0, 0.05),
-            _ => st.reach = (st.reach + step as i32 * 2).clamp(4, 48),
+    let zl = 44 * s;
+    if x + 8 * s + 2 * stepper_w(ui, zl) <= ctrl.right() {
+        let (d, x2) = stepper(ui, "trk-z0", x + 8 * s, y, "Start", zl, &format!("{:.2}x", ed.track_zoom), "The zoom where the tracked stretch starts: 1x keeps the whole height; more is a tighter shot (a far-away subject)");
+        let (d2, _) = stepper(ui, "trk-z1", x2 + 8 * s, y, "End", zl, &format!("{:.2}x", ed.track_zoom_end), "The zoom where the stretch ends: more than the start pushes in over the shot, less pulls out");
+        let was = ed.track_zoom;
+        ed.track_zoom = (ed.track_zoom + d as f32 * 0.25).clamp(1.0, 6.0);
+        // (The end follows the start while they are the same: one zoom for the stretch.)
+        if (ed.track_zoom_end - was).abs() < 1e-4 && d != 0 {
+            ed.track_zoom_end = ed.track_zoom;
+        } else {
+            ed.track_zoom_end = (ed.track_zoom_end + d2 as f32 * 0.25).clamp(1.0, 6.0);
         }
-        y += rh + 4 * s;
     }
-    // Track forward / back / both, clear; progress while tracking.
+    y += row_step;
+    // Settings, two to a row when there's room.
+    let set = ed.track_set;
+    let items: [(&str, String, &str); 4] = [
+        ("Smoothness", format!("{:.0}%", set.smooth * 100.0), "How softly it follows: low snaps to every look, high eases (no jumps)"),
+        ("Still zone", format!("{:.1}%", set.dead * 100.0), "Moves smaller than this share of the picture are held still (no jitter)"),
+        ("Search", format!("{} px", set.reach), "How far the subject may move between looks: larger for fast subjects, smaller is steadier"),
+        ("Looks / s", format!("{:.0}", set.rate), "How often it looks (and keys): more for fast or shaky shots, fewer is quicker to track"),
+    ];
+    let two = ctrl.w >= 2 * stepper_w(ui, label_w) + 16 * s;
+    for (k, (name, val, tip)) in items.iter().enumerate() {
+        let xx = if two && k % 2 == 1 { ctrl.x + stepper_w(ui, label_w) + 16 * s } else { ctrl.x };
+        let (d, _) = stepper(ui, &format!("trk-set{k}"), xx, y, name, label_w, val, tip);
+        let st = &mut ed.track_set;
+        let d = d as f32;
+        match k {
+            0 => st.smooth = (st.smooth + d * 0.1).clamp(0.0, 1.0),
+            1 => st.dead = (st.dead + d * 0.0025).clamp(0.0, 0.05),
+            2 => st.reach = (st.reach + d as i32 * 2).clamp(4, 48),
+            _ => st.rate = (st.rate + d * if st.rate + d * 0.5 >= 12.0 { 6.0 } else { 2.0 }).clamp(4.0, 60.0),
+        }
+        if !two || k % 2 == 1 {
+            y += row_step;
+        }
+    }
+    // Follow size.
+    let mut size = ed.track_set.size;
+    let cb = Rect::new(ctrl.x, y, ctrl.w.min(260 * s), rh);
+    ui.tip(cb, "Follow the subject getting nearer or further: overlays and shapes grow and shrink with it; the zoom keeps it the same size on screen");
+    if ui.checkbox(id("trk-size"), cb, "Follow its size", &mut size) {
+        ed.track_set.size = size;
+    }
+    y += row_step;
+    // Track forward / back / both, apply, switch; progress while tracking.
     let mut x = ctrl.x;
     if let Some(j) = &ed.tracking {
         let done = j.done.load(std::sync::atomic::Ordering::Relaxed).min(j.total);
-        ui.text_left(Rect::new(x, y, ctrl.w, rh), &format!("Tracking... {done} / {} looks", j.total), th.text);
+        ui.text_left(Rect::new(x, y, ctrl.w - 80 * s, rh), &format!("Tracking... {done} / {} looks", j.total), th.text);
+        let sb = Rect::new(ctrl.right() - 70 * s, y, 70 * s, rh);
+        if ui.button(id("trk-stop"), sb, "Stop") {
+            ed.tracking = None;
+            out.push(Action::Notify("Tracking stopped".into()));
+        }
         ui.st.animating = true;
         return;
     }
     for (k, (name, tip)) in [
-        ("Track forward", "From the playhead to the clip's end"),
+        ("Track forward", "From the playhead to the clip's end (from where the subject is on its path here: after a correction, this re-tracks from it)"),
         ("Track back", "From the playhead back to the clip's start"),
         ("Both ways", "Forward from the playhead, then back to the start"),
-        ("Clear", "Forget the box and the path (keyframes already written stay; Ctrl+Z takes a track back)"),
+        ("Apply", "Write the subject's path to what Drives says again (after changing a setting, a correction, or for a second overlay)"),
+        ("Switch here", "Several subjects: what Drives says follows the picked subject from the playhead on (eased over half a second); before it keeps following the one before"),
     ]
     .into_iter()
     .enumerate()
@@ -229,11 +386,8 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                 0 => ed.start_subject(t, false),
                 1 => ed.start_subject(t, true),
                 2 => ed.start_subject_both(t),
-                _ => {
-                    ed.track_box = None;
-                    ed.track_path = (0, Vec::new());
-                    "Tracking box and path cleared".into()
-                }
+                3 => ed.apply_subject(t),
+                _ => ed.switch_subject(t, 0.5),
             };
             out.push(Action::Notify(msg));
         }
@@ -241,23 +395,14 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
 }
 
-/// The subject at source time `t` of clip `clip`: on the last tracked path
-/// (interpolated, with how sure the tracker was), else the centre of the box
-/// drawn. Shares of the picture.
-pub fn subject_at(ed: &Editor, clip: u64, t: f64) -> Option<(f32, f32, f32)> {
-    let pts = &ed.track_path.1;
-    if ed.track_path.0 == clip && !pts.is_empty() {
-        let i = pts.partition_point(|p| p.0 < t);
-        let p = if i == 0 || i >= pts.len() {
-            pts[i.min(pts.len() - 1)]
-        } else {
-            let (a, b) = (pts[i - 1], pts[i]);
-            let k = if b.0 > a.0 { ((t - a.0) / (b.0 - a.0)) as f32 } else { 0.0 };
-            (t, a.1 + (b.1 - a.1) * k, a.2 + (b.2 - a.2) * k, a.3.min(b.3))
-        };
-        return Some((p.1, p.2, p.3));
+/// The zoom at source time `s` of a subject's tracked stretch (the push-in
+/// from the panel's start zoom to its end zoom over the path).
+fn zoom_at(ed: &Editor, sub: &Subject, s: f64) -> f32 {
+    let (z0, z1) = (ed.track_zoom, ed.track_zoom_end);
+    match (sub.path.first(), sub.path.last()) {
+        (Some(a), Some(b)) if b.t > a.t => z0 + (z1 - z0) * (((s - a.t) / (b.t - a.t)).clamp(0.0, 1.0) as f32),
+        _ => z0,
     }
-    ed.track_box.map(|b| (b.0, b.1, 1.0))
 }
 
 /// The part of the picture a framing keeps (x, y, w, h as shares): `kind` 1 a

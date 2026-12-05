@@ -7,95 +7,84 @@
 
 use super::compose::{keyed, XfKey};
 use super::editor::{Clip, Editor, TrackKind};
-use crate::media::av1_decode::Frame;
+use super::tracker::{Luma, TrackPt, Tracker};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-/// The pictures are tracked this wide.
-const W: usize = 320;
-/// Looks per second of footage (and keyframes).
+/// Looks per second of footage (and keyframes), unless set in the panel.
 const RATE: f64 = 12.0;
-/// How far (pixels of the W-wide copy) the subject may move between looks.
+/// How far (pixels of a 320-wide copy) the subject may move between looks.
 const REACH: i32 = 14;
 
-fn luma(f: &Frame, w: usize, h: usize) -> Vec<u8> {
-    let p = &f.planes[0];
-    let shift = f.bit_depth.saturating_sub(8) as u32;
-    let mut out = Vec::with_capacity(w * h);
-    for y in 0..h {
-        let sy = (y * 2 + 1) * f.height / (h * 2);
-        for x in 0..w {
-            let sx = (x * 2 + 1) * f.width / (w * 2);
-            out.push((p.data[sy.min(p.height.saturating_sub(1)) * p.stride + sx.min(p.width.saturating_sub(1))] >> shift) as u8);
+/// Something followed in a clip's picture: a subject (a box) or a point,
+/// with its tracked path. Saved with the project.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Subject {
+    pub id: u64,
+    /// The clip whose picture it is in.
+    pub clip: u64,
+    pub name: String,
+    pub point: bool,
+    /// Where it was picked (centre x, y and size w, h as shares) at source time `t0`.
+    pub at: (f32, f32, f32, f32),
+    pub t0: f64,
+    /// The tracked looks (source time order).
+    pub path: Vec<TrackPt>,
+}
+
+/// A point's patch (shares of the picture's width / height): a small spot around it.
+pub const POINT_SIZE: f32 = 0.025;
+
+impl Subject {
+    /// Where it is at source time `s`: on its path (interpolated, with how sure
+    /// and how big), else where it was picked.
+    pub fn at_time(&self, s: f64) -> (f32, f32, f32, f32) {
+        let p = &self.path;
+        if p.is_empty() {
+            return (self.at.0, self.at.1, 1.0, 1.0);
         }
+        let i = p.partition_point(|q| q.t < s);
+        if i == 0 || i >= p.len() {
+            let q = p[i.min(p.len() - 1)];
+            return (q.x, q.y, q.sure, q.size);
+        }
+        let (a, b) = (p[i - 1], p[i]);
+        let k = if b.t > a.t { ((s - a.t) / (b.t - a.t)) as f32 } else { 0.0 };
+        (a.x + (b.x - a.x) * k, a.y + (b.y - a.y) * k, a.sure.min(b.sure), a.size + (b.size - a.size) * k)
     }
-    out
-}
 
-/// The patch (pw x ph) at (x, y) top-left, its mean taken out.
-fn patch(img: &[u8], w: usize, x: i32, y: i32, pw: usize, ph: usize) -> Vec<f32> {
-    let mut v: Vec<f32> = (0..ph).flat_map(|j| (0..pw).map(move |i| img[(y as usize + j) * w + x as usize + i] as f32)).collect();
-    let m = v.iter().sum::<f32>() / v.len().max(1) as f32;
-    v.iter_mut().for_each(|p| *p -= m);
-    v
-}
-
-/// The subject's middle in each picture (pixels), starting at `start` in
-/// `frames[0]`, with a patch of `pw` x `ph` pixels. Each next picture: the
-/// closest match within REACH of the last place.
-#[cfg(test)]
-pub fn follow(frames: &[Vec<u8>], w: usize, h: usize, start: (f32, f32), pw: usize, ph: usize) -> Vec<(f32, f32)> {
-    follow_reach(frames, w, h, start, pw, ph, REACH).into_iter().map(|p| (p.0, p.1)).collect()
-}
-
-/// `follow` with how far the subject may move between looks (`reach`), and how
-/// sure each step is (0..1: how well the best match fits).
-pub fn follow_reach(frames: &[Vec<u8>], w: usize, h: usize, start: (f32, f32), pw: usize, ph: usize, reach: i32) -> Vec<(f32, f32, f32)> {
-    let (pw, ph) = (pw.clamp(8, w / 2), ph.clamp(8, h / 2));
-    let clampx = |x: i32| x.clamp(0, (w - pw) as i32);
-    let clampy = |y: i32| y.clamp(0, (h - ph) as i32);
-    let (mut x, mut y) = (clampx((start.0 - pw as f32 / 2.0).round() as i32), clampy((start.1 - ph as f32 / 2.0).round() as i32));
-    let Some(first) = frames.first() else { return Vec::new() };
-    let mut tpl = patch(first, w, x, y, pw, ph);
-    let mut out = vec![(x as f32 + pw as f32 / 2.0, y as f32 + ph as f32 / 2.0, 1.0)];
-    for f in &frames[1..] {
-        let sad = |cx: i32, cy: i32| -> f32 {
-            let p = patch(f, w, cx, cy, pw, ph);
-            p.iter().zip(&tpl).map(|(a, b)| (a - b).abs()).sum()
-        };
-        // Coarse (every 2 pixels), then the neighbours of the best.
-        let mut best = (x, y, f32::MAX);
-        for dy in (-reach..=reach).step_by(2) {
-            for dx in (-reach..=reach).step_by(2) {
-                let (cx, cy) = (clampx(x + dx), clampy(y + dy));
-                let s = sad(cx, cy);
-                if s < best.2 {
-                    best = (cx, cy, s);
-                }
-            }
-        }
-        let (bx, by) = (best.0, best.1);
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                let (cx, cy) = (clampx(bx + dx), clampy(by + dy));
-                let s = sad(cx, cy);
-                if s < best.2 {
-                    best = (cx, cy, s);
-                }
-            }
-        }
-        (x, y) = (best.0, best.1);
-        // The look changes slowly (turning heads, light): the patch follows a little.
-        let now = patch(f, w, x, y, pw, ph);
-        for (t, n) in tpl.iter_mut().zip(&now) {
-            *t = *t * 0.75 + n * 0.25;
-        }
-        // Sure: a match within a few levels per pixel on average.
-        let sure = (1.0 - best.2 / (pw * ph) as f32 / 40.0).clamp(0.0, 1.0);
-        out.push((x as f32 + pw as f32 / 2.0, y as f32 + ph as f32 / 2.0, sure));
+    /// The box size (shares) for tracking: a point gets a small spot.
+    pub fn patch(&self) -> (f32, f32) {
+        if self.point { (POINT_SIZE, POINT_SIZE * 16.0 / 9.0) } else { (self.at.2, self.at.3) }
     }
-    out
+
+    /// Takes new looks in: they replace the path's looks over their stretch.
+    pub fn merge(&mut self, new: &[TrackPt]) {
+        if new.is_empty() {
+            return;
+        }
+        let (a, b) = new.iter().fold((f64::MAX, f64::MIN), |(a, b), q| (a.min(q.t), b.max(q.t)));
+        self.path.retain(|q| q.t < a - 1e-6 || q.t > b + 1e-6);
+        self.path.extend_from_slice(new);
+        self.path.sort_by(|p, q| p.t.total_cmp(&q.t));
+    }
+
+    /// The path as text (saved): "t:x:y:sure:size" per look, ";" between.
+    pub fn path_text(&self) -> String {
+        self.path.iter().map(|q| format!("{:.3}:{:.4}:{:.4}:{:.2}:{:.3}", q.t, q.x, q.y, q.sure, q.size)).collect::<Vec<_>>().join(";")
+    }
+
+    pub fn set_path_text(&mut self, s: &str) {
+        self.path = s
+            .split(';')
+            .filter_map(|p| {
+                let v: Vec<f64> = p.split(':').filter_map(|x| x.parse().ok()).collect();
+                (v.len() == 5).then(|| TrackPt { t: v[0], x: v[1] as f32, y: v[2] as f32, sure: v[3] as f32, size: v[4] as f32 })
+            })
+            .collect();
+        self.path.sort_by(|p, q| p.t.total_cmp(&q.t));
+    }
 }
 
 /// How a track follows its subject (the Subject / tracking panel).
@@ -105,13 +94,18 @@ pub struct TrackSettings {
     pub smooth: f32,
     /// Moves smaller than this share of the picture are held still.
     pub dead: f32,
-    /// How far (pixels of the 320-wide copy) the subject may move between looks.
+    /// How far (pixels of a 320-wide copy) the subject may move between looks.
     pub reach: i32,
+    /// Follow the subject getting bigger or smaller (overlays, shapes and the
+    /// zoom keep its size on screen).
+    pub size: bool,
+    /// Looks a second.
+    pub rate: f32,
 }
 
 impl Default for TrackSettings {
     fn default() -> Self {
-        TrackSettings { smooth: 0.5, dead: 0.005, reach: REACH }
+        TrackSettings { smooth: 0.5, dead: 0.005, reach: REACH, size: false, rate: RATE as f32 }
     }
 }
 
@@ -135,14 +129,29 @@ pub fn smooth_path(path: &mut [(f64, f32, f32)], set: &TrackSettings) {
     pass(&mut path.iter_mut().rev());
 }
 
-/// What a track moves: the clip's own shape (mask), or an overlay clip
-/// following something in the clip under it.
+/// A path's sizes eased (a running average over about half a second).
+pub fn smooth_sizes(path: &[TrackPt]) -> Vec<f32> {
+    let n = path.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(3), (i + 4).min(n));
+            path[a..b].iter().map(|q| q.size).sum::<f32>() / (b - a) as f32
+        })
+        .collect()
+}
+
+/// What a track moves.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum TrackMode {
+    /// The clip's own shape (mask).
     Mask,
+    /// An overlay clip following something in the clip under it.
     Follow { base: u64 },
     /// Title `index` (in the edit's titles) follows the subject in the clip.
     Title { index: usize },
+    /// The clip itself framed around the subject: `kind` 1 a vertical 9:16
+    /// crop, 2 a zoom; zoom `z0` at the start of the stretch to `z1` at its end.
+    Frame { kind: u8, z0: f32, z1: f32 },
 }
 
 /// A track being worked out.
@@ -152,11 +161,14 @@ pub struct TrackJob {
     pub mode: TrackMode,
     pub done: Arc<AtomicU32>,
     pub total: u32,
-    /// The clip whose pictures are followed (for the panel's path).
+    /// The clip whose pictures are followed, and the subject followed.
     pub base: u64,
+    pub subject: u64,
+    /// The looks so far (the panel draws the path while it runs).
+    pub live: Arc<Mutex<Vec<TrackPt>>>,
     /// After a forward track, the same back from where it started (Both ways).
     pub then_back: Option<f64>,
-    rx: Receiver<Result<Vec<(f64, f32, f32, f32)>, String>>,
+    rx: Receiver<Result<Vec<TrackPt>, String>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -172,6 +184,42 @@ fn under(ed: &Editor, o: &Clip, t: f64) -> Option<Clip> {
 }
 
 impl Editor {
+    /// The subject the panel works on.
+    pub fn active_subject(&self) -> Option<&Subject> {
+        self.subjects.iter().find(|s| s.id == self.subject_sel)
+    }
+
+    /// Picks something to follow in clip `clip` at its source time `t0`: a box
+    /// (centre, size as shares) or a point. The panel's subject, when it is in
+    /// this clip, of the same kind and not tracked yet, is moved there; else a
+    /// new one is made. Returns its id.
+    pub fn pick_subject(&mut self, clip: u64, t0: f64, at: (f32, f32, f32, f32), point: bool) -> u64 {
+        if let Some(s) = self.subjects.iter_mut().find(|s| s.id == self.subject_sel && s.clip == clip && s.point == point && s.path.is_empty()) {
+            s.at = at;
+            s.t0 = t0;
+            return s.id;
+        }
+        self.record_edit(if point { "Add a point to track" } else { "Add a subject to track" });
+        let n = self.subjects.iter().filter(|s| s.clip == clip && s.point == point).count() + 1;
+        let id = self.new_id();
+        self.subjects.push(Subject { id, clip, name: format!("{} {n}", if point { "Point" } else { "Subject" }), point, at, t0, path: Vec::new() });
+        self.subject_sel = id;
+        id
+    }
+
+    /// Takes the panel's subject away. Undoable.
+    pub fn delete_subject(&mut self, id: u64) -> bool {
+        if !self.subjects.iter().any(|s| s.id == id) {
+            return false;
+        }
+        self.record_edit("Remove a tracked subject");
+        self.subjects.retain(|s| s.id != id);
+        if self.subject_sel == id {
+            self.subject_sel = self.subjects.last().map_or(0, |s| s.id);
+        }
+        true
+    }
+
     /// Starts tracking the effect shape of video clip `id` from timeline time
     /// `t` to the clip's end (or back to its start).
     pub fn start_track(&mut self, id: u64, t: f64) -> String {
@@ -188,7 +236,8 @@ impl Editor {
         let Some(mask) = fx.mask else {
             return "Put a shape on the clip's look first (Inspector > the clip's mask, e.g. with a blur), over what it should follow; then Track".into();
         };
-        self.spawn_track(id, TrackMode::Mask, &c, t, (mask.cx, mask.cy), (mask.w * 0.6, mask.h * 0.6), backwards)
+        let sid = self.pick_subject(c.id, c.src_at(t), (mask.cx, mask.cy, mask.w * 0.6, mask.h * 0.6), false);
+        self.spawn_track(id, TrackMode::Mask, &c, sid, t, backwards)
     }
 
     /// Overlay clip `id` (a picture, sticker or title clip on a track above
@@ -210,12 +259,12 @@ impl Editor {
             return "The clip's middle isn't over the picture below".into();
         }
         let size = (ox.scale / s).clamp(0.08, 0.3);
-        self.spawn_track(id, TrackMode::Follow { base: b.id }, &b, t, (u, v), (size, size), backwards)
+        let sid = self.pick_subject(b.id, b.src_at(t), (u, v, size, size), false);
+        self.spawn_track(id, TrackMode::Follow { base: b.id }, &b, sid, t, backwards)
     }
 
-    /// The Subject / tracking panel's start: the subject box (shares of the base
-    /// picture) followed from `t`, driving an overlay's place (the selected clip
-    /// over another) or the selected clip's own mask. `both`: forwards, then back.
+    /// The Subject / tracking panel's start: its subject followed from `t`
+    /// (forwards, back, or `both`), driving what the panel's Drives choice says.
     pub fn start_subject_both(&mut self, t: f64) -> String {
         let m = self.start_subject(t, false);
         if let Some(j) = self.tracking.as_mut() {
@@ -224,43 +273,60 @@ impl Editor {
         m
     }
 
-    pub fn start_subject(&mut self, t: f64, backwards: bool) -> String {
-        let Some((cx, cy, bw, bh)) = self.track_box else { return "Drag a box around the subject on the tracking preview first".into() };
-        let Some(id) = self.selected.iter().copied().find(|i| self.clip(*i).is_some_and(|c| c.kind == TrackKind::Video)) else {
-            return "Select the clip to move (an overlay over the subject's clip, or the clip with the mask)".into();
-        };
-        let Some(o) = self.clip(id).cloned() else { return String::new() };
-        let t = if t >= o.start && t < o.end() { t } else { o.start };
+    /// What the panel's Drives choice moves with subject `sid` (in clip `base`):
+    /// the mode and the clip that gets the keyframes.
+    fn drive_target(&self, base: &Clip, t: f64) -> Result<(TrackMode, u64), String> {
+        let sel = self.selected.iter().copied().find(|i| self.clip(*i).is_some_and(|c| c.kind == TrackKind::Video));
         match self.track_drive {
             1 => {
-                let c = o;
-                if c.speed <= 0.0 || c.reverse {
-                    return "Tracking works on clips playing forwards".into();
+                if super::compose::keyed_fx(base, t).mask.is_none() {
+                    return Err("Put a shape on the clip first (Inspector > mask, e.g. with a blur), then track it".into());
                 }
-                if super::compose::keyed_fx(&c, t).mask.is_none() {
-                    return "Put a shape on the clip first (Inspector > mask, e.g. with a blur), then track it".into();
-                }
-                self.spawn_track(id, TrackMode::Mask, &c, t, (cx, cy), (bw, bh), backwards)
+                Ok((TrackMode::Mask, base.id))
             }
-            2 => self.start_reframe(id),
+            2 => Ok((TrackMode::Frame { kind: 1, z0: self.track_zoom, z1: self.track_zoom_end }, base.id)),
+            4 => Ok((TrackMode::Frame { kind: 2, z0: self.track_zoom, z1: self.track_zoom_end }, base.id)),
             3 => {
-                let Some(index) = self.titles.iter().position(|ti| t >= ti.start && t < ti.end) else {
-                    return "Put the playhead on the title that should follow (and select the subject's video clip)".into();
-                };
-                if o.speed <= 0.0 || o.reverse {
-                    return "Tracking works on clips playing forwards".into();
-                }
-                self.spawn_track(id, TrackMode::Title { index }, &o, t, (cx, cy), (bw, bh), backwards)
+                let index = self.titles.iter().position(|ti| t >= ti.start && t < ti.end).ok_or("Put the playhead on the title that should follow")?;
+                Ok((TrackMode::Title { index }, base.id))
             }
             _ => {
-                let Some(b) = under(self, &o, t).or_else(|| (o.speed > 0.0 && !o.reverse).then(|| o.clone())) else {
-                    return "Put the overlay over another video clip (a track above it)".into();
-                };
-                if b.id == o.id {
-                    return "Select the overlay (a sticker, logo or title clip above the subject's clip) to make it follow".into();
+                let o = sel.ok_or("Select the overlay (a sticker, logo or title clip above the subject's clip) to make it follow")?;
+                if o == base.id {
+                    return Err("Select the overlay (a sticker, logo or title clip above the subject's clip) to make it follow".into());
                 }
-                self.spawn_track(id, TrackMode::Follow { base: b.id }, &b, t, (cx, cy), (bw, bh), backwards)
+                Ok((TrackMode::Follow { base: base.id }, o))
             }
+        }
+    }
+
+    pub fn start_subject(&mut self, t: f64, backwards: bool) -> String {
+        let Some(b) = self.subject_base(t) else { return "Select a clip: an overlay over the subject's clip, or the clip itself".into() };
+        if b.speed <= 0.0 || b.reverse {
+            return "Tracking works on clips playing forwards".into();
+        }
+        // Reframe for vertical without a subject: the automatic reframe.
+        let sid = match self.active_subject().filter(|s| s.clip == b.id) {
+            Some(s) => s.id,
+            None if self.track_drive == 2 => return self.start_reframe(b.id),
+            None => return "Drag a box around the subject (or click a point) on the tracking preview first".into(),
+        };
+        let t = if t >= b.start && t < b.end() { t } else { b.start };
+        let (mode, target) = match self.drive_target(&b, t) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        self.spawn_track(target, mode, &b, sid, t, backwards)
+    }
+
+    /// Applies the panel's subject's path again (without tracking) to what
+    /// Drives says: e.g. a second overlay pinned to the same point.
+    pub fn apply_subject(&mut self, t: f64) -> String {
+        let Some(b) = self.subject_base(t) else { return "Select a clip first".into() };
+        let Some(s) = self.active_subject().filter(|s| s.clip == b.id && s.path.len() >= 2).cloned() else { return "Track the subject first (its path is what gets applied)".into() };
+        match self.drive_target(&b, t) {
+            Ok((mode, target)) => self.apply_mode(mode, target, &s.path),
+            Err(e) => e,
         }
     }
 
@@ -313,85 +379,103 @@ impl Editor {
         Some(o)
     }
 
-    /// Reads clip `src`'s pictures (from `t` to its end, or from its start
-    /// to `t`) and follows the patch at `at` (shares of its picture).
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_track(&mut self, target: u64, mode: TrackMode, src: &Clip, t: f64, at: (f32, f32), patch: (f32, f32), backwards: bool) -> String {
+    /// Follows subject `sid` in clip `src`'s pictures from `t` to its end (or
+    /// back to its start), from where the subject is at `t` (on its path, else
+    /// where it was picked); the result drives `mode` on clip `target`.
+    fn spawn_track(&mut self, target: u64, mode: TrackMode, src: &Clip, sid: u64, t: f64, backwards: bool) -> String {
         if self.tracking.is_some() {
             return "Something is already being tracked".into();
         }
+        let Some(sub) = self.subjects.iter().find(|s| s.id == sid).cloned() else { return String::new() };
         let Some(m) = self.media_item(src.media) else { return String::new() };
         let Some(v) = m.info.video().cloned() else { return "That clip has no picture".into() };
-        let h = (W * v.height as usize / v.width.max(1) as usize).max(16);
-        let (from, to) = if backwards { (src.in_point, src.src_at(t)) } else { (src.src_at(t), src.src_end()) };
-        if to - from < 2.0 / RATE {
+        let s0 = src.src_at(t);
+        let (from, to) = if backwards { (src.in_point, s0) } else { (s0, src.src_end()) };
+        let rate = self.track_set.rate.clamp(4.0, 60.0) as f64;
+        if to - from < 2.0 / rate {
             return if backwards { "The playhead is at the clip's start: nothing to track back to".into() } else { "Too little of the clip left to track".into() };
         }
+        // Where it starts: on its path at the playhead if it was tracked there, else as picked.
+        let (x, y, _, size) = if sub.path.is_empty() { (sub.at.0, sub.at.1, 1.0, 1.0) } else { sub.at_time(s0) };
+        let (pw, ph) = sub.patch();
+        let (pw, ph) = (pw * size, ph * size);
         let path = m.info.path.clone();
-        let reach = self.track_set.reach.clamp(4, 48);
-        let total = ((to - from) * RATE).ceil().max(1.0) as u32;
-        let (pw, ph) = ((patch.0 * W as f32) as usize, (patch.1 * h as f32) as usize);
-        let start = (at.0 * W as f32, at.1 * h as f32);
+        let (reach, follow_size) = (self.track_set.reach.clamp(4, 48), self.track_set.size);
+        let total = ((to - from) * rate).ceil().max(1.0) as u32;
         let done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
+        let live = Arc::new(Mutex::new(Vec::new()));
         let (tx, rx) = channel();
-        let (d, cc) = (done.clone(), cancel.clone());
+        let (d, cc, lv) = (done.clone(), cancel.clone(), live.clone());
         let started = std::thread::Builder::new().name("tiephoid-track".into()).spawn(move || {
             let res = (|| {
                 let mut r = super::export::FrameReader::open(&path, v.index, v.codec)?;
-                let (mut frames, mut times) = (Vec::new(), Vec::new());
+                // The looks' times, in the order they are followed.
+                let mut times = Vec::new();
                 let mut s = from;
                 while s < to + 1e-6 {
+                    times.push(s);
+                    s += 1.0 / rate;
+                }
+                if backwards {
+                    times.reverse();
+                }
+                let mut tracker: Option<Tracker> = None;
+                let mut out = Vec::with_capacity(times.len());
+                for &s in &times {
                     if cc.load(Ordering::Relaxed) {
                         return Err("stopped".to_string());
                     }
                     let Some(f) = r.frame_at(s)? else { break };
-                    frames.push(luma(f, W, h));
-                    times.push(s);
+                    let img = Luma::of(f);
+                    let p = match tracker.as_mut() {
+                        Some(tr) => tr.step(&img, s),
+                        None => {
+                            let tr = Tracker::new(&img, (x, y), (pw, ph), reach, follow_size);
+                            let p = tr.first(s);
+                            tracker = Some(tr);
+                            p
+                        }
+                    };
+                    // (Sizes relative to the subject as picked.)
+                    let p = TrackPt { size: p.size * size, ..p };
+                    out.push(p);
+                    if let Ok(mut l) = lv.lock() {
+                        l.push(p);
+                    }
                     d.fetch_add(1, Ordering::Relaxed);
-                    s += 1.0 / RATE;
                 }
-                // Backwards: the pictures read forwards, followed from the last one.
-                if backwards {
-                    frames.reverse();
-                    times.reverse();
-                }
-                let at = follow_reach(&frames, W, h, start, pw, ph, reach);
-                Ok(times.into_iter().zip(at).map(|(s, (x, y, c))| (s, x / W as f32, y / h as f32, c)).collect())
+                Ok(out)
             })();
             let _ = tx.send(res);
         });
         if let Err(e) = started {
             return format!("Couldn't start: {e}");
         }
-        self.tracking = Some(TrackJob { clip: target, mode, done, total, base: src.id, then_back: None, rx, cancel });
-        match (mode, backwards) {
-            (TrackMode::Mask, false) => "Tracking the shape from the playhead to the clip's end...".into(),
-            (TrackMode::Mask, true) => "Tracking the shape from the playhead back to the clip's start...".into(),
-            (_, false) => "Following what is under the clip, from the playhead on...".into(),
-            (_, true) => "Following what is under the clip, from the playhead back...".into(),
-        }
+        self.tracking = Some(TrackJob { clip: target, mode, done, total, base: src.id, subject: sid, live, then_back: None, rx, cancel });
+        let what = if sub.point { "the point" } else { "the subject" };
+        if backwards { format!("Following {what} from the playhead back...") } else { format!("Following {what} from the playhead on...") }
     }
 
-    /// A finished track: the shape's keyframes written (one undo step).
+    /// A finished track: the looks go into the subject's path, and its whole
+    /// path drives the clip (one undo step).
     pub fn poll_track(&mut self) -> Option<String> {
         let res = self.tracking.as_ref()?.rx.try_recv().ok()?;
         let job = self.tracking.take()?;
         let msg = match res {
             Err(e) => format!("Couldn't track: {e}"),
             Ok(path) if path.len() < 2 => "Too little of the clip to track".into(),
-            Ok(raw) => {
-                // The panel shows the path with how sure each step was; the keyframes are eased.
-                self.track_path = (job.base, raw.clone());
-                let mut path: Vec<(f64, f32, f32)> = raw.iter().map(|p| (p.0, p.1, p.2)).collect();
-                path.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let set = self.track_set;
-                smooth_path(&mut path, &set);
-                match job.mode {
-                    TrackMode::Mask => self.apply_track(job.clip, &path),
-                    TrackMode::Follow { base } => self.apply_follow(job.clip, base, &path),
-                    TrackMode::Title { index } => self.apply_title_follow(index, job.clip, &path),
-                }
+            Ok(new) => {
+                let lost = new.iter().filter(|q| q.sure < super::tracker::LOST).count();
+                let full = match self.subjects.iter_mut().find(|s| s.id == job.subject) {
+                    Some(s) => {
+                        s.merge(&new);
+                        s.path.clone()
+                    }
+                    None => new,
+                };
+                let m = self.apply_mode(job.mode, job.clip, &full);
+                if lost > 0 { format!("{m} ({} looks unsure: shown red on the strip; fix them by dragging the subject there)", lost) } else { m }
             }
         };
         if let Some(t) = job.then_back {
@@ -399,6 +483,176 @@ impl Editor {
             return Some(format!("{msg}; {m2}"));
         }
         Some(msg)
+    }
+
+    /// Moves subject `id` to (x, y) at source time `s`: the path's looks
+    /// near `s` shift with it (fully at `s`, fading out over half a second each
+    /// side) and count as sure; with no path, where it was picked moves. Call
+    /// `record_edit` first (the panel does, once per drag).
+    pub fn correct_subject(&mut self, id: u64, s: f64, x: f32, y: f32) {
+        let Some(sub) = self.subjects.iter_mut().find(|q| q.id == id) else { return };
+        let (x, y) = (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0));
+        if sub.path.is_empty() {
+            sub.at.0 = x;
+            sub.at.1 = y;
+            sub.t0 = s;
+            return;
+        }
+        let (cx, cy, _, _) = sub.at_time(s);
+        let (dx, dy) = (x - cx, y - cy);
+        const SPAN: f64 = 0.5;
+        for q in sub.path.iter_mut() {
+            let d = (q.t - s).abs();
+            if d < SPAN {
+                let k = (0.5 + 0.5 * (std::f64::consts::PI * d / SPAN).cos()) as f32;
+                q.x = (q.x + dx * k).clamp(0.0, 1.0);
+                q.y = (q.y + dy * k).clamp(0.0, 1.0);
+                if k > 0.5 {
+                    q.sure = q.sure.max(1.0);
+                }
+            }
+        }
+    }
+
+    /// Several subjects: what Drives says follows the panel's subject from the
+    /// playhead on (what came before keeps following the one before), eased
+    /// over `ease` seconds from where it was. One undo step.
+    pub fn switch_subject(&mut self, t: f64, ease: f64) -> String {
+        let Some(b) = self.subject_base(t) else { return "Select a clip first".into() };
+        let Some(sub) = self.active_subject().filter(|s| s.clip == b.id && s.path.len() >= 2).cloned() else { return "Track the subject to switch to first".into() };
+        let (mode, target) = match self.drive_target(&b, t) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if matches!(mode, TrackMode::Title { .. }) {
+            return "Switching works for overlays, shapes, the vertical crop and the zoom".into();
+        }
+        let s0 = b.src_at(t);
+        let from: Vec<TrackPt> = sub.path.iter().copied().filter(|q| q.t >= s0 - 1e-6).collect();
+        if from.len() < 2 {
+            return "The subject's path doesn't go on past the playhead".into();
+        }
+        let Some(before) = self.clip(target).cloned() else { return String::new() };
+        let was = keyed(&before, t);
+        let msg = self.apply_mode(mode, target, &from);
+        // Eased in from where it was (a whip from one subject to the next).
+        if let Some(i) = self.clips.iter().position(|c| c.id == target) {
+            let c = self.clips[i].clone();
+            for key in self.clips[i].keys.iter_mut() {
+                let d = c.t_at(key.src) - t;
+                if (0.0..ease).contains(&d) {
+                    let k = (d / ease) as f32;
+                    let k = k * k * (3.0 - 2.0 * k);
+                    key.x = was.x + (key.x - was.x) * k;
+                    key.y = was.y + (key.y - was.y) * k;
+                    key.scale = was.scale + (key.scale - was.scale) * k;
+                    if let (Some(m), Some(w)) = (key.mask.as_mut(), was.mask) {
+                        m.cx = w.cx + (m.cx - w.cx) * k;
+                        m.cy = w.cy + (m.cy - w.cy) * k;
+                    }
+                }
+            }
+        }
+        format!("Switched to {} from the playhead: {msg}", sub.name)
+    }
+
+    /// Writes a path (eased by the panel's settings) as what `mode` moves on clip `target`.
+    pub fn apply_mode(&mut self, mode: TrackMode, target: u64, raw: &[TrackPt]) -> String {
+        let mut path: Vec<(f64, f32, f32)> = raw.iter().map(|q| (q.t, q.x, q.y)).collect();
+        let set = self.track_set;
+        smooth_path(&mut path, &set);
+        let sizes = if set.size { smooth_sizes(raw) } else { vec![1.0; raw.len()] };
+        match mode {
+            TrackMode::Mask => self.apply_track_sized(target, &path, &sizes),
+            TrackMode::Follow { base } => self.apply_follow_sized(target, base, &path, &sizes),
+            TrackMode::Title { index } => self.apply_title_follow(index, target, &path),
+            TrackMode::Frame { kind, z0, z1 } => self.apply_frame(target, &path, &sizes, kind, z0, z1),
+        }
+    }
+
+    /// The clip framed around the subject (source time, x, y as shares of its
+    /// picture): `kind` 1 a vertical 9:16 crop (in a wide sequence the middle a
+    /// vertical export keeps; in a vertical one the frame), 2 a zoom in the
+    /// sequence's own shape. The zoom goes from `z0` to `z1` over the stretch
+    /// (a push-in), divided by the subject's size when sizes are followed (it
+    /// stays the same size on screen). Its placement keyframes over the
+    /// stretch are replaced (one undo step).
+    pub fn apply_frame(&mut self, id: u64, path: &[(f64, f32, f32)], sizes: &[f32], kind: u8, z0: f32, z1: f32) -> String {
+        let Some(i) = self.clips.iter().position(|c| c.id == id) else { return "The clip went while it was being tracked".into() };
+        let c = self.clips[i].clone();
+        let Some(v) = self.media_item(c.media).and_then(|m| m.info.video()).cloned() else { return "That clip has no picture".into() };
+        if path.len() < 2 {
+            return "Too little of a path to frame by".into();
+        }
+        let seq = self.width as f32 / self.height.max(1) as f32;
+        let ca = v.width as f32 / v.height.max(1) as f32;
+        let view = if kind == 1 { super::reframe::VERTICAL.min(seq) } else { seq };
+        let (fit_scale, fit_w, _) = super::reframe::framing(ca, seq, view);
+        // The clip's height as a share of the frame at the fit scale.
+        let fit_h = fit_w * seq / ca;
+        let (a, b) = (path[0].0.min(path[path.len() - 1].0), path[0].0.max(path[path.len() - 1].0));
+        let mut keys: Vec<XfKey> = c.keys.iter().filter(|k| k.src < a - 1e-6 || k.src > b + 1e-6).cloned().collect();
+        let fx = c.vfx.clone();
+        let span = (b - a).max(1e-6);
+        let wv = view / seq;
+        for (k, &(s, u, vv)) in path.iter().enumerate() {
+            let tl = c.t_at(s);
+            let mut x = keyed(&c, tl);
+            let z = ((z0 + (z1 - z0) * ((s - a) / span) as f32) / sizes.get(k).copied().unwrap_or(1.0).max(0.2)).max(1.0);
+            let (w, h) = (fit_w * z, fit_h * z);
+            x.scale = fit_scale * z;
+            x.crop = [0.0; 4];
+            // The subject in the middle of the window, as far as the picture covers it.
+            let (rx, ry) = (((w - wv) / 2.0).max(0.0), ((h - 1.0) / 2.0).max(0.0));
+            x.x = ((0.5 - u) * w).clamp(-rx, rx);
+            x.y = ((0.5 - vv) * h).clamp(-ry, ry);
+            keys.push(XfKey::of(s, &x, &fx));
+        }
+        keys.sort_by(|p, q| p.src.total_cmp(&q.src));
+        let n = path.len();
+        self.record_edit(if kind == 1 { "Vertical crop follows the subject" } else { "Zoom follows the subject" });
+        self.clips[i].keys = keys;
+        let note = if kind == 1 && seq > super::reframe::VERTICAL + 0.01 { " (export with a vertical size and Fill the frame, e.g. the Shorts / Reels / TikTok preset)" } else { "" };
+        format!("{} follows the subject over {:.1} s: {n} keyframes{note}; one undo takes them back", if kind == 1 { "The vertical crop" } else { "The zoom" }, b - a)
+    }
+
+    /// `apply_track` with the shape growing and shrinking with the subject.
+    pub fn apply_track_sized(&mut self, id: u64, path: &[(f64, f32, f32)], sizes: &[f32]) -> String {
+        let msg = self.apply_track(id, path);
+        if sizes.iter().all(|s| (s - 1.0).abs() < 1e-3) {
+            return msg;
+        }
+        if let Some(i) = self.clips.iter().position(|c| c.id == id) {
+            let (a, b) = (path[0].0.min(path[path.len() - 1].0), path[0].0.max(path[path.len() - 1].0));
+            let keys = &mut self.clips[i].keys;
+            for (k, key) in keys.iter_mut().filter(|key| key.src >= a - 1e-6 && key.src <= b + 1e-6).enumerate() {
+                let s = sizes.get(k).copied().unwrap_or(1.0);
+                if let Some(m) = key.mask.as_mut() {
+                    m.w *= s;
+                    m.h *= s;
+                }
+            }
+        }
+        msg
+    }
+
+    /// `apply_follow` with the overlay growing and shrinking with the subject.
+    pub fn apply_follow_sized(&mut self, id: u64, base: u64, path: &[(f64, f32, f32)], sizes: &[f32]) -> String {
+        let before: Option<Clip> = self.clip(id).cloned();
+        let msg = self.apply_follow(id, base, path);
+        if sizes.iter().all(|s| (s - 1.0).abs() < 1e-3) {
+            return msg;
+        }
+        let (Some(o), Some(b)) = (before, self.clip(base).cloned()) else { return msg };
+        if let Some(i) = self.clips.iter().position(|c| c.id == id) {
+            for (k, &(s, _, _)) in path.iter().enumerate() {
+                let src = o.src_at(b.t_at(s));
+                if let Some(key) = self.clips[i].keys.iter_mut().find(|key| (key.src - src).abs() < 1e-6) {
+                    key.scale *= sizes.get(k).copied().unwrap_or(1.0);
+                }
+            }
+        }
+        msg
     }
 
     /// Writes the tracked places (source time, shape middle x, y as shares
@@ -471,41 +725,148 @@ impl Editor {
 mod tests {
     use super::*;
 
-    /// A textured square moving across a busy background (and getting a
-    /// little brighter): followed to within a couple of pixels.
+    fn subject_clip(e: &mut Editor) -> Clip {
+        use super::super::editor::tests_support;
+        let a = tests_support::add(e, 1, 10.0);
+        e.insert_media(a, 0.0, None);
+        e.clips.iter().find(|c| c.kind == TrackKind::Video).unwrap().clone()
+    }
+
+    fn pts(path: &[(f64, f32, f32)]) -> Vec<TrackPt> {
+        path.iter().map(|&(t, x, y)| TrackPt { t, x, y, sure: 1.0, size: 1.0 }).collect()
+    }
+
+    /// The zoom keeps the subject in the middle (as far as the picture goes),
+    /// pushing in from the start zoom to the end zoom; undo takes it back.
     #[test]
-    fn a_moving_square_is_followed() {
-        let (w, h) = (W, 180usize);
-        let hash = |x: usize, y: usize| {
-            let mut v = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
-            v ^= v >> 15;
-            v = v.wrapping_mul(0x2C1B_3C6D);
-            v ^= v >> 12;
-            v
+    fn the_zoom_follows_and_pushes_in() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let path: Vec<(f64, f32, f32)> = (0..13).map(|k| (1.0 + k as f64 / 12.0, 0.4, 0.45)).collect();
+        let msg = e.apply_frame(c.id, &path, &[1.0; 13], 2, 2.0, 3.0);
+        assert!(msg.contains("13 keyframes"), "{msg}");
+        let k = &e.clip(c.id).unwrap().keys;
+        assert_eq!(k.len(), 13);
+        // (The test clip fills the frame: the zoom's own scale, the subject moved to the middle.)
+        let (f, l) = (&k[0], &k[12]);
+        assert!(l.scale / f.scale > 1.45 && l.scale / f.scale < 1.55, "{} {}", f.scale, l.scale);
+        let fit = f.scale / 2.0;
+        assert!((f.x - (0.5 - 0.4) * 2.0 * fit).abs() < 0.02 && (f.y - 0.05 * 2.0 * fit).abs() < 0.02, "{} {}", f.x, f.y);
+        // A subject at the edge: the picture's edge stops it (no black shows).
+        let edge: Vec<(f64, f32, f32)> = (0..3).map(|k| (1.0 + k as f64, 0.99, 0.5)).collect();
+        e.apply_frame(c.id, &edge, &[1.0; 3], 2, 2.0, 2.0);
+        let k = &e.clip(c.id).unwrap().keys;
+        assert!(k.iter().all(|q| q.x.abs() <= (q.scale - 1.0) / 2.0 + 0.01), "{:?}", k.iter().map(|q| q.x).collect::<Vec<_>>());
+        e.undo();
+        e.undo();
+        assert!(e.clip(c.id).unwrap().keys.is_empty());
+    }
+
+    /// Picking, correcting and removing subjects; undo brings a removed one back.
+    #[test]
+    fn subjects_are_picked_corrected_and_removed() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let a = e.pick_subject(c.id, 1.0, (0.3, 0.3, 0.1, 0.1), false);
+        // Picking again before tracking moves it, it doesn't add one.
+        assert_eq!(e.pick_subject(c.id, 1.0, (0.35, 0.3, 0.1, 0.1), false), a);
+        let p = e.pick_subject(c.id, 1.0, (0.7, 0.6, 0.0, 0.0), true);
+        assert_ne!(p, a);
+        assert_eq!(e.subjects.len(), 2);
+        assert!(e.subjects[1].name.starts_with("Point"));
+        // A path, then a correction at 2 s: shifted fully there, not at all a second away.
+        e.subjects[0].path = pts(&(0..37).map(|k| (1.0 + k as f64 / 12.0, 0.3, 0.3)).collect::<Vec<_>>());
+        e.correct_subject(a, 2.0, 0.4, 0.3);
+        let q = &e.subjects[0];
+        assert!((q.at_time(2.0).0 - 0.4).abs() < 1e-3);
+        assert!((q.at_time(1.0).0 - 0.3).abs() < 1e-3 && (q.at_time(3.0).0 - 0.3).abs() < 1e-3);
+        // Saved and read back.
+        let mut r = Subject { path: Vec::new(), ..q.clone() };
+        r.set_path_text(&q.path_text());
+        assert_eq!(r.path.len(), q.path.len());
+        assert!((r.at_time(2.0).0 - 0.4).abs() < 1e-3);
+        assert!(e.delete_subject(a));
+        assert_eq!(e.subjects.len(), 1);
+        e.undo();
+        assert_eq!(e.subjects.len(), 2);
+    }
+
+    /// Switching: the zoom follows the second subject from the playhead on,
+    /// eased from where it was; before it keeps following the first.
+    #[test]
+    fn the_framing_switches_subjects() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        e.selected = vec![c.id];
+        e.track_drive = 4;
+        (e.track_zoom, e.track_zoom_end) = (2.0, 2.0);
+        let a = e.pick_subject(c.id, 0.0, (0.3, 0.5, 0.1, 0.1), false);
+        e.subjects.iter_mut().find(|q| q.id == a).unwrap().path = pts(&(0..60).map(|k| (k as f64 / 12.0, 0.3, 0.5)).collect::<Vec<_>>());
+        assert!(e.apply_subject(0.0).contains("keyframes"));
+        e.subject_sel = 0;
+        let b = e.pick_subject(c.id, 0.0, (0.7, 0.5, 0.1, 0.1), false);
+        e.subjects.iter_mut().find(|q| q.id == b).unwrap().path = pts(&(0..60).map(|k| (k as f64 / 12.0, 0.7, 0.5)).collect::<Vec<_>>());
+        let msg = e.switch_subject(2.0, 0.5);
+        assert!(msg.starts_with("Switched"), "{msg}");
+        let cl = e.clip(c.id).unwrap().clone();
+        let at = |t: f64| keyed(&cl, t).x;
+        assert!(at(1.0) > 0.05, "before: the first subject (left of centre: the picture moves right) {}", at(1.0));
+        assert!(at(3.0) < -0.05, "after: the second {}", at(3.0));
+        assert!(at(2.0) > at(2.25) && at(2.25) > at(2.6), "eased: {} {} {}", at(2.0), at(2.25), at(2.6));
+    }
+
+    /// TIEPHOID_TRACK_FILE=<mp4>: a real file tracked through the decoder
+    /// thread (our own decoder, never the GPU). Made with ffmpeg: a 60 px
+    /// mandelbrot over testsrc2 (640 x 360), at x = 80 + 90 t, y = 100 + 25 t.
+    #[test]
+    fn a_real_file_is_tracked() {
+        let Ok(p) = std::env::var("TIEPHOID_TRACK_FILE") else { return };
+        crate::platform::hwdec::set_enabled(false);
+        let mut e = Editor::default();
+        let info = crate::media::probe(std::path::Path::new(&p)).unwrap();
+        let n = info.streams.len();
+        let m = e.add_media(info, vec![true; n]);
+        e.insert_media(m, 0.0, None);
+        let c = e.clips.iter().find(|c| c.kind == TrackKind::Video).unwrap().clone();
+        e.selected = vec![c.id];
+        e.track_drive = 4;
+        e.pick_subject(c.id, 0.0, (110.0 / 640.0, 130.0 / 360.0, 60.0 / 640.0, 60.0 / 360.0), false);
+        let t0 = std::time::Instant::now();
+        let msg = e.start_subject(0.0, false);
+        assert!(msg.starts_with("Following"), "{msg}");
+        let done = loop {
+            if let Some(m) = e.poll_track() {
+                break m;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
         };
-        let bg = |x: usize, y: usize| (hash(x / 3, y / 3 + 1000) % 40) as u8 + 60;
-        let mut frames = Vec::new();
-        let mut truth = Vec::new();
-        for k in 0..30usize {
-            let (sx, sy) = (40 + k * 7, 60 + k * 2);
-            let lift = k as u8;
-            let f: Vec<u8> = (0..w * h)
-                .map(|i| {
-                    let (x, y) = (i % w, i / w);
-                    if x >= sx && x < sx + 30 && y >= sy && y < sy + 30 {
-                        (hash((x - sx) / 2, (y - sy) / 2) % 90) as u8 + 120 + lift
-                    } else {
-                        bg(x, y)
-                    }
-                })
-                .collect();
-            frames.push(f);
-            truth.push((sx as f32 + 15.0, sy as f32 + 15.0));
+        let path = e.active_subject().unwrap().path.clone();
+        println!("{done} | {} looks in {:.2} s", path.len(), t0.elapsed().as_secs_f64());
+        assert!(path.len() > 40, "{}", path.len());
+        for q in &path {
+            let (tx, ty) = ((110.0 + 90.0 * q.t) / 640.0, (130.0 + 25.0 * q.t) / 360.0);
+            assert!((q.x as f64 - tx).abs() < 0.01 && (q.y as f64 - ty).abs() < 0.015, "{q:?} vs {tx:.3} {ty:.3}");
         }
-        let got = follow(&frames, w, h, truth[0], 24, 24);
-        assert_eq!(got.len(), frames.len());
-        for (k, (g, t)) in got.iter().zip(&truth).enumerate() {
-            assert!((g.0 - t.0).abs() <= 2.0 && (g.1 - t.1).abs() <= 2.0, "look {k}: {g:?} vs {t:?}");
+        assert!(e.clip(c.id).unwrap().keys.len() >= path.len());
+        // A second subject picked in the middle, followed both ways.
+        e.subject_sel = 0;
+        let (x2, y2) = ((110.0 + 180.0) / 640.0, (130.0 + 50.0) / 360.0);
+        e.pick_subject(c.id, 2.0, (x2, y2, 60.0 / 640.0, 60.0 / 360.0), false);
+        e.program.position = 2.0;
+        assert!(e.start_subject_both(2.0).starts_with("Following"));
+        let mut msgs = Vec::new();
+        while e.tracking.is_some() || msgs.is_empty() {
+            if let Some(m) = e.poll_track() {
+                msgs.push(m);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let path = e.active_subject().unwrap().path.clone();
+        println!("{msgs:?} | {} looks", path.len());
+        assert!(path.first().unwrap().t < 0.1 && path.last().unwrap().t > 3.8, "{} {}", path[0].t, path[path.len() - 1].t);
+        for q in &path {
+            let (tx, ty) = ((110.0 + 90.0 * q.t) / 640.0, (130.0 + 25.0 * q.t) / 360.0);
+            assert!((q.x as f64 - tx).abs() < 0.01 && (q.y as f64 - ty).abs() < 0.015, "{q:?} vs {tx:.3} {ty:.3}");
         }
     }
 
@@ -566,7 +927,7 @@ mod tests {
     /// (it runs both ways): a step ends up centred on the step.
     #[test]
     fn smoothing_holds_jitter_and_eases_jumps() {
-        let set = TrackSettings { smooth: 0.8, dead: 0.01, reach: 14 };
+        let set = TrackSettings { smooth: 0.8, dead: 0.01, reach: 14, ..Default::default() };
         let mut p: Vec<(f64, f32, f32)> = (0..20).map(|i| (i as f64, 0.5 + if i % 2 == 0 { 0.003 } else { -0.003 }, 0.5)).collect();
         smooth_path(&mut p, &set);
         assert!(p.iter().all(|q| (q.1 - p[0].1).abs() < 1e-6), "jitter held still: {:?}", &p[..4]);

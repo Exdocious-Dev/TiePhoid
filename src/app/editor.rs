@@ -489,6 +489,7 @@ struct Snapshot {
     /// Auto transitions settings and the project seed (picks follow them).
     smooth: super::quiet::SmoothCuts,
     smooth_seed: u64,
+    subjects: Vec<super::track::Subject>,
 }
 
 /// A transport (play head + play state) - used by both monitors.
@@ -619,18 +620,24 @@ pub struct Editor {
     pub multicam_view: bool,
     /// A clip's effect shape being tracked.
     pub tracking: Option<super::track::TrackJob>,
-    /// The Subject / tracking panel: the subject box (centre x, y, size w, h as
-    /// shares of the picture), what it drives (0 overlay, 1 mask, 2 reframe),
-    /// its settings, the last path (its clip; source time, x, y, how sure) and a box being drawn.
-    pub track_box: Option<(f32, f32, f32, f32)>,
+    /// Things picked to follow (boxes and points, each with its tracked path;
+    /// kept in the project) and the one the tracking panel works on.
+    pub subjects: Vec<super::track::Subject>,
+    pub subject_sel: u64,
+    /// The tracking panel: what it drives (0 overlay, 1 mask, 2 vertical crop,
+    /// 3 title, 4 zoom), its settings and a box being drawn (or a path point
+    /// being dragged: the panel's own state).
     pub track_drive: u8,
     pub track_set: super::track::TrackSettings,
-    pub track_path: (u64, Vec<(f64, f32, f32, f32)>),
     pub track_drag: Option<(f32, f32)>,
+    /// A subject being dragged to correct its path (its id).
+    pub track_fix: Option<u64>,
     /// What the tracking panel's preview shows of the framing around the
     /// subject (0 off, 1 vertical 9:16, 2 zoom) and the zoom (1 = the whole height).
     pub track_frame: u8,
     pub track_zoom: f32,
+    /// The zoom at the end of the tracked stretch (a push-in when larger).
+    pub track_zoom_end: f32,
     /// A clip being reframed for vertical.
     pub reframe: Option<super::reframe::ReframeJob>,
     /// A colour match being worked out (Match colours).
@@ -950,13 +957,15 @@ impl Default for Editor {
             color_match: None,
             reframe: None,
             tracking: None,
-            track_box: None,
+            subjects: Vec::new(),
+            subject_sel: 0,
             track_drive: 0,
             track_set: Default::default(),
-            track_path: (0, Vec::new()),
             track_drag: None,
+            track_fix: None,
             track_frame: 1,
             track_zoom: 1.0,
+            track_zoom_end: 1.0,
             multicam: Vec::new(),
             compounds: Vec::new(),
             multicam_view: false,
@@ -1326,6 +1335,7 @@ impl Editor {
             highlights: self.highlights.clone(),
             smooth: self.smooth.clone(),
             smooth_seed: self.smooth_seed,
+            subjects: self.subjects.clone(),
         }
     }
 
@@ -1345,6 +1355,10 @@ impl Editor {
         self.highlights = s.highlights;
         self.smooth = s.smooth;
         self.smooth_seed = s.smooth_seed;
+        self.subjects = s.subjects;
+        if !self.subjects.iter().any(|x| x.id == self.subject_sel) {
+            self.subject_sel = self.subjects.last().map_or(0, |x| x.id);
+        }
     }
 
     /// An undo step for an edit made by the caller (panels, effects).

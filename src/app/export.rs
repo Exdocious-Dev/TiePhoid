@@ -928,12 +928,14 @@ impl FrameReader {
     /// The picture showing at `t`; None once `t` is past the last one.
     pub fn frame_at(&mut self, t: f64) -> Result<Option<&Frame>, String> {
         let r = &mut self.0;
-        r.frame_at(t)?;
+        let got = r.frame_at(t)?.is_some();
+        // (Going backwards the picture comes from the back buffer, not `cur`.)
         let last = r.cur.as_ref().map(|c| c.0);
-        if r.eof && r.next.is_none() && last.is_none_or(|p| t > p + 0.25) {
+        if !got || r.back.is_empty() && r.eof && r.next.is_none() && last.is_none_or(|p| t > p + 0.25) {
             return Ok(None);
         }
-        Ok(r.cur.as_ref().map(|c| &c.1))
+        // (Again for the borrow: nothing is read the second time.)
+        r.frame_at(t)
     }
 }
 

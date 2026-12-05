@@ -455,6 +455,18 @@ impl Editor {
             .f("seed", self.smooth_seed)
             .s("src", &sm.src_text())
             .end();
+        // Tracked subjects (boxes and points) with their paths.
+        for q in &self.subjects {
+            Rec::new(&mut o, "subject")
+                .f("id", q.id)
+                .f("clip", q.clip)
+                .s("name", &q.name)
+                .f("point", q.point as u8)
+                .f("at", format!("{}:{}:{}:{}", q.at.0, q.at.1, q.at.2, q.at.3))
+                .f("t0", q.t0)
+                .s("path", &q.path_text())
+                .end();
+        }
         let base = project_path.and_then(Path::parent);
         for m in &self.media {
             let en: Vec<&str> = m.enabled.iter().map(|e| if *e { "1" } else { "0" }).collect();
@@ -769,6 +781,16 @@ impl Editor {
                     sm.sound_db = f.f64("db", -6.0).clamp(-40.0, 6.0) as f32;
                     sm.set_src_text(&f.s("src"));
                     fresh.smooth_seed = f.u64("seed", fresh.smooth_seed);
+                }
+                "subject" => {
+                    let id = f.u64("id", 0);
+                    max_id = max_id.max(id);
+                    let v: Vec<f32> = f.s("at").split(':').filter_map(|x| x.parse().ok()).collect();
+                    let at = if v.len() == 4 { (v[0], v[1], v[2], v[3]) } else { (0.5, 0.5, 0.1, 0.1) };
+                    let mut q = crate::app::track::Subject { id, clip: f.u64("clip", 0), name: f.s("name"), point: f.b("point", false), at, t0: f.f64("t0", 0.0), path: Vec::new() };
+                    q.set_path_text(&f.s("path"));
+                    fresh.subject_sel = id;
+                    fresh.subjects.push(q);
                 }
                 "media" => {
                     let id = f.u64("id", 0);

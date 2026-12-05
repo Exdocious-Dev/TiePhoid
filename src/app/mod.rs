@@ -11,6 +11,7 @@ pub mod loudness;
 pub mod lut;
 pub mod titles_tab;
 pub mod track;
+pub mod tracker;
 mod compound;
 mod tracking_panel;
 pub mod areas_panel;
@@ -5567,6 +5568,34 @@ mod tests {
                 app.dock.show(crate::app::panels::PanelId::Transitions);
                 app.editor.auto_tr_open = true;
                 app.editor.smooth.enabled = true;
+            }
+            // TIEPHOID_SHOT_TRACKP=1: the tracking panel with two tracked subjects
+            // (a box and a point; one with an unsure stretch) on the first video clip.
+            if std::env::var_os("TIEPHOID_SHOT_TRACKP").is_some() {
+                use crate::app::tracker::TrackPt;
+                app.dock.show(crate::app::panels::PanelId::Tracking);
+                if let Some(c) = app.editor.clips.iter().find(|c| c.kind == crate::app::editor::TrackKind::Video).cloned() {
+                    app.editor.selected = vec![c.id];
+                    app.editor.track_drive = 4;
+                    (app.editor.track_zoom, app.editor.track_zoom_end, app.editor.track_frame) = (1.5, 2.5, 2);
+                    let u = c.in_point;
+                    let a = app.editor.pick_subject(c.id, u, (0.3, 0.5, 0.12, 0.2), false);
+                    app.editor.subject_sel = 0;
+                    let _ = app.editor.pick_subject(c.id, u, (0.7, 0.3, 0.0, 0.0), true);
+                    for q in app.editor.subjects.iter_mut() {
+                        let box_ = q.id == a;
+                        q.path = (0..96)
+                            .map(|k| {
+                                let t = k as f64 / 12.0;
+                                let (x, y) = if box_ { (0.3 + 0.25 * (t as f32 / 8.0), 0.5 + 0.08 * (t as f32 * 0.9).sin()) } else { (0.7 - 0.1 * (t as f32 / 8.0), 0.3 + 0.03 * (t as f32 * 1.7).sin()) };
+                                let sure = if box_ && (40..52).contains(&k) { if (44..48).contains(&k) { 0.2 } else { 0.45 } } else { 0.9 };
+                                TrackPt { t: u + t, x, y, sure, size: 1.0 }
+                            })
+                            .collect();
+                    }
+                    app.editor.subject_sel = a;
+                    app.editor.program.position = c.start + 3.0;
+                }
             }
             // TIEPHOID_SHOT_SPEED=1: the first video clip with a speed zone (fast,
             // a step into slow motion, back to normal), selected (the Inspector's rows).

@@ -3,6 +3,11 @@
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
 ## [Unreleased]
+- **Added:** tracking points and several subjects: on the tracking preview drag a box around a subject or click a point; each clip keeps its subjects and their paths (saved with the project, undoable). Their paths show on the preview, live while tracking.
+- **Added:** the vertical 9:16 crop and a new Zoom follow the tracked subject, with a push-in from a start zoom to an end zoom; Switch here hands the framing from one subject to another at the playhead (eased).
+- **Added:** correcting a track: drag the subject's marker where it should be, then Apply or track again from there; a strip under the preview shows how sure the track was over the clip (green, orange, red where it lost the subject).
+- **Improved:** a new tracker: follows small and distant subjects, finds a subject again after it was hidden, can follow its size (Follow its size), with a Looks per second setting; tracking can be stopped.
+- **Fixed:** tracking back from the playhead found no pictures.
 
 ## [0.2.0] (pre-release)
 - **Fixed:** cutting a clip with the Razor or Split (S) no longer puts a transition on the cut: the clip's own transitions stay at its ends.
