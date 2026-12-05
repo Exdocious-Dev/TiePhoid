@@ -5589,7 +5589,7 @@ mod tests {
                                 let t = k as f64 / 12.0;
                                 let (x, y) = if box_ { (0.3 + 0.25 * (t as f32 / 8.0), 0.5 + 0.08 * (t as f32 * 0.9).sin()) } else { (0.7 - 0.1 * (t as f32 / 8.0), 0.3 + 0.03 * (t as f32 * 1.7).sin()) };
                                 let sure = if box_ && (40..52).contains(&k) { if (44..48).contains(&k) { 0.2 } else { 0.45 } } else { 0.9 };
-                                TrackPt { t: u + t, x, y, sure, size: 1.0 }
+                                TrackPt { t: u + t, x, y, sure, size: 1.0, turn: 0.0 }
                             })
                             .collect();
                     }

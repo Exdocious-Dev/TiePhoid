@@ -345,10 +345,18 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
     // Follow size.
     let mut size = ed.track_set.size;
-    let cb = Rect::new(ctrl.x, y, ctrl.w.min(260 * s), rh);
+    let cb = Rect::new(ctrl.x, y, (ui.measure("Follow its size") + rh + 16 * s).min(ctrl.w), rh);
     ui.tip(cb, "Follow the subject getting nearer or further: overlays and shapes grow and shrink with it; the zoom keeps it the same size on screen");
     if ui.checkbox(id("trk-size"), cb, "Follow its size", &mut size) {
         ed.track_set.size = size;
+    }
+    let mut turn = ed.track_set.turn;
+    let tb = Rect::new(cb.right() + 16 * s, y, ui.measure("Follow its turn") + rh + 16 * s, rh);
+    if tb.right() <= ctrl.right() {
+        ui.tip(tb, "Follow the subject turning: an overlay turns with it (shapes and the framing stay upright)");
+        if ui.checkbox(id("trk-turn"), tb, "Follow its turn", &mut turn) {
+            ed.track_set.turn = turn;
+        }
     }
     y += row_step;
     // Track forward / back / both, apply, switch; progress while tracking.

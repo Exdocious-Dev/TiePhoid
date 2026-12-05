@@ -55,6 +55,8 @@ pub struct TrackPt {
     pub y: f32,
     pub sure: f32,
     pub size: f32,
+    /// How far it has turned since it was picked (degrees, clockwise on screen).
+    pub turn: f32,
 }
 
 /// Below this sureness a look counts as lost (the path coasts on).
@@ -74,10 +76,13 @@ pub struct Tracker {
     vx: f32,
     vy: f32,
     size: f32,
+    /// Turned (radians, clockwise on screen).
+    turn: f32,
     lost: u32,
     /// Search reach (working pixels).
     reach: f32,
     follow_size: bool,
+    follow_turn: bool,
     w: usize,
     h: usize,
 }
@@ -86,7 +91,7 @@ impl Tracker {
     /// Starts on `img` at `at` (shares) with a box of `size` (shares; a point:
     /// a small one). `reach`: how far it may move between looks, in pixels of a
     /// 320-wide copy (the panel's Search setting).
-    pub fn new(img: &Luma, at: (f32, f32), size: (f32, f32), reach: i32, follow_size: bool) -> Tracker {
+    pub fn new(img: &Luma, at: (f32, f32), size: (f32, f32), reach: i32, follow_size: bool, follow_turn: bool) -> Tracker {
         let (w, h) = (img.w as f32, img.h as f32);
         let bw = (size.0 * w).max(6.0);
         let bh = (size.1 * h).max(6.0);
@@ -105,31 +110,46 @@ impl Tracker {
             vx: 0.0,
             vy: 0.0,
             size: 1.0,
+            turn: 0.0,
             lost: 0,
             reach: (reach as f32 * k * w / 320.0).max(4.0),
             follow_size,
+            follow_turn,
             w: img.w,
             h: img.h,
         };
-        t.tpl = t.sample(img, t.x, t.y, 1.0);
+        t.tpl = t.sample(img, t.x, t.y, 1.0, 0.0);
         t.con = (t.tpl.iter().map(|v| v.abs()).sum::<f32>() / t.tpl.len() as f32).max(1.0);
         t
     }
 
     /// The first look (where it was picked).
     pub fn first(&self, t: f64) -> TrackPt {
-        TrackPt { t, x: self.x / self.w as f32, y: self.y / self.h as f32, sure: 1.0, size: 1.0 }
+        TrackPt { t, x: self.x / self.w as f32, y: self.y / self.h as f32, sure: 1.0, size: 1.0, turn: 0.0 }
     }
 
-    /// The patch centred at (cx, cy) footage pixels at `s` times the picked size, its mean taken out.
-    fn sample(&self, img: &Luma, cx: f32, cy: f32, s: f32) -> Vec<f32> {
+    /// The patch centred at (cx, cy) footage pixels at `s` times the picked
+    /// size, turned by `a` radians, its mean taken out.
+    fn sample(&self, img: &Luma, cx: f32, cy: f32, s: f32, a: f32) -> Vec<f32> {
         let step = s / self.k;
-        let (ox, oy) = (cx - (self.pw as f32 - 1.0) * 0.5 * step, cy - (self.ph as f32 - 1.0) * 0.5 * step);
+        let (hw, hh) = ((self.pw as f32 - 1.0) * 0.5, (self.ph as f32 - 1.0) * 0.5);
         let mut v = Vec::with_capacity(self.pw * self.ph);
-        for j in 0..self.ph {
-            let y = oy + j as f32 * step;
-            for i in 0..self.pw {
-                v.push(img.at(ox + i as f32 * step, y));
+        if a == 0.0 {
+            let (ox, oy) = (cx - hw * step, cy - hh * step);
+            for j in 0..self.ph {
+                let y = oy + j as f32 * step;
+                for i in 0..self.pw {
+                    v.push(img.at(ox + i as f32 * step, y));
+                }
+            }
+        } else {
+            let (sn, cs) = a.sin_cos();
+            for j in 0..self.ph {
+                let dy = (j as f32 - hh) * step;
+                for i in 0..self.pw {
+                    let dx = (i as f32 - hw) * step;
+                    v.push(img.at(cx + dx * cs - dy * sn, cy + dx * sn + dy * cs));
+                }
             }
         }
         let m = v.iter().sum::<f32>() / v.len() as f32;
@@ -138,7 +158,11 @@ impl Tracker {
     }
 
     fn sad(&self, img: &Luma, cx: f32, cy: f32, s: f32) -> f32 {
-        self.sample(img, cx, cy, s).iter().zip(&self.tpl).map(|(a, b)| (a - b).abs()).sum::<f32>() / self.tpl.len() as f32
+        self.sad_turned(img, cx, cy, s, self.turn)
+    }
+
+    fn sad_turned(&self, img: &Luma, cx: f32, cy: f32, s: f32, a: f32) -> f32 {
+        self.sample(img, cx, cy, s, a).iter().zip(&self.tpl).map(|(a, b)| (a - b).abs()).sum::<f32>() / self.tpl.len() as f32
     }
 
     /// The next look.
@@ -207,6 +231,17 @@ impl Tracker {
                 }
             }
         }
+        // Turning (a few degrees a look at most).
+        if self.follow_turn && sad < self.con * 1.2 {
+            let d = 3f32.to_radians();
+            for a in [self.turn - d, self.turn + d] {
+                let v = self.sad_turned(img, nx, ny, self.size, a);
+                if v < sad {
+                    sad = v;
+                    self.turn = a;
+                }
+            }
+        }
         // Sure: much better than the typical match around, and close to the subject's own patch.
         let rel = 1.0 - sad / typical.max(1e-3);
         let abs = 1.0 - sad / (self.con * 1.5 + 6.0);
@@ -228,13 +263,13 @@ impl Tracker {
             self.lost = 0;
             // The look changes slowly (turning, light): the patch follows a little, when sure.
             if sure > 0.6 {
-                let now = self.sample(img, nx, ny, self.size);
+                let now = self.sample(img, nx, ny, self.size, self.turn);
                 for (a, b) in self.tpl.iter_mut().zip(&now) {
                     *a = *a * 0.85 + b * 0.15;
                 }
             }
         }
-        TrackPt { t, x: self.x / self.w as f32, y: self.y / self.h as f32, sure, size: self.size }
+        TrackPt { t, x: self.x / self.w as f32, y: self.y / self.h as f32, sure, size: self.size, turn: self.turn.to_degrees() }
     }
 }
 
@@ -273,7 +308,7 @@ mod tests {
     fn a_moving_square_is_followed_closely() {
         let (w, h) = (640, 360);
         let first = scene(w, h, 80.0, 120.0, 40.0, 0, false);
-        let mut tr = Tracker::new(&first, (100.0 / w as f32, 140.0 / h as f32), (40.0 / w as f32, 40.0 / h as f32), 14, false);
+        let mut tr = Tracker::new(&first, (100.0 / w as f32, 140.0 / h as f32), (40.0 / w as f32, 40.0 / h as f32), 14, false, false);
         for k in 1..30 {
             let (sx, sy) = (80.0 + k as f32 * 9.3, 120.0 + k as f32 * 2.7);
             let p = tr.step(&scene(w, h, sx, sy, 40.0, k as u8, false), k as f64);
@@ -286,7 +321,7 @@ mod tests {
     #[test]
     fn a_small_distant_subject_is_followed() {
         let (w, h) = (1920, 1080);
-        let mut tr = Tracker::new(&scene(w, h, 900.0, 500.0, 12.0, 0, false), (906.0 / w as f32, 506.0 / h as f32), (12.0 / w as f32, 12.0 / h as f32), 14, false);
+        let mut tr = Tracker::new(&scene(w, h, 900.0, 500.0, 12.0, 0, false), (906.0 / w as f32, 506.0 / h as f32), (12.0 / w as f32, 12.0 / h as f32), 14, false, false);
         assert!((tr.k - 1.0).abs() < 1e-6, "full resolution for a small subject");
         for k in 1..12 {
             let (sx, sy) = (900.0 + k as f32 * 5.5, 500.0 - k as f32 * 3.0);
@@ -299,7 +334,7 @@ mod tests {
     #[test]
     fn a_hidden_subject_is_found_again() {
         let (w, h) = (640, 360);
-        let mut tr = Tracker::new(&scene(w, h, 100.0, 150.0, 36.0, 0, false), (118.0 / w as f32, 168.0 / h as f32), (36.0 / w as f32, 36.0 / h as f32), 14, false);
+        let mut tr = Tracker::new(&scene(w, h, 100.0, 150.0, 36.0, 0, false), (118.0 / w as f32, 168.0 / h as f32), (36.0 / w as f32, 36.0 / h as f32), 14, false, false);
         let mut lost = 0;
         for k in 1..30 {
             let sx = 100.0 + k as f32 * 6.0;
@@ -318,12 +353,45 @@ mod tests {
     #[test]
     fn a_growing_subject_is_followed_in_size() {
         let (w, h) = (640, 360);
-        let mut tr = Tracker::new(&scene(w, h, 300.0, 160.0, 40.0, 0, false), (320.0 / w as f32, 180.0 / h as f32), (40.0 / w as f32, 40.0 / h as f32), 14, true);
+        let mut tr = Tracker::new(&scene(w, h, 300.0, 160.0, 40.0, 0, false), (320.0 / w as f32, 180.0 / h as f32), (40.0 / w as f32, 40.0 / h as f32), 14, true, false);
         let mut last = tr.first(0.0);
         for k in 1..20 {
             let side = 40.0 * (1.0 + k as f32 * 0.02);
             last = tr.step(&scene(w, h, 320.0 - side / 2.0, 180.0 - side / 2.0, side, 0, false), k as f64);
         }
         assert!((last.size - 1.38).abs() < 0.12, "size {}", last.size);
+    }
+
+    /// A picture with the textured square turned by `deg` degrees about its middle (cx, cy).
+    fn turned(w: usize, h: usize, cx: f32, cy: f32, side: f32, deg: f32) -> Luma {
+        let (sn, cs) = deg.to_radians().sin_cos();
+        let px = (0..w * h)
+            .map(|i| {
+                let (x, y) = ((i % w) as f32 - cx, (i / w) as f32 - cy);
+                // Back into the square's own frame.
+                let (u, v) = (x * cs + y * sn + side / 2.0, -x * sn + y * cs + side / 2.0);
+                if (0.0..side).contains(&u) && (0.0..side).contains(&v) {
+                    let cells = (side / 3.0).min(12.0);
+                    (hash((u / side * cells) as usize, (v / side * cells) as usize) % 90) as u8 + 120
+                } else {
+                    (hash(i % w / 3, i / w / 3 + 1000) % 40) as u8 + 60
+                }
+            })
+            .collect();
+        Luma { w, h, px }
+    }
+
+    /// Turning while moving: the turn is followed (and the place stays exact).
+    #[test]
+    fn a_turning_subject_is_followed() {
+        let (w, h) = (640, 360);
+        let mut tr = Tracker::new(&turned(w, h, 200.0, 180.0, 48.0, 0.0), (200.0 / w as f32, 180.0 / h as f32), (48.0 / w as f32, 48.0 / h as f32), 14, false, true);
+        let mut last = tr.first(0.0);
+        for k in 1..25 {
+            let cx = 200.0 + k as f32 * 4.0;
+            last = tr.step(&turned(w, h, cx, 180.0, 48.0, k as f32 * 2.0), k as f64);
+            assert!(((last.x * w as f32) - cx).abs() < 1.5, "look {k}: {last:?}");
+        }
+        assert!((last.turn - 48.0).abs() < 6.0, "turn {}", last.turn);
     }
 }

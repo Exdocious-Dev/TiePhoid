@@ -70,9 +70,24 @@ impl Subject {
         self.path.sort_by(|p, q| p.t.total_cmp(&q.t));
     }
 
-    /// The path as text (saved): "t:x:y:sure:size" per look, ";" between.
+    /// How far it has turned at source time `s` (degrees; 0 untracked).
+    pub fn turn_at(&self, s: f64) -> f32 {
+        let p = &self.path;
+        if p.is_empty() {
+            return 0.0;
+        }
+        let i = p.partition_point(|q| q.t < s);
+        if i == 0 || i >= p.len() {
+            return p[i.min(p.len() - 1)].turn;
+        }
+        let (a, b) = (p[i - 1], p[i]);
+        let k = if b.t > a.t { ((s - a.t) / (b.t - a.t)) as f32 } else { 0.0 };
+        a.turn + (b.turn - a.turn) * k
+    }
+
+    /// The path as text (saved): "t:x:y:sure:size:turn" per look, ";" between.
     pub fn path_text(&self) -> String {
-        self.path.iter().map(|q| format!("{:.3}:{:.4}:{:.4}:{:.2}:{:.3}", q.t, q.x, q.y, q.sure, q.size)).collect::<Vec<_>>().join(";")
+        self.path.iter().map(|q| format!("{:.3}:{:.4}:{:.4}:{:.2}:{:.3}:{:.1}", q.t, q.x, q.y, q.sure, q.size, q.turn)).collect::<Vec<_>>().join(";")
     }
 
     pub fn set_path_text(&mut self, s: &str) {
@@ -80,7 +95,7 @@ impl Subject {
             .split(';')
             .filter_map(|p| {
                 let v: Vec<f64> = p.split(':').filter_map(|x| x.parse().ok()).collect();
-                (v.len() == 5).then(|| TrackPt { t: v[0], x: v[1] as f32, y: v[2] as f32, sure: v[3] as f32, size: v[4] as f32 })
+                (v.len() >= 5).then(|| TrackPt { t: v[0], x: v[1] as f32, y: v[2] as f32, sure: v[3] as f32, size: v[4] as f32, turn: v.get(5).copied().unwrap_or(0.0) as f32 })
             })
             .collect();
         self.path.sort_by(|p, q| p.t.total_cmp(&q.t));
@@ -101,11 +116,13 @@ pub struct TrackSettings {
     pub size: bool,
     /// Looks a second.
     pub rate: f32,
+    /// Follow the subject turning (overlays turn with it).
+    pub turn: bool,
 }
 
 impl Default for TrackSettings {
     fn default() -> Self {
-        TrackSettings { smooth: 0.5, dead: 0.005, reach: REACH, size: false, rate: RATE as f32 }
+        TrackSettings { smooth: 0.5, dead: 0.005, reach: REACH, size: false, rate: RATE as f32, turn: false }
     }
 }
 
@@ -136,6 +153,17 @@ pub fn smooth_sizes(path: &[TrackPt]) -> Vec<f32> {
         .map(|i| {
             let (a, b) = (i.saturating_sub(3), (i + 4).min(n));
             path[a..b].iter().map(|q| q.size).sum::<f32>() / (b - a) as f32
+        })
+        .collect()
+}
+
+/// A path's turns eased (a running average over about half a second).
+pub fn smooth_turns(path: &[TrackPt]) -> Vec<f32> {
+    let n = path.len();
+    (0..n)
+        .map(|i| {
+            let (a, b) = (i.saturating_sub(3), (i + 4).min(n));
+            path[a..b].iter().map(|q| q.turn).sum::<f32>() / (b - a) as f32
         })
         .collect()
 }
@@ -397,10 +425,11 @@ impl Editor {
         }
         // Where it starts: on its path at the playhead if it was tracked there, else as picked.
         let (x, y, _, size) = if sub.path.is_empty() { (sub.at.0, sub.at.1, 1.0, 1.0) } else { sub.at_time(s0) };
+        let turn0 = sub.turn_at(s0);
         let (pw, ph) = sub.patch();
         let (pw, ph) = (pw * size, ph * size);
         let path = m.info.path.clone();
-        let (reach, follow_size) = (self.track_set.reach.clamp(4, 48), self.track_set.size);
+        let (reach, follow_size, follow_turn) = (self.track_set.reach.clamp(4, 48), self.track_set.size, self.track_set.turn);
         let total = ((to - from) * rate).ceil().max(1.0) as u32;
         let done = Arc::new(AtomicU32::new(0));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -431,14 +460,14 @@ impl Editor {
                     let p = match tracker.as_mut() {
                         Some(tr) => tr.step(&img, s),
                         None => {
-                            let tr = Tracker::new(&img, (x, y), (pw, ph), reach, follow_size);
+                            let tr = Tracker::new(&img, (x, y), (pw, ph), reach, follow_size, follow_turn);
                             let p = tr.first(s);
                             tracker = Some(tr);
                             p
                         }
                     };
-                    // (Sizes relative to the subject as picked.)
-                    let p = TrackPt { size: p.size * size, ..p };
+                    // (Size and turn relative to the subject as picked.)
+                    let p = TrackPt { size: p.size * size, turn: p.turn + turn0, ..p };
                     out.push(p);
                     if let Ok(mut l) = lv.lock() {
                         l.push(p);
@@ -562,9 +591,10 @@ impl Editor {
         let set = self.track_set;
         smooth_path(&mut path, &set);
         let sizes = if set.size { smooth_sizes(raw) } else { vec![1.0; raw.len()] };
+        let turns = if set.turn { smooth_turns(raw) } else { vec![0.0; raw.len()] };
         match mode {
             TrackMode::Mask => self.apply_track_sized(target, &path, &sizes),
-            TrackMode::Follow { base } => self.apply_follow_sized(target, base, &path, &sizes),
+            TrackMode::Follow { base } => self.apply_follow_sized(target, base, &path, &sizes, &turns),
             TrackMode::Title { index } => self.apply_title_follow(index, target, &path),
             TrackMode::Frame { kind, z0, z1 } => self.apply_frame(target, &path, &sizes, kind, z0, z1),
         }
@@ -636,19 +666,22 @@ impl Editor {
         msg
     }
 
-    /// `apply_follow` with the overlay growing and shrinking with the subject.
-    pub fn apply_follow_sized(&mut self, id: u64, base: u64, path: &[(f64, f32, f32)], sizes: &[f32]) -> String {
+    /// `apply_follow` with the overlay growing and shrinking with the
+    /// subject and turning with it (`turns`: degrees since the start of the stretch).
+    pub fn apply_follow_sized(&mut self, id: u64, base: u64, path: &[(f64, f32, f32)], sizes: &[f32], turns: &[f32]) -> String {
         let before: Option<Clip> = self.clip(id).cloned();
         let msg = self.apply_follow(id, base, path);
-        if sizes.iter().all(|s| (s - 1.0).abs() < 1e-3) {
+        if sizes.iter().all(|s| (s - 1.0).abs() < 1e-3) && turns.iter().all(|a| a.abs() < 1e-3) {
             return msg;
         }
+        let t0 = turns.first().copied().unwrap_or(0.0);
         let (Some(o), Some(b)) = (before, self.clip(base).cloned()) else { return msg };
         if let Some(i) = self.clips.iter().position(|c| c.id == id) {
             for (k, &(s, _, _)) in path.iter().enumerate() {
                 let src = o.src_at(b.t_at(s));
                 if let Some(key) = self.clips[i].keys.iter_mut().find(|key| (key.src - src).abs() < 1e-6) {
                     key.scale *= sizes.get(k).copied().unwrap_or(1.0);
+                    key.rot += turns.get(k).copied().unwrap_or(t0) - t0;
                 }
             }
         }
@@ -733,7 +766,7 @@ mod tests {
     }
 
     fn pts(path: &[(f64, f32, f32)]) -> Vec<TrackPt> {
-        path.iter().map(|&(t, x, y)| TrackPt { t, x, y, sure: 1.0, size: 1.0 }).collect()
+        path.iter().map(|&(t, x, y)| TrackPt { t, x, y, sure: 1.0, size: 1.0, turn: 0.0 }).collect()
     }
 
     /// The zoom keeps the subject in the middle (as far as the picture goes),
@@ -896,6 +929,13 @@ mod tests {
         assert!((last.x - 0.22).abs() < 1e-4 && (last.y + 0.1).abs() < 1e-4, "{} {}", last.x, last.y);
         e.undo();
         assert!(e.clip(o.id).unwrap().keys.is_empty());
+        // Growing and turning with the subject.
+        let sizes: Vec<f32> = (0..12).map(|k| 1.0 + k as f32 * 0.1).collect();
+        let turns: Vec<f32> = (0..12).map(|k| 5.0 + k as f32 * 3.0).collect();
+        e.apply_follow_sized(o.id, base.id, &path, &sizes, &turns);
+        let c = e.clip(o.id).unwrap();
+        let (f, l) = (&c.keys[0], c.keys.last().unwrap());
+        assert!((l.scale / f.scale - 2.1).abs() < 1e-3 && (l.rot - f.rot - 33.0).abs() < 1e-3, "{} {} {} {}", f.scale, l.scale, f.rot, l.rot);
     }
 
     /// The tracked places become keyframes moving the clip's mask; undo
