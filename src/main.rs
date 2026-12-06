@@ -1298,10 +1298,20 @@ fn bpe_train(args: &[String]) -> i32 {
     }
     let b = media::speech_improve::Bpe::train(&texts, merges);
     match b.save(std::path::Path::new(o)) {
-        Ok(()) => {
-            println!("wrote {} merges to {}", b.merges.len(), o);
-            0
-        }
+        Ok(()) => match media::speech_improve::Bpe::load(std::path::Path::new(o)) {
+            Ok(b2) if b2.merges == b.merges => {
+                println!("wrote {} merges to {}", b.merges.len(), o);
+                0
+            }
+            Ok(_) => {
+                eprintln!("wrote {} but reload merges differed", o);
+                1
+            }
+            Err(e) => {
+                eprintln!("wrote but failed to reload: {e}");
+                1
+            }
+        },
         Err(e) => {
             eprintln!("{e}");
             1
