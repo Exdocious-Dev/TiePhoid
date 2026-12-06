@@ -1366,7 +1366,8 @@ fn transcribe(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let (words, on_gpu) = media::speech::transcribe_with_device(&model, &pcm, &std::sync::atomic::AtomicBool::new(false), &|_| {});
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let (words, on_gpu) = media::speech::transcribe_with_device(&model, &pcm, &cancel, &|_| {});
     eprintln!("{}", if on_gpu { "recognising on the GPU" } else { "recognising on the CPU (no compute GPU, or TIEPHOID_STT_CPU=1)" });
     let mut text = String::new();
     for w in &words {

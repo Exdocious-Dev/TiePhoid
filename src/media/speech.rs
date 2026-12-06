@@ -891,6 +891,9 @@ fn quiet_cut(pcm: &[f32], want: usize) -> usize {
         .unwrap_or(want)
 }
 
+/// Recognise without a progress callback (GPU-first). Kept for callers that
+/// do not need device info; the binary also exposes [`transcribe_with_device`].
+#[allow(dead_code)] // public API; Captions uses `transcribe_with_device` for the GPU/CPU label
 pub fn transcribe(model: &Model, pcm: &[f32], cancel: &AtomicBool) -> Vec<Word> {
     transcribe_with(model, pcm, cancel, &|_| {})
 }
@@ -953,6 +956,7 @@ pub fn transcribe_with_device(model: &Model, pcm: &[f32], cancel: &AtomicBool, p
 
 /// As `transcribe`, reporting the share done (0..1) as pieces finish.
 /// GPU-first: convolutional forward on the graphics card when available.
+#[allow(dead_code)] // public API; UI uses `transcribe_with_device` so it can say GPU vs CPU
 pub fn transcribe_with(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
     transcribe_with_device(model, pcm, cancel, progress).0
 }
