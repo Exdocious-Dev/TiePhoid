@@ -8,3 +8,6 @@
 /.cursor/
 # Speech model trained partly on private recordings (users add their own speech.tiem)
 /assets/speech.tiem
+# Every speech model and its backups (trained partly on private voices): never in the repository
+/assets/*.tiem
+*.tiem.bak

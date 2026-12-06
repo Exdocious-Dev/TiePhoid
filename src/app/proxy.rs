@@ -289,7 +289,11 @@ fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bo
     check_room(need, cap_gb, 0)?;
     let info = crate::media::probe(path).map_err(|e| e.to_string())?;
     let st = info.streams.get(stream).ok_or("no video stream")?;
-    let (pw, ph) = size_for_height(st.width as usize, st.height as usize, proxy_h);
+    let (pw, ph) = if proxy_h == height() {
+        size_for(st.width as usize, st.height as usize)
+    } else {
+        size_for_height(st.width as usize, st.height as usize, proxy_h)
+    };
     let fps = if st.fps > 1.0 { st.fps.min(60.0) } else { 30.0 };
     let s = stem_at(path, stream, proxy_h).ok_or("cannot read the file")?;
     let mut reader = super::export::FrameReader::open(path, stream, codec)?;

@@ -113,7 +113,7 @@ pub fn clean_48k_to_16k(stereo: &[f32], mut fx: AudioFx) -> Vec<f32> {
     speech::resample_16k(&mono, 48_000)
 }
 
-/// 16-bit mono WAV at 16 kHz (training / whisper.cpp friendly).
+/// 16-bit mono WAV at 16 kHz (training lists and in-house STT prep).
 pub fn write_wav_mono_16k(path: &Path, pcm: &[f32]) -> Result<(), String> {
     let n = pcm.len();
     let data_bytes = n * 2;

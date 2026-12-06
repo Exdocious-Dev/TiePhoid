@@ -1227,35 +1227,52 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     // Equal-width digits: the time and the buttons after it hold still while playing.
     let tc_w = ui.text_tabular(row.x, row, &tc, th.accent_hover);
     let bs = row.h;
-    // Right side first (it keeps its place): Follow playhead, Loop, sequence.
+    // Right side first (it keeps its place): Follow, Loop, Snap, then visibility.
+    // Narrow timelines (e.g. 420 wide): short labels; chips that still don't fit are dropped
+    // (Transcript / Preferences still toggle the same flags).
     let mut rx = row.right();
-    let fl = "Follow playhead";
+    let left_keep = row.x + tc_w + 14 * s + 36 * s;
+    let fl = if row.w < 560 * s { "Follow" } else { "Follow playhead" };
     let fw = super::timeline_popups::chip_w(ui, fl);
-    rx -= fw;
-    if super::timeline_popups::chip(ui, id("tl-follow"), Rect::new(rx, row.y, fw, bs), fl, ed.follow) {
-        ed.follow = !ed.follow;
+    if rx - fw >= left_keep {
+        rx -= fw;
+        if super::timeline_popups::chip(ui, id("tl-follow"), Rect::new(rx, row.y, fw, bs), fl, ed.follow) {
+            ed.follow = !ed.follow;
+        }
     }
     let lw = super::timeline_popups::chip_w(ui, "Loop");
-    rx -= lw + 6 * s;
-    if super::timeline_popups::chip(ui, id("tl-loop"), Rect::new(rx, row.y, lw, bs), "Loop", ed.program.looping) {
-        out.push(Action::ToggleLoop);
+    if rx - lw - 6 * s >= left_keep {
+        rx -= lw + 6 * s;
+        if super::timeline_popups::chip(ui, id("tl-loop"), Rect::new(rx, row.y, lw, bs), "Loop", ed.program.looping) {
+            out.push(Action::ToggleLoop);
+        }
     }
-    rx -= bs + 6 * s;
-    ui.tip(Rect::new(rx, row.y, bs, bs), "Snapping (N): clips, the playhead, markers and flags pull to each other's edges. Hold Shift while dragging to place freely.");
-    if ui.icon_button(id("tl-snap"), Rect::new(rx, row.y, bs, bs), Icon::Magnet, ed.snapping) {
-        ed.snapping = !ed.snapping;
+    if rx - bs - 6 * s >= left_keep {
+        rx -= bs + 6 * s;
+        ui.tip(Rect::new(rx, row.y, bs, bs), "Snapping (N): clips, the playhead, markers and flags pull to each other's edges. Hold Shift while dragging to place freely.");
+        if ui.icon_button(id("tl-snap"), Rect::new(rx, row.y, bs, bs), Icon::Magnet, ed.snapping) {
+            ed.snapping = !ed.snapping;
+        }
     }
     // Visibility chips (left of Snap). Placed right→left so L→R reads Captions · Highlights · Socials.
-    for (wid, label, tip, on) in [
-        ("tl-vis-shot", "Socials", "Show Social (shot) strips on the time bar. Off: hidden, not clickable (default on).", ed.shot_timeline),
-        ("tl-vis-hl", "Highlights", "Show highlight strips on the time bar. Off: hidden, not clickable (default on).", ed.hl_timeline),
-        ("tl-vis-cc", "Captions", "Show the Captions lane between video and audio (same as Transcript > Show on timeline). Off: hidden, not clickable.", ed.cap_timeline),
+    for (wid, label, short, tip, on) in [
+        ("tl-vis-shot", "Socials", "Soc", "Show Social (shot) strips on the time bar. Off: hidden, not clickable (default on).", ed.shot_timeline),
+        ("tl-vis-hl", "Highlights", "HL", "Show highlight strips on the time bar. Off: hidden, not clickable (default on).", ed.hl_timeline),
+        ("tl-vis-cc", "Captions", "CC", "Show the Captions lane between video and audio (same as Transcript > Show on timeline). Off: hidden, not clickable.", ed.cap_timeline),
     ] {
-        let cw = super::timeline_popups::chip_w(ui, label);
+        let full_w = super::timeline_popups::chip_w(ui, label);
+        let short_w = super::timeline_popups::chip_w(ui, short);
+        let (lab, cw) = if rx - full_w - 6 * s >= left_keep {
+            (label, full_w)
+        } else if rx - short_w - 6 * s >= left_keep {
+            (short, short_w)
+        } else {
+            continue;
+        };
         rx -= cw + 6 * s;
         let cr = Rect::new(rx, row.y, cw, bs);
         ui.tip(cr, tip);
-        if super::timeline_popups::chip(ui, id(wid), cr, label, on) {
+        if super::timeline_popups::chip(ui, id(wid), cr, lab, on) {
             match wid {
                 "tl-vis-cc" => ed.cap_timeline = !ed.cap_timeline,
                 "tl-vis-hl" => ed.hl_timeline = !ed.hl_timeline,
