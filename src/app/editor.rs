@@ -2978,37 +2978,71 @@ mod tests {
 }
 
 impl Editor {
-    /// Starts making a proxy for media `id` (its first video stream). False
-    /// when it has no video, already has one, or one is being made.
     /// Preview quality: 0 = the source files; else proxies `h` lines tall for
-    /// every video on the timeline (made in the background, then used by the
-    /// preview; exports always use the originals).
+    /// every video on the timeline (made in the background at that height,
+    /// then used by the preview; exports always use the originals).
     pub fn set_preview_size(&mut self, h: usize) -> String {
+        // Cancel in-flight jobs: a finished file for another height must not
+        // install over the size just picked.
+        for j in &self.proxy_jobs {
+            j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.proxy_jobs.clear();
         self.preview_size = h;
+        let mut ids: Vec<u64> = self.clips.iter().filter(|c| c.kind == TrackKind::Video).map(|c| c.media).collect();
+        ids.sort_unstable();
+        ids.dedup();
         if h == 0 {
             self.video.use_proxies = false;
             self.video.forget_proxies();
+            for id in &ids {
+                self.video.flush_media(*id);
+            }
             return "Preview: the source files".into();
         }
         super::proxy::set_height(h);
         self.video.use_proxies = true;
         self.video.forget_proxies();
-        let mut ids: Vec<u64> = self.clips.iter().filter(|c| c.kind == TrackKind::Video).map(|c| c.media).collect();
-        ids.sort_unstable();
-        ids.dedup();
-        let made = ids.into_iter().filter(|id| self.make_proxy(*id)).count();
-        if made > 0 { format!("Preview at {h}p: making {made} small cop(ies) in the background") } else { format!("Preview at {h}p") }
+        let mut making = 0usize;
+        let mut ready = 0usize;
+        for id in ids {
+            match self.ensure_proxy_at(id, h) {
+                EnsureProxy::Making => making += 1,
+                EnsureProxy::Ready => ready += 1,
+                EnsureProxy::Skip => {}
+            }
+            self.video.flush_media(id);
+        }
+        if making > 0 {
+            format!("Preview at {h}p: re-proxying {making} clip(s) on the timeline (exports stay at source)")
+        } else if ready > 0 {
+            format!("Preview at {h}p: using {ready} proxy file(s) for the timeline")
+        } else {
+            format!("Preview at {h}p")
+        }
     }
 
+    /// Starts making a proxy for media `id` (its first video stream) at the
+    /// current preview height. False when it has no video, already has one at
+    /// that height, or one is being made.
     pub fn make_proxy(&mut self, id: u64) -> bool {
-        let Some(m) = self.media_item(id) else { return false };
-        let Some(st) = m.info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Video) else { return false };
+        matches!(self.ensure_proxy_at(id, super::proxy::height()), EnsureProxy::Making)
+    }
+
+    /// Ensure media `id` has a proxy at `h` lines: reuse one on disk, or start a job.
+    fn ensure_proxy_at(&mut self, id: u64, h: usize) -> EnsureProxy {
+        let Some(m) = self.media_item(id) else { return EnsureProxy::Skip };
+        let Some(st) = m.info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Video) else { return EnsureProxy::Skip };
         let (path, stream, codec, dur) = (m.info.path.clone(), st.index, st.codec, m.info.duration);
-        if self.proxy_jobs.iter().any(|j| j.media == id) || self.video.has_proxy(id, &path) {
-            return false;
+        if self.proxy_jobs.iter().any(|j| j.media == id && j.height == h) {
+            return EnsureProxy::Making;
         }
-        self.proxy_jobs.push(super::proxy::start(id, path, stream, codec, dur, self.proxy_hw));
-        true
+        if let Some((p, st)) = super::proxy::find_at(&path, h) {
+            self.video.set_proxy(id, Some((p, st)));
+            return EnsureProxy::Ready;
+        }
+        self.proxy_jobs.push(super::proxy::start_at(id, path, stream, codec, dur, self.proxy_hw, h));
+        EnsureProxy::Making
     }
 
     /// Deletes media `id`'s proxy (the preview goes back to the file). Stops one being made.
@@ -3037,9 +3071,14 @@ impl Editor {
                     let j = self.proxy_jobs.remove(i);
                     match r {
                         Ok(p) => {
-                            let st = self.media_item(j.media).and_then(|m| m.info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Video).map(|s| s.index)).unwrap_or(0);
-                            self.video.set_proxy(j.media, Some((p, st)));
-                            msg = Some(format!("Proxy ready for {}: the preview uses it (exports use the original)", j.name));
+                            // Only install when this job matches the preview size still picked
+                            // (a late finish after switching Source / another height stays on disk).
+                            if self.preview_size != 0 && j.height == self.preview_size && j.height == super::proxy::height() {
+                                let st = self.media_item(j.media).and_then(|m| m.info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Video).map(|s| s.index)).unwrap_or(0);
+                                self.video.set_proxy(j.media, Some((p, st)));
+                                self.video.flush_media(j.media);
+                                msg = Some(format!("Proxy ready for {}: the preview uses it (exports use the original)", j.name));
+                            }
                         }
                         Err(e) if e == "cancelled" => {}
                         Err(e) => msg = Some(format!("Could not make a proxy for {}: {e}", j.name)),
@@ -3050,6 +3089,13 @@ impl Editor {
         }
         msg
     }
+}
+
+/// Result of ensuring a timeline clip has a proxy at a given height.
+enum EnsureProxy {
+    Making,
+    Ready,
+    Skip,
 }
 
 impl Editor {
@@ -3068,6 +3114,37 @@ impl Editor {
             }
         }
         ids.len()
+    }
+}
+
+#[cfg(test)]
+mod preview_proxy_tests {
+    use super::*;
+
+    #[test]
+    fn source_preview_disables_proxies() {
+        let mut ed = Editor::default();
+        ed.video.use_proxies = true;
+        ed.preview_size = 360;
+        let msg = ed.set_preview_size(0);
+        assert!(msg.contains("source"), "{msg}");
+        assert_eq!(ed.preview_size, 0);
+        assert!(!ed.video.use_proxies);
+    }
+
+    #[test]
+    fn picking_height_enables_proxies_and_sets_height() {
+        let mut ed = Editor::default();
+        ed.video.use_proxies = false;
+        let _ = ed.set_preview_size(360);
+        assert_eq!(ed.preview_size, 360);
+        assert!(ed.video.use_proxies);
+        assert_eq!(crate::app::proxy::height(), 360);
+        let _ = ed.set_preview_size(540);
+        assert_eq!(ed.preview_size, 540);
+        assert_eq!(crate::app::proxy::height(), 540);
+        let _ = ed.set_preview_size(0);
+        crate::app::proxy::set_height(crate::app::proxy::HEIGHT);
     }
 }
 

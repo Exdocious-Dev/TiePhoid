@@ -882,6 +882,16 @@ impl VideoCache {
         self.proxies.clear();
     }
 
+    /// Drop decoded frames and open players for `media` (and its proxy id) so
+    /// the next `frame_at` reloads from the routed file (source or new proxy).
+    pub fn flush_media(&mut self, media: u64) {
+        if self.is_offline(media) {
+            return;
+        }
+        self.set_offline(media, true);
+        self.set_offline(media, false);
+    }
+
     /// Plays `media` from its original file (`off`) or its proxy again;
     /// what was decoded for it is dropped either way.
     pub fn set_proxy_off(&mut self, media: u64, off: bool) {

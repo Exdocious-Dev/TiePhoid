@@ -36,8 +36,9 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 /// The name a proxy of `path` (its video stream `stream`) has, without the
-/// extension: from the path, size and modification time.
-fn stem(path: &Path, stream: usize) -> Option<String> {
+/// extension: from the path, size and modification time. `proxy_h` is the
+/// proxy height this name is for (360-line proxies keep their usual names).
+fn stem_at(path: &Path, stream: usize, proxy_h: usize) -> Option<String> {
     let md = std::fs::metadata(path).ok()?;
     let mtime = md.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
     // FNV-1a over the identifying parts.
@@ -47,21 +48,24 @@ fn stem(path: &Path, stream: usize) -> Option<String> {
         h = h.wrapping_mul(0x0000_0100_0000_01B3);
     }
     let name = path.file_stem().map(|s| s.to_string_lossy().chars().filter(|c| c.is_alphanumeric()).take(24).collect::<String>()).unwrap_or_default();
-    // Other sizes than the usual one carry their height (360-line proxies keep their names).
-    let size = if height() == HEIGHT { String::new() } else { format!("-h{}", height()) };
+    let size = if proxy_h == HEIGHT { String::new() } else { format!("-h{proxy_h}") };
     Some(format!("{name}-{h:016x}{size}-s{stream}"))
 }
 
-/// A finished proxy of `path`: (proxy file, source stream). Only one video
-/// stream per file has a proxy.
+/// A finished proxy of `path` at the current preview height: (proxy file, source stream).
 pub fn find(path: &Path) -> Option<(PathBuf, usize)> {
+    find_at(path, height())
+}
+
+/// A finished proxy of `path` made at `proxy_h` lines.
+pub fn find_at(path: &Path, proxy_h: usize) -> Option<(PathBuf, usize)> {
     let d = dir()?;
     if !d.is_dir() {
         return None;
     }
     let info = crate::media::probe(path).ok()?;
     let st = info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Video)?.index;
-    let s = stem(path, st)?;
+    let s = stem_at(path, st, proxy_h)?;
     for ext in ["mp4", "tiepx"] {
         let p = d.join(format!("{s}.{ext}"));
         if p.is_file() {
@@ -93,10 +97,15 @@ pub fn delete_all() -> usize {
     rd.flatten().filter(|e| std::fs::remove_file(e.path()).is_ok()).count()
 }
 
-/// The proxy size for a w x h picture: HEIGHT lines (fewer if the source has
-/// fewer), width in proportion, both even.
+/// The proxy size for a w x h picture at the current preview height (fewer
+/// lines if the source has fewer), width in proportion, both even.
 pub fn size_for(w: usize, h: usize) -> (usize, usize) {
-    let ph = h.clamp(2, height().max(2)) & !1;
+    size_for_height(w, h, height())
+}
+
+/// Like [`size_for`], but for an explicit proxy height (a job locks this in).
+pub fn size_for_height(w: usize, h: usize, proxy_h: usize) -> (usize, usize) {
+    let ph = h.clamp(2, proxy_h.max(2)) & !1;
     let pw = ((w * ph + h / 2) / h.max(1)).max(2) & !1;
     (pw, ph)
 }
@@ -105,6 +114,8 @@ pub fn size_for(w: usize, h: usize) -> (usize, usize) {
 pub struct Job {
     pub media: u64,
     pub name: String,
+    /// Proxy height this job was started for (ignore the file if the preview size moved on).
+    pub height: usize,
     /// Thousandths done.
     pub progress: Arc<AtomicU32>,
     pub cancel: Arc<AtomicBool>,
@@ -115,7 +126,14 @@ impl Job {
     /// A job that never finishes, `f` done (usability checks).
     #[cfg(test)]
     pub fn fake(media: u64, f: f32) -> Job {
-        Job { media, name: "test".into(), progress: Arc::new(AtomicU32::new((f * 1000.0) as u32)), cancel: Arc::new(AtomicBool::new(false)), result: Arc::new(Mutex::new(None)) }
+        Job {
+            media,
+            name: "test".into(),
+            height: HEIGHT,
+            progress: Arc::new(AtomicU32::new((f * 1000.0) as u32)),
+            cancel: Arc::new(AtomicBool::new(false)),
+            result: Arc::new(Mutex::new(None)),
+        }
     }
 
     pub fn fraction(&self) -> f32 {
@@ -127,18 +145,23 @@ impl Job {
 }
 
 /// Starts making a proxy of `path`'s video stream `stream` (`dur` seconds)
-/// on its own thread. `hw`: use the graphics card's H.264 encoder when there is one.
-pub fn start(media: u64, path: PathBuf, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool) -> Job {
+/// on its own thread at `proxy_h` lines. `hw`: use the graphics card's H.264
+/// encoder when there is one. The height is locked for the file name and size
+/// so a later preview-quality change cannot rename a job mid-encode.
+pub fn start_at(media: u64, path: PathBuf, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool, proxy_h: usize) -> Job {
+    let proxy_h = proxy_h.max(2);
     let job = Job {
         media,
         name: path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+        height: proxy_h,
         progress: Arc::new(AtomicU32::new(0)),
         cancel: Arc::new(AtomicBool::new(false)),
         result: Arc::new(Mutex::new(None)),
     };
     let (progress, cancel, result) = (job.progress.clone(), job.cancel.clone(), job.result.clone());
     std::thread::spawn(move || {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&path, stream, codec, dur, hw, &progress, &cancel))).unwrap_or_else(|_| Err("making the proxy crashed".into()));
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&path, stream, codec, dur, hw, proxy_h, &progress, &cancel)))
+            .unwrap_or_else(|_| Err("making the proxy crashed".into()));
         if let Ok(mut g) = result.lock() {
             *g = Some(r);
         }
@@ -152,14 +175,14 @@ enum Out {
     Own(crate::media::tiepx::Writer),
 }
 
-fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool, progress: &AtomicU32, cancel: &AtomicBool) -> Result<PathBuf, String> {
+fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool, proxy_h: usize, progress: &AtomicU32, cancel: &AtomicBool) -> Result<PathBuf, String> {
     let d = dir().ok_or("no settings folder")?;
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     let info = crate::media::probe(path).map_err(|e| e.to_string())?;
     let st = info.streams.get(stream).ok_or("no video stream")?;
-    let (pw, ph) = size_for(st.width as usize, st.height as usize);
+    let (pw, ph) = size_for_height(st.width as usize, st.height as usize, proxy_h);
     let fps = if st.fps > 1.0 { st.fps.min(60.0) } else { 30.0 };
-    let s = stem(path, stream).ok_or("cannot read the file")?;
+    let s = stem_at(path, stream, proxy_h).ok_or("cannot read the file")?;
     let mut reader = super::export::FrameReader::open(path, stream, codec)?;
     // The graphics card's encoder (small files), else Tiephoid's own format.
     let mut out = None;
@@ -301,7 +324,7 @@ mod tests {
             let _ = delete(&path);
             let t0 = std::time::Instant::now();
             let (prog, cancel) = (AtomicU32::new(0), AtomicBool::new(false));
-            let out = make(&path, st.index, st.codec, info.duration, hw, &prog, &cancel).unwrap();
+            let out = make(&path, st.index, st.codec, info.duration, hw, height(), &prog, &cancel).unwrap();
             let size = std::fs::metadata(&out).unwrap().len();
             println!("{}: {:.1} s for {:.1} s of video, {:.1} MB ({:.2} MB a minute)", out.display(), t0.elapsed().as_secs_f64(), info.duration, size as f64 / 1e6, size as f64 / 1e6 / (info.duration / 60.0));
             let idx = crate::media::video::build_key_index(&out, 0).unwrap();

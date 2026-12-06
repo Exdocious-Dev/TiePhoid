@@ -565,7 +565,11 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
         // middle, "decoding..." / "key frame preview" on the right.
         if !full && info_strip.h > 0 {
             let ir = info_strip.shrink_xy(pad, 0);
-            let info = format!("{}x{}  {} fps", vw, vh, fmt_fps(fps));
+            let info = if program && ed.preview_size > 0 && ed.video.use_proxies {
+                format!("{}x{}  {} fps  ·  {}p proxy", vw, vh, fmt_fps(fps), ed.preview_size)
+            } else {
+                format!("{}x{}  {} fps", vw, vh, fmt_fps(fps))
+            };
             ui.text_left(ir, &info, th.text_faint);
             let mut right = ir.right();
             if let Some(b) = &badge {
@@ -670,13 +674,17 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
             ed.fullscreen = if on { None } else { Some(program) };
         }
     }
-    // Preview quality (program monitor): Source, or smaller copies; the list opens over the picture.
+    // Preview quality (program monitor): Source, or smaller copies; the list opens
+    // over the picture. While open the app blocks under it (see mod.rs) so a pick
+    // never hits the scrubber / timeline; this control stays interactive.
     if program {
         let label = if ed.preview_size == 0 { "Source".to_string() } else { format!("{}p", ed.preview_size) };
         let qw = ui.measure("1440p") + 22 * s;
         let qr = Rect::new(fs_r.x - qw - 6 * s, row.y, qw, bs);
         if qr.x > loop_r.right() + 4 * s {
-            ui.tip(qr, "Preview quality: the source, or a smaller copy that plays more smoothly (exports always use the source)");
+            let was = ui.blocked;
+            ui.blocked = false;
+            ui.tip(qr, "Preview quality: Source plays the files; a size re-proxies every video on the timeline to that height so scrubbing stays smooth (exports always use the source)");
             if ui.button(id("pgm-quality"), qr, &format!("{label} v")) {
                 ed.preview_menu = !ed.preview_menu;
             }
@@ -684,20 +692,26 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                 let opts: Vec<usize> = std::iter::once(0).chain(super::proxy::sizes_below(ed.height as usize)).collect();
                 let ih = ui.m.row_h + 4 * s;
                 let list = Rect::new(qr.x, qr.y - opts.len() as i32 * ih - 4 * s, qw, opts.len() as i32 * ih + 4 * s);
-                ui.c.fill_round_rect(list, 4 * s, th.panel);
-                ui.c.stroke_rect(list, 1, th.border);
+                ui.popup_box_r(list, 4 * s, true);
                 for (k, h) in opts.iter().enumerate() {
                     let ir = Rect::new(list.x + 2 * s, list.y + 2 * s + k as i32 * ih, list.w - 4 * s, ih);
                     let text = if *h == 0 { "Source".to_string() } else { format!("{h}p") };
+                    let on = *h == ed.preview_size;
+                    if on {
+                        ui.c.fill_round_rect(ir, 2 * s, with_alpha(th.accent, if th.dark { 40 } else { 28 }));
+                    }
                     if ui.button(id_n("pgm-q-opt", k), ir, &text) {
                         ed.notice = Some(ed.set_preview_size(*h));
                         ed.preview_menu = false;
                     }
                 }
+                // Outside press closes without the scrubber / timeline taking it
+                // (those stay blocked while the list is open).
                 if ui.inp.pressed[0] && !list.contains(ui.inp.mx, ui.inp.my) && !qr.contains(ui.inp.mx, ui.inp.my) {
                     ed.preview_menu = false;
                 }
             }
+            ui.blocked = was;
         }
     }
     let tr = if program { &mut ed.program } else { &mut ed.source };

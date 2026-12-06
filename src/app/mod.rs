@@ -463,8 +463,17 @@ impl Tiephoid {
         ed.ramp_secs = p.ramp_secs;
         ed.ramp_slow = p.ramp_slow;
         ed.zone_db = p.zone_db;
-        ed.video.use_proxies = p.use_proxies;
+        // Preview quality menu drives whether proxies play: Source (0) always
+        // uses the files; a picked height uses proxies when Preferences allow.
         ed.proxy_hw = p.hw_encode;
+        if ed.preview_size == 0 {
+            ed.video.use_proxies = false;
+        } else {
+            ed.video.use_proxies = p.use_proxies;
+            if p.use_proxies {
+                proxy::set_height(ed.preview_size);
+            }
+        }
         ed.lib.zoom = p.lib_zoom;
         captions::set_word_lists(captions::WordLists { foul: p.foul_words.clone(), fine: p.fine_words.clone(), retake: p.retake_phrases.clone(), filler: p.filler_words.clone() });
         if startup {
@@ -1869,9 +1878,11 @@ impl Tiephoid {
         self.ui.ring.new_frame();
         self.ui.animating = false;
         self.ui.no_tips = false;
-        // A compact form select (export / panels) sits in front: block under it.
+        // A compact form select (export / panels) or the preview-quality list
+        // sits in front: block under it (so a pick never hits the scrubber).
         let form_sel_open = self.ui.select.is_some();
-        let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet || form_sel_open };
+        let preview_menu_open = self.editor.preview_menu;
+        let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet || form_sel_open || preview_menu_open };
 
         // --- splitters ---------------------------------------------------------
         if self.dock.split_drag.is_some() {
