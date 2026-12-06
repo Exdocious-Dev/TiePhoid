@@ -5,13 +5,53 @@
 //! COM vtables - no crates. Frames come back decoded, in display order, as
 //! NV12 and are converted to Tiephoid's planar `Frame`.
 //!
+//! H.264 outside 8-bit 4:2:0 is refused here: Media Foundation accepts the open
+//! and can hang forever inside `ReadSample` on High 10 / High 4:2:2 / High 4:4:4
+//! (observed on Hi422FREXT17 and x264 High 10 / 4:4:4 clips). Callers then use
+//! Tiephoid's own decoder.
+//!
 //! Elsewhere `HwReader::open` reports "not available" and callers fall back to
 //! Tiephoid's own decoders.
 
 use crate::media::av1_decode::{Frame, Plane};
+use crate::media::h264::H264Decoder;
+use crate::media::Codec;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+/// Whether Media Foundation's H.264 path is safe for this `avcC`.
+///
+/// Only 8-bit 4:2:0 progressive/field-agnostic streams that MF can keep feeding
+/// as NV12 without hanging. Anything else returns `Err` so the player uses our
+/// own decoder (RULES: OS decode is optional with our fallback).
+pub fn h264_hw_supported(avcc: &[u8]) -> Result<(), String> {
+    let dec = H264Decoder::new(avcc).map_err(|e| e.to_string())?;
+    let sps = dec.active_sps().ok_or_else(|| "H.264 has no SPS".to_string())?;
+    if sps.chroma_format_idc != 1 {
+        return Err(
+            "hardware decoding skips H.264 outside 4:2:0 (Tiephoid's decoder is used instead)".into(),
+        );
+    }
+    if sps.bit_depth > 8 {
+        return Err(
+            "hardware decoding skips 10-bit H.264 (Tiephoid's decoder is used instead)".into(),
+        );
+    }
+    Ok(())
+}
+
+/// Refuse MF for H.264 streams that hang after open on this PC's drivers.
+fn reject_unsafe_h264(path: &Path) -> Result<(), String> {
+    let info = crate::media::probe(path).map_err(|e| e.to_string())?;
+    let Some(v) = info.video() else {
+        return Ok(());
+    };
+    if v.codec != Codec::H264 {
+        return Ok(());
+    }
+    h264_hw_supported(&v.extradata)
+}
 
 /// Hardware decoding switch (Preferences > Performance).
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -204,6 +244,8 @@ impl HwReader {
         if !ENABLED.load(Ordering::Relaxed) {
             return Err("hardware decoding is turned off in Preferences".into());
         }
+        // Before starting MF: High 10 / 4:2:2 / 4:4:4 open then hang in ReadSample.
+        reject_unsafe_h264(path)?;
         #[cfg(windows)]
         {
             let inner = Ahead::open(path, width, height, cancel.clone())?;
@@ -584,5 +626,31 @@ mod win {
             release(buf);
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn h264_hw_gate_allows_high_8bit_420() {
+        // bench8.mp4 avcC (High 8-bit 4:2:0).
+        let avcc = hex("01640028ffe1001b67640028acd940780227e5c044000003000400000300f03c60c65801000668eae08cb22cfdf8f800");
+        assert!(super::h264_hw_supported(&avcc).is_ok());
+    }
+
+    #[test]
+    fn h264_hw_gate_refuses_high10_and_hi422() {
+        // h10_cabac.mp4 (High 10) and Hi422FREXT17 (High 4:2:2).
+        let h10 = hex("016e000dffe10019676e000da6cd9416096c0440000003004000000c83c50a658001000668ebe1b2c8b0fdfafa00");
+        let hi422 = hex("017a0028ffe10051677a0028b6d9464763b8ac4444a323b1dc5622225191d8ee2b11114222b373669a844566e6cd35088acdcd9a69444cd1b9bc57c9f93f9bf27c9e4e4cd251a4689c9ebe4fd7f27ebe4f5c9a9390078044c801004c68f98c38e5191d8ee2b111128c8ec771588889464763b8ac4445088acdcd9a6a11159b9b34d4222b373669a5113346e6f15f27e4fe6fc9f2793933494691a2727af93f5fc9faf93d726a4c00fefafa00");
+        assert!(super::h264_hw_supported(&h10).unwrap_err().contains("10-bit"));
+        assert!(super::h264_hw_supported(&hi422).unwrap_err().contains("4:2:0"));
     }
 }
