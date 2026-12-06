@@ -527,12 +527,6 @@ impl Model {
         let mut t = t;
         let n = self.layers.len();
         for (li, l) in self.layers.iter().enumerate() {
-            // Session Conformer (optional `--conformer N`) sits between the
-            // residual body and the vocab layer; classic `.tiem` leaves it empty.
-            if li == n - 1 && n >= 2 {
-                let c = self.layers[n - 2].cout;
-                super::speech_improve::apply_session_conformer(&mut x, c, t);
-            }
             let z = if self.norm && li > 0 {
                 let (xn, r) = frame_norm(&x, l.cin, t);
                 let z = l.forward(&xn, t);
@@ -563,10 +557,6 @@ impl Model {
         let mut t = t;
         let n = self.layers.len();
         for (li, l) in self.layers.iter().enumerate() {
-            if li == n - 1 && n >= 2 {
-                let c = self.layers[n - 2].cout;
-                super::speech_improve::apply_session_conformer(&mut x, c, t);
-            }
             let mut z = if self.norm && li > 0 { l.forward(&frame_norm(&x, l.cin, t).0, t) } else { l.forward(&x, t) };
             let to = l.tout(t);
             if li == n - 1 {

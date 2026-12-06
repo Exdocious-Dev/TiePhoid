@@ -4,7 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Fixed:** STT Conformer / BPE helpers are wired into train and `--bpe-train` (no dead-code warnings under `-D warnings`); proxy ACCESS_VIOLATION wording is honest (mitigated, needs smoke); transition frame budget restored to 20 ms.
+- **Fixed:** STT dead-code CI break — unfinished Conformer scaffolding removed; BPE sidecar `--bpe-train` keeps train/save/reload; proxy ACCESS_VIOLATION wording is honest (mitigated, needs smoke); transition frame budget restored to 20 ms.
 
 ## [0.2.3] (pre-release)
 
@@ -12,7 +12,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Fixed:** unit tests never spawn Explorer / xdg-open from `office::open_folder` or `sounds::open_folder` (`cfg!(test)` gate).
 - **Fixed:** H.264 MBAFF chroma deblock uses the 4:4:4 edge map only for ChromaArrayType 3 again; 4:2:0 / 4:2:2 keep the earlier interlaced path (Hi422FREXT17 / FREXT19). Transform-bypass lossless outside 4:4:4 is refused with a message instead of decoding silently wrong.
 - **Fixed:** turning a clip’s proxy off no longer flips the offline flag (same null-call race as the preview quality switch); it only flushes that media’s players and caches.
-- **Added:** STT scaffolding — checkpoint average (`--avg-speech`), BPE sidecar (`--bpe-train`), SSL masked-mel dry-run (`--ssl-pretrain`), Conformer blocks, opt-in VAD (`TIEPHOID_STT_VAD=1`), opt-in FP16 infer (`TIEPHOID_STT_FP16=1`). WER gate for train noise remains ready-to-run (`--wer-gate`); no overnight train in this release.
+- **Added:** STT scaffolding — checkpoint average (`--avg-speech`), BPE sidecar (`--bpe-train`), SSL masked-mel dry-run (`--ssl-pretrain`), opt-in VAD (`TIEPHOID_STT_VAD=1`), opt-in FP16 infer (`TIEPHOID_STT_FP16=1`). WER gate for train noise remains ready-to-run (`--wer-gate`); no overnight train in this release.
 - **Added:** timeline visibility chips for Captions, Highlights and Socials (default on; left of Snap). Off hides the lane / strips and their hit areas. Remembered in the project and as Preferences start defaults.
 - **Added:** Preferences > Performance > Proxies: editable proxy disk limit (default 20 GB). Size estimated like Export (bitrate × time). Warns from 80% of the limit; stops new proxies that would exceed 100%; keeps ~2 GB free on the drive; removes partial files. Export’s free-space caution also considers that 2 GB spare.
 - **Changed:** Captions → Transcribe (and `--transcribe`) run the speech network on the GPU when OpenGL compute is available (same shaders as training); CPU only if the GPU is absent or `TIEPHOID_STT_CPU=1`. Beam / CTC stay on the CPU.
