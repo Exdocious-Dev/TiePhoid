@@ -1147,6 +1147,7 @@ fn speech_edit_bench(args: &[String]) -> i32 {
     let mut epochs = 3usize;
     let mut cpu = false;
     let mut out_path: Option<String> = None;
+    let mut only: Option<String> = None;
     let mut paths = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
@@ -1157,11 +1158,12 @@ fn speech_edit_bench(args: &[String]) -> i32 {
                 let _ = it.next();
             }
             "--out" => out_path = it.next().map(|s| s.to_string()),
+            "--only" => only = it.next().map(|s| s.to_string()),
             _ => paths.push(a.as_str()),
         }
     }
     let (Some(model_path), Some(wav_path), Some(list_path)) = (paths.first(), paths.get(1), paths.get(2)) else {
-        eprintln!("usage: tiephoid --speech-edit-bench <base.tiem> <16k-mono.wav> <list.tielist> [--epochs 3] [--cpu 1] [--out report.txt]");
+        eprintln!("usage: tiephoid --speech-edit-bench <base.tiem> <16k-mono.wav> <list.tielist> [--epochs 3] [--only raw] [--cpu 1] [--out report.txt]");
         return 2;
     };
     let mut report = String::new();
@@ -1201,7 +1203,7 @@ fn speech_edit_bench(args: &[String]) -> i32 {
     log(&format!("baseline (no fine-tune): letters wrong {:.1}%, words wrong {:.1}%", base_cer * 100.0, base_wer * 100.0));
     log(&format!("{:<16} {:>8} {:>8} {:>7}  {}", "edit", "CER%", "WER%", "secs", "note"));
     let mut best: Option<(String, f64, f64)> = None;
-    for ed in app::speech_prep::EDITS {
+    for ed in app::speech_prep::EDITS.iter().filter(|e| only.as_ref().is_none_or(|o| o == e.id)) {
         let t0 = std::time::Instant::now();
         let mut model = match Model::load(std::path::Path::new(model_path)) {
             Ok(m) => m,
