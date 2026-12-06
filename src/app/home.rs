@@ -21,6 +21,8 @@ pub enum HomeOut {
     Status(String),
     /// Back to the project that's open (only when there is one).
     Close,
+    /// Close/release the open project and stay on the home screen.
+    CloseProject,
     /// A project file was deleted (take it off the recent list).
     Deleted(PathBuf),
     /// A project file was renamed (old, new: the recent list follows).
@@ -346,10 +348,21 @@ impl Home {
         ui.text_left_x10(Rect::new(tx, head.y, 400 * s, rh + 4 * s), "TIEPHOID", th.text, 18);
         ui.text_left(Rect::new(tx, head.y + rh + 6 * s, 500 * s, rh), "Start something new, or carry on where you left off", th.text_faint);
         if has_project {
-            let label = "Back to the project";
-            let w = ui.measure(label) + 24 * s;
-            let br = Rect::new(head.right() - w, head.y + rh / 2, w, rh + 6 * s);
-            if ui.button(id("home-back"), br, label) {
+            // Right side: Close project, then Back to the project (same row as the logo).
+            let back = "Back to the project";
+            let close = "Close project";
+            let bw = ui.measure(back) + 24 * s;
+            let cw = ui.measure(close) + 24 * s;
+            let gap = 8 * s;
+            let by = head.y + rh / 2;
+            let bh = rh + 6 * s;
+            let br = Rect::new(head.right() - bw, by, bw, bh);
+            let cr = Rect::new(br.x - gap - cw, by, cw, bh);
+            if ui.button(id("home-close-project"), cr, close) {
+                out.push(HomeOut::CloseProject);
+            }
+            ui.tip(cr, "Leave this project and stay on Home (asks to save if needed)");
+            if ui.button(id("home-back"), br, back) {
                 out.push(HomeOut::Close);
             }
             ui.tip(br, "Close the home screen; the open project is as you left it");
@@ -871,7 +884,7 @@ impl Home {
                     _ => false,
                 };
                 if target_open {
-                    ui.text_wrap(Rect::new(inner.x, y, inner.w, 2 * rh), "Not now: it's open. Go back to it and open something else (or start a new project) first.", th.orange);
+                    ui.text_wrap(Rect::new(inner.x, y, inner.w, 2 * rh), "Not now: it's open. Close project on Home (or File > Close Project), then try again — or open something else / start a new project.", th.orange);
                     y += 2 * rh;
                 }
                 let needs_phrase = f.needs_phrase();

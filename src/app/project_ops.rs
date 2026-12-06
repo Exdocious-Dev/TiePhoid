@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub enum Then {
     Quit,
     New,
+    /// Close the open project and show the home screen (empty editor).
+    CloseProject,
     OpenBrowse,
     OpenPath(PathBuf),
     /// Make an episode in an office and open it.
@@ -297,6 +299,10 @@ impl Tiephoid {
                 self.project_activity();
                 self.new_project();
             }
+            Then::CloseProject => {
+                self.project_activity();
+                self.close_project();
+            }
             Then::OpenBrowse => {
                 let dir = self.project_dir();
                 let mut b = FileBrowser::with_mode(dir, BrowseMode::Open, "");
@@ -503,6 +509,24 @@ impl Tiephoid {
         self.team.mark_disk(None);
         self.mark_saved();
         self.status = "New project created".into();
+    }
+
+    /// Release the open project/office episode and return to the home screen.
+    pub(super) fn close_project(&mut self) {
+        if let Some(p) = self.team.here_for.take() {
+            team::leave(&p, &self.editor.user_name);
+        }
+        self.editor = Editor::default();
+        self.engine = None;
+        self.apply_prefs(true);
+        self.sync_user_name();
+        self.project_path = None;
+        self.team.mark_disk(None);
+        self.mark_saved();
+        let mut h = super::home::Home::default();
+        h.refresh();
+        self.home = Some(h);
+        self.status = "Project closed".into();
     }
 
     fn remember_recent(&mut self, p: &Path) {
@@ -776,6 +800,7 @@ fn ask_text(ask: &Ask, title: &str) -> (String, Vec<String>, Vec<&'static str>) 
             let what = match then {
                 Then::Quit => "before closing",
                 Then::New => "before starting a new project",
+                Then::CloseProject => "before closing the project",
                 _ => "before opening another project",
             };
             (
@@ -1002,5 +1027,12 @@ mod tests {
     fn ages() {
         assert_eq!(ago(now_secs()), "just now");
         assert_eq!(ago(now_secs() - 600), "10 min ago");
+    }
+
+    #[test]
+    fn close_project_asks_to_save_with_clear_wording() {
+        let (_t, lines, btns) = ask_text(&Ask::SaveChanges(Then::CloseProject), "Demo.tieproj");
+        assert!(lines[0].contains("before closing the project"), "{:?}", lines);
+        assert_eq!(btns, vec!["Save", "Don't Save", "Cancel"]);
     }
 }

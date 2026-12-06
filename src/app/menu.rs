@@ -14,6 +14,8 @@ pub enum Action {
     OpenProject,
     /// The home screen (recent projects and offices).
     ShowHome,
+    /// Close the open project/office episode and return to the home screen.
+    CloseProject,
     /// Open this project file (asks to save changes first).
     OpenPath(std::path::PathBuf),
     /// Take a project off the recent list.
@@ -180,6 +182,8 @@ pub struct MenuCtx<'a> {
     pub auto_scale: bool,
     pub keys: &'a super::prefs::Keymap,
     pub recent: &'a [std::path::PathBuf],
+    /// A project or unsaved work is open (File > Close Project).
+    pub has_project: bool,
 }
 
 fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
@@ -192,6 +196,9 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
                 item("New Project", k(Cmd::NewProject), Action::NewProject),
                 item("Open Project...", k(Cmd::OpenProject), Action::OpenProject),
             ];
+            if cx.has_project {
+                v.push(item("Close Project", "", Action::CloseProject));
+            }
             if !cx.recent.is_empty() {
                 v.push(Entry::Header("Recent Projects"));
                 for (i, p) in cx.recent.iter().enumerate().take(super::project_ops::RECENT_MENU) {

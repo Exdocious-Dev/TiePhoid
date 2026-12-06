@@ -999,6 +999,7 @@ impl Tiephoid {
     fn apply(&mut self, a: Action) {
         match a {
             Action::NewProject => self.guard(Then::New),
+            Action::CloseProject => self.guard(Then::CloseProject),
             Action::ShowHome => {
                 self.menu.close();
                 let mut h = self.home.take().unwrap_or_default();
@@ -1927,6 +1928,7 @@ impl Tiephoid {
                     home::HomeOut::NewEpisode(b) => actions.push(Action::NewEpisode(b)),
                     home::HomeOut::Status(m) => self.status = m,
                     home::HomeOut::Close => close_home = true,
+                    home::HomeOut::CloseProject => actions.push(Action::CloseProject),
                     home::HomeOut::Deleted(p) => actions.push(Action::RemoveRecent(p)),
                     home::HomeOut::Renamed(old, new) => actions.push(Action::RenameRecent(old, new)),
                 }
@@ -2331,6 +2333,7 @@ impl Tiephoid {
                 auto_scale: self.auto_scale,
                 keys: &self.prefs.keys,
                 recent: &self.prefs.recent,
+                has_project: self.project_path.is_some() || !self.editor.clips.is_empty(),
             };
             ui.blocked = false;
             if let Some(a) = menu::popup(&mut ui, &mut self.menu, menu_r, &cx) {
