@@ -2988,6 +2988,9 @@ impl Editor {
             j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
         }
         self.proxy_jobs.clear();
+        // Drop GPU overlays before tearing down decoders (stale frames held the
+        // compositor across a proxy switch and coincided with a null-call AV).
+        self.overlays.clear();
         self.preview_size = h;
         let mut ids: Vec<u64> = self.clips.iter().filter(|c| c.kind == TrackKind::Video).map(|c| c.media).collect();
         ids.sort_unstable();

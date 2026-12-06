@@ -884,12 +884,30 @@ impl VideoCache {
 
     /// Drop decoded frames and open players for `media` (and its proxy id) so
     /// the next `frame_at` reloads from the routed file (source or new proxy).
+    ///
+    /// Does not flip the offline flag (a true→false dance raced with the GPU
+    /// compositor and MF hardware readers still finishing a frame, and showed
+    /// up as ACCESS_VIOLATION at 0x0 / BEX64 when switching preview quality).
     pub fn flush_media(&mut self, media: u64) {
         if self.is_offline(media) {
             return;
         }
-        self.set_offline(media, true);
-        self.set_offline(media, false);
+        let pid = media | PROXY_ID;
+        let mine = |k: &Key| k.0 == media || k.0 == pid;
+        self.index.retain(|k, _| !mine(k));
+        self.index_failed.retain(|k, _| !mine(k));
+        self.players.retain(|k, _| !mine(k));
+        self.players2.retain(|k, _| !mine(k));
+        self.src_players.retain(|k, _| !mine(k));
+        self.src_last_exact.retain(|k, _| !mine(k));
+        self.player_retries.retain(|k, _| !mine(k));
+        self.frames.retain(|k, _| !mine(&k.0));
+        self.key_failed.retain(|k, _| !mine(&k.0));
+        self.last.retain(|k, _| !mine(k));
+        self.last_exact.retain(|k, _| !mine(k));
+        self.last_exact2.retain(|k, _| !mine(k));
+        self.pending.retain(|(k, _)| !mine(k));
+        self.indexing.retain(|k| !mine(k));
     }
 
     /// Plays `media` from its original file (`off`) or its proxy again;
