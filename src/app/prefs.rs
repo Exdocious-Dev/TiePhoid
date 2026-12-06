@@ -558,6 +558,8 @@ pub struct Prefs {
     /// Captions over the preview / their lane on the timeline when Tiephoid starts.
     pub cap_show: bool,
     pub cap_timeline: bool,
+    /// Areas bar (cut / quiet / review + highlights + socials) when Tiephoid opens.
+    pub area_timeline: bool,
     /// Highlight / Social strips on the time ruler when Tiephoid starts (default on).
     pub hl_timeline: bool,
     pub shot_timeline: bool,
@@ -635,6 +637,7 @@ impl Default for Prefs {
             lib_zoom: 0,
             cap_show: true,
             cap_timeline: true,
+            area_timeline: true,
             hl_timeline: true,
             shot_timeline: true,
             foul_words: super::captions::WordLists::default().foul,
@@ -821,6 +824,7 @@ impl Prefs {
                 "library.zoom" => p.lib_zoom = v.parse::<i32>().map(|x| x.clamp(-2, 6)).unwrap_or(p.lib_zoom),
                 "captions.show_preview" => p.cap_show = b(v),
                 "captions.show_timeline" => p.cap_timeline = b(v),
+                "timeline.show_areas" => p.area_timeline = b(v),
                 "timeline.show_highlights" => p.hl_timeline = b(v),
                 "timeline.show_socials" => p.shot_timeline = b(v),
                 "words.foul" => p.foul_words = word_list(v),
@@ -918,6 +922,7 @@ impl Prefs {
         kv("library.zoom", self.lib_zoom.to_string());
         kv("captions.show_preview", self.cap_show.to_string());
         kv("captions.show_timeline", self.cap_timeline.to_string());
+        kv("timeline.show_areas", self.area_timeline.to_string());
         kv("timeline.show_highlights", self.hl_timeline.to_string());
         kv("timeline.show_socials", self.shot_timeline.to_string());
         kv("words.foul", self.foul_words.join(", "));

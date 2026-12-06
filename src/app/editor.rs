@@ -841,9 +841,11 @@ pub struct Editor {
     pub sound_tracks: Vec<String>,
     /// The Captions lane on the timeline, between video and audio (Transcript panel switch).
     pub cap_timeline: bool,
-    /// Highlight strips on the time ruler (default on).
+    /// The Areas bar under the ruler (cut / quiet / review, highlights, socials).
+    pub area_timeline: bool,
+    /// Highlight strips inside the Areas bar (default on).
     pub hl_timeline: bool,
-    /// Social (shot) strips on the time ruler (default on).
+    /// Social (shot) strips inside the Areas bar (default on).
     pub shot_timeline: bool,
     /// A caption being dragged in the Captions lane: (index, part 0 start /
     /// 1 end / 2 whole, mouse time minus its start at the press, undo step made).
@@ -1111,6 +1113,7 @@ impl Default for Editor {
             multi_sound: false,
             sound_tracks: Vec::new(),
             cap_timeline: true,
+            area_timeline: true,
             hl_timeline: true,
             shot_timeline: true,
             cap_drag: None,

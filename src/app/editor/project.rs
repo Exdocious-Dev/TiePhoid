@@ -660,7 +660,7 @@ impl Editor {
             Rec::new(&mut o, "soundtrack").s("name", n).end();
         }
         Rec::new(&mut o, "captions").f("show", self.cap_show as u8).f("burn", self.cap_burn as u8).f("timeline", self.cap_timeline as u8).s("style", &self.cap_style.to_text()).end();
-        Rec::new(&mut o, "tlshow").f("highlights", self.hl_timeline as u8).f("socials", self.shot_timeline as u8).end();
+        Rec::new(&mut o, "tlshow").f("areas", self.area_timeline as u8).f("highlights", self.hl_timeline as u8).f("socials", self.shot_timeline as u8).end();
         for t in &self.titles {
             Rec::new(&mut o, "title").f("start", t.start).f("end", t.end).s("design", &t.design.to_text()).end();
         }
@@ -1007,6 +1007,7 @@ impl Editor {
                     }
                 }
                 "tlshow" => {
+                    fresh.area_timeline = f.b("areas", true);
                     fresh.hl_timeline = f.b("highlights", true);
                     fresh.shot_timeline = f.b("socials", true);
                 }

@@ -480,6 +480,7 @@ impl Tiephoid {
         if startup {
             ed.cap_show = p.cap_show;
             ed.cap_timeline = p.cap_timeline;
+            ed.area_timeline = p.area_timeline;
             ed.hl_timeline = p.hl_timeline;
             ed.shot_timeline = p.shot_timeline;
             ed.snapping = p.snap_default;
@@ -1389,6 +1390,13 @@ impl Tiephoid {
             }
             Action::TogglePanel(p) => self.dock.toggle(p),
             Action::ShowPanel(p) => self.dock.show(p),
+            Action::ToggleCaptions => {
+                self.menu.close();
+                if self.cc_win.take().is_none() {
+                    self.cc_win = Some(captions::CaptionsWindow::new());
+                    self.raise_popup(POP_CC);
+                }
+            }
             Action::ShowAllPanels => {
                 for p in PanelId::ALL {
                     if !self.dock.is_shown(p) {

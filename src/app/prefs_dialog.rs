@@ -239,7 +239,7 @@ impl PrefsDialog {
             }
             WORDS_PAGE => {
                 (p.cap_show, p.cap_timeline) = (d.cap_show, d.cap_timeline);
-                (p.hl_timeline, p.shot_timeline) = (d.hl_timeline, d.shot_timeline);
+                (p.area_timeline, p.hl_timeline, p.shot_timeline) = (d.area_timeline, d.hl_timeline, d.shot_timeline);
                 p.foul_words = d.foul_words.clone();
                 p.fine_words = d.fine_words.clone();
                 p.retake_phrases = d.retake_phrases.clone();
@@ -882,8 +882,9 @@ impl PrefsDialog {
         let p = &mut self.draft;
         toggle(ui, r, y, "Captions on the preview at start", "The caption under the playhead is shown over the picture when Tiephoid opens.", "p-capshow", &mut p.cap_show);
         toggle(ui, r, y, "Captions lane at start", "The Captions lane on the timeline, between video and audio, when Tiephoid opens.", "p-captl", &mut p.cap_timeline);
-        toggle(ui, r, y, "Highlight strips at start", "Yellow highlight strips on the time bar when Tiephoid opens (default on).", "p-hltl", &mut p.hl_timeline);
-        toggle(ui, r, y, "Social strips at start", "Social (shot) strips on the time bar when Tiephoid opens (default on).", "p-shottl", &mut p.shot_timeline);
+        toggle(ui, r, y, "Areas bar at start", "The Areas bar under the ruler (cut / quiet / review, highlights, socials) when Tiephoid opens (default on).", "p-areatl", &mut p.area_timeline);
+        toggle(ui, r, y, "Highlight strips at start", "Yellow highlight strips inside the Areas bar when Tiephoid opens (default on).", "p-hltl", &mut p.hl_timeline);
+        toggle(ui, r, y, "Social strips at start", "Social strips inside the Areas bar when Tiephoid opens (default on).", "p-shottl", &mut p.shot_timeline);
         let lists: [(&str, &str, &str); 4] = [
             ("Foul words", "Found by Foul words, Find retakes and Censor. End a word with * for every word starting so (\"fuck*\" also finds \"fucking\").", "Add a foul word (word* for word starts)"),
             ("Never foul", "Ordinary words that start like a foul one (\"cocktail\"): never counted, even when a foul entry matches.", "Add a word that is never foul"),
