@@ -1496,6 +1496,9 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     // What lies over clips (transition blocks spanning a cut, keyframes, tags)
     // is drawn after every clip, so a neighbour drawn later never covers it.
     let mut over: Vec<(Clip, Rect, Rect)> = Vec::new();
+    // Volume lines are hit-tested last (lowest priority): fades, ducks, levels
+    // and other overlays on the clip take the click when they overlap.
+    let mut vol_hits: Vec<(usize, Rect, Rect)> = Vec::new();
     ed.tidy_compounds();
     for ci in 0..ed.clips.len() {
         let c = ed.clips[ci].clone();
@@ -1554,7 +1557,7 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
 {p}
 Put the file back, or use Replace media."));
         }
-        clip_volume(ui, ed, ci, cr, sec.intersect(&lanes));
+        vol_hits.push((ci, cr, sec.intersect(&lanes)));
         ui.c.pop_clip();
         over.push((c, cr, sec));
     }
@@ -2000,6 +2003,10 @@ Put the file back, or use Replace media."));
     let level_rclick = draw_speed_zones(ui, ed, lanes, &geo, &t2x, &x2t, out) || level_rclick;
     let level_rclick = draw_fx_regions(ui, ed, lanes, &geo, &t2x, &x2t) || level_rclick;
     draw_fade_bumpers(ui, ed, lanes, &geo, &t2x, &x2t);
+    // Volume line after overlays so fade handles (and ducks / levels) always win.
+    for (ci, cr, area) in vol_hits {
+        clip_volume(ui, ed, ci, cr, area);
+    }
     // ---- titles on the Titles row: like clips (click selects, drag moves, edges trim,
     // double-click opens the Title designer, right-click for its menu, Delete removes it)
     // A right click on a title opens only its menu (not the lane's as well).
@@ -4371,12 +4378,11 @@ mod tests {
         assert_eq!((r3(h.video(1.0).start), r3(h.video(5.0).start)), (1.0, 5.0));
     }
 
-    /// Where the area strips sit (bottom of the video rows), as the panel lays them out.
+    /// Where the area / cut banners sit (just under the time ruler), as the panel lays them out.
     fn strip_y(h: &Harness) -> i32 {
         let m = Metrics::new(1);
-        let (hv, ha) = row_heights(&m, 1.0);
-        let geo = Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll);
-        geo.sec[0].bottom() - 2 - 18 / 2
+        // lanes_rect starts at ruler.bottom(); banners are strip_top + strip_h/2.
+        lanes_rect(h.r, &m).y + 2 + 18 / 2
     }
 
     #[test]
@@ -6118,10 +6124,11 @@ fn area_col(q: &super::editor::areas::Area) -> u32 {
 }
 
 /// Flagged areas: shaded over the tracks (hatched while closed = cut), a strip
-/// and a flag in the ruler (filled = closed), and a strip at the bottom of the
-/// video rows: click it to open / close the flag, drag its middle to move it,
-/// its ends to resize; the bin deletes it (detected ones don't come back).
-fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, pxps: f64) -> bool {
+/// and a flag in the ruler (filled = closed), and a cut / quiet / review banner
+/// just under the time ruler (below shot and highlight strips on the bar):
+/// click it to open / close the flag, drag its middle to move it, its ends to
+/// resize; the bin deletes it (detected ones don't come back).
+fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, pxps: f64) -> bool {
     use super::editor::areas::{AreaPart, MarkKind};
     if ed.areas.is_empty() {
         ed.area_drag = None;
@@ -6131,8 +6138,10 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
     let s = ui.s();
     let strip_h = 18 * s;
     let grab = 4 * s;
-    let base = if vsec.h > strip_h * 2 { vsec } else { lanes };
-    let strip_box = |xa: i32, xb: i32| Rect::new(xa, base.bottom() - strip_h - 2 * s, xb - xa, strip_h);
+    // Stagger under the ruler: shots / highlights sit on the bar; this banner
+    // sits in the top of the lanes, directly beneath that line.
+    let strip_top = ruler.bottom() + 2 * s;
+    let strip_box = |xa: i32, xb: i32| Rect::new(xa, strip_top, xb - xa, strip_h);
     // Over the tracks and in the ruler.
     for q in &ed.areas {
         let (sa, sb) = (t2x(q.start), t2x(q.end));
@@ -6341,10 +6350,10 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
             ui.c.fill_rect(Rect::new(cx - 4 * s, cy - 4 * s, 8 * s, s.max(1)), ink);
             ui.c.stroke_rect(Rect::new(cx - 3 * s, cy - 2 * s, 6 * s, 7 * s), 1, ink);
         }
-        // Its own transition: a lit bow tie above the banner (with a speaker for a sound).
+        // Its own transition: a lit bow tie just under the banner (with a speaker for a sound).
         if let Some(t) = &q.tr {
-            let bx = Rect::new(sa.max(lanes.x) + 2 * s, strip.y - 15 * s, 18 * s, 13 * s);
-            if bx.y > lanes.y {
+            let bx = Rect::new(sa.max(lanes.x) + 2 * s, strip.bottom() + 2 * s, 18 * s, 13 * s);
+            if bx.bottom() <= lanes.bottom() {
                 let ink = if q.remove { ui.th.mark_highlight } else { with_alpha(ui.th.mark_highlight, 110) };
                 ui.c.fill_round_rect(bx, 3 * s, with_alpha(0, 190));
                 ui.c.line(bx.x + 3 * s, bx.y + 3 * s, bx.right() - 3 * s, bx.bottom() - 3 * s, 1, ink);
@@ -6374,8 +6383,9 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, vsec: Rect
                 let tc = short_tc(t, ed.fps);
                 let tw = ui.measure(&tc) + 8 * s;
                 let tx = if part == AreaPart::Start { x - tw - 3 * s } else { x + 3 * s };
-                let tr = Rect::new(tx, strip.y - ui.m.text_h() - 4 * s, tw, ui.m.text_h() + 2 * s);
-                if tr.y > lanes.y {
+                // Times under the banner (banner is already at the top of the lanes).
+                let tr = Rect::new(tx, strip.bottom() + 2 * s, tw, ui.m.text_h() + 2 * s);
+                if tr.bottom() <= lanes.bottom() {
                     ui.c.fill_round_rect(tr, 2 * s, with_alpha(0, 190));
                     ui.text_center(tr, &tc, ui.th.clip_ink);
                 }
