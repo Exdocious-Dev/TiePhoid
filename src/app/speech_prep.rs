@@ -157,6 +157,165 @@ pub fn prep_file(input: &Path, output: &Path, stream: Option<usize>) -> Result<f
     Ok(secs)
 }
 
+/// Waveform edits for train-prep experiments (human ear irrelevant).
+#[derive(Clone, Copy, Debug)]
+pub struct Edit {
+    pub id: &'static str,
+    pub note: &'static str,
+}
+
+/// Edits tried in `--speech-edit-bench` (own audio only).
+pub const EDITS: &[Edit] = &[
+    Edit { id: "raw", note: "unchanged mic" },
+    Edit { id: "mild_prep", note: "train_voice_fx (no gate)" },
+    Edit { id: "denoise_strong", note: "denoise 0.9 only" },
+    Edit { id: "hp80_comp", note: "rumble cut + compressor + limiter" },
+    Edit { id: "add_noise", note: "white noise ~12 dB SNR" },
+    Edit { id: "speed_090", note: "time stretch 0.90 (pitch shifts with rate)" },
+    Edit { id: "speed_110", note: "time stretch 1.10" },
+    Edit { id: "gain_p6", note: "+6 dB then soft limit" },
+    Edit { id: "band_speech", note: "high-pass 80 + low-pass 8 kHz" },
+];
+
+/// Apply one named edit to 16 kHz mono PCM.
+pub fn edit_mono_16k(pcm: &[f32], id: &str) -> Vec<f32> {
+    match id {
+        "raw" => pcm.to_vec(),
+        "mild_prep" => {
+            let st = mono_to_stereo48(pcm);
+            clean_48k_to_16k(&st, train_voice_fx())
+        }
+        "denoise_strong" => {
+            let mut fx = AudioFx::default();
+            fx.denoise = Some(0.9);
+            let st = mono_to_stereo48(pcm);
+            clean_48k_to_16k(&st, fx)
+        }
+        "hp80_comp" => {
+            let mut fx = AudioFx::default();
+            fx.highpass = Some(80.0);
+            fx.comp = Some((-20.0, 3.0));
+            fx.limiter = Some(-1.0);
+            let st = mono_to_stereo48(pcm);
+            clean_48k_to_16k(&st, fx)
+        }
+        "add_noise" => {
+            let mut seed = 0xC0FF_EEu64;
+            let rms = (pcm.iter().map(|v| v * v).sum::<f32>() / pcm.len().max(1) as f32).sqrt().max(1e-6);
+            let noise_rms = rms / 4.0; // ~12 dB SNR
+            let mut out = Vec::with_capacity(pcm.len());
+            for &v in pcm {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let n = ((seed >> 11) as f32 / (1u64 << 53) as f32) * 2.0 - 1.0;
+                out.push((v + n * noise_rms * 1.732).clamp(-1.0, 1.0));
+            }
+            out
+        }
+        // Simple resample: changes duration and pitch together (no separate pitch shifter).
+        "speed_090" => resample_linear(pcm, 10, 11), // ~0.9× rate → longer, lower
+        "speed_110" => resample_linear(pcm, 11, 10), // ~1.1× rate → shorter, higher
+
+        "gain_p6" => pcm
+            .iter()
+            .map(|v| {
+                let x = v * 2.0;
+                let a = x.abs();
+                if a > 0.8 {
+                    x.signum() * (0.8 + 0.2 * ((a - 0.8) / 0.2).tanh())
+                } else {
+                    x
+                }
+            })
+            .collect(),
+        "band_speech" => {
+            let mut fx = AudioFx::default();
+            fx.highpass = Some(80.0);
+            fx.lowpass = Some(8_000.0);
+            let st = mono_to_stereo48(pcm);
+            clean_48k_to_16k(&st, fx)
+        }
+        _ => pcm.to_vec(),
+    }
+}
+
+fn mono_to_stereo48(pcm16: &[f32]) -> Vec<f32> {
+    // Upsample 16 kHz → 48 kHz by repeating triples, then stereo.
+    let mut m48 = Vec::with_capacity(pcm16.len() * 3);
+    for &v in pcm16 {
+        m48.push(v);
+        m48.push(v);
+        m48.push(v);
+    }
+    let mut st = Vec::with_capacity(m48.len() * 2);
+    for v in m48 {
+        st.push(v);
+        st.push(v);
+    }
+    st
+}
+
+/// One clip line for edit benches: times on a shared 16 kHz mono file.
+#[derive(Clone)]
+pub struct Seg {
+    pub start: f64,
+    pub end: f64,
+    pub holdout: bool,
+    pub text: String,
+}
+
+/// Parse a `.tielist` (same columns as speech training).
+pub fn read_tielist(path: &Path) -> Result<Vec<Seg>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() < 6 {
+            continue;
+        }
+        let (Ok(a), Ok(b)) = (f[2].parse::<f64>(), f[3].parse::<f64>()) else { continue };
+        let Some(clean) = speech::clean_text(f[5]) else { continue };
+        out.push(Seg { start: a, end: b, holdout: f[4] == "1", text: clean });
+    }
+    if out.is_empty() {
+        Err("no usable lines in tielist".into())
+    } else {
+        Ok(out)
+    }
+}
+
+/// Build training utterances by editing each segment's PCM, then featurising.
+pub fn utts_for_edit(pcm16: &[f32], segs: &[Seg], edit_id: &str) -> Vec<crate::media::speech::Utt> {
+    let mut all = Vec::new();
+    for s in segs {
+        let i0 = ((s.start * RATE as f64) as usize).min(pcm16.len());
+        let i1 = ((s.end * RATE as f64) as usize).min(pcm16.len());
+        if i1 <= i0 || i1 - i0 < RATE / 2 {
+            continue;
+        }
+        let edited = edit_mono_16k(&pcm16[i0..i1], edit_id);
+        if edited.len() < RATE / 2 || edited.len() > 16 * RATE {
+            continue;
+        }
+        let (feat, t) = speech::features(&edited);
+        let labels = speech::labels(&s.text);
+        if t / 2 < labels.len() + 4 {
+            continue;
+        }
+        let feats = feat.iter().map(|v| (v * 1000.0).round().clamp(-32767.0, 32767.0) as i16).collect();
+        all.push(crate::media::speech::Utt {
+            feats,
+            t,
+            labels,
+            text: s.text.clone(),
+            holdout: s.holdout,
+            own: true,
+        });
+    }
+    all
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

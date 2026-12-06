@@ -1139,6 +1139,144 @@ fn pack_speech(args: &[String]) -> i32 {
     }
 }
 
+/// `--speech-edit-bench <base.tiem> <audio.wav> <list.tielist> [--epochs 3] [--cpu 1] [--out report.txt]`:
+/// fine-tune a copy of the model on each waveform edit of the listed own-voice
+/// clips; always evaluate on **raw** held-out clips. Prints CER/WER per edit.
+fn speech_edit_bench(args: &[String]) -> i32 {
+    use media::speech::*;
+    let mut epochs = 3usize;
+    let mut cpu = false;
+    let mut out_path: Option<String> = None;
+    let mut paths = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--epochs" => epochs = it.next().and_then(|s| s.parse().ok()).unwrap_or(3).max(1),
+            "--cpu" => {
+                cpu = true;
+                let _ = it.next();
+            }
+            "--out" => out_path = it.next().map(|s| s.to_string()),
+            _ => paths.push(a.as_str()),
+        }
+    }
+    let (Some(model_path), Some(wav_path), Some(list_path)) = (paths.first(), paths.get(1), paths.get(2)) else {
+        eprintln!("usage: tiephoid --speech-edit-bench <base.tiem> <16k-mono.wav> <list.tielist> [--epochs 3] [--cpu 1] [--out report.txt]");
+        return 2;
+    };
+    let mut report = String::new();
+    let mut log = |s: &str| {
+        println!("{s}");
+        report.push_str(s);
+        report.push('\n');
+    };
+    let segs = match app::speech_prep::read_tielist(std::path::Path::new(list_path)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let pcm = match load_16k(std::path::Path::new(wav_path), None) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let raw_all = app::speech_prep::utts_for_edit(&pcm, &segs, "raw");
+    let held: Vec<&Utt> = raw_all.iter().filter(|u| u.holdout).collect();
+    let held = if held.is_empty() {
+        // Every 5th clip as holdout if the list marked none.
+        raw_all.iter().enumerate().filter(|(i, _)| i % 5 == 4).map(|(_, u)| u).collect::<Vec<_>>()
+    } else {
+        held
+    };
+    if held.is_empty() || raw_all.len() < 4 {
+        eprintln!("need more clips (got {}, held {})", raw_all.len(), held.len());
+        return 1;
+    }
+    log(&format!("bench: {} clips, {} held-out (always raw audio); {} epochs each edit", raw_all.len(), held.len(), epochs));
+    let (base_cer, base_wer) = error_rates(&Model::load(std::path::Path::new(model_path)).unwrap_or_else(|_| Model::with_kernel(256, 8, 5)), &held);
+    log(&format!("baseline (no fine-tune): letters wrong {:.1}%, words wrong {:.1}%", base_cer * 100.0, base_wer * 100.0));
+    log(&format!("{:<16} {:>8} {:>8} {:>7}  {}", "edit", "CER%", "WER%", "secs", "note"));
+    let mut best: Option<(String, f64, f64)> = None;
+    for ed in app::speech_prep::EDITS {
+        let t0 = std::time::Instant::now();
+        let mut model = match Model::load(std::path::Path::new(model_path)) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("{e}");
+                return 1;
+            }
+        };
+        let edited = app::speech_prep::utts_for_edit(&pcm, &segs, ed.id);
+        let train: Vec<&Utt> = edited.iter().filter(|u| !u.holdout).collect();
+        if train.is_empty() {
+            log(&format!("{:<16} {:>8} {:>8} {:>7}  {} (no train clips)", ed.id, "-", "-", 0, ed.note));
+            continue;
+        }
+        let mut adam = Adam::new(&model);
+        let mut gpu = if cpu {
+            None
+        } else {
+            media::speech_gpu::GpuTrainer::new(&model).ok()
+        };
+        let batch = 8.min(train.len());
+        let mut seed = 0xA5A5_5A5Au64;
+        for _epoch in 0..epochs {
+            let mut order: Vec<usize> = (0..train.len()).collect();
+            for i in (1..order.len()).rev() {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                order.swap(i, (seed % (i as u64 + 1)) as usize);
+            }
+            for chunk in order.chunks(batch) {
+                let items: Vec<(Vec<f32>, usize, Vec<usize>)> = chunk
+                    .iter()
+                    .map(|&i| {
+                        let u = train[i];
+                        let mut f = u.features();
+                        augment(&mut f, u.t, &mut seed);
+                        (f, u.t, u.labels.clone())
+                    })
+                    .collect();
+                let lr = 1e-4;
+                match gpu.as_mut() {
+                    Some(g) => {
+                        let _ = g.train_batch(&items, lr);
+                    }
+                    None => {
+                        let _ = train_batch(&mut model, &mut adam, &items, lr);
+                    }
+                }
+            }
+        }
+        if let Some(g) = &gpu {
+            g.download(&mut model);
+        }
+        // Eval on raw holdout (same texts), not on edited audio.
+        let (cer, wer) = error_rates(&model, &held);
+        let secs = t0.elapsed().as_secs_f64();
+        log(&format!("{:<16} {:>8.1} {:>8.1} {:>7.1}  {}", ed.id, cer * 100.0, wer * 100.0, secs, ed.note));
+        match &best {
+            Some((_, _, bw)) if wer >= *bw => {}
+            _ => best = Some((ed.id.to_string(), cer, wer)),
+        }
+    }
+    if let Some((id, cer, wer)) = best {
+        log(&format!("best edit for this clip (lowest WER on raw holdout): {id} (CER {:.1}%, WER {:.1}%)", cer * 100.0, wer * 100.0));
+    }
+    if let Some(p) = out_path {
+        if let Err(e) = std::fs::write(&p, &report) {
+            eprintln!("could not write {p}: {e}");
+            return 1;
+        }
+    }
+    0
+}
+
 /// `--prep-speech-train <in> <out.wav> [--stream N]`: clean audio for ASR
 /// training only (voice clean-up FX). Does not open or change a project /
 /// export. Writes 16 kHz mono PCM WAV for `--train-speech` / `.tielist`.
@@ -1303,6 +1441,10 @@ fn main() {
         }
         std::process::exit(if ok { 0 } else { 1 });
     }
+    if args.first().map(|a| a == "--speech-edit-bench").unwrap_or(false) {
+        attach_console();
+        std::process::exit(speech_edit_bench(&args[1..]));
+    }
     if args.first().map(|a| a == "--prep-speech-train").unwrap_or(false) {
         attach_console();
         std::process::exit(prep_speech_train(&args[1..]));
@@ -1432,7 +1574,7 @@ fn main() {
     if let Some(a) = args.first().filter(|a| a.starts_with("--")) {
         attach_console();
         eprintln!("unknown option: {a}");
-        eprintln!("speech: --prep-speech-train | --train-speech | --build-lm | --eval-speech | --transcribe");
+        eprintln!("speech: --prep-speech-train | --speech-edit-bench | --train-speech | --build-lm | --eval-speech | --transcribe");
         std::process::exit(2);
     }
     let (projects, files): (Vec<PathBuf>, Vec<PathBuf>) =
