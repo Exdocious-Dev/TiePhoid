@@ -962,6 +962,14 @@ fn train_speech(args: &[String]) -> i32 {
     let hours = |v: &[&Utt]| v.iter().map(|u| u.t as f64 / 100.0).sum::<f64>() / 3600.0;
     let mut model = Model::load(out).unwrap_or_else(|_| Model::with_kernel(opt("channels", 256), opt("blocks", 8), opt("kernel", 5)));
     log(&format!("training on {} clips ({:.1} h), checking on {} ({:.1} h); model {} parameters", train.len(), hours(&train), held.len(), hours(&held), model.params()));
+    if std::env::var_os("TIEPHOID_STT_NOPREP").is_some() {
+        log("STT preprocess: off (TIEPHOID_STT_NOPREP) — train/decode wall-clock raw");
+    } else {
+        log(&format!(
+            "STT preprocess: matched speed_090 ({}/{}) on every clip — keep decode matched; resume with --start-epoch N",
+            STT_SPEED_FROM, STT_SPEED_TO
+        ));
+    }
     let mut adam = Adam::new(&model);
     // The GPU when it can (same maths, about ten times faster); else every CPU core.
     let mut gpu = if opts.contains_key("cpu") { None } else {
@@ -1052,6 +1060,18 @@ fn train_speech(args: &[String]) -> i32 {
         }
         if let Err(e) = model.save(out) {
             eprintln!("could not save the model: {e}");
+        }
+        // Per-epoch sidecar so a later crash / bad epoch can roll back without
+        // losing the whole run (same bytes as `out` at this point).
+        let side = out.with_file_name(format!(
+            "{}-epoch{}.tiem",
+            out.file_stem().and_then(|s| s.to_str()).unwrap_or("speech"),
+            epoch
+        ));
+        if let Err(e) = std::fs::copy(out, &side) {
+            eprintln!("could not write epoch backup {}: {e}", side.display());
+        } else {
+            log(&format!("epoch backup {}", side.display()));
         }
         let (cer, wer) = error_rates(&model, &held);
         log(&format!("epoch {epoch} done: held-out letters wrong {:.1}%, words wrong {:.1}% (saved {})", cer * 100.0, wer * 100.0, out.display()));
