@@ -2366,9 +2366,12 @@ fn parse_intra<E: Entropy>(
         info.cbf_luma = 0xFFFF;
         info.cbf_chroma = [0xFF, 0xFF];
         info.cbf_dc = 7;
+        info.cbf_c444 = [0xFFFF, 0xFFFF];
         info.modes = [2; 16];
         info.nzc = [16; 16];
         info.nzc_c = [[16; 8]; 2];
+        // 4:4:4 CAVLC nC treats each chroma plane like luma (9.2.1); I_PCM ⇒ 16.
+        info.nzc_c444 = [[16; 16]; 2];
         mb.qp = *qp;
         return Ok(mb);
     }
@@ -5599,7 +5602,7 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
                     continue;
                 }
                 let yq = yc_i + dy * c;
-                let pm = if xe == 0 { mbaff_mb_at(pic, px - 1, yq, true).0 } else { addr };
+                let pm = if xe == 0 { mbaff_mb_at(pic, px - 1, yq, false).0 } else { addr };
                 for pl in 0..2 {
                     let (ia, a, b) = params((qp_of(pm, pl + 1) + qp_of(addr, pl + 1) + 1) >> 1);
                     if a > 0 && b > 0 {
@@ -5645,8 +5648,11 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
     }
     if m.disable_deblock != 1 {
         for ye in [4usize, 8, 12] {
+            // 8x8 transform skips luma edges at 4 and 12. ChromaArrayType 3 matches
+            // luma (same mid edges skipped). 4:2:2 still filters those for chroma
+            // (progressive deblock_mb keeps bss for cf==2 horizontal mid edges).
             let luma = !(m.t8x8 && ye % 8 == 4);
-            if luma || cf >= 2 {
+            if luma || cf == 2 {
                 edges.push((ye, f, luma));
             }
         }

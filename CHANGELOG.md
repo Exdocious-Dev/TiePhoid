@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** H.264 4:4:4 leftovers — I_PCM sets chroma `nzc_c444` for CAVLC nC (lossless_cavlc 50/50); MBAFF skips 8x8 mid chroma edges like progressive (mbaff10 / interlaced8 bit-exact).
 - **Fixed:** STT dead-code CI break — unfinished Conformer scaffolding removed; BPE sidecar `--bpe-train` keeps train/save/reload; proxy ACCESS_VIOLATION wording is honest (mitigated, needs smoke); transition frame budget restored to 20 ms.
 
 ## [0.2.3] (pre-release)
