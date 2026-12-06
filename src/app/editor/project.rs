@@ -660,6 +660,7 @@ impl Editor {
             Rec::new(&mut o, "soundtrack").s("name", n).end();
         }
         Rec::new(&mut o, "captions").f("show", self.cap_show as u8).f("burn", self.cap_burn as u8).f("timeline", self.cap_timeline as u8).s("style", &self.cap_style.to_text()).end();
+        Rec::new(&mut o, "tlshow").f("highlights", self.hl_timeline as u8).f("socials", self.shot_timeline as u8).end();
         for t in &self.titles {
             Rec::new(&mut o, "title").f("start", t.start).f("end", t.end).s("design", &t.design.to_text()).end();
         }
@@ -1004,6 +1005,10 @@ impl Editor {
                     if let Some(st) = f.get("style") {
                         fresh.cap_style = crate::app::captions::CaptionStyle::from_text(&unesc(st));
                     }
+                }
+                "tlshow" => {
+                    fresh.hl_timeline = f.b("highlights", true);
+                    fresh.shot_timeline = f.b("socials", true);
                 }
                 "area" | "invalid" => {
                     let (a, b) = (f.f64("start", 0.0).max(0.0), f.f64("end", 0.0));

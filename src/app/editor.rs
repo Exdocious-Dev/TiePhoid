@@ -829,6 +829,8 @@ pub struct Editor {
     pub proxy_ui_busy: Option<(String, std::time::Instant)>,
     /// Make proxies with the graphics card's encoder when there is one (Preferences).
     pub proxy_hw: bool,
+    /// Soft ceiling for all proxies on this PC (gigabytes; from Preferences).
+    pub proxy_cap_gb: f32,
     pub cap_burn: bool,
     /// The last press on a clip's volume line (clip, when): a second one soon
     /// after puts it back to 0 dB.
@@ -839,6 +841,10 @@ pub struct Editor {
     pub sound_tracks: Vec<String>,
     /// The Captions lane on the timeline, between video and audio (Transcript panel switch).
     pub cap_timeline: bool,
+    /// Highlight strips on the time ruler (default on).
+    pub hl_timeline: bool,
+    /// Social (shot) strips on the time ruler (default on).
+    pub shot_timeline: bool,
     /// A caption being dragged in the Captions lane: (index, part 0 start /
     /// 1 end / 2 whole, mouse time minus its start at the press, undo step made).
     pub cap_drag: Option<(usize, u8, f64, bool)>,
@@ -1099,11 +1105,14 @@ impl Default for Editor {
             preview_menu: false,
             proxy_ui_busy: None,
             proxy_hw: true,
+            proxy_cap_gb: 20.0,
             cap_burn: false,
             vol_click: None,
             multi_sound: false,
             sound_tracks: Vec::new(),
             cap_timeline: true,
+            hl_timeline: true,
+            shot_timeline: true,
             cap_drag: None,
             cap_style: Default::default(),
             last_pic_click: None,
@@ -3013,16 +3022,35 @@ impl Editor {
         self.video.forget_proxies();
         let mut making = 0usize;
         let mut ready = 0usize;
+        let mut blocked = None;
+        let mut warn = None;
         for id in ids {
             match self.ensure_proxy_at(id, h) {
-                EnsureProxy::Making => making += 1,
+                EnsureProxy::Making { warn: w } => {
+                    making += 1;
+                    if warn.is_none() {
+                        warn = w;
+                    }
+                }
                 EnsureProxy::Ready => ready += 1,
                 EnsureProxy::Skip => {}
+                EnsureProxy::Blocked(e) => {
+                    if blocked.is_none() {
+                        blocked = Some(e);
+                    }
+                }
             }
             self.video.flush_media(id);
         }
         let msg = if making > 0 {
-            format!("Preview at {h}p: re-proxying {making} clip(s) on the timeline (exports stay at source)")
+            let mut m = format!("Preview at {h}p: re-proxying {making} clip(s) on the timeline (exports stay at source)");
+            if let Some(w) = warn {
+                m.push_str(" — ");
+                m.push_str(&w);
+            }
+            m
+        } else if let Some(e) = blocked {
+            format!("Preview at {h}p: stopped — {e}")
         } else if ready > 0 {
             format!("Preview at {h}p: using {ready} proxy file(s) for the timeline")
         } else {
@@ -3058,15 +3086,18 @@ impl Editor {
     }
 
     /// Starts making a proxy for media `id` (its first video stream) at the
-    /// current preview height. False when it has no video, already has one at
-    /// that height, or one is being made.
-    pub fn make_proxy(&mut self, id: u64) -> bool {
+    /// current preview height. `Ok((started, optional 80%-cap warning))`;
+    /// `Err` when the disk cap (100%) or free space blocks it.
+    pub fn make_proxy(&mut self, id: u64) -> Result<(bool, Option<String>), String> {
         let h = super::proxy::height();
-        let started = matches!(self.ensure_proxy_at(id, h), EnsureProxy::Making);
-        if started {
-            self.proxy_ui_busy = Some((format!("Making {h}p proxies…"), std::time::Instant::now()));
+        match self.ensure_proxy_at(id, h) {
+            EnsureProxy::Making { warn } => {
+                self.proxy_ui_busy = Some((format!("Making {h}p proxies…"), std::time::Instant::now()));
+                Ok((true, warn))
+            }
+            EnsureProxy::Ready | EnsureProxy::Skip => Ok((false, None)),
+            EnsureProxy::Blocked(e) => Err(e),
         }
-        started
     }
 
     /// Ensure media `id` has a proxy at `h` lines: reuse one on disk, or start a job.
@@ -3075,14 +3106,20 @@ impl Editor {
         let Some(st) = m.info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Video) else { return EnsureProxy::Skip };
         let (path, stream, codec, dur) = (m.info.path.clone(), st.index, st.codec, m.info.duration);
         if self.proxy_jobs.iter().any(|j| j.media == id && j.height == h) {
-            return EnsureProxy::Making;
+            return EnsureProxy::Making { warn: None };
         }
         if let Some((p, st)) = super::proxy::find_at(&path, h) {
             self.video.set_proxy(id, Some((p, st)));
             return EnsureProxy::Ready;
         }
-        self.proxy_jobs.push(super::proxy::start_at(id, path, stream, codec, dur, self.proxy_hw, h));
-        EnsureProxy::Making
+        let need = super::proxy::estimate_bytes(dur, h);
+        let warn = match super::proxy::assess_room(need, self.proxy_cap_gb, 0) {
+            super::proxy::Room::Full(e) => return EnsureProxy::Blocked(e),
+            super::proxy::Room::Warn(w) => Some(w),
+            super::proxy::Room::Ok => None,
+        };
+        self.proxy_jobs.push(super::proxy::start_at(id, path, stream, codec, dur, self.proxy_hw, h, self.proxy_cap_gb));
+        EnsureProxy::Making { warn }
     }
 
     /// Deletes media `id`'s proxy (the preview goes back to the file). Stops one being made.
@@ -3133,9 +3170,11 @@ impl Editor {
 
 /// Result of ensuring a timeline clip has a proxy at a given height.
 enum EnsureProxy {
-    Making,
+    Making { warn: Option<String> },
     Ready,
     Skip,
+    /// Cap at 100% or free space would be exceeded (message for the status bar).
+    Blocked(String),
 }
 
 impl Editor {

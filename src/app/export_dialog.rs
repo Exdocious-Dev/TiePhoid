@@ -912,9 +912,15 @@ impl ExportDialog {
             }
             if let Some((_, _, Some(free))) = &self.free {
                 let free_mb = *free as f64 / 1e6;
-                if need_mb > free_mb {
+                let reserve_mb = crate::app::proxy::DISK_RESERVE as f64 / 1e6;
+                // Same spirit as proxies: estimate = bitrate × time / 8; leave spare free.
+                if need_mb + reserve_mb > free_mb {
                     y += rh;
-                    let msg = format!("The drive has only {:.1} GB free; this export may need about {:.1} GB", free_mb / 1000.0, need_mb / 1000.0);
+                    let msg = if need_mb > free_mb {
+                        format!("The drive has only {:.1} GB free; this export may need about {:.1} GB", free_mb / 1000.0, need_mb / 1000.0)
+                    } else {
+                        format!("The drive has {:.1} GB free; after this export (~{:.1} GB) less than 2 GB would remain", free_mb / 1000.0, need_mb / 1000.0)
+                    };
                     ui.text_left(Rect::new(body.x, y, body.w, rh), &msg, th.caution_text);
                 }
             }

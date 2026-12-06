@@ -466,6 +466,7 @@ impl Tiephoid {
         // Preview quality menu drives whether proxies play: Source (0) always
         // uses the files; a picked height uses proxies when Preferences allow.
         ed.proxy_hw = p.hw_encode;
+        ed.proxy_cap_gb = p.proxy_cap_gb;
         if ed.preview_size == 0 {
             ed.video.use_proxies = false;
         } else {
@@ -479,6 +480,8 @@ impl Tiephoid {
         if startup {
             ed.cap_show = p.cap_show;
             ed.cap_timeline = p.cap_timeline;
+            ed.hl_timeline = p.hl_timeline;
+            ed.shot_timeline = p.shot_timeline;
             ed.snapping = p.snap_default;
             ed.follow = p.follow_default;
             ed.volume = p.volume as f32 / 100.0;
@@ -4315,7 +4318,7 @@ mod tests {
         // TIEPHOID_SHOT_PROXY=1: a real proxy of the first file, made and in use.
         if std::env::var("TIEPHOID_SHOT_PROXY").is_ok() {
             if let Some(id) = app.editor.media.first().map(|m| m.id) {
-                app.editor.make_proxy(id);
+                let _ = app.editor.make_proxy(id);
                 let t1 = std::time::Instant::now();
                 while !app.editor.proxy_jobs.is_empty() && t1.elapsed().as_secs() < 300 {
                     app.frame(&mut c);

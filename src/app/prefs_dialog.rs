@@ -229,6 +229,7 @@ impl PrefsDialog {
                 p.gpu_draw = d.gpu_draw;
                 p.gpu_effects = d.gpu_effects;
                 p.use_proxies = d.use_proxies;
+                p.proxy_cap_gb = d.proxy_cap_gb;
             }
             QUIET_PAGE => {
                 (p.quiet_threshold, p.quiet_keep, p.quiet_min_speech, p.quiet_min_quiet) = (d.quiet_threshold, d.quiet_keep, d.quiet_min_speech, d.quiet_min_quiet);
@@ -238,6 +239,7 @@ impl PrefsDialog {
             }
             WORDS_PAGE => {
                 (p.cap_show, p.cap_timeline) = (d.cap_show, d.cap_timeline);
+                (p.hl_timeline, p.shot_timeline) = (d.hl_timeline, d.shot_timeline);
                 p.foul_words = d.foul_words.clone();
                 p.fine_words = d.fine_words.clone();
                 p.retake_phrases = d.retake_phrases.clone();
@@ -547,9 +549,45 @@ impl PrefsDialog {
             "p-proxy",
             &mut p.use_proxies,
         );
+        if let Some(v) = slider_row(
+            ui,
+            r,
+            y,
+            "Proxy disk limit",
+            "Total space proxies may use on this PC. At 80% Tiephoid warns; at 100% it stops new proxies that would go over. Also keeps about 2 GB free on the drive. Size is estimated like Export (bitrate × time). Default 20 GB.",
+            "p-proxycap",
+            p.proxy_cap_gb,
+            1.0,
+            200.0,
+            1.0,
+            "GB",
+        ) {
+            p.proxy_cap_gb = v;
+        }
         let (n, bytes) = super::proxy::usage();
         let s = ui.s();
-        let cr = row_rects(ui, r, y, &format!("Proxies on this PC: {n} ({:.0} MB)", bytes as f64 / 1e6), "Made only when you ask. Deleting them frees the space; the preview then plays the originals.", 100 * s);
+        let th = ui.th;
+        let cap_b = super::proxy::cap_bytes(p.proxy_cap_gb);
+        let pct = if cap_b > 0 { (bytes as f64 / cap_b as f64 * 100.0).min(999.0) } else { 0.0 };
+        let used_line = format!(
+            "Proxies on this PC: {n} ({:.1} GB of {:.0} GB, {:.0}%)",
+            bytes as f64 / 1e9,
+            p.proxy_cap_gb.max(1.0),
+            pct
+        );
+        let used_hint = if pct >= 100.0 {
+            "At the limit: new proxies that would exceed it are stopped. Delete some or raise the limit."
+        } else if pct >= 80.0 {
+            "Near the limit (80%+): Tiephoid warns before making more. Delete some or raise the limit."
+        } else {
+            "Made only when you ask. Deleting them frees the space; the preview then plays the originals."
+        };
+        let cr = row_rects(ui, r, y, &used_line, used_hint, 100 * s);
+        if pct >= 80.0 {
+            let tone = if pct >= 100.0 { th.warn_text } else { th.caution_text };
+            ui.text_wrap(Rect::new(r.x, *y, r.w - 10 * s, ui.m.row_h), if pct >= 100.0 { "Proxy disk limit reached." } else { "Proxy disk limit nearly full." }, tone);
+            *y += ui.m.row_h + 4 * s;
+        }
         if ui.button(id("p-proxy-del"), cr, "Delete all") && n > 0 {
             self.proxies_cleared = true; // the app asks first
         }
@@ -844,6 +882,8 @@ impl PrefsDialog {
         let p = &mut self.draft;
         toggle(ui, r, y, "Captions on the preview at start", "The caption under the playhead is shown over the picture when Tiephoid opens.", "p-capshow", &mut p.cap_show);
         toggle(ui, r, y, "Captions lane at start", "The Captions lane on the timeline, between video and audio, when Tiephoid opens.", "p-captl", &mut p.cap_timeline);
+        toggle(ui, r, y, "Highlight strips at start", "Yellow highlight strips on the time bar when Tiephoid opens (default on).", "p-hltl", &mut p.hl_timeline);
+        toggle(ui, r, y, "Social strips at start", "Social (shot) strips on the time bar when Tiephoid opens (default on).", "p-shottl", &mut p.shot_timeline);
         let lists: [(&str, &str, &str); 4] = [
             ("Foul words", "Found by Foul words, Find retakes and Censor. End a word with * for every word starting so (\"fuck*\" also finds \"fucking\").", "Add a foul word (word* for word starts)"),
             ("Never foul", "Ordinary words that start like a foul one (\"cocktail\"): never counted, even when a foul entry matches.", "Add a word that is never foul"),

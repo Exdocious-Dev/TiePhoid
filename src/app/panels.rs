@@ -1245,6 +1245,24 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     if ui.icon_button(id("tl-snap"), Rect::new(rx, row.y, bs, bs), Icon::Magnet, ed.snapping) {
         ed.snapping = !ed.snapping;
     }
+    // Visibility chips (left of Snap). Placed right→left so L→R reads Captions · Highlights · Socials.
+    for (wid, label, tip, on) in [
+        ("tl-vis-shot", "Socials", "Show Social (shot) strips on the time bar. Off: hidden, not clickable (default on).", ed.shot_timeline),
+        ("tl-vis-hl", "Highlights", "Show highlight strips on the time bar. Off: hidden, not clickable (default on).", ed.hl_timeline),
+        ("tl-vis-cc", "Captions", "Show the Captions lane between video and audio (same as Transcript > Show on timeline). Off: hidden, not clickable.", ed.cap_timeline),
+    ] {
+        let cw = super::timeline_popups::chip_w(ui, label);
+        rx -= cw + 6 * s;
+        let cr = Rect::new(rx, row.y, cw, bs);
+        ui.tip(cr, tip);
+        if super::timeline_popups::chip(ui, id(wid), cr, label, on) {
+            match wid {
+                "tl-vis-cc" => ed.cap_timeline = !ed.cap_timeline,
+                "tl-vis-hl" => ed.hl_timeline = !ed.hl_timeline,
+                _ => ed.shot_timeline = !ed.shot_timeline,
+            }
+        }
+    }
     let seq = format!("{}x{} @ {} fps", ed.width, ed.height, crate::media::fmt_fps(ed.fps));
     let sw = ui.measure(&seq);
     let mut left_limit = rx - 10 * s;
@@ -1450,8 +1468,12 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     #[cfg(test)]
     crate::ui::audit::hscroll(ruler);
     time_ruler(ui, ruler, x2t(lanes.x), pxps, x2t(lanes.right()) - x2t(lanes.x), &t2x, &|t| short_tc(t, fps));
-    highlight_strips(ui, ed, ruler, lanes, &t2x, &x2t, out);
-    shot_strips(ui, ed, ruler, lanes, &t2x, &x2t, out);
+    if ed.hl_timeline {
+        highlight_strips(ui, ed, ruler, lanes, &t2x, &x2t, out);
+    }
+    if ed.shot_timeline {
+        shot_strips(ui, ed, ruler, lanes, &t2x, &x2t, out);
+    }
     let rb = ui.behave(id("tl-ruler"), ruler);
     if ui.hover(ruler) && ui.inp.pressed[1] {
         // On a marker's flag: that marker's menu; elsewhere the ruler's.
@@ -2007,7 +2029,9 @@ Put the file back, or use Replace media."));
     }
 
     // ---- flagged areas (quiet times, cuts by hand, reviewer's cuts)
-    highlight_tint(ui, ed, lanes, &t2x);
+    if ed.hl_timeline {
+        highlight_tint(ui, ed, lanes, &t2x);
+    }
     let area_rclick = draw_areas(ui, ed, lanes, ruler, geo.sec[0], &t2x, &x2t, pxps);
     // ---- level points on audio tracks (the mixer follows them)
     let level_rclick = draw_levels(ui, ed, lanes, &geo, &t2x, &x2t);
@@ -4683,6 +4707,37 @@ mod tests {
     }
 
     #[test]
+    fn timeline_layer_visibility_hides_strip_hits() {
+        let mut h = Harness::new();
+        let hid = h.ed.add_highlight(1.0, 3.0).expect("highlight");
+        let sid = h.ed.add_shot(1.0, 3.0).expect("social");
+        h.frame();
+        let m = Metrics::new(1);
+        let lanes = lanes_rect(h.r, &m);
+        // Strips sit inside the ruler: Socials higher, Highlights lower (s = 1 in tests).
+        let shot_y = lanes.y - 15;
+        let hl_y = lanes.y - 5;
+        h.click((h.x(2.0), shot_y));
+        assert_eq!(h.ed.shot_sel, Some(sid), "Social strip is clickable when shown");
+        h.ed.shot_sel = None;
+        h.ed.shot_timeline = false;
+        h.frame();
+        h.click((h.x(2.0), shot_y));
+        assert_eq!(h.ed.shot_sel, None, "hidden Social strip has no hit area");
+        // Highlight body plays via listen(); with it shown, position moves to the range.
+        h.ed.hl_timeline = true;
+        h.frame();
+        h.click((h.x(2.0), hl_y));
+        assert!((h.ed.program.position - 1.0).abs() < 0.2, "highlight click listens from start: {}", h.ed.program.position);
+        let _ = hid;
+        h.ed.program.position = 0.0;
+        h.ed.hl_timeline = false;
+        h.frame();
+        h.click((h.x(2.0), hl_y));
+        assert!((h.ed.program.position - 1.0).abs() > 0.2, "hidden highlight strip has no hit: {}", h.ed.program.position);
+    }
+
+    #[test]
     fn right_click_on_a_marker_opens_its_menu() {
         let mut h = Harness::new();
         h.ed.add_chapter(5.0);
@@ -5394,6 +5449,9 @@ fn draw_fade_bumpers(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: 
 /// plays, x removes. Vertical / Zoom tracking writes blue keys used only when
 /// this Social is exported.
 fn shot_strips(ui: &mut Ui, ed: &mut Editor, ruler: Rect, lanes: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, out: &mut Vec<Action>) {
+    if !ed.shot_timeline {
+        return;
+    }
     let s = ui.s();
     let th = ui.th;
     let col = th.keyframe_social;
@@ -5494,6 +5552,9 @@ fn shot_strips(ui: &mut Ui, ed: &mut Editor, ruler: Rect, lanes: Rect, t2x: &dyn
 /// ends (drag to adjust; the copy is taken again), a click plays it, the x
 /// removes it. Before the ruler takes its clicks.
 fn highlight_strips(ui: &mut Ui, ed: &mut Editor, ruler: Rect, lanes: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, out: &mut Vec<Action>) {
+    if !ed.hl_timeline {
+        return;
+    }
     let s = ui.s();
     let col = ui.th.mark_highlight;
     if !ui.inp.down[0] {

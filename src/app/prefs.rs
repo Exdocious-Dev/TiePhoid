@@ -530,6 +530,8 @@ pub struct Prefs {
     pub gpu_effects: bool,
     /// Preview from proxies when a video has one.
     pub use_proxies: bool,
+    /// Soft ceiling for all proxies on this PC (gigabytes). Generation stops before this or when the drive is nearly full.
+    pub proxy_cap_gb: f32,
     // Quiet times (the active settings) and smooth cuts
     pub quiet_threshold: f32,
     pub quiet_keep: f64,
@@ -556,6 +558,9 @@ pub struct Prefs {
     /// Captions over the preview / their lane on the timeline when Tiephoid starts.
     pub cap_show: bool,
     pub cap_timeline: bool,
+    /// Highlight / Social strips on the time ruler when Tiephoid starts (default on).
+    pub hl_timeline: bool,
+    pub shot_timeline: bool,
     // Captions & Words (see captions::WordLists)
     pub foul_words: Vec<String>,
     pub fine_words: Vec<String>,
@@ -614,6 +619,7 @@ impl Default for Prefs {
             gpu_draw: true,
             gpu_effects: true,
             use_proxies: true,
+            proxy_cap_gb: 20.0,
             quiet_threshold: -42.0,
             quiet_keep: 0.6,
             quiet_min_speech: 0.25,
@@ -629,6 +635,8 @@ impl Default for Prefs {
             lib_zoom: 0,
             cap_show: true,
             cap_timeline: true,
+            hl_timeline: true,
+            shot_timeline: true,
             foul_words: super::captions::WordLists::default().foul,
             fine_words: super::captions::WordLists::default().fine,
             retake_phrases: super::captions::WordLists::default().retake,
@@ -797,6 +805,7 @@ impl Prefs {
                 "performance.gpu_draw" => p.gpu_draw = b(v),
                 "performance.gpu_effects" => p.gpu_effects = b(v),
                 "performance.use_proxies" => p.use_proxies = b(v),
+                "performance.proxy_cap_gb" => p.proxy_cap_gb = v.parse::<f32>().ok().filter(|x| (1.0..=500.0).contains(x)).unwrap_or(p.proxy_cap_gb),
                 "quiet.threshold_db" => p.quiet_threshold = v.parse::<f32>().ok().filter(|x| (-90.0..=0.0).contains(x)).unwrap_or(p.quiet_threshold),
                 "quiet.keep_around" => p.quiet_keep = v.parse::<f64>().ok().filter(|x| (0.0..=5.0).contains(x)).unwrap_or(p.quiet_keep),
                 "quiet.min_speech" => p.quiet_min_speech = v.parse::<f64>().ok().filter(|x| (0.0..=5.0).contains(x)).unwrap_or(p.quiet_min_speech),
@@ -812,6 +821,8 @@ impl Prefs {
                 "library.zoom" => p.lib_zoom = v.parse::<i32>().map(|x| x.clamp(-2, 6)).unwrap_or(p.lib_zoom),
                 "captions.show_preview" => p.cap_show = b(v),
                 "captions.show_timeline" => p.cap_timeline = b(v),
+                "timeline.show_highlights" => p.hl_timeline = b(v),
+                "timeline.show_socials" => p.shot_timeline = b(v),
                 "words.foul" => p.foul_words = word_list(v),
                 "words.fine" => p.fine_words = word_list(v),
                 "words.retake" => p.retake_phrases = word_list(v),
@@ -891,6 +902,7 @@ impl Prefs {
         kv("performance.gpu_draw", self.gpu_draw.to_string());
         kv("performance.gpu_effects", self.gpu_effects.to_string());
         kv("performance.use_proxies", self.use_proxies.to_string());
+        kv("performance.proxy_cap_gb", format!("{:.0}", self.proxy_cap_gb));
         kv("quiet.threshold_db", self.quiet_threshold.to_string());
         kv("quiet.keep_around", self.quiet_keep.to_string());
         kv("quiet.min_speech", self.quiet_min_speech.to_string());
@@ -906,6 +918,8 @@ impl Prefs {
         kv("library.zoom", self.lib_zoom.to_string());
         kv("captions.show_preview", self.cap_show.to_string());
         kv("captions.show_timeline", self.cap_timeline.to_string());
+        kv("timeline.show_highlights", self.hl_timeline.to_string());
+        kv("timeline.show_socials", self.shot_timeline.to_string());
         kv("words.foul", self.foul_words.join(", "));
         kv("words.fine", self.fine_words.join(", "));
         kv("words.retake", self.retake_phrases.join(", "));

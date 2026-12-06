@@ -109,6 +109,94 @@ pub fn usage() -> (usize, u64) {
     rd.flatten().filter_map(|e| e.metadata().ok().filter(|m| m.is_file())).fold((0, 0), |(n, b), m| (n + 1, b + m.len()))
 }
 
+/// Keep at least this much free on the proxies drive (never fill the volume).
+pub const DISK_RESERVE: u64 = 2 * 1024 * 1024 * 1024;
+
+/// H.264 proxy bitrate at [`HEIGHT`] (matches `EncodeSettings` in [`make`]).
+pub const PROXY_BITRATE: u64 = 1_000_000;
+
+/// Warn when used + estimate would cross this fraction of the Preferences cap.
+pub const WARN_FRAC: f64 = 0.80;
+
+/// Size estimate like Export: `(bitrate × seconds) / 8`. Bitrate is
+/// [`PROXY_BITRATE`] at 360p, scaled by proxy height (no audio on proxies).
+pub fn estimate_bytes(dur: f64, proxy_h: usize) -> u64 {
+    let scale = (proxy_h as f64 / HEIGHT as f64).clamp(0.25, 6.0);
+    let bitrate = PROXY_BITRATE as f64 * scale;
+    (bitrate * dur.max(0.0) / 8.0) as u64
+}
+
+/// Human size for status text (same spirit as Export’s “about N MB”).
+pub fn estimate_label(bytes: u64) -> String {
+    if bytes >= 1_000_000_000 {
+        format!("{:.1} GB", bytes as f64 / 1e9)
+    } else {
+        format!("{:.0} MB", bytes as f64 / 1e6)
+    }
+}
+
+/// Cap bytes from the Preferences gigabyte setting (at least 1 GB).
+pub fn cap_bytes(cap_gb: f32) -> u64 {
+    ((cap_gb.max(1.0) as f64) * 1e9) as u64
+}
+
+/// Room under the Preferences cap / free space before starting (or mid-write).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Room {
+    /// Fits comfortably under 80% of the cap.
+    Ok,
+    /// Would land at or above 80% of the cap (still under 100%) — warn, still go.
+    Warn(String),
+    /// Would exceed 100% of the cap, or leave less than [`DISK_RESERVE`] free — stop.
+    Full(String),
+}
+
+/// Assess whether `need` more bytes fit. `extra_used` is for in-progress bytes
+/// not already counted by [`usage`] (usually 0; `.part` files are in usage).
+pub fn assess_room(need: u64, cap_gb: f32, extra_used: u64) -> Room {
+    let cap = cap_bytes(cap_gb);
+    let (_, used) = usage();
+    let total = used.saturating_add(extra_used);
+    let after = total.saturating_add(need);
+    if after > cap {
+        return Room::Full(format!(
+            "proxy disk limit ({:.0} GB) would be exceeded (using {:.1} GB; this one about {})",
+            cap_gb.max(1.0),
+            total as f64 / 1e9,
+            estimate_label(need)
+        ));
+    }
+    if let Some(d) = dir() {
+        if let Some(free) = crate::platform::free_space(&d) {
+            if free < need.saturating_add(DISK_RESERVE) {
+                return Room::Full(format!(
+                    "not enough free disk space ({:.1} GB free; need about {} plus 2 GB spare)",
+                    free as f64 / 1e9,
+                    estimate_label(need)
+                ));
+            }
+        }
+    }
+    let warn_at = (cap as f64 * WARN_FRAC) as u64;
+    if after >= warn_at {
+        return Room::Warn(format!(
+            "proxies are at {:.0}% of the {:.0} GB limit (about {} after this one) — delete some or raise the limit in Preferences > Performance",
+            (after as f64 / cap as f64 * 100.0).min(99.0),
+            cap_gb.max(1.0),
+            estimate_label(after)
+        ));
+    }
+    Room::Ok
+}
+
+/// Mid-write / hard gate: only [`Room::Full`] is an error.
+pub fn check_room(need: u64, cap_gb: f32, extra_used: u64) -> Result<(), String> {
+    match assess_room(need, cap_gb, extra_used) {
+        Room::Full(e) => Err(e),
+        Room::Ok | Room::Warn(_) => Ok(()),
+    }
+}
+
 /// Deletes every proxy (unfinished ones too).
 pub fn delete_all() -> usize {
     let Some(d) = dir() else { return 0 };
@@ -167,7 +255,7 @@ impl Job {
 /// on its own thread at `proxy_h` lines. `hw`: use the graphics card's H.264
 /// encoder when there is one. The height is locked for the file name and size
 /// so a later preview-quality change cannot rename a job mid-encode.
-pub fn start_at(media: u64, path: PathBuf, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool, proxy_h: usize) -> Job {
+pub fn start_at(media: u64, path: PathBuf, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool, proxy_h: usize, cap_gb: f32) -> Job {
     let proxy_h = proxy_h.max(2);
     let job = Job {
         media,
@@ -179,7 +267,7 @@ pub fn start_at(media: u64, path: PathBuf, stream: usize, codec: crate::media::C
     };
     let (progress, cancel, result) = (job.progress.clone(), job.cancel.clone(), job.result.clone());
     std::thread::spawn(move || {
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&path, stream, codec, dur, hw, proxy_h, &progress, &cancel)))
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| make(&path, stream, codec, dur, hw, proxy_h, cap_gb, &progress, &cancel)))
             .unwrap_or_else(|_| Err("making the proxy crashed".into()));
         if let Ok(mut g) = result.lock() {
             *g = Some(r);
@@ -194,9 +282,11 @@ enum Out {
     Own(crate::media::tiepx::Writer),
 }
 
-fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool, proxy_h: usize, progress: &AtomicU32, cancel: &AtomicBool) -> Result<PathBuf, String> {
+fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool, proxy_h: usize, cap_gb: f32, progress: &AtomicU32, cancel: &AtomicBool) -> Result<PathBuf, String> {
     let d = dir().ok_or("no settings folder")?;
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    let need = estimate_bytes(dur, proxy_h);
+    check_room(need, cap_gb, 0)?;
     let info = crate::media::probe(path).map_err(|e| e.to_string())?;
     let st = info.streams.get(stream).ok_or("no video stream")?;
     let (pw, ph) = size_for_height(st.width as usize, st.height as usize, proxy_h);
@@ -236,6 +326,10 @@ fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bo
         loop {
             if cancel.load(Ordering::Relaxed) {
                 return Err("cancelled".into());
+            }
+            // Cap / free-space guard every ~2 s of frames (`.part` is already in usage()).
+            if n % 60 == 0 {
+                check_room(0, cap_gb, 0)?;
             }
             let t = n as f64 / fps;
             // The source picture showing at t (None past the end).
@@ -343,7 +437,7 @@ mod tests {
             let _ = delete(&path);
             let t0 = std::time::Instant::now();
             let (prog, cancel) = (AtomicU32::new(0), AtomicBool::new(false));
-            let out = make(&path, st.index, st.codec, info.duration, hw, height(), &prog, &cancel).unwrap();
+            let out = make(&path, st.index, st.codec, info.duration, hw, height(), 200.0, &prog, &cancel).unwrap();
             let size = std::fs::metadata(&out).unwrap().len();
             println!("{}: {:.1} s for {:.1} s of video, {:.1} MB ({:.2} MB a minute)", out.display(), t0.elapsed().as_secs_f64(), info.duration, size as f64 / 1e6, size as f64 / 1e6 / (info.duration / 60.0));
             let idx = crate::media::video::build_key_index(&out, 0).unwrap();
@@ -373,5 +467,39 @@ mod size_tests {
         let _ = std::fs::write(&p, b"not a video");
         assert!(super::heights_present(&p).is_empty());
         let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn estimate_matches_export_bitrate_times_duration() {
+        // Export formula: bitrate × seconds / 8. At 360p bitrate is PROXY_BITRATE.
+        let dur = 60.0;
+        let want = (super::PROXY_BITRATE as f64 * dur / 8.0) as u64;
+        assert_eq!(super::estimate_bytes(dur, 360), want);
+        let a = super::estimate_bytes(60.0, 360);
+        let b = super::estimate_bytes(120.0, 360);
+        let c = super::estimate_bytes(60.0, 720);
+        assert!(b > a && c > a, "a={a} b={b} c={c}");
+    }
+
+    #[test]
+    fn assess_room_full_at_cap_warn_near_eighty() {
+        // 5 hours at 1080p is far over a 1 GB cap.
+        let need = super::estimate_bytes(5.0 * 3600.0, 1080);
+        match super::assess_room(need, 1.0, 0) {
+            super::Room::Full(e) => assert!(e.contains("proxy disk limit"), "{e}"),
+            other => panic!("expected Full, got {other:?}"),
+        }
+        let small = super::estimate_bytes(1.0, 360);
+        match super::assess_room(small, 200.0, 0) {
+            super::Room::Ok | super::Room::Warn(_) => {}
+            super::Room::Full(e) => panic!("small job on big cap should not Full: {e}"),
+        }
+        // Simulate usage already at 85% via extra_used → Warn, not Full.
+        let cap = super::cap_bytes(10.0);
+        let at85 = (cap as f64 * 0.85) as u64;
+        match super::assess_room(small, 10.0, at85) {
+            super::Room::Warn(w) => assert!(w.contains("80%") || w.contains('%'), "{w}"),
+            other => panic!("expected Warn near 80%, got {other:?}"),
+        }
     }
 }

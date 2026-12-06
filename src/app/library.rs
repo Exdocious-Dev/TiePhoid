@@ -1898,8 +1898,42 @@ pub fn draw_menus(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
             }
             Some(i) if i >= proxy_base => {
                 if entries[i].starts_with("Make") {
-                    let n = vids.iter().filter(|(id, _)| ed.make_proxy(*id)).count();
-                    out.push(Action::Notify(format!("Making {n} proxy file(s) in the background: a small copy for smooth previews (exports always use the original)")));
+                    let mut blocked = None;
+                    let mut warn = None;
+                    let mut est = 0u64;
+                    let h = super::proxy::height();
+                    let n = vids.iter().filter(|(id, _)| {
+                        let dur = ed.media_item(*id).map(|m| m.info.duration).unwrap_or(0.0);
+                        match ed.make_proxy(*id) {
+                            Ok((true, w)) => {
+                                est = est.saturating_add(super::proxy::estimate_bytes(dur, h));
+                                if warn.is_none() {
+                                    warn = w;
+                                }
+                                true
+                            }
+                            Ok((false, _)) => false,
+                            Err(e) => {
+                                if blocked.is_none() {
+                                    blocked = Some(e);
+                                }
+                                false
+                            }
+                        }
+                    }).count();
+                    if n > 0 {
+                        out.push(Action::Notify(format!(
+                            "Making {n} proxy file(s) in the background (about {}): a small copy for smooth previews (exports always use the original)",
+                            super::proxy::estimate_label(est)
+                        )));
+                        if let Some(w) = warn {
+                            out.push(Action::Notify(w));
+                        }
+                    } else if let Some(e) = blocked {
+                        out.push(Action::Notify(format!("Could not make proxies: {e}")));
+                    } else {
+                        out.push(Action::Notify("Those files already have a proxy at this height".into()));
+                    }
                 } else {
                     let ids: Vec<u64> = vids.iter().map(|(id, _)| *id).collect();
                     out.push(Action::ConfirmDelete(format!("{} proxy file(s) (they can be made again, which takes a while)", ids.len()), Box::new(Action::DeleteProxies(ids))));
