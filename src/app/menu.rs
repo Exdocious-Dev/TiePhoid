@@ -90,12 +90,10 @@ pub enum Action {
     Preferences,
     /// Store new preferences (and close the window when true).
     ApplyPrefs(Box<super::prefs::Prefs>, bool),
-    /// Show or hide a dock panel (Areas lane ▶ pop-out, View menu, etc.).
+    /// Show or hide a dock panel (View menu, double-click area banner, etc.).
     TogglePanel(PanelId),
     /// Shows a panel (and brings it to the front of its group).
     ShowPanel(PanelId),
-    /// Open or close the Captions window (Captions lane ▶ pop-out).
-    ToggleCaptions,
     ShowAllPanels,
     ResetLayout,
     /// Switch to a workstation (a saved layout), built-in or yours.

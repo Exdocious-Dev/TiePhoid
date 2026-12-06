@@ -10,12 +10,32 @@
 
 use crate::media::av1_decode::{Frame, Plane};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Hardware decoding switch (Preferences > Performance).
-static ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+/// When true, Media Foundation readers Release on the dropping thread instead of
+/// the async closer queue. Set around proxy / preview flushes so a new reader is
+/// never opened while an old COM pointer is still being torn down (~1 s later).
+static SYNC_CLOSE: AtomicBool = AtomicBool::new(false);
+
+/// Serialises HW open/close against the shared D3D manager (proxy switches used
+/// to race a closer thread's Release with a new open → ACCESS_VIOLATION at 0x0).
+static HW_GATE: Mutex<()> = Mutex::new(());
 
 pub fn set_enabled(on: bool) {
-    ENABLED.store(on, std::sync::atomic::Ordering::Relaxed);
+    ENABLED.store(on, Ordering::Relaxed);
+}
+
+/// Prefer synchronous MF Release while tearing players down for a proxy switch.
+pub fn set_sync_close(on: bool) {
+    SYNC_CLOSE.store(on, Ordering::SeqCst);
+}
+
+pub fn sync_close() -> bool {
+    SYNC_CLOSE.load(Ordering::SeqCst)
 }
 
 pub struct HwReader {
@@ -27,6 +47,8 @@ pub struct HwReader {
     shift: f64,
     /// The first frame, read at open to measure `shift`.
     pending: Option<(f64, Frame)>,
+    /// Shared with the player worker: set on Player drop so `next` unblocks.
+    cancel: Arc<AtomicBool>,
 }
 
 /// The first presentation time of `path`'s first video stream as Tiephoid's
@@ -61,15 +83,17 @@ enum Msg {
 struct Ahead {
     seek: std::sync::mpsc::Sender<f64>,
     rx: std::sync::mpsc::Receiver<Msg>,
+    cancel: Arc<AtomicBool>,
 }
 
 #[cfg(windows)]
 impl Ahead {
-    fn open(path: &Path, w: usize, h: usize) -> Result<Ahead, String> {
+    fn open(path: &Path, w: usize, h: usize, cancel: Arc<AtomicBool>) -> Result<Ahead, String> {
         let (seek_tx, seek_rx) = std::sync::mpsc::channel::<f64>();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(3);
         let (open_tx, open_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let path = path.to_path_buf();
+        let cancel_w = cancel.clone();
         std::thread::Builder::new()
             .name("tiephoid-hwdec".into())
             .spawn(move || {
@@ -86,8 +110,25 @@ impl Ahead {
                 };
                 let mut idle = false;
                 loop {
+                    if cancel_w.load(Ordering::Relaxed) {
+                        return;
+                    }
                     // A seek first (waiting for one at the end of the stream / after an error).
-                    let cmd = if idle { seek_rx.recv().ok() } else { seek_rx.try_recv().ok() };
+                    let cmd = if idle {
+                        // Timed wait so Player cancel can stop a parked reader.
+                        match seek_rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                            Ok(t) => Some(t),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                if cancel_w.load(Ordering::Relaxed) {
+                                    return;
+                                }
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+                        }
+                    } else {
+                        seek_rx.try_recv().ok()
+                    };
                     if idle && cmd.is_none() {
                         return; // (the reader was dropped)
                     }
@@ -108,15 +149,21 @@ impl Ahead {
             })
             .map_err(|e| format!("couldn't start a decoding thread: {e}"))?;
         open_rx.recv().map_err(|_| "the decoding thread stopped".to_string())??;
-        Ok(Ahead { seek: seek_tx, rx })
+        Ok(Ahead { seek: seek_tx, rx, cancel })
     }
 
     fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
         loop {
-            match self.rx.recv() {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("hardware reader cancelled".into());
+            }
+            match self.rx.recv_timeout(std::time::Duration::from_millis(5)) {
                 Ok(Msg::Frame(f)) => return f,
                 Ok(Msg::Seeked(_)) => {} // (a seek nobody waits for any more)
-                Err(_) => return Err("the decoding thread stopped".into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the decoding thread stopped".into())
+                }
             }
         }
     }
@@ -125,10 +172,16 @@ impl Ahead {
         self.seek.send(t).map_err(|_| "the decoding thread stopped".to_string())?;
         // Frames decoded before the seek are dropped on the way.
         loop {
-            match self.rx.recv() {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("hardware reader cancelled".into());
+            }
+            match self.rx.recv_timeout(std::time::Duration::from_millis(5)) {
                 Ok(Msg::Seeked(r)) => return r,
                 Ok(Msg::Frame(_)) => {}
-                Err(_) => return Err("the decoding thread stopped".into()),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("the decoding thread stopped".into())
+                }
             }
         }
     }
@@ -137,13 +190,24 @@ impl Ahead {
 impl HwReader {
     /// Open the first video stream of `path` for hardware decoding.
     pub fn open(path: &Path, width: usize, height: usize) -> Result<HwReader, String> {
-        if !ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+        Self::open_cancel(path, width, height, Arc::new(AtomicBool::new(false)))
+    }
+
+    /// Same as [`open`], with a cancel flag the player Drop can flip so `next`
+    /// returns promptly during a proxy / preview flush.
+    pub fn open_cancel(
+        path: &Path,
+        width: usize,
+        height: usize,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<HwReader, String> {
+        if !ENABLED.load(Ordering::Relaxed) {
             return Err("hardware decoding is turned off in Preferences".into());
         }
         #[cfg(windows)]
         {
-            let inner = Ahead::open(path, width, height)?;
-            let mut r = HwReader { inner, shift: 0.0, pending: None };
+            let inner = Ahead::open(path, width, height, cancel.clone())?;
+            let mut r = HwReader { inner, shift: 0.0, pending: None, cancel };
             if let (Ok(Some((t, f))), Some(ours)) = (r.inner.next(), first_video_time(path)) {
                 let d = t - ours;
                 if d.abs() > 1e-4 && d.abs() < 2.0 {
@@ -156,6 +220,7 @@ impl HwReader {
         #[cfg(not(windows))]
         {
             let _ = (path, width, height);
+            let _ = cancel;
             Err("hardware decoding is not available on this platform yet".into())
         }
     }
@@ -180,6 +245,9 @@ impl HwReader {
     pub fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
         #[cfg(windows)]
         {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("hardware reader cancelled".into());
+            }
             if let Some(f) = self.pending.take() {
                 return Ok(Some(f));
             }
@@ -189,6 +257,16 @@ impl HwReader {
         {
             Err("unavailable".into())
         }
+    }
+
+}
+
+impl Drop for HwReader {
+    fn drop(&mut self) {
+        // Drop any held frame before the MF reader closer thread runs (null-call
+        // AV on proxy switch coincided with compositor still holding last frame).
+        self.pending = None;
+        self.cancel.store(true, Ordering::SeqCst);
     }
 }
 
@@ -297,11 +375,22 @@ mod win {
 
     impl Drop for Reader {
         /// Shutting a reader down takes Windows about a second (measured with
-        /// HEVC and H.264), so it's done on a closer thread: thumbnails, clip
-        /// changes and exports don't wait for it.
+        /// HEVC and H.264). Outside a proxy flush that is done on a closer
+        /// thread so thumbnails / clip changes don't wait. During
+        /// [`super::set_sync_close`] the Release runs here (under HW_GATE) so a
+        /// new open cannot race a deferred Release → ACCESS_VIOLATION at 0x0.
         fn drop(&mut self) {
             use std::sync::mpsc::{channel, Sender};
             use std::sync::{Mutex, OnceLock};
+            let p = std::mem::replace(&mut self.reader, null_mut()) as usize;
+            if p == 0 {
+                return;
+            }
+            if super::sync_close() {
+                let _gate = super::HW_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                unsafe { release(p as P) };
+                return;
+            }
             static CLOSER: OnceLock<Mutex<Sender<usize>>> = OnceLock::new();
             let tx = CLOSER.get_or_init(|| {
                 let (tx, rx) = channel::<usize>();
@@ -309,17 +398,16 @@ mod win {
                     // The same (multithreaded) COM apartment the readers were made in.
                     unsafe { CoInitializeEx(null_mut(), 0) };
                     for p in rx {
+                        let _gate = super::HW_GATE.lock().unwrap_or_else(|e| e.into_inner());
                         unsafe { release(p as P) };
                     }
                 });
                 Mutex::new(tx)
             });
-            let p = std::mem::replace(&mut self.reader, null_mut()) as usize;
-            if p != 0 {
-                let sent = tx.lock().map(|t| t.send(p).is_ok()).unwrap_or(false);
-                if !sent {
-                    unsafe { release(p as P) };
-                }
+            let sent = tx.lock().map(|t| t.send(p).is_ok()).unwrap_or(false);
+            if !sent {
+                let _gate = super::HW_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                unsafe { release(p as P) };
             }
         }
     }
@@ -328,6 +416,7 @@ mod win {
         /// Decoding on the graphics card (a Direct3D device for the decoder)
         /// when there is one; otherwise, or if that fails, as Windows can.
         pub fn open(path: &Path) -> Result<Reader, String> {
+            let _gate = super::HW_GATE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mgr) = dxgi_manager() {
                 if let Ok(r) = Self::open_with(path, Some(mgr)) {
                     return Ok(r);

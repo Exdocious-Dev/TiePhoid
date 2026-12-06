@@ -72,13 +72,15 @@ pub fn resample_linear(x: &[f32], from: u32, to: u32) -> Vec<f32> {
     out
 }
 
-/// Shared preprocess before mel features / CTC: `speed_090` stretch.
-/// Call this on wall-clock 16 kHz mono at every train and transcription entry.
+/// Shared preprocess before mel features / CTC: optional VAD trim, then
+/// `speed_090` stretch. Call on wall-clock 16 kHz mono at every train and
+/// transcription entry so both sides stay matched.
 pub fn stt_preprocess(pcm_16k: &[f32]) -> Vec<f32> {
+    let trimmed = super::speech_improve::vad_trim(pcm_16k);
     if !stt_prep_enabled() {
-        return pcm_16k.to_vec();
+        return trimmed;
     }
-    resample_linear(pcm_16k, STT_SPEED_FROM, STT_SPEED_TO)
+    resample_linear(&trimmed, STT_SPEED_FROM, STT_SPEED_TO)
 }
 
 // ---------------------------------------------------------------------------
@@ -927,7 +929,7 @@ fn transcribe_piece(model: &Model, pcm: &[f32]) -> Vec<Word> {
     if t <= 10 {
         return Vec::new();
     }
-    let (logits, to) = model.infer(&f, t);
+    let (logits, to) = super::speech_improve::infer_maybe_fp16(model, &f, t);
     words_from_logits(&logits, to)
 }
 

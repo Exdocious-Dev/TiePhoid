@@ -843,6 +843,13 @@ pub struct Editor {
     pub cap_timeline: bool,
     /// The Areas bar under the ruler (cut / quiet / review, highlights, socials).
     pub area_timeline: bool,
+    /// Areas banner strip expanded (far-left ▶); off = header-only minimize.
+    pub areas_bar_exp: bool,
+    /// Captions banner strip expanded (far-left ▶); off = header-only minimize.
+    pub cap_bar_exp: bool,
+    /// Last click on an area banner (index, when): a second click soon after
+    /// opens or closes the Areas dock field only.
+    pub last_area_click: Option<(usize, Instant)>,
     /// Highlight strips inside the Areas bar (default on).
     pub hl_timeline: bool,
     /// Social (shot) strips inside the Areas bar (default on).
@@ -1114,6 +1121,9 @@ impl Default for Editor {
             sound_tracks: Vec::new(),
             cap_timeline: true,
             area_timeline: true,
+            areas_bar_exp: true,
+            cap_bar_exp: true,
+            last_area_click: None,
             hl_timeline: true,
             shot_timeline: true,
             cap_drag: None,

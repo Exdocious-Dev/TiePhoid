@@ -1222,6 +1222,145 @@ fn pack_speech(args: &[String]) -> i32 {
     }
 }
 
+/// `--avg-speech <a.tiem> <b.tiem>... -o <out.tiem>`: average checkpoints (#12).
+fn avg_speech(args: &[String]) -> i32 {
+    let mut out: Option<&str> = None;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-o" || args[i] == "--out" {
+            out = args.get(i + 1).map(|s| s.as_str());
+            i += 2;
+            continue;
+        }
+        paths.push(std::path::Path::new(args[i].as_str()));
+        i += 1;
+    }
+    let Some(o) = out else {
+        eprintln!("usage: tiephoid --avg-speech <a.tiem> <b.tiem>... -o <out.tiem>");
+        return 2;
+    };
+    if paths.len() < 2 {
+        eprintln!("need at least two checkpoints to average");
+        return 2;
+    }
+    match media::speech_improve::average_checkpoints(&paths) {
+        Ok(m) => match m.save(std::path::Path::new(o)) {
+            Ok(()) => {
+                println!("wrote averaged model {} ({} checkpoints)", o, paths.len());
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `--bpe-train <out.tpbpe> <text.txt>... [--merges 500]`: train a BPE sidecar (#7).
+fn bpe_train(args: &[String]) -> i32 {
+    let mut merges = 500usize;
+    let mut out: Option<&str> = None;
+    let mut texts = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--merges" {
+            merges = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(500);
+            i += 2;
+            continue;
+        }
+        if out.is_none() {
+            out = Some(args[i].as_str());
+            i += 1;
+            continue;
+        }
+        match std::fs::read_to_string(&args[i]) {
+            Ok(t) => texts.extend(t.lines().filter(|l| !l.trim().is_empty()).map(|l| l.to_lowercase())),
+            Err(e) => {
+                eprintln!("{}: {e}", args[i]);
+                return 1;
+            }
+        }
+        i += 1;
+    }
+    let Some(o) = out else {
+        eprintln!("usage: tiephoid --bpe-train <out.tpbpe> <text.txt>... [--merges 500]");
+        return 2;
+    };
+    if texts.is_empty() {
+        eprintln!("no training lines");
+        return 2;
+    }
+    let b = media::speech_improve::Bpe::train(&texts, merges);
+    match b.save(std::path::Path::new(o)) {
+        Ok(()) => {
+            println!("wrote {} merges to {}", b.merges.len(), o);
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `--ssl-pretrain <model.tiem> <list.tielist|archive>... [--steps 100]`: dry-run
+/// masked-mel SSL loss scaffolding (#9). Does not replace supervised CTC weights
+/// unless the user later folds a full train (needs go-ahead).
+fn ssl_pretrain(args: &[String]) -> i32 {
+    use media::speech::*;
+    let mut steps = 100usize;
+    let mut paths = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--steps" {
+            steps = args.get(i + 1).and_then(|s| s.parse().ok()).unwrap_or(100).max(1);
+            i += 2;
+            continue;
+        }
+        paths.push(std::path::PathBuf::from(&args[i]));
+        i += 1;
+    }
+    if paths.len() < 2 {
+        eprintln!("usage: tiephoid --ssl-pretrain <model.tiem> <list|archive>... [--steps 100]");
+        return 2;
+    }
+    let model_path = paths.remove(0);
+    let mut model = match Model::load(&model_path) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+    let log = |s: &str| eprintln!("{s}");
+    let utts = load_corpus(&paths, &log);
+    if utts.is_empty() {
+        eprintln!("no utterances loaded");
+        return 1;
+    }
+    let mut seed = 0x5EED_u64;
+    let mut sum = 0f32;
+    let n = steps.min(utts.len().max(1) * 4);
+    for step in 0..n {
+        let u = &utts[step % utts.len()];
+        let feats = u.features();
+        let loss = media::speech_improve::ssl_masked_loss(&model, &feats, u.t, &mut seed);
+        sum += loss;
+        if step % 20 == 0 {
+            eprintln!("ssl step {step}/{n} loss {loss:.4} (running mean {:.4})", sum / (step + 1) as f32);
+        }
+        let _ = &mut model; // scaffolding: no weight write unless a later train session
+    }
+    eprintln!("ssl scaffolding done; mean loss {:.4} — no weights written (use supervised train to ship)", sum / n as f32);
+    0
+}
+
 /// `--speech-edit-bench <base.tiem> <audio.wav> <list.tielist> [--epochs 3] [--cpu 1] [--out report.txt]`:
 /// fine-tune a copy of the model on each waveform edit of the listed own-voice
 /// clips; always evaluate on **raw** held-out clips. Prints CER/WER per edit.
@@ -1545,6 +1684,18 @@ fn main() {
         attach_console();
         std::process::exit(pack_speech(&args[1..]));
     }
+    if args.first().map(|a| a == "--avg-speech").unwrap_or(false) {
+        attach_console();
+        std::process::exit(avg_speech(&args[1..]));
+    }
+    if args.first().map(|a| a == "--bpe-train").unwrap_or(false) {
+        attach_console();
+        std::process::exit(bpe_train(&args[1..]));
+    }
+    if args.first().map(|a| a == "--ssl-pretrain").unwrap_or(false) {
+        attach_console();
+        std::process::exit(ssl_pretrain(&args[1..]));
+    }
     if args.first().map(|a| a == "--build-lm").unwrap_or(false) {
         attach_console();
         std::process::exit(build_lm(&args[1..]));
@@ -1662,7 +1813,7 @@ fn main() {
     if let Some(a) = args.first().filter(|a| a.starts_with("--")) {
         attach_console();
         eprintln!("unknown option: {a}");
-        eprintln!("speech: --prep-speech-train | --speech-edit-bench | --train-speech | --build-lm | --eval-speech | --transcribe");
+        eprintln!("speech: --prep-speech-train | --speech-edit-bench | --train-speech | --avg-speech | --bpe-train | --ssl-pretrain | --build-lm | --eval-speech | --transcribe");
         std::process::exit(2);
     }
     let (projects, files): (Vec<PathBuf>, Vec<PathBuf>) =

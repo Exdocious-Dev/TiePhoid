@@ -4,11 +4,19 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+## [0.2.3] (pre-release)
+
+- **Fixed:** preview / proxy quality switches join player workers, cancel blocked hardware reads, and Release Media Foundation readers synchronously under a D3D gate (closes the ACCESS_VIOLATION at 0x0 / BEX64 race).
+- **Fixed:** unit tests never spawn Explorer / xdg-open from `office::open_folder` or `sounds::open_folder` (`cfg!(test)` gate).
+- **Fixed:** H.264 MBAFF chroma deblock uses the 4:4:4 edge map only for ChromaArrayType 3 again; 4:2:0 / 4:2:2 keep the earlier interlaced path (Hi422FREXT17 / FREXT19). Transform-bypass lossless outside 4:4:4 is refused with a message instead of decoding silently wrong.
+- **Fixed:** turning a clip’s proxy off no longer flips the offline flag (same null-call race as the preview quality switch); it only flushes that media’s players and caches.
+- **Added:** STT scaffolding — checkpoint average (`--avg-speech`), BPE sidecar (`--bpe-train`), SSL masked-mel dry-run (`--ssl-pretrain`), Conformer blocks, opt-in VAD (`TIEPHOID_STT_VAD=1`), opt-in FP16 infer (`TIEPHOID_STT_FP16=1`). WER gate for train noise remains ready-to-run (`--wer-gate`); no overnight train in this release.
 - **Added:** timeline visibility chips for Captions, Highlights and Socials (default on; left of Snap). Off hides the lane / strips and their hit areas. Remembered in the project and as Preferences start defaults.
 - **Added:** Preferences > Performance > Proxies: editable proxy disk limit (default 20 GB). Size estimated like Export (bitrate × time). Warns from 80% of the limit; stops new proxies that would exceed 100%; keeps ~2 GB free on the drive; removes partial files. Export’s free-space caution also considers that 2 GB spare.
 - **Changed:** Captions → Transcribe (and `--transcribe`) run the speech network on the GPU when OpenGL compute is available (same shaders as training); CPU only if the GPU is absent or `TIEPHOID_STT_CPU=1`. Beam / CTC stay on the CPU.
 - **Changed:** edit proxies prefer H.264 MP4 (graphics-card encoder when Hardware video encoding is on, else Tiephoid’s own H.264). JPEG `.tiepx` only if MP4 will not open, or `TIEPHOID_PROXY_JPEG=1`. An old `.tiepx` of the same stem is removed when an MP4 finishes.
-- **Added:** Areas timeline bar under the ruler (like Captions): one lane holds Socials, Highlights, and cut / quiet / review banners; tracks below keep tint / hatch; ruler keeps flags. Toolbar **Areas** chip hides the bar; Captions / Highlights / Socials chips still filter kinds. ▶ on the far left of the Areas or Captions header opens or closes that pop-out (wins hit priority).
+- **Added:** Areas timeline bar under the ruler (like Captions): one lane holds Socials, Highlights, and cut / quiet / review banners; tracks below keep tint / hatch; ruler keeps flags. Toolbar **Areas** chip hides the bar; Captions / Highlights / Socials chips still filter kinds.
+- **Changed:** far-left ▶ on the Areas or Captions banner only expands or minimizes that timeline strip (stays visible when minimized). It does not open the Areas field, Captions window, or Transcript. Double-click an area banner toggles the Areas field only; open Transcript via a caption / Captions label click or the top-right menus.
 - **Changed:** Subject / tracking panel: Framing + Start/End zoom stacked on the right; Smoothness / Still zone / Search / Looks per second in one aligned ± column; a little more spacing.
 - **Changed:** form controls across Export, Caption style, Subject tracking, Colour, Inspector, Preferences, Quiet times and the Title designer: multi-option picks (more than two) use compact dropdowns with the usual green-to-orange outline; labels sit right-aligned on a shared centre line; checkboxes show a clearer on state; colour sliders keep a reserved unit width so values do not jump the layout.
 - **Fixed:** compact form dropdowns open and pick again (lists were drawn under dialogs, and never in detached Export / Preferences / Designer / Quiet windows).

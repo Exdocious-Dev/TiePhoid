@@ -92,6 +92,10 @@ pub fn import_file(src: &std::path::Path) -> Result<String, String> {
 pub fn open_folder() -> Result<PathBuf, String> {
     let d = dir().ok_or("no settings folder")?;
     std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    // Unit / UI tests must never pop Explorer / xdg-open (desktop side effect).
+    if cfg!(test) {
+        return Ok(d);
+    }
     let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
     std::process::Command::new(prog).arg(&d).spawn().map_err(|e| e.to_string())?;
     Ok(d)

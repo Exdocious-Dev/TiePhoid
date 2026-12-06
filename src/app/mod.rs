@@ -1390,13 +1390,6 @@ impl Tiephoid {
             }
             Action::TogglePanel(p) => self.dock.toggle(p),
             Action::ShowPanel(p) => self.dock.show(p),
-            Action::ToggleCaptions => {
-                self.menu.close();
-                if self.cc_win.take().is_none() {
-                    self.cc_win = Some(captions::CaptionsWindow::new());
-                    self.raise_popup(POP_CC);
-                }
-            }
             Action::ShowAllPanels => {
                 for p in PanelId::ALL {
                     if !self.dock.is_shown(p) {

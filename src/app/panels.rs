@@ -1132,10 +1132,36 @@ impl Geo {
         n
     }
 
+    /// Header-only strip height when minimized (▶ stays visible; shorter than a content row).
+    fn banner_header_h(s: i32) -> i32 {
+        14 * s
+    }
+
     /// Height of the Areas timeline bar (one row per kind present + padding).
+    /// Minimized (`!areas_bar_exp`): header only so the ▶ toggle stays visible.
     fn areas_bar_h(ed: &Editor, s: i32) -> i32 {
+        if !ed.area_timeline {
+            return 0;
+        }
         let rows = Geo::areas_bar_rows(ed);
-        if rows == 0 { 0 } else { rows * 18 * s + 4 * s }
+        if rows == 0 {
+            return 0;
+        }
+        if !ed.areas_bar_exp {
+            return Geo::banner_header_h(s);
+        }
+        rows * 18 * s + 4 * s
+    }
+
+    /// Captions lane height (0 when chip off / empty). Minimized: header only.
+    fn captions_lane_h(ed: &Editor, s: i32, lanes_h: i32) -> i32 {
+        if !ed.cap_timeline || ed.captions.is_empty() {
+            return 0;
+        }
+        if !ed.cap_bar_exp {
+            return Geo::banner_header_h(s);
+        }
+        (crate::gfx::font::line_height(s) + 6 * s).min(lanes_h / 3).max(Geo::banner_header_h(s))
     }
 
     /// `split`: share of the height for the video section (None = automatic).
@@ -1145,8 +1171,7 @@ impl Geo {
         let (cv, ca) = (vt.len() as i32 * hv, at.len() as i32 * ha);
         let div = if vt.is_empty() || at.is_empty() { 0 } else { 6 * s };
         let bar_h = Geo::areas_bar_h(ed, s);
-        // As tall as a line of text, plus 3 px above and below.
-        let cc_h = if ed.cap_timeline && !ed.captions.is_empty() { (crate::gfx::font::line_height(s) + 6 * s).min(lanes.h / 3) } else { 0 };
+        let cc_h = Geo::captions_lane_h(ed, s, lanes.h);
         let avail = (lanes.h - div - cc_h - bar_h).max(0);
         let half = avail / 2;
         let min = (24 * s).min(avail / 2);
@@ -1507,17 +1532,39 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
     geo = Geo::new(ed, lanes, s, hv, ha, ed.vscroll);
 
-    // Far-left lane pop-outs: register hits here (before ruler / clips / banners)
-    // so they always win over scrubbing and track clicks underneath.
+    // Far-left banner toggles: minimize / expand the strip only (never dock
+    // fields, Captions window, or Transcript). Hit-tested before ruler / clips.
     if geo.bar.h > 0
-        && lane_popout(ui, headers, geo.bar, "tl-bar-pop", "Open or close the Areas panel (cut / quiet / review list)")
+        && lane_popout(
+            ui,
+            headers,
+            geo.bar,
+            "tl-bar-pop",
+            if ed.areas_bar_exp {
+                "Minimize the Areas banner (cut / quiet / review, highlights, socials)"
+            } else {
+                "Expand the Areas banner (cut / quiet / review, highlights, socials)"
+            },
+            ed.areas_bar_exp,
+        )
     {
-        out.push(Action::TogglePanel(PanelId::Areas));
+        ed.areas_bar_exp = !ed.areas_bar_exp;
     }
     if geo.cc.h > 0
-        && lane_popout(ui, headers, geo.cc, "tl-cc-pop", "Open or close the Captions window")
+        && lane_popout(
+            ui,
+            headers,
+            geo.cc,
+            "tl-cc-pop",
+            if ed.cap_bar_exp {
+                "Minimize the Captions banner"
+            } else {
+                "Expand the Captions banner"
+            },
+            ed.cap_bar_exp,
+        )
     {
-        out.push(Action::ToggleCaptions);
+        ed.cap_bar_exp = !ed.cap_bar_exp;
     }
 
     let scroll = ed.scroll;
@@ -2193,16 +2240,27 @@ Put the file back, or use Replace media."));
     // ---- the Captions lane (between video and audio): a block per caption.
     // Click: show it in the Transcript panel; drag its sides to time it, its
     // middle to move it; a line across every track shows the edge being set.
+    // Far-left ▶ only expands / minimizes this banner (never Captions window).
     if geo.cc.h > 0 {
         let lane = geo.cc;
         ui.c.fill_rect(Rect::new(headers.x, lane.y, lanes.right() - headers.x, lane.h), th.lane_alt);
         ui.c.hline(headers.x, lanes.right(), lane.bottom() - 1, 1, th.border);
         let cc_label_x = headers.x + 22 * s;
-        ui.text_left(Rect::new(cc_label_x, lane.y, (headers.right() - cc_label_x).max(0), lane.h), &format!("Captions ({})", ed.captions.len()), th.text_dim);
-        ui.tip(Rect::new(cc_label_x, lane.y, (headers.right() - cc_label_x).max(0), lane.h), "Captions: drag a caption's sides to time it, its middle to move it; click one to see it in the Transcript panel. ▶ opens the Captions window; toolbar Captions chip hides this lane.");
+        let cc_label = Rect::new(cc_label_x, lane.y, (headers.right() - cc_label_x).max(0), lane.h);
+        ui.text_left(cc_label, &format!("Captions ({})", ed.captions.len()), th.text_dim);
+        ui.tip(
+            cc_label,
+            "Captions lane. ▶ expands or minimizes this banner. Click a caption (or this label) for Transcript details; toolbar Captions chip hides the lane. Top-right menus open the Captions window.",
+        );
+        // Label click: Transcript details (not the Captions window).
+        if ui.press(id("tl-cc-label"), cc_label).clicked && !ed.captions.is_empty() {
+            let at = ed.captions.iter().position(|c| ed.program.position >= c.start && ed.program.position < c.end).unwrap_or(0);
+            out.push(Action::ShowCaption(at));
+        }
         if !ui.inp.down[0] {
             ed.cap_drag = None;
         }
+        if ed.cap_bar_exp {
         ui.c.push_clip(lane);
         let mut go = None;
         let n = ed.captions.len();
@@ -2283,6 +2341,7 @@ Put the file back, or use Replace media."));
         if let Some(i) = go {
             out.push(Action::ShowCaption(i));
         }
+        } // cap_bar_exp: caption blocks
     }
 
     // ---- lane interaction
@@ -4158,6 +4217,34 @@ mod tests {
         fn click(&mut self, p: (i32, i32)) {
             self.drag(p, p, 0, Mods::default());
         }
+        /// Run one timeline frame and return the actions it produced.
+        fn frame_actions(&mut self) -> Vec<Action> {
+            let mut out = Vec::new();
+            {
+                let mut ui = Ui { c: &mut self.canvas, inp: &self.inp, st: &mut self.st, th: &DARK, m: Metrics::new(1), blocked: false };
+                timeline(&mut ui, &mut self.ed, self.r, &mut out);
+            }
+            for a in &out {
+                if let Action::Notify(n) = a {
+                    self.notes.push(n.clone());
+                }
+            }
+            if self.inp.released[0] {
+                self.st.active = 0;
+            }
+            self.inp.end_frame();
+            out
+        }
+        /// Full click (press→release) returning actions from the release frame.
+        fn frame_actions_at_click(&mut self, p: (i32, i32)) -> Vec<Action> {
+            self.at(p.0, p.1);
+            self.inp.down[0] = true;
+            self.inp.pressed[0] = true;
+            self.frame();
+            self.inp.down[0] = false;
+            self.inp.released[0] = true;
+            self.frame_actions()
+        }
         fn canvas_measure(&self, t: &str) -> i32 {
             crate::gfx::font::measure(t, 1)
         }
@@ -4809,6 +4896,95 @@ mod tests {
         h.ed.area_timeline = false;
         h.frame();
         assert_eq!(Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll).bar.h, 0, "Areas chip off → no bar");
+    }
+
+    /// Far-left ▶ only expands / minimizes banner strips (never panels / Captions window).
+    #[test]
+    fn banner_toggles_minimize_only() {
+        let mut h = Harness::new();
+        h.ed.add_area(1.0, 3.0, crate::app::editor::areas::MarkKind::Quiet, "", true);
+        h.ed.captions = vec![crate::app::captions::Caption {
+            start: 1.0,
+            end: 2.0,
+            text: "hi".into(),
+            top: false,
+            color: 0,
+            check: false,
+        }];
+        h.frame();
+        let m = Metrics::new(1);
+        let (hv, ha) = row_heights(&m, 1.0);
+        let lanes = lanes_rect(h.r, &m);
+        let g0 = Geo::new(&h.ed, lanes, 1, hv, ha, h.ed.vscroll);
+        assert!(g0.bar.h > Geo::banner_header_h(1), "expanded Areas has content height");
+        assert!(g0.cc.h > Geo::banner_header_h(1), "expanded Captions has content height");
+        let areas_full = g0.bar.h;
+        let cc_full = g0.cc.h;
+
+        h.ed.areas_bar_exp = false;
+        h.ed.cap_bar_exp = false;
+        let g1 = Geo::new(&h.ed, lanes, 1, hv, ha, h.ed.vscroll);
+        assert_eq!(g1.bar.h, Geo::banner_header_h(1), "minimized Areas keeps header (▶ visible)");
+        assert_eq!(g1.cc.h, Geo::banner_header_h(1), "minimized Captions keeps header (▶ visible)");
+        assert!(g1.bar.h < areas_full && g1.cc.h < cc_full);
+
+        // Click Areas ▶ (headers column, bar y) → expand again.
+        let btn = (headers_x_for(&h) + 8, g1.bar.y + g1.bar.h / 2);
+        h.click(btn);
+        assert!(h.ed.areas_bar_exp, "Areas ▶ expands the strip");
+        assert!(!h.ed.cap_bar_exp, "Areas ▶ does not touch Captions expand");
+
+        // Click Captions ▶ → expand captions only.
+        let g2 = Geo::new(&h.ed, lanes, 1, hv, ha, h.ed.vscroll);
+        let cc_btn = (headers_x_for(&h) + 8, g2.cc.y + g2.cc.h / 2);
+        let acts_cc = h.frame_actions_at_click(cc_btn);
+        assert!(h.ed.cap_bar_exp, "Captions ▶ expands the Captions banner");
+        assert!(h.ed.areas_bar_exp, "Captions ▶ does not collapse Areas");
+        assert!(
+            !acts_cc.iter().any(|a| matches!(a, Action::TogglePanel(_) | Action::OpenCaptions | Action::ShowCaption(_))),
+            "Captions ▶ never opens fields / Captions window / Transcript: {acts_cc:?}"
+        );
+
+        // Minimize Areas again and confirm no panel action.
+        let g3 = Geo::new(&h.ed, lanes, 1, hv, ha, h.ed.vscroll);
+        let acts_ar = h.frame_actions_at_click((headers_x_for(&h) + 8, g3.bar.y + g3.bar.h / 2));
+        assert!(!h.ed.areas_bar_exp, "Areas ▶ minimizes the strip");
+        assert!(
+            !acts_ar.iter().any(|a| matches!(a, Action::TogglePanel(_) | Action::OpenCaptions)),
+            "Areas ▶ never opens fields or Captions window: {acts_ar:?}"
+        );
+    }
+
+    /// Double-click an area banner toggles the Areas field only (not Captions).
+    #[test]
+    fn double_click_area_toggles_areas_field_only() {
+        let mut h = Harness::new();
+        h.ed.add_area(1.0, 3.0, crate::app::editor::areas::MarkKind::Quiet, "", true);
+        h.frame();
+        let m = Metrics::new(1);
+        let (hv, ha) = row_heights(&m, 1.0);
+        let g = Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll);
+        // Cut/quiet row is the only content row (pad 2 + half of 18).
+        let y = g.bar.y + 2 + 9;
+        let p = (h.x(2.0), y);
+        h.click(p);
+        let acts1 = h.frame_actions_at_click(p);
+        // Second click soon after (Harness has no wall clock between frames, so
+        // seed last_area_click as a recent first click).
+        h.ed.last_area_click = Some((0, std::time::Instant::now()));
+        let acts = h.frame_actions_at_click(p);
+        assert!(
+            acts.iter().any(|a| matches!(a, Action::TogglePanel(PanelId::Areas))),
+            "double-click opens Areas field: {acts:?} (prior {acts1:?})"
+        );
+        assert!(
+            !acts.iter().any(|a| matches!(a, Action::OpenCaptions | Action::ShowCaption(_))),
+            "double-click must not open Captions / Transcript: {acts:?}"
+        );
+    }
+
+    fn headers_x_for(h: &Harness) -> i32 {
+        h.r.x
     }
 
     #[test]
@@ -5518,9 +5694,10 @@ fn draw_fade_bumpers(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: 
     }
 }
 
-/// Far-left pop-out control on a lane header (`headers` column). Uses `press`
-/// so the first claim wins — call this before ruler / clip hit tests.
-fn lane_popout(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, tip: &str) -> bool {
+/// Far-left expand / minimize control on a lane header (`headers` column).
+/// Uses `press` so the first claim wins — call this before ruler / clip hits.
+/// `expanded` picks ChevronDown vs ChevronRight; never opens panels or menus.
+fn lane_popout(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, tip: &str, expanded: bool) -> bool {
     if lane.h <= 0 || headers.w < 8 {
         return false;
     }
@@ -5531,7 +5708,8 @@ fn lane_popout(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, tip: &str) -> 
     let b = ui.press(id(wid), btn);
     ui.tip(btn, tip);
     ui.c.fill_round_rect(btn, 3 * s, if b.hovered || b.held { th.button_hover } else { with_alpha(th.button, 180) });
-    ui.icon(btn.shrink(2 * s), Icon::ChevronRight, if b.hovered { th.text } else { th.text_dim });
+    let icon = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
+    ui.icon(btn.shrink(2 * s), icon, if b.hovered { th.text } else { th.text_dim });
     b.clicked
 }
 
@@ -6319,8 +6497,12 @@ fn draw_areas_bar(
     ui.text_left(Rect::new(label_x, bar.y, (headers.right() - label_x).max(0), bar.h), &format!("Areas ({n})"), th.text_dim);
     ui.tip(
         Rect::new(label_x, bar.y, (headers.right() - label_x).max(0), bar.h),
-        "Areas bar: Socials, Highlights, and cut / quiet / review. Toolbar chips hide kinds or the whole bar. ▶ opens the Areas panel.",
+        "Areas bar: Socials, Highlights, and cut / quiet / review. Toolbar chips hide kinds or the whole bar. ▶ expands or minimizes this strip. Double-click an area banner for the Areas field.",
     );
+    if !ed.areas_bar_exp {
+        // Minimized: chrome + ▶ only (no marker rows / hits).
+        return false;
+    }
     let mut y = bar.y + 2 * s;
     if ed.shot_timeline && !ed.shots.is_empty() {
         shot_strips(ui, ed, Rect::new(lanes.x, y, lanes.w, row_h), lanes, t2x, x2t, out);
@@ -6331,7 +6513,7 @@ fn draw_areas_bar(
         y += row_h;
     }
     if !ed.areas.is_empty() {
-        draw_areas(ui, ed, lanes, ruler, bar, Rect::new(lanes.x, y, lanes.w, row_h), t2x, x2t, pxps)
+        draw_areas(ui, ed, lanes, ruler, bar, Rect::new(lanes.x, y, lanes.w, row_h), t2x, x2t, pxps, out)
     } else {
         false
     }
@@ -6339,7 +6521,19 @@ fn draw_areas_bar(
 
 /// Cut / quiet / review banners and handles inside one Areas-bar row.
 /// Tracks below still get a tint / hatch and the ruler still shows flags.
-fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, bar: Rect, row: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, pxps: f64) -> bool {
+/// Double-click a banner body: Areas dock field only (never Captions / Transcript).
+fn draw_areas(
+    ui: &mut Ui,
+    ed: &mut Editor,
+    lanes: Rect,
+    ruler: Rect,
+    bar: Rect,
+    row: Rect,
+    t2x: &dyn Fn(f64) -> i32,
+    x2t: &dyn Fn(i32) -> f64,
+    pxps: f64,
+    out: &mut Vec<Action>,
+) -> bool {
     use super::editor::areas::{AreaPart, MarkKind};
     if ed.areas.is_empty() || row.h <= 0 {
         ed.area_drag = None;
@@ -6461,8 +6655,8 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, bar: Rect,
             let b = ui.behave(wid, r);
             if bin_hot != Some(i) {
                 ui.tip(r, match part {
-                    AreaPart::Body if q.remove => "Closed flag: cut when playing and exporting. Click to keep it; Alt+click to see it in the Inspector; hold Ctrl for its handles (drag them to change its time, or drag it to move it); right-click for a transition and more.",
-                    AreaPart::Body => "Open flag: kept. Click to cut it; Alt+click to see it in the Inspector; hold Ctrl for its handles (drag them to change its time, or drag it to move it); right-click for more.",
+                    AreaPart::Body if q.remove => "Closed flag: cut when playing and exporting. Click to keep it; double-click for the Areas field; Alt+click for the Inspector; hold Ctrl for its handles; right-click for more.",
+                    AreaPart::Body => "Open flag: kept. Click to cut it; double-click for the Areas field; Alt+click for the Inspector; hold Ctrl for its handles; right-click for more.",
                     _ => "Drag to change the area's time",
                 });
             }
@@ -6488,7 +6682,16 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, bar: Rect,
                 if ui.inp.mods.alt {
                     select = Some(i);
                 } else {
-                    toggle = Some(i);
+                    let now = std::time::Instant::now();
+                    let dbl = matches!(ed.last_area_click, Some((j, t)) if j == i && now.duration_since(t).as_millis() < 450);
+                    ed.last_area_click = Some((i, now));
+                    if dbl {
+                        // Areas field only — never Captions window / Transcript.
+                        out.push(Action::TogglePanel(PanelId::Areas));
+                        ed.last_area_click = None;
+                    } else {
+                        toggle = Some(i);
+                    }
                 }
             }
             // Right-click the banner: the area's menu (flag, transition, sound...).

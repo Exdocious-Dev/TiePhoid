@@ -6,7 +6,7 @@
 
 One download. Nothing else to install. Every format read by Tiephoid’s own code.
 
-`v0.2.2` · pre-release · Windows · Linux (in progress) · **0 dependencies** · GPL-3.0
+`v0.2.3` · pre-release · Windows · Linux (in progress) · **0 dependencies** · GPL-3.0
 
 <br>
 

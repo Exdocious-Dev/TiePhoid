@@ -241,6 +241,12 @@ fn parse_sps(d: &[u8]) -> HResult<(u32, Sps)> {
             return Err("different luma/chroma bit depths are not supported".into());
         }
         s.transform_bypass = r.flag();
+        // 4:4:4 transform-bypass is bit-exact (checked). Outside 4:4:4 the chroma
+        // residual path still misses DC bypass / 8.5.15 and would decode silently
+        // wrong — refuse rather than show wrong pictures (F2 / Claude round 2).
+        if s.transform_bypass && s.chroma_format_idc != 3 {
+            return Err("lossless (transform bypass) outside 4:4:4 is not supported yet".into());
+        }
         if r.flag() {
             let n = if s.chroma_format_idc == 3 { 12 } else { 8 };
             let (a, b) = parse_scaling(&mut r, n, None);
@@ -5575,40 +5581,59 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
     }
     // Chroma rows: (yI + SubHeightC - 1) / SubHeightC; chroma row c takes the
     // strength of the luma row of the same field holding (2x, SubHeightC * y).
-    // ChromaArrayType 3: SubHeightC = 1 — same geometry and luma-style filter as luma.
+    // ChromaArrayType 3 only: SubHeightC = 1 — luma-style edges (ea07071).
+    // 4:2:0 / 4:2:2 keep the v0.2.1 edge map (Hi422 interlaced was bit-exact there;
+    // applying the 4:4:4 map to them wronged FREXT17/19 chroma — F2).
     let cf = pic.cf;
     let (cmw, cmh) = (pic.cmw(), pic.cmh());
-    let yc_i = if cf >= 2 { y_i } else { (y_i + 1) / 2 };
-    let v_chroma_edges: &[(usize, usize)] = if cf == 3 {
-        &[(0, 0), (1, 4), (2, 8), (3, 12)]
-    } else {
-        &[(0, 0), (2, 4)]
-    };
-    for &(ei, xe) in v_chroma_edges {
-        if (xe == 0 && !left_ok) || (xe > 0 && m.disable_deblock == 1) || (m.t8x8 && xe % 8 == 4) {
-            continue;
-        }
-        for c in 0..cmh {
-            // 4:2:0 field used to map k = 2*c up to 16 (OOB on vbs[..; 16]) when
-            // cmh was treated like 4:4:4; keep k in 0..15 so deblock never panics mid-export.
-            let k = if cf >= 2 { c } else if f { 2 * c } else { 4 * (c / 2) + c % 2 };
-            let bs = vbs[ei].get(k).copied().unwrap_or(0);
-            if bs == 0 {
+    if cf == 3 {
+        let yc_i = y_i;
+        let v_chroma_edges: &[(usize, usize)] = &[(0, 0), (1, 4), (2, 8), (3, 12)];
+        for &(ei, xe) in v_chroma_edges {
+            if (xe == 0 && !left_ok) || (xe > 0 && m.disable_deblock == 1) || (m.t8x8 && xe % 8 == 4) {
                 continue;
             }
-            let yq = yc_i + dy * c;
-            let pm = if xe == 0 { mbaff_mb_at(pic, px - 1, yq, true).0 } else { addr };
-            for pl in 0..2 {
-                let (ia, a, b) = params((qp_of(pm, pl + 1) + qp_of(addr, pl + 1) + 1) >> 1);
-                if a > 0 && b > 0 {
-                    filter_samples(planes.get(1 + pl), yq * cs + px * cmw + xe, 1, bs, ia, a, b, cf != 3);
+            for c in 0..cmh {
+                let bs = vbs[ei].get(c).copied().unwrap_or(0);
+                if bs == 0 {
+                    continue;
+                }
+                let yq = yc_i + dy * c;
+                let pm = if xe == 0 { mbaff_mb_at(pic, px - 1, yq, true).0 } else { addr };
+                for pl in 0..2 {
+                    let (ia, a, b) = params((qp_of(pm, pl + 1) + qp_of(addr, pl + 1) + 1) >> 1);
+                    if a > 0 && b > 0 {
+                        filter_samples(planes.get(1 + pl), yq * cs + px * cmw + xe, 1, bs, ia, a, b, false);
+                    }
+                }
+            }
+        }
+    } else {
+        // Exact v0.2.1 vertical chroma edges (do not gate on t8x8 here: chroma
+        // edge xe=4 uses luma strength ei=2 / luma x=8, which 8x8 still filters).
+        let yc_i = if cf == 2 { y_i } else { (y_i + 1) / 2 };
+        for (ei, xe) in [(0usize, 0usize), (2, 4)] {
+            for c in 0..cmh {
+                let k = if cf == 2 { c } else if f { 2 * c } else { 4 * (c / 2) + c % 2 };
+                // Bounds-safe: never panic mid-export if a damaged map overshoots.
+                let bs = vbs[ei].get(k).copied().unwrap_or(0);
+                if bs == 0 {
+                    continue;
+                }
+                let yq = yc_i + dy * c;
+                let pm = if xe == 0 { mbaff_mb_at(pic, px - 1, yq, true).0 } else { addr };
+                for pl in 0..2 {
+                    let (ia, a, b) = params((qp_of(pm, pl + 1) + qp_of(addr, pl + 1) + 1) >> 1);
+                    if a > 0 && b > 0 {
+                        filter_samples(planes.get(1 + pl), yq * cs + px * 8 + xe, 1, bs, ia, a, b, true);
+                    }
                 }
             }
         }
     }
     // Horizontal edges: the top edge (a frame macroblock under a field pair:
     // twice, once per field), then the inner ones.
-    // (edge row, field filtering, luma filtered too: 4:2:2 chroma also needs
+    // (edge row, field filtering, luma filtered too: 4:2:2 / 4:4:4 chroma also need
     // the strengths of luma rows 4 and 12 where an 8x8 transform skips them).
     let mut edges: Vec<(usize, bool, bool)> = Vec::new();
     if top_ok {
@@ -5626,6 +5651,7 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
             }
         }
     }
+    let yc_i = if cf >= 2 { y_i } else { (y_i + 1) / 2 };
     for (ye, fm, luma) in edges {
         let d = 1 + fm as usize;
         let mb_edge = ye <= 1;
@@ -5647,7 +5673,7 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
             }
         }
         // Chroma: the top edge(s), and the inner ones: chroma row 4 (luma row 8)
-        // for 4:2:0, rows 4 / 8 / 12 (the same luma rows) for 4:2:2 / 4:4:4.
+        // for 4:2:0, rows 4 / 8 / 12 for 4:2:2 / 4:4:4.
         let ce = match ye {
             0 | 1 => Some(ye),
             _ if cf >= 2 => Some(ye),
@@ -5658,15 +5684,31 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
             let cq0 = yc_i + d * ce - ce % 2;
             let cp0 = yc_i + d * ce - d - ce % 2;
             let pmc = if mb_edge { mbaff_mb_at(pic, px, cp0, true).0 } else { addr };
-            for c in 0..cmw {
-                let bs = if cf == 3 { hbs[c] } else { hbs[2 * c] };
-                if bs == 0 {
-                    continue;
+            if cf == 3 {
+                for c in 0..cmw {
+                    let bs = hbs[c];
+                    if bs == 0 {
+                        continue;
+                    }
+                    for pl in 0..2 {
+                        let (ia, a, b) = params((qp_of(pmc, pl + 1) + qp_of(addr, pl + 1) + 1) >> 1);
+                        if a > 0 && b > 0 {
+                            filter_samples(planes.get(1 + pl), cq0 * cs + px * cmw + c, (d * cs) as isize, bs, ia, a, b, false);
+                        }
+                    }
                 }
-                for pl in 0..2 {
-                    let (ia, a, b) = params((qp_of(pmc, pl + 1) + qp_of(addr, pl + 1) + 1) >> 1);
-                    if a > 0 && b > 0 {
-                        filter_samples(planes.get(1 + pl), cq0 * cs + px * cmw + c, (d * cs) as isize, bs, ia, a, b, cf != 3);
+            } else {
+                // v0.2.1: eight chroma columns, strengths from every other luma sample.
+                for c in 0..8 {
+                    let bs = hbs[2 * c];
+                    if bs == 0 {
+                        continue;
+                    }
+                    for pl in 0..2 {
+                        let (ia, a, b) = params((qp_of(pmc, pl + 1) + qp_of(addr, pl + 1) + 1) >> 1);
+                        if a > 0 && b > 0 {
+                            filter_samples(planes.get(1 + pl), cq0 * cs + px * 8 + c, (d * cs) as isize, bs, ia, a, b, true);
+                        }
                     }
                 }
             }
