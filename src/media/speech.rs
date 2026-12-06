@@ -527,6 +527,12 @@ impl Model {
         let mut t = t;
         let n = self.layers.len();
         for (li, l) in self.layers.iter().enumerate() {
+            // Session Conformer (optional `--conformer N`) sits between the
+            // residual body and the vocab layer; classic `.tiem` leaves it empty.
+            if li == n - 1 && n >= 2 {
+                let c = self.layers[n - 2].cout;
+                super::speech_improve::apply_session_conformer(&mut x, c, t);
+            }
             let z = if self.norm && li > 0 {
                 let (xn, r) = frame_norm(&x, l.cin, t);
                 let z = l.forward(&xn, t);
@@ -557,6 +563,10 @@ impl Model {
         let mut t = t;
         let n = self.layers.len();
         for (li, l) in self.layers.iter().enumerate() {
+            if li == n - 1 && n >= 2 {
+                let c = self.layers[n - 2].cout;
+                super::speech_improve::apply_session_conformer(&mut x, c, t);
+            }
             let mut z = if self.norm && li > 0 { l.forward(&frame_norm(&x, l.cin, t).0, t) } else { l.forward(&x, t) };
             let to = l.tout(t);
             if li == n - 1 {
@@ -893,13 +903,6 @@ fn quiet_cut(pcm: &[f32], want: usize) -> usize {
         .unwrap_or(want)
 }
 
-/// Recognise without a progress callback (GPU-first). Kept for callers that
-/// do not need device info; the binary also exposes [`transcribe_with_device`].
-#[allow(dead_code)] // public API; Captions uses `transcribe_with_device` for the GPU/CPU label
-pub fn transcribe(model: &Model, pcm: &[f32], cancel: &AtomicBool) -> Vec<Word> {
-    transcribe_with(model, pcm, cancel, &|_| {})
-}
-
 /// Decode logits into words (beam / greedy + unsure + wall-clock times).
 fn words_from_logits(logits: &[f32], to: usize) -> Vec<Word> {
     let words = match builtin_words() {
@@ -954,13 +957,6 @@ pub fn transcribe_with_device(model: &Model, pcm: &[f32], cancel: &AtomicBool, p
         }
     }
     (transcribe_with_cpu(model, pcm, cancel, progress), false)
-}
-
-/// As `transcribe`, reporting the share done (0..1) as pieces finish.
-/// GPU-first: convolutional forward on the graphics card when available.
-#[allow(dead_code)] // public API; UI uses `transcribe_with_device` so it can say GPU vs CPU
-pub fn transcribe_with(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
-    transcribe_with_device(model, pcm, cancel, progress).0
 }
 
 fn transcribe_with_gpu(gpu: &mut super::speech_gpu::GpuTrainer, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
@@ -2121,7 +2117,7 @@ mod speed_tests {
     fn pieces_side_by_side_give_the_same_words() {
         let Ok(m) = Model::load(std::path::Path::new("assets/speech.tiem")) else { return };
         let pcm = noise(75, 3);
-        let together = transcribe_with(&m, &pcm, &AtomicBool::new(false), &|_| {});
+        let together = transcribe_with_device(&m, &pcm, &AtomicBool::new(false), &|_| {}).0;
         let mut alone = Vec::new();
         let mut at = 0;
         while at < pcm.len() {

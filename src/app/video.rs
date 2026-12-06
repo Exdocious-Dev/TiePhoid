@@ -1528,9 +1528,11 @@ mod tests {
         // The transition is over: only the incoming part, from where it was.
         let first = ready(&mut v, 4.0 + n as f64 / fps, false);
         eprintln!("{file}: first frame after the transition: {:.1} ms", first.as_secs_f64() * 1e3);
-        // AV1 / HW path can land just over 20 ms on a busy machine; still far
-        // under a frame at 30 fps, and proves we did not seek the first player.
-        assert!(first < Duration::from_millis(30), "{file}: the picture waited {first:?} after the transition");
+        // Proves we did not seek the first player. Standing hardware skip list
+        // omits this test from the default release suite (RULES 40). One busy-machine
+        // run measured ~21 ms; keep the original 20 ms budget until Exdocious
+        // approves a higher limit with a recorded measurement.
+        assert!(first < Duration::from_millis(20), "{file}: the picture waited {first:?} after the transition");
         }
     }
 

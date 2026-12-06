@@ -292,9 +292,47 @@ pub fn apply_conformer(blocks: &[ConformerBlock], x: &mut [f32], t: usize) {
     }
 }
 
-/// Build `n` Conformer blocks for a fresh train experiment (`--conformer` later).
+/// Build `n` Conformer blocks for a fresh train experiment (`--conformer N`).
 pub fn make_conformer_stack(channels: usize, n: usize, kernel: usize, seed: &mut u64) -> Vec<ConformerBlock> {
     (0..n).map(|_| ConformerBlock::new(channels, kernel, seed)).collect()
+}
+
+// Session Conformer stack (not in `.tiem` yet). Installed by `--conformer N` on
+// `--train-speech`; applied from Model::infer / forward between residual body
+// and vocab layer. Empty = classic path.
+thread_local! {
+    static SESSION_CONFORMER: std::cell::RefCell<Vec<ConformerBlock>> =
+        std::cell::RefCell::new(Vec::new());
+}
+
+/// Install (or clear with `n == 0`) the session Conformer stack for this thread.
+pub fn install_conformer(channels: usize, n: usize, kernel: usize, seed: &mut u64) {
+    SESSION_CONFORMER.with(|c| {
+        *c.borrow_mut() = if n == 0 {
+            Vec::new()
+        } else {
+            make_conformer_stack(channels, n, kernel, seed)
+        };
+    });
+}
+
+/// Clear the session stack (classic `.tiem` path).
+pub fn clear_conformer() {
+    SESSION_CONFORMER.with(|c| c.borrow_mut().clear());
+}
+
+/// Apply the installed session Conformer when channels match; no-op if empty.
+pub fn apply_session_conformer(x: &mut [f32], channels: usize, t: usize) {
+    SESSION_CONFORMER.with(|c| {
+        let blocks = c.borrow();
+        if blocks.is_empty() {
+            return;
+        }
+        if blocks[0].channels != channels || x.len() != channels * t {
+            return;
+        }
+        apply_conformer(&blocks, x, t);
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -488,6 +526,16 @@ mod tests {
         apply_conformer(&blocks, &mut x, t);
         assert_eq!(x.len(), 8 * t);
         assert!(x.iter().all(|v| v.is_finite()));
+        // Session path used by Model::infer / forward.
+        let mut seed = 2u64;
+        install_conformer(8, 1, 5, &mut seed);
+        let mut y = vec![0.1f32; 8 * t];
+        apply_session_conformer(&mut y, 8, t);
+        assert!(y.iter().all(|v| v.is_finite()));
+        clear_conformer();
+        let before = y.clone();
+        apply_session_conformer(&mut y, 8, t);
+        assert_eq!(y, before, "cleared session is a no-op");
     }
 
     #[test]

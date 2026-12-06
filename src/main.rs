@@ -942,7 +942,7 @@ fn train_speech(args: &[String]) -> i32 {
         }
     }
     let (Some(out), false) = (args.first(), archives.is_empty()) else {
-        eprintln!("usage: tiephoid --train-speech <model.tiem> <archive.tar.gz>... [--channels 256] [--blocks 8] [--kernel 5] [--epochs 16] [--cpu 1] [--own-repeat 20] [--lr 50 (x 0.00001)] [--start-epoch 0] [--wer-gate <dir>]");
+        eprintln!("usage: tiephoid --train-speech <model.tiem> <archive.tar.gz>... [--channels 256] [--blocks 8] [--kernel 5] [--epochs 16] [--cpu 1] [--own-repeat 20] [--lr 50 (x 0.00001)] [--start-epoch 0] [--wer-gate <dir>] [--conformer N]");
         return 2;
     };
     let opt = |k: &str, d: usize| opts.get(k).copied().filter(|v| *v > 0).unwrap_or(d);
@@ -967,6 +967,16 @@ fn train_speech(args: &[String]) -> i32 {
     let hours = |v: &[&Utt]| v.iter().map(|u| u.t as f64 / 100.0).sum::<f64>() / 3600.0;
     let mut model = Model::load(out).unwrap_or_else(|_| Model::with_kernel(opt("channels", 256), opt("blocks", 8), opt("kernel", 5)));
     log(&format!("training on {} clips ({:.1} h), checking on {} ({:.1} h); model {} parameters", train.len(), hours(&train), held.len(), hours(&held), model.params()));
+    // Optional session Conformer between residual body and vocab (#5). Not saved
+    // in `.tiem` yet — experiment-only until a dedicated persist train.
+    let conformer_n = opts.get("conformer").copied().unwrap_or(0);
+    media::speech_improve::clear_conformer();
+    if conformer_n > 0 {
+        let ch = model.layers.get(model.layers.len().saturating_sub(2)).map(|l| l.cout).unwrap_or(256);
+        let mut cseed = 0xC0FF_01FE_8501u64;
+        media::speech_improve::install_conformer(ch, conformer_n, opt("kernel", 5), &mut cseed);
+        log(&format!("session Conformer: {conformer_n} block(s) on {ch} channels (not written to .tiem yet)"));
+    }
     if std::env::var_os("TIEPHOID_STT_NOPREP").is_some() {
         log("STT preprocess: off (TIEPHOID_STT_NOPREP) — train/decode wall-clock raw");
     } else {
@@ -1299,8 +1309,20 @@ fn bpe_train(args: &[String]) -> i32 {
     let b = media::speech_improve::Bpe::train(&texts, merges);
     match b.save(std::path::Path::new(o)) {
         Ok(()) => {
-            println!("wrote {} merges to {}", b.merges.len(), o);
-            0
+            // Round-trip load + encode so those APIs stay wired into the binary
+            // (not test-only) and a bad write is caught before we claim success.
+            match media::speech_improve::Bpe::load(std::path::Path::new(o)) {
+                Ok(b2) => {
+                    let sample = texts.first().map(|s| s.as_str()).unwrap_or("a");
+                    let toks = b2.encode(sample);
+                    println!("wrote {} merges to {} (encode check: {} tokens)", b.merges.len(), o, toks.len());
+                    0
+                }
+                Err(e) => {
+                    eprintln!("wrote but failed to reload: {e}");
+                    1
+                }
+            }
         }
         Err(e) => {
             eprintln!("{e}");
