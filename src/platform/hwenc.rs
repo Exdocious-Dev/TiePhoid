@@ -112,6 +112,19 @@ struct Sound {
 }
 
 impl Mp4Writer {
+    /// True when the picture is going through the graphics card's encoder
+    /// (Windows MF), not Tiephoid's own H.264.
+    pub fn using_hardware(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.inner.is_some()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+
     pub fn create(path: &Path, s: &EncodeSettings) -> Result<Mp4Writer, String> {
         let names: Vec<String> = if !s.audio { Vec::new() } else if s.sound_names.is_empty() { vec![String::new()] } else { s.sound_names.clone() };
         let mut sound = Vec::new();

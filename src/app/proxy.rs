@@ -2,10 +2,18 @@
 //! same times), made in the background and used by the preview and
 //! scrubbing when they exist. Exports always read the original file.
 //!
-//! With a hardware H.264 encoder the proxy is a small MP4; otherwise
-//! Tiephoid's own .tiepx (one JPEG per frame, our own encoder). Proxies live in
-//! the settings folder under "proxies", named from the file's path, size and
-//! date, so a changed file gets a new one. Made only when asked (SSD wear).
+//! GPU-first encode order:
+//! 1. **Hardware H.264 MP4** when Preferences → Hardware video encoding is on
+//!    and the card has an H.264 encoder (`Mp4Writer` Windows MF path).
+//! 2. **Tiephoid's own H.264 MP4** when HW is off or the card path will not open
+//!    (still an `.mp4`, not JPEG).
+//! 3. **JPEG `.tiepx`** only when MP4 open fails entirely, or when
+//!    `TIEPHOID_PROXY_JPEG=1` forces it (tests / compare). A line is printed
+//!    naming why JPEG was used.
+//!
+//! Proxies live in the settings folder under "proxies", named from the file's
+//! path, size and date, so a changed file gets a new one. Made only when asked
+//! (SSD wear).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -252,9 +260,11 @@ impl Job {
 }
 
 /// Starts making a proxy of `path`'s video stream `stream` (`dur` seconds)
-/// on its own thread at `proxy_h` lines. `hw`: use the graphics card's H.264
-/// encoder when there is one. The height is locked for the file name and size
-/// so a later preview-quality change cannot rename a job mid-encode.
+/// on its own thread at `proxy_h` lines. `hw`: prefer the graphics card's
+/// H.264 encoder; when false, still make an MP4 with Tiephoid's own H.264
+/// (JPEG `.tiepx` only if MP4 cannot open — see module docs). The height is
+/// locked for the file name and size so a later preview-quality change cannot
+/// rename a job mid-encode.
 pub fn start_at(media: u64, path: PathBuf, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool, proxy_h: usize, cap_gb: f32) -> Job {
     let proxy_h = proxy_h.max(2);
     let job = Job {
@@ -278,8 +288,57 @@ pub fn start_at(media: u64, path: PathBuf, stream: usize, codec: crate::media::C
 
 /// Where a frame of the proxy goes.
 enum Out {
-    Hw(crate::platform::hwenc::Mp4Writer),
-    Own(crate::media::tiepx::Writer),
+    Mp4(crate::platform::hwenc::Mp4Writer),
+    Jpeg(crate::media::tiepx::Writer),
+}
+
+/// Opens the proxy writer: MP4 first (HW when `hw`, else own H.264); JPEG only
+/// when forced or MP4 open fails. Returns `(writer, part path, final path)`.
+fn open_out(d: &Path, s: &str, pw: usize, ph: usize, fps: f64, hw: bool) -> Result<(Out, PathBuf, PathBuf), String> {
+    let force_jpeg = std::env::var_os("TIEPHOID_PROXY_JPEG").is_some();
+    if !force_jpeg {
+        let part = d.join(format!("{s}.part.mp4"));
+        let fin = d.join(format!("{s}.mp4"));
+        let es = crate::platform::hwenc::EncodeSettings {
+            width: pw,
+            height: ph,
+            fps_num: (fps * 1000.0).round() as u32,
+            fps_den: 1000,
+            video_bitrate: 1_000_000,
+            audio_bitrate: 96_000,
+            audio: false,
+            codec: crate::platform::hwenc::VideoCodec::H264,
+            // Prefer the card when `hw`; otherwise own H.264 MP4 (still not JPEG).
+            own_encoder: !hw,
+            sound_names: Vec::new(),
+        };
+        // While opening, match the job's `hw` to the process flag Mp4Writer reads
+        // (prefs usually already match; this keeps HW first if something else
+        // flipped the flag).
+        let prev = crate::platform::hw_encode_enabled();
+        if hw {
+            crate::platform::set_hw_encode(true);
+        }
+        let opened = crate::platform::hwenc::Mp4Writer::create(&part, &es);
+        crate::platform::set_hw_encode(prev);
+        match opened {
+            Ok(w) => {
+                let kind = if w.using_hardware() { "hardware H.264 MP4" } else { "own H.264 MP4" };
+                eprintln!("proxy: writing {kind}");
+                return Ok((Out::Mp4(w), part, fin));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&part);
+                eprintln!("proxy: MP4 open failed ({e}); falling back to JPEG .tiepx");
+            }
+        }
+    } else {
+        eprintln!("proxy: TIEPHOID_PROXY_JPEG=1 — using JPEG .tiepx");
+    }
+    let part = d.join(format!("{s}.part.tiepx"));
+    let fin = d.join(format!("{s}.tiepx"));
+    let w = crate::media::tiepx::Writer::create(&part, pw, ph, fps).map_err(|e| e.to_string())?;
+    Ok((Out::Jpeg(w), part, fin))
 }
 
 fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bool, proxy_h: usize, cap_gb: f32, progress: &AtomicU32, cancel: &AtomicBool) -> Result<PathBuf, String> {
@@ -297,33 +356,7 @@ fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bo
     let fps = if st.fps > 1.0 { st.fps.min(60.0) } else { 30.0 };
     let s = stem_at(path, stream, proxy_h).ok_or("cannot read the file")?;
     let mut reader = super::export::FrameReader::open(path, stream, codec)?;
-    // The graphics card's encoder (small files), else Tiephoid's own format.
-    let mut out = None;
-    let mut part = d.join(format!("{s}.part.mp4"));
-    let mut fin = d.join(format!("{s}.mp4"));
-    if hw && crate::platform::hwenc::VideoCodec::H264.available() {
-        let es = crate::platform::hwenc::EncodeSettings {
-            width: pw,
-            height: ph,
-            fps_num: (fps * 1000.0).round() as u32,
-            fps_den: 1000,
-            video_bitrate: 1_000_000,
-            audio_bitrate: 96_000,
-            audio: false,
-            codec: crate::platform::hwenc::VideoCodec::H264,
-            own_encoder: false,
-            sound_names: Vec::new(),
-        };
-        if let Ok(w) = crate::platform::hwenc::Mp4Writer::create(&part, &es) {
-            out = Some(Out::Hw(w));
-        }
-    }
-    if out.is_none() {
-        part = d.join(format!("{s}.part.tiepx"));
-        fin = d.join(format!("{s}.tiepx"));
-        out = Some(Out::Own(crate::media::tiepx::Writer::create(&part, pw, ph, fps).map_err(|e| e.to_string())?));
-    }
-    let mut out = out.ok_or("no proxy writer")?;
+    let (mut out, part, fin) = open_out(&d, &s, pw, ph, fps, hw)?;
     let mut buf = vec![0u8; pw * ph * 3 / 2];
     let mut n: u64 = 0;
     let res: Result<(), String> = (|| {
@@ -340,8 +373,8 @@ fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bo
             let Some(f) = reader.frame_at(t)? else { break };
             super::export::draw_fit_pub(f, &mut buf, pw, ph);
             match &mut out {
-                Out::Hw(w) => w.video(&buf, n)?,
-                Out::Own(w) => {
+                Out::Mp4(w) => w.video(&buf, n)?,
+                Out::Jpeg(w) => {
                     let (y, rest) = buf.split_at(pw * ph);
                     let (u, v) = rest.split_at(pw * ph / 4);
                     let jpg = crate::media::jpeg_enc::encode_i420(y, u, v, pw, ph, 50);
@@ -359,12 +392,16 @@ fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bo
         Ok(())
     })();
     let done = match out {
-        Out::Hw(w) => res.and_then(|_| w.finish()),
-        Out::Own(w) => res.and_then(|_| w.finish().map_err(|e| e.to_string())),
+        Out::Mp4(w) => res.and_then(|_| w.finish()),
+        Out::Jpeg(w) => res.and_then(|_| w.finish().map_err(|e| e.to_string())),
     };
     match done {
         Ok(()) if n > 0 => {
             std::fs::rename(&part, &fin).map_err(|e| e.to_string())?;
+            // Same stem may still have an old JPEG proxy; prefer the MP4.
+            if fin.extension().and_then(|e| e.to_str()) == Some("mp4") {
+                let _ = std::fs::remove_file(fin.with_extension("tiepx"));
+            }
             progress.store(1000, Ordering::Relaxed);
             Ok(fin)
         }
@@ -430,7 +467,8 @@ mod tests {
     }
 
     /// Making real proxies: TIEPHOID_PROXY_FILE=<video> cargo test --release
-    /// real_proxies -- --nocapture (both kinds; times and sizes printed).
+    /// real_proxies -- --nocapture (HW MP4, own H.264 MP4; times and sizes printed).
+    /// Optional: TIEPHOID_PROXY_JPEG=1 also exercises the JPEG fallback.
     #[test]
     fn real_proxies() {
         let Ok(f) = std::env::var("TIEPHOID_PROXY_FILE") else { return };
@@ -442,6 +480,7 @@ mod tests {
             let t0 = std::time::Instant::now();
             let (prog, cancel) = (AtomicU32::new(0), AtomicBool::new(false));
             let out = make(&path, st.index, st.codec, info.duration, hw, height(), 200.0, &prog, &cancel).unwrap();
+            assert_eq!(out.extension().and_then(|e| e.to_str()), Some("mp4"), "GPU-first proxies are MP4 unless JPEG is forced: {}", out.display());
             let size = std::fs::metadata(&out).unwrap().len();
             println!("{}: {:.1} s for {:.1} s of video, {:.1} MB ({:.2} MB a minute)", out.display(), t0.elapsed().as_secs_f64(), info.duration, size as f64 / 1e6, size as f64 / 1e6 / (info.duration / 60.0));
             let idx = crate::media::video::build_key_index(&out, 0).unwrap();
@@ -451,6 +490,21 @@ mod tests {
             assert_eq!(find(&path).map(|x| x.0), Some(out.clone()));
         }
         let _ = delete(&path);
+    }
+
+    #[test]
+    fn open_out_prefers_mp4() {
+        let d = std::env::temp_dir().join(format!("tie-proxy-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (out, _part, fin) = open_out(&d, "stem", 64, 36, 10.0, true).expect("mp4 open");
+        assert!(matches!(out, Out::Mp4(_)), "expected MP4 writer");
+        assert_eq!(fin.extension().and_then(|e| e.to_str()), Some("mp4"));
+        // Finish / drop so Windows can delete the partial.
+        if let Out::Mp4(w) = out {
+            let _ = w.finish();
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
 
