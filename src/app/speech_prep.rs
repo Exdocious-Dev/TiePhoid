@@ -1,9 +1,12 @@
-//! Training-only speech audio clean-up.
+//! Speech train-prep helpers and edit-bench variants.
 //!
-//! Uses the same audio effects as the editor (`audiofx`, `denoise`,
-//! `audiorepair`) to make speech clearer for ASR training. The cleaned
-//! WAV is for `--train-speech` / `.tielist` only — it never writes into a
-//! project, and export / the sequence stay untouched.
+//! Wall-clock 16 kHz mono for `.tielist` labeling. The **matched STT domain**
+//! (`media::speech::stt_preprocess`, ~0.90× `speed_090`) is applied later at
+//! every train-load and transcription entry — not baked into these WAVs — so
+//! times stay wall-clock and train/decode stay identical.
+//!
+//! Optional editor FX (`audiofx`, `denoise`, `audiorepair`) remain available
+//! for experiments (`mild_prep`, etc.); they are not the matched default.
 
 use super::audiofx::{self, AudioFx, FxState};
 use super::denoise;
@@ -57,20 +60,7 @@ pub fn load_48k_stereo(path: &Path, stream: Option<usize>) -> Result<Vec<f32>, S
 }
 
 fn resample_linear(x: &[f32], from: u32, to: u32) -> Vec<f32> {
-    if from == to || x.is_empty() {
-        return x.to_vec();
-    }
-    let n = (x.len() as f64 * to as f64 / from as f64).round() as usize;
-    let mut out = vec![0f32; n];
-    for (i, o) in out.iter_mut().enumerate() {
-        let t = i as f64 * from as f64 / to as f64;
-        let j = t.floor() as usize;
-        let f = (t - j as f64) as f32;
-        let a = x[j.min(x.len() - 1)];
-        let b = x[(j + 1).min(x.len() - 1)];
-        *o = a + (b - a) * f;
-    }
-    out
+    speech::resample_linear(x, from, to)
 }
 
 /// Noise profile from evenly spaced mono windows across interleaved stereo.
@@ -147,11 +137,16 @@ pub fn write_wav_mono_16k(path: &Path, pcm: &[f32]) -> Result<(), String> {
     std::fs::write(path, v).map_err(|e| e.to_string())
 }
 
-/// Load → clean with train preset → write 16 kHz mono WAV. Returns seconds.
+/// Load → 16 kHz mono (optional mild FX) → write **wall-clock** WAV.
+/// Matched `stt_preprocess` (`speed_090`) is *not* baked in: `--train-speech`
+/// and `--transcribe` apply it at the model boundary so `.tielist` times stay
+/// wall-clock and train/decode match. Returns seconds.
 pub fn prep_file(input: &Path, output: &Path, stream: Option<usize>) -> Result<f64, String> {
     let stereo = load_48k_stereo(input, stream)?;
-    let fx = train_voice_fx();
-    let pcm = clean_48k_to_16k(&stereo, fx);
+    // Wall-clock only. Mild FX left off by default (OBS sweep: heavy clean hurt;
+    // matched domain is speed_090 at train/decode, not denoise/gate).
+    let mono48: Vec<f32> = (0..stereo.len() / 2).map(|i| (stereo[i * 2] + stereo[i * 2 + 1]) * 0.5).collect();
+    let pcm = speech::resample_16k(&mono48, 48_000);
     let secs = pcm.len() as f64 / RATE as f64;
     write_wav_mono_16k(output, &pcm)?;
     Ok(secs)
@@ -213,9 +208,9 @@ pub fn edit_mono_16k(pcm: &[f32], id: &str) -> Vec<f32> {
             }
             out
         }
-        // Simple resample: changes duration and pitch together (no separate pitch shifter).
-        "speed_090" => resample_linear(pcm, 10, 11), // ~0.9× rate → longer, lower
-        "speed_110" => resample_linear(pcm, 11, 10), // ~1.1× rate → shorter, higher
+        // Same ratios as `speech::stt_preprocess` / STT_SPEED_* (pitch shifts with rate).
+        "speed_090" => speech::stt_preprocess(pcm),
+        "speed_110" => resample_linear(pcm, speech::STT_SPEED_TO, speech::STT_SPEED_FROM),
 
         "gain_p6" => pcm
             .iter()
@@ -286,6 +281,10 @@ pub fn read_tielist(path: &Path) -> Result<Vec<Seg>, String> {
 }
 
 /// Build training utterances by editing each segment's PCM, then featurising.
+///
+/// Edit-bench is an *experiment* path: it does **not** also run `stt_preprocess`
+/// (that would double-apply when `edit_id` is `speed_090`). Production
+/// `--train-speech` always preprocesses at load instead.
 pub fn utts_for_edit(pcm16: &[f32], segs: &[Seg], edit_id: &str) -> Vec<crate::media::speech::Utt> {
     let mut all = Vec::new();
     for s in segs {
@@ -329,6 +328,16 @@ mod tests {
         assert!(fx.gate.is_none(), "gate off until models train on gated audio");
         assert!(fx.declick.is_some());
         assert!(fx.space.is_none(), "train prep must not add space/fun FX");
+    }
+
+    #[test]
+    fn speed_090_edit_matches_shared_stt_preprocess() {
+        let pcm: Vec<f32> = (0..RATE).map(|i| (i as f32 * 0.02).sin() * 0.3).collect();
+        let a = speech::stt_preprocess(&pcm);
+        let edited = edit_mono_16k(&pcm, "speed_090");
+        assert_eq!(edited, a);
+        // ~0.9× → longer by 11/10.
+        assert!((a.len() as f64 / pcm.len() as f64 - 1.1).abs() < 0.02);
     }
 
     #[test]

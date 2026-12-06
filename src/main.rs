@@ -1295,13 +1295,14 @@ fn prep_speech_train(args: &[String]) -> i32 {
     }
     let (Some(input), Some(output)) = (paths.first(), paths.get(1)) else {
         eprintln!("usage: tiephoid --prep-speech-train <audio|video> <out.wav> [--stream N]");
-        eprintln!("  Training-only render: rumble cut, noise reduction, de-esser, compressor,");
-        eprintln!("  limiter, click removal, noise gate, optional hum. Sequence/export untouched.");
+        eprintln!("  Writes wall-clock 16 kHz mono for .tielist labeling. Matched STT domain");
+        eprintln!("  (speed_090) is applied automatically by --train-speech / --transcribe.");
+        eprintln!("  Sequence/export untouched.");
         return 2;
     };
     match app::speech_prep::prep_file(std::path::Path::new(input), std::path::Path::new(output), stream) {
         Ok(secs) => {
-            println!("wrote {output} ({secs:.1} s, 16 kHz mono) for speech training only");
+            println!("wrote {output} ({secs:.1} s, 16 kHz mono wall-clock); STT speed_090 at train/decode");
             0
         }
         Err(e) => {

@@ -24,6 +24,64 @@ pub const VOCAB: usize = 29;
 pub const FRAME: f64 = 0.02;
 
 // ---------------------------------------------------------------------------
+// Matched STT preprocess (train load + transcription must stay identical)
+//
+// 2026-12-05 OBS conditioning sweep: time-stretch ~0.90× (`speed_090`) was the
+// best WER domain shift. Apply it on *every* path into features / CTC decode so
+// train and recognition hear the same audio. Wall-clock times are recovered with
+// `stt_time_to_source`. Stochastic augs such as `add_noise` stay train-only
+// extras (see `app::speech_prep`) — they must not run at decode.
+
+/// Numerator / denominator of the matched speed (`from`/`to` for linear resample).
+/// `10/11` ≈ 0.909× playback (longer, lower) — same ratio as edit-bench `speed_090`.
+pub const STT_SPEED_FROM: u32 = 10;
+pub const STT_SPEED_TO: u32 = 11;
+
+fn stt_prep_enabled() -> bool {
+    // Escape for old `.tiem` weights trained without this domain, or A/B tests.
+    // When set, train *and* decode skip the stretch (still matched).
+    std::env::var_os("TIEPHOID_STT_NOPREP").is_none()
+}
+
+/// Wall-clock seconds per one second of preprocessed audio (`FROM/TO`).
+pub fn stt_time_to_source(t_preprocessed: f64) -> f64 {
+    if !stt_prep_enabled() {
+        return t_preprocessed;
+    }
+    t_preprocessed * (STT_SPEED_FROM as f64 / STT_SPEED_TO as f64)
+}
+
+/// Linear resample used by the matched STT domain (and edit-bench speed edits).
+pub fn resample_linear(x: &[f32], from: u32, to: u32) -> Vec<f32> {
+    if from == to || x.is_empty() {
+        return x.to_vec();
+    }
+    let n = (x.len() as f64 * to as f64 / from as f64).round() as usize;
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = vec![0f32; n];
+    for (i, o) in out.iter_mut().enumerate() {
+        let t = i as f64 * from as f64 / to as f64;
+        let j = t.floor() as usize;
+        let f = (t - j as f64) as f32;
+        let a = x[j.min(x.len() - 1)];
+        let b = x[(j + 1).min(x.len() - 1)];
+        *o = a + (b - a) * f;
+    }
+    out
+}
+
+/// Shared preprocess before mel features / CTC: `speed_090` stretch.
+/// Call this on wall-clock 16 kHz mono at every train and transcription entry.
+pub fn stt_preprocess(pcm_16k: &[f32]) -> Vec<f32> {
+    if !stt_prep_enabled() {
+        return pcm_16k.to_vec();
+    }
+    resample_linear(pcm_16k, STT_SPEED_FROM, STT_SPEED_TO)
+}
+
+// ---------------------------------------------------------------------------
 // Features
 
 fn fft(re: &mut [f32], im: &mut [f32]) {
@@ -837,9 +895,11 @@ pub fn transcribe(model: &Model, pcm: &[f32], cancel: &AtomicBool) -> Vec<Word> 
     transcribe_with(model, pcm, cancel, &|_| {})
 }
 
-/// One piece's words (times from the piece's start).
+/// One piece's words (times from the piece's start, **wall-clock**).
+/// Applies `stt_preprocess` so decode matches the train domain.
 fn transcribe_piece(model: &Model, pcm: &[f32]) -> Vec<Word> {
-    let (f, t) = features(pcm);
+    let pcm = stt_preprocess(pcm);
+    let (f, t) = features(&pcm);
     if t <= 10 {
         return Vec::new();
     }
@@ -855,6 +915,13 @@ fn transcribe_piece(model: &Model, pcm: &[f32]) -> Vec<Word> {
         }
     }
     mark_unsure(words, &logits, to)
+        .into_iter()
+        .map(|w| Word {
+            start: stt_time_to_source(w.start),
+            end: stt_time_to_source(w.end),
+            ..w
+        })
+        .collect()
 }
 
 /// As `transcribe`, reporting the share done (0..1) as pieces finish. The
@@ -1099,9 +1166,11 @@ fn featurise(work: Vec<(String, Vec<u8>)>, texts: &Texts, all: &mut Vec<Utt>) ->
                             let c = chn.max(1) as usize;
                             let mono: Vec<f32> = s.chunks_exact(c).map(|v| v.iter().sum::<f32>() / c as f32).collect();
                             let pcm = resample_16k(&mono, rate);
+                            // Length gate on wall-clock audio; stretch happens next.
                             if pcm.len() > 16 * RATE || pcm.len() < RATE / 2 {
                                 return None;
                             }
+                            let pcm = stt_preprocess(&pcm);
                             let (f, t) = features(&pcm);
                             let labels = labels(&text);
                             if t / 2 < labels.len() + 4 {
@@ -1255,10 +1324,12 @@ fn load_list(path: &Path, all: &mut Vec<Utt>, log: &dyn Fn(&str)) {
         }
         let pcm = &audio[&key];
         let (i0, i1) = (((a * RATE as f64) as usize).min(pcm.len()), ((b * RATE as f64) as usize).min(pcm.len()));
+        // `.tielist` times are wall-clock on the source WAV; stretch after the cut.
         if i1 <= i0 || i1 - i0 > 16 * RATE || i1 - i0 < RATE / 2 {
             continue;
         }
-        let (feat, t) = features(&pcm[i0..i1]);
+        let pcm = stt_preprocess(&pcm[i0..i1]);
+        let (feat, t) = features(&pcm);
         let labels = labels(&clean);
         if t / 2 < labels.len() + 4 {
             continue;
@@ -1861,6 +1932,31 @@ mod half_tests {
             assert!(m.params() > 0 && m.norm);
         }
         assert!(Lm::from_bytes(BUILTIN_WORDS).expect("built-in word list").len() > 1000);
+    }
+}
+
+#[cfg(test)]
+mod stt_prep_tests {
+    use super::*;
+
+    #[test]
+    fn speed_090_length_and_time_map() {
+        let pcm: Vec<f32> = (0..RATE).map(|i| (i as f32 * 0.03).sin() * 0.25).collect();
+        let out = stt_preprocess(&pcm);
+        let ratio = out.len() as f64 / pcm.len() as f64;
+        assert!((ratio - STT_SPEED_TO as f64 / STT_SPEED_FROM as f64).abs() < 0.02, "ratio {ratio}");
+        assert!((stt_time_to_source(1.1) - 1.0).abs() < 0.02);
+        // Round-trip length: stretch then map duration back ≈ source.
+        let dur_out = out.len() as f64 / RATE as f64;
+        assert!((stt_time_to_source(dur_out) - 1.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn edit_bench_speed_090_uses_same_ratio() {
+        let pcm: Vec<f32> = (0..8000).map(|i| (i as f32 * 0.01).sin()).collect();
+        let a = stt_preprocess(&pcm);
+        let b = resample_linear(&pcm, 10, 11);
+        assert_eq!(a, b);
     }
 }
 
