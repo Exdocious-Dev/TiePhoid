@@ -104,8 +104,10 @@ enum Page {
     Options,
     /// Choosing the folder: where it is, the new folder being named.
     Browse { cur: std::path::PathBuf, naming: Option<TextField>, scroll: i32 },
-    /// An install with administrator rights running: its outcome comes in this file.
-    Working(std::path::PathBuf),
+    /// An install with administrator rights running: its outcome comes in this file;
+    /// `exe` is the program to offer launching when it finishes (the Options page's
+    /// path is often wrong after Update / Repair, so it is remembered here).
+    Working { result: std::path::PathBuf, exe: std::path::PathBuf },
     /// How it went (and the installed program, to start).
     Done(Result<String, String>, Option<std::path::PathBuf>),
     /// Help > Uninstall: asks first (it can't be undone); `sure` is the tick.
@@ -210,7 +212,7 @@ impl InstallDialog {
     /// window is only this dialog (and its title bar).
     pub fn wanted_size(&self, s: i32, bar_h: i32) -> (i32, i32) {
         let (w, h) = match self.page {
-            Page::Welcome | Page::Working(_) | Page::Done(..) | Page::Removed(_) => (560, 300),
+            Page::Welcome | Page::Working { .. } | Page::Done(..) | Page::Removed(_) => (560, 300),
             Page::Uninstall { .. } => (640, 400),
             Page::Existing { .. } => (640, 400),
             _ => (780, 640),
@@ -220,7 +222,7 @@ impl InstallDialog {
 
     /// Still installing with administrator rights (keep drawing frames).
     pub fn busy(&self) -> bool {
-        matches!(self.page, Page::Working(_))
+        matches!(self.page, Page::Working { .. })
     }
 
     /// What the right-hand button offers: Update (an older one is installed),
@@ -239,16 +241,31 @@ impl InstallDialog {
         Ok(Plan { dir, everyone: self.place == Place::Everyone, data_beside: self.data_beside, start_menu: self.start_menu, desktop: self.desktop, associate: true })
     }
 
+    /// The program file for a plan (or the installed one, or this running copy).
+    fn program_exe(plan: &Plan) -> std::path::PathBuf {
+        plan.dir.join(if cfg!(windows) { "tiephoid.exe" } else { "tiephoid" })
+    }
+
+    /// Where "Launch Tiephoid" should start after a successful install / update / repair.
+    fn launch_exe(&self, preferred: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+        preferred
+            .filter(|e| e.is_file())
+            .map(|p| p.to_path_buf())
+            .or_else(|| self.installed.as_ref().map(|i| Self::program_exe(&i.plan)).filter(|e| e.is_file()))
+            .or_else(|| self.plan().ok().map(|p| Self::program_exe(&p)).filter(|e| e.is_file()))
+            .or_else(|| std::env::current_exe().ok().filter(|e| e.is_file()))
+    }
+
     /// Runs the install (or update) of `plan`: done now, or waiting for the
     /// administrator copy.
     fn start(&mut self, plan: Plan) {
-        let exe = plan.dir.join(if cfg!(windows) { "tiephoid.exe" } else { "tiephoid" });
+        let exe = Self::program_exe(&plan);
         self.page = match install::request_replace(&plan, self.replace.as_ref(), self.migrate) {
             Asked::Done(r) => {
                 let ok = r.is_ok();
                 Page::Done(r, ok.then_some(exe))
             }
-            Asked::Waiting(f) => Page::Working(f),
+            Asked::Waiting(f) => Page::Working { result: f, exe },
         };
     }
 
@@ -270,7 +287,7 @@ impl InstallDialog {
         let b = if self.in_app {
             // Over the editor (Help > Install).
             ui.c.fill_rect(full, with_alpha(0, 140));
-            let small = matches!(self.page, Page::Welcome | Page::Working(_) | Page::Done(..) | Page::Removed(_) | Page::Uninstall { .. });
+            let small = matches!(self.page, Page::Welcome | Page::Working { .. } | Page::Done(..) | Page::Removed(_) | Page::Uninstall { .. });
             let w = (if small { 560 } else { 760 } * s).min(full.w - 30 * s);
             let h = (if small { 300 } else { 620 } * s).min(full.h - 30 * s);
             full.center_sized(w, h)
@@ -593,13 +610,13 @@ impl InstallDialog {
                     out = o;
                 }
             }
-            Page::Working(ref f) => {
+            Page::Working { ref result, ref exe } => {
                 ui.c.text(inner.x, inner.y, "Installing...", 2 * s, th.text);
                 ui.text_wrap(Rect::new(inner.x, inner.y + 50 * s, inner.w, 3 * rh), "Windows asks for administrator rights to install for everyone: answer its prompt to carry on.", th.text_dim);
-                if let Some(r) = install::read_result(f) {
-                    let exe = self.plan().ok().map(|p| p.dir.join(if cfg!(windows) { "tiephoid.exe" } else { "tiephoid" })).or_else(|| self.installed.as_ref().map(|i| i.plan.dir.join("tiephoid.exe")));
+                if let Some(r) = install::read_result(result) {
                     let ok = r.is_ok();
-                    self.page = Page::Done(r, exe.filter(|_| ok));
+                    let launch = ok.then(|| exe.clone());
+                    self.page = Page::Done(r, launch);
                 }
             }
             Page::Uninstall { sure } => {
@@ -645,16 +662,24 @@ impl InstallDialog {
                 }
             }
             Page::Done(ref r, ref exe) => {
-                let (title, msg, ok) = match r {
-                    Ok(m) => ("Tiephoid is installed", m.clone(), true),
-                    Err(e) => ("Tiephoid wasn't installed", e.clone(), false),
+                let title = match (r.is_ok(), self.install_label()) {
+                    (true, "Update") => "Tiephoid is updated",
+                    (true, "Repair") => "Tiephoid is repaired",
+                    (true, _) => "Tiephoid is installed",
+                    (false, _) => "Tiephoid wasn't installed",
                 };
+                let msg = match r {
+                    Ok(m) => m.clone(),
+                    Err(e) => e.clone(),
+                };
+                let ok = r.is_ok();
                 ui.c.text(inner.x, inner.y, title, 2 * s, th.text);
                 ui.text_wrap(Rect::new(inner.x, inner.y + 50 * s, inner.w, 5 * rh), &msg, if ok { th.text_dim } else { th.warn_text });
-                let exe = exe.clone();
                 if ok {
-                    if let Some(e) = exe.filter(|e| e.is_file()) {
-                        ui.tip(right(0), "Starts the installed Tiephoid and closes this window");
+                    // Prefer the path remembered from the install / update; fall back so
+                    // Update / Repair (especially after the administrator step) still offers Launch.
+                    if let Some(e) = self.launch_exe(exe.as_deref()) {
+                        ui.tip(right(0), "Starts Tiephoid and closes this window");
                         if ui.accent_button(id("inst-start"), right(0), "Launch Tiephoid") {
                             out = InstallUi::StartInstalled(e);
                         }

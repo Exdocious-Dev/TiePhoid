@@ -7,6 +7,33 @@
 
 use super::editor::{Clip, TrackKind};
 use super::transitions::{shot_at, Shot};
+use std::cell::Cell;
+
+thread_local! {
+    /// When true, placement / look sample orange keys and blue social keys together
+    /// (social export). Normal preview and normal export leave this false so
+    /// social keys never affect the main picture.
+    static SOCIAL_COMPOSE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `f` with social (blue) keyframes included in `keyed` / `keyed_fx`.
+pub fn with_social_keys<R>(on: bool, f: impl FnOnce() -> R) -> R {
+    SOCIAL_COMPOSE.with(|c| {
+        let prev = c.replace(on);
+        let r = f();
+        c.set(prev);
+        r
+    })
+}
+
+/// Set social compose for the current thread (export job start / end).
+pub fn set_social_compose(on: bool) {
+    SOCIAL_COMPOSE.with(|c| c.set(on));
+}
+
+fn social_compose() -> bool {
+    SOCIAL_COMPOSE.with(|c| c.get())
+}
 
 /// Where and how a clip's picture sits in the frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -411,17 +438,14 @@ impl XfKey {
     }
 }
 
-/// Clip `c`'s placement at timeline time `t` with its keyframes (before any
-/// in / out animation): the first key's values before it, the last's after,
-/// eased in between.
-pub fn keyed(c: &Clip, t: f64) -> Transform {
-    let mut x = c.xf;
-    if c.keys.is_empty() {
+/// Sample placement from one key lane onto `base`.
+fn sample_place(keys: &[XfKey], base: &Transform, s: f64) -> Transform {
+    let mut x = *base;
+    if keys.is_empty() {
         return x;
     }
-    let s = c.src_at(t);
-    let i = c.keys.partition_point(|k| k.src <= s);
-    match (i.checked_sub(1).map(|j| &c.keys[j]), c.keys.get(i)) {
+    let i = keys.partition_point(|k| k.src <= s);
+    match (i.checked_sub(1).map(|j| &keys[j]), keys.get(i)) {
         (Some(a), Some(b)) if b.src > a.src => {
             let f = ((s - a.src) / (b.src - a.src)).clamp(0.0, 1.0) as f32;
             let e = f * f * (3.0 - 2.0 * f);
@@ -444,23 +468,62 @@ pub fn keyed(c: &Clip, t: f64) -> Transform {
     x
 }
 
-/// Clip `c`'s picture settings at timeline time `t` with its keyframes
-/// (eased between them like the placement).
-pub fn keyed_fx(c: &Clip, t: f64) -> super::videofx::VideoFx {
-    if c.keys.is_empty() {
-        return c.vfx.clone();
+fn sample_fx(keys: &[XfKey], base: &super::videofx::VideoFx, s: f64) -> super::videofx::VideoFx {
+    if keys.is_empty() {
+        return base.clone();
     }
-    let s = c.src_at(t);
-    let i = c.keys.partition_point(|k| k.src <= s);
-    match (i.checked_sub(1).map(|j| &c.keys[j]), c.keys.get(i)) {
+    let i = keys.partition_point(|k| k.src <= s);
+    match (i.checked_sub(1).map(|j| &keys[j]), keys.get(i)) {
         (Some(a), Some(b)) if b.src > a.src => {
             let f = ((s - a.src) / (b.src - a.src)).clamp(0.0, 1.0) as f32;
             a.fx.lerp(&b.fx, f * f * (3.0 - 2.0 * f))
         }
         (Some(a), _) => a.fx.clone(),
         (None, Some(b)) => b.fx.clone(),
-        (None, None) => c.vfx.clone(),
+        (None, None) => base.clone(),
     }
+}
+
+/// Clip `c`'s placement at timeline time `t` with its keyframes (before any
+/// in / out animation): the first key's values before it, the last's after,
+/// eased in between. With [`with_social_keys`], orange and blue lanes compound
+/// (blue framing on top of orange when both exist; either alone if only one).
+pub fn keyed(c: &Clip, t: f64) -> Transform {
+    let s = c.src_at(t);
+    let orange = sample_place(&c.keys, &c.xf, s);
+    if !social_compose() || c.social_keys.is_empty() {
+        return orange;
+    }
+    if c.keys.is_empty() {
+        return sample_place(&c.social_keys, &c.xf, s);
+    }
+    // Both lanes: keep orange opacity / mask defaults, overwrite framing from blue.
+    let social = sample_place(&c.social_keys, &c.xf, s);
+    let mut x = orange;
+    x.x = social.x;
+    x.y = social.y;
+    x.scale = social.scale;
+    x.crop = social.crop;
+    x.rot = social.rot;
+    if social.mask.is_some() {
+        x.mask = social.mask;
+    }
+    x
+}
+
+/// Clip `c`'s picture settings at timeline time `t` with its keyframes
+/// (eased between them like the placement). Social export compounds like
+/// placement: orange look when present, else blue.
+pub fn keyed_fx(c: &Clip, t: f64) -> super::videofx::VideoFx {
+    let s = c.src_at(t);
+    let orange = sample_fx(&c.keys, &c.vfx, s);
+    if !social_compose() || c.social_keys.is_empty() {
+        return orange;
+    }
+    if c.keys.is_empty() {
+        return sample_fx(&c.social_keys, &c.vfx, s);
+    }
+    orange
 }
 
 /// Sets (or adds) clip `c`'s keyframe at timeline time `t` to placement `x`
@@ -864,7 +927,7 @@ mod tests {
     use super::*;
 
     fn clip(id: u64, track: usize, xf: Transform) -> Clip {
-        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None, ramp: Vec::new(),
+        Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), social_keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None, ramp: Vec::new(),
             id,
             media: id,
             stream: 0,

@@ -231,13 +231,12 @@ impl Editor {
             .collect();
         keys.dedup_by(|b, a| (a.x - b.x).abs() < 1e-4 && (b.src - a.src) < 1.0);
         let n = keys.len();
-        self.record_edit("Reframe for vertical");
+        self.record_edit("Reframe for vertical (social)");
         let c = &mut self.clips[i];
-        c.xf.scale = scale;
-        c.xf.y = 0.0;
-        c.keys = keys;
-        let how = if seq > VERTICAL + 0.01 { "export it with a vertical size and Fill the frame (e.g. the Shorts / Reels / TikTok preset)" } else { "it fills the frame" };
-        format!("Reframed for vertical: {n} keyframes follow the subject ({how}); drag a keyframe to adjust, one undo takes it back")
+        // Blue social lane: normal export ignores these; export a shot to use them.
+        c.social_keys = keys;
+        let how = "export a shot / social area (vertical + fill) to use the blue keys; normal export ignores them";
+        format!("Reframed for vertical: {n} social (blue) keyframes follow the subject ({how}); one undo takes them back")
     }
 }
 
@@ -332,11 +331,12 @@ mod tests {
         let msg = e.apply_reframe(id, &looks);
         assert!(msg.starts_with("Reframed"), "{msg}");
         let c = e.clip(id).unwrap();
-        assert!(c.keys.len() >= 5);
-        let first = c.keys.first().unwrap().x;
-        let last = c.keys.last().unwrap().x;
+        assert!(c.keys.is_empty(), "orange lane untouched");
+        assert!(c.social_keys.len() >= 5);
+        let first = c.social_keys.first().unwrap().x;
+        let last = c.social_keys.last().unwrap().x;
         assert!(first > 0.1 && last < -0.1, "subject on the left: the clip moves right ({first}), then left ({last})");
         e.undo();
-        assert!(e.clip(id).unwrap().keys.is_empty());
+        assert!(e.clip(id).unwrap().social_keys.is_empty());
     }
 }

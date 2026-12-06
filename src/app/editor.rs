@@ -25,6 +25,8 @@ pub enum Tool {
     Duck,
     /// Drag across the timeline to highlight that stretch.
     Highlight,
+    /// Drag across the timeline to mark a Social (range for Shorts / Reels / vertical export).
+    Shot,
     /// Drag across a clip for a speed ramp there; click to add one or a point on it.
     Speed,
     /// Click a clip to keyframe its picture as it is at that moment.
@@ -44,6 +46,7 @@ impl Tool {
             Tool::Suggest => "Suggest cut",
             Tool::Duck => "Volume zone",
             Tool::Highlight => "Highlight",
+            Tool::Shot => "Social",
             Tool::Speed => "Speed ramp",
             Tool::Keyframe => "Keyframe",
             Tool::Crop => "Crop / position",
@@ -60,6 +63,7 @@ impl Tool {
             Tool::Suggest => "Suggest",
             Tool::Duck => "Volume",
             Tool::Highlight => "Highlight",
+            Tool::Shot => "Social",
             Tool::Speed => "Speed",
             Tool::Keyframe => "Keyframe",
             Tool::Crop => "Crop",
@@ -76,8 +80,9 @@ impl Tool {
             Tool::Suggest => "Drag across the timeline to suggest a cut (open: nothing changes until someone closes its flag).",
             Tool::Duck => "Drag across an audio track for a volume zone there (-12 dB to start; drag its middle up to +12 dB); click for a level point.",
             Tool::Highlight => "Drag across the timeline to highlight that stretch (kept for previews and replays; it shows in the Media Library).",
+            Tool::Shot => "Drag across the timeline to mark a Social (blue strip): a range for Shorts / Reels / vertical export. Vertical / Zoom tracking writes blue keys used only when you export that Social.",
             Tool::Speed => "Drag across a clip for a speed ramp there; click a clip for one around that moment, or click its ramp's line to add a point. Drag the points and the middles; Alt+click a point for its exact moment and speed in the Inspector.",
-            Tool::Keyframe => "Click a clip to keyframe its picture as it is at that moment (position, size, crop, turn, opacity), then change it with the Crop tool or the Inspector. Click a keyframe's diamond to go there; Alt+click removes it.",
+            Tool::Keyframe => "Click a clip to keyframe its picture as it is at that moment (position, size, crop, turn, opacity), then change it with the Crop tool or the Inspector. Click a keyframe's diamond to go there; Alt+click removes it (orange or blue). To clear all Vertical / Zoom (blue) keys: right-click the clip or use Subject > Clear framing keys.",
             Tool::Crop => "On the program preview, the selected clip: drag inside to move it, a corner to resize (Shift: free shape), a side to crop it, Alt+drag to turn it. A keyframed clip changes its keyframe at the playhead. On the timeline it selects like Select.",
         }
     }
@@ -93,6 +98,7 @@ impl Tool {
             Tool::Suggest => ' ',
             Tool::Duck => 'v',
             Tool::Highlight => 'h',
+            Tool::Shot => 'b',
             Tool::Speed => 'g',
             Tool::Keyframe => 'e',
             Tool::Crop => 'c',
@@ -358,6 +364,10 @@ pub struct Clip {
     /// Placement keyframes (position, size, opacity, crop), on moments of the
     /// source, sorted; empty = the placement in `xf` all the way.
     pub keys: Vec<super::compose::XfKey>,
+    /// Social (blue) placement keys: Vertical / Zoom tracking for short-form.
+    /// Normal preview and export ignore these; a social/shot export compounds
+    /// them with `keys` (orange) so the subject stays framed.
+    pub social_keys: Vec<super::compose::XfKey>,
     /// A placed copy of a highlight: (highlight id, placement id, where the
     /// placement starts, the track this clip had in the highlight); id 0 = not one.
     pub hl: (u64, u64, f64, usize),
@@ -485,6 +495,7 @@ struct Snapshot {
     multicam: Vec<u64>,
     titles: Vec<super::titles::Title>,
     highlights: Vec<super::highlights::Highlight>,
+    shots: Vec<super::shots::Shot>,
     compounds: Vec<super::compound::Compound>,
     /// Auto transitions settings and the project seed (picks follow them).
     smooth: super::quiet::SmoothCuts,
@@ -776,8 +787,18 @@ pub struct Editor {
     /// Highlights; one being dragged from the library (id, press point, moved),
     /// and a strip end being dragged on the timeline (id, 0 = start / 1 = end).
     pub highlights: Vec<super::highlights::Highlight>,
+    /// Social shot spans on the timeline (short-form ranges).
+    pub shots: Vec<super::shots::Shot>,
+    /// Shot selected in the export dialog / tracking source list (0 = none).
+    pub shot_sel: Option<u64>,
     pub highlight_drag: Option<(u64, (i32, i32), bool)>,
     pub hl_edge: Option<(u64, u8)>,
+    /// Shot strip end being dragged (id, 0 = start / 1 = end).
+    pub shot_edge: Option<(u64, u8)>,
+    /// Last click on a shot strip (for double-click rename).
+    pub shot_click: Option<(u64, std::time::Instant)>,
+    /// Naming box for a shot: (screen x, y, shot id).
+    pub shot_naming: Option<(i32, i32, u64)>,
     pub hl_click: Option<(u64, std::time::Instant)>,
     /// Captions over the preview / burned into exports.
     pub cap_show: bool,
@@ -959,7 +980,7 @@ impl Default for Editor {
             tracking: None,
             subjects: Vec::new(),
             subject_sel: 0,
-            track_drive: 0,
+            track_drive: 2, // Vertical: lock onto someone in the clip (Overlay needs a sticker above)
             track_set: Default::default(),
             track_drag: None,
             track_fix: None,
@@ -1050,8 +1071,13 @@ impl Default for Editor {
             title_click: None,
             title_menu: None,
             highlights: Vec::new(),
+            shots: Vec::new(),
+            shot_sel: None,
             highlight_drag: None,
             hl_edge: None,
+            shot_edge: None,
+            shot_click: None,
+            shot_naming: None,
             hl_click: None,
             speech: None,
             transcript: Default::default(),
@@ -1152,6 +1178,7 @@ impl Editor {
             || self.title_menu.is_some()
             || self.marker_menu.is_some()
             || self.marker_naming.is_some()
+            || self.shot_naming.is_some()
             || self.area_menu.is_some()
             || self.tr_menu.is_some()
             || self.fx_menu.is_some()
@@ -1333,6 +1360,7 @@ impl Editor {
             compounds: self.compounds.clone(),
             titles: self.titles.clone(),
             highlights: self.highlights.clone(),
+            shots: self.shots.clone(),
             smooth: self.smooth.clone(),
             smooth_seed: self.smooth_seed,
             subjects: self.subjects.clone(),
@@ -1353,6 +1381,10 @@ impl Editor {
         self.compounds = s.compounds;
         self.titles = s.titles;
         self.highlights = s.highlights;
+        self.shots = s.shots;
+        if self.shot_sel.is_some_and(|id| !self.shots.iter().any(|s| s.id == id)) {
+            self.shot_sel = None;
+        }
         self.smooth = s.smooth;
         self.smooth_seed = s.smooth_seed;
         self.subjects = s.subjects;
@@ -2190,7 +2222,7 @@ impl Editor {
 
         let link = self.new_id();
         let mut new_ids = Vec::new();
-        let base = Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None, ramp: Vec::new(),
+        let base = Clip { speed: 1.0, reverse: false, keep_pitch: false, keys: Vec::new(), social_keys: Vec::new(), hl: (0, 0, 0.0, 0), stab: None, ramp: Vec::new(),
             id: 0,
             media,
             stream: 0,

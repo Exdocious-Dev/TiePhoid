@@ -543,6 +543,9 @@ impl Editor {
         for h in &self.highlights {
             Rec::new(&mut o, "highlight").f("id", h.id).s("name", &h.name).f("len", h.len).f("start", h.start).f("end", h.end).end();
         }
+        for s in &self.shots {
+            Rec::new(&mut o, "shot").f("id", s.id).s("name", &s.name).f("start", s.start).f("end", s.end).end();
+        }
         let hl_clips = self.highlights.iter().flat_map(|h| h.clips.iter().map(move |c| (c, Some(h.id))));
         for (c, hl) in self.clips.iter().map(|c| (c, None)).chain(hl_clips) {
             let r = Rec::new(&mut o, "clip")
@@ -574,20 +577,22 @@ impl Editor {
                     r = r.s("mask", &mask_text(m, ","));
                 }
             }
+            let key_text = |keys: &[crate::app::compose::XfKey]| {
+                keys.iter()
+                    .map(|k| {
+                        let f = &k.fx;
+                        format!("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", k.src, k.x, k.y, k.scale, k.opacity, k.crop[0], k.crop[1], k.crop[2], k.crop[3], f.brightness, f.contrast, f.saturation, f.blur, f.sharpen, f.warmth, f.tint, f.shadows, f.highlights, f.vibrance, k.rot, k.gain_db, k.pan)
+                            + &format!(":{}", vfx_text(f).replace(',', ":"))
+                            + &k.mask.map_or(String::new(), |m| format!("|{}", mask_text(&m, ":")))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(";")
+            };
             if !c.keys.is_empty() {
-                r = r.s(
-                    "keys",
-                    &c.keys
-                        .iter()
-                        .map(|k| {
-                            let f = &k.fx;
-                            format!("{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}", k.src, k.x, k.y, k.scale, k.opacity, k.crop[0], k.crop[1], k.crop[2], k.crop[3], f.brightness, f.contrast, f.saturation, f.blur, f.sharpen, f.warmth, f.tint, f.shadows, f.highlights, f.vibrance, k.rot, k.gain_db, k.pan)
-                                + &format!(":{}", vfx_text(f).replace(',', ":"))
-                                + &k.mask.map_or(String::new(), |m| format!("|{}", mask_text(&m, ":")))
-                        })
-                        .collect::<Vec<_>>()
-                        .join(";"),
-                );
+                r = r.s("keys", &key_text(&c.keys));
+            }
+            if !c.social_keys.is_empty() {
+                r = r.s("skeys", &key_text(&c.social_keys));
             }
             if c.hl.0 != 0 {
                 r = r.s("hlcopy", &format!("{}:{}:{}:{}", c.hl.0, c.hl.1, c.hl.2, c.hl.3));
@@ -883,6 +888,11 @@ impl Editor {
                     max_id = max_id.max(id);
                     fresh.highlights.push(crate::app::highlights::Highlight { id, name: f.s("name"), clips: Vec::new(), len: f.f64("len", 0.0), start: f.f64("start", 0.0), end: f.f64("end", 0.0) });
                 }
+                "shot" => {
+                    let id = f.u64("id", 0);
+                    max_id = max_id.max(id);
+                    fresh.shots.push(crate::app::shots::Shot { id, name: f.s("name"), start: f.f64("start", 0.0), end: f.f64("end", 0.0) });
+                }
                 "clip" => {
                     let id = f.u64("id", 0);
                     max_id = max_id.max(id).max(f.u64("link", 0));
@@ -909,6 +919,7 @@ impl Editor {
                             v
                         },
                         keys: parse_keys(&f.s("keys"), &f.get("vfx").map(|v| parse_vfx(&unesc(v))).unwrap_or_default()),
+                        social_keys: parse_keys(&f.s("skeys"), &f.get("vfx").map(|v| parse_vfx(&unesc(v))).unwrap_or_default()),
                         hl: {
                             let hs = f.s("hlcopy");
                             let p: Vec<&str> = hs.split(':').collect();
@@ -1167,6 +1178,16 @@ mod tests {
             c.keep_pitch = true;
         }
         assert!(ed.add_highlight(0.5, 2.5).is_some());
+        let shot_id = ed.add_shot(1.0, 3.0).expect("shot");
+        ed.rename_shot(shot_id, "Shorts A".into());
+        if let Some(c) = ed.clips.iter_mut().find(|c| c.kind == TrackKind::Video) {
+            let fx = c.vfx.clone();
+            c.social_keys.push(crate::app::compose::XfKey::of(
+                c.in_point + 0.2,
+                &crate::app::compose::Transform { x: 0.15, scale: 2.0, ..Default::default() },
+                &fx,
+            ));
+        }
         let text = ed.project_text(None, true);
 
         let mut back = Editor::default();
@@ -1183,6 +1204,13 @@ mod tests {
         assert_eq!(back.highlights.len(), 1);
         assert_eq!(back.highlights[0].clips.len(), ed.highlights[0].clips.len());
         assert_eq!(back.clips.len(), ed.clips.len(), "highlight copies stay out of the timeline");
+        assert_eq!(back.shots.len(), 1);
+        assert_eq!(back.shots[0].name, "Shorts A");
+        assert!((back.shots[0].start - 1.0).abs() < 1e-9 && (back.shots[0].end - 3.0).abs() < 1e-9);
+        assert!(
+            back.clips.iter().any(|c| c.kind == TrackKind::Video && c.social_keys.len() == 1 && (c.social_keys[0].scale - 2.0).abs() < 1e-6),
+            "social (blue) keys come back"
+        );
         assert_eq!(back.tracks[ai].ducks, ed.tracks[ai].ducks);
         let same = |a: &[FxRegion], b: &[FxRegion]| a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x.start, x.end, x.fade_in, x.fade_out, &x.label, &x.fx) == (y.start, y.end, y.fade_in, y.fade_out, &y.label, &y.fx));
         for t in 0..ed.tracks.len() {

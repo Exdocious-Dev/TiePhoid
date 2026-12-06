@@ -1425,6 +1425,7 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     crate::ui::audit::hscroll(ruler);
     time_ruler(ui, ruler, x2t(lanes.x), pxps, x2t(lanes.right()) - x2t(lanes.x), &t2x, &|t| short_tc(t, fps));
     highlight_strips(ui, ed, ruler, lanes, &t2x, &x2t, out);
+    shot_strips(ui, ed, ruler, lanes, &t2x, &x2t, out);
     let rb = ui.behave(id("tl-ruler"), ruler);
     if ui.hover(ruler) && ui.inp.pressed[1] {
         // On a marker's flag: that marker's menu; elsewhere the ruler's.
@@ -2285,8 +2286,8 @@ Put the file back, or use Replace media."));
         }
     }
     match ed.tool {
-        Tool::Area | Tool::Suggest | Tool::Highlight => {
-            // Drag across the timeline to mark an area or a highlight (snaps like clips do);
+        Tool::Area | Tool::Suggest | Tool::Highlight | Tool::Shot => {
+            // Drag across the timeline to mark an area, highlight, or shot (snaps like clips do);
             // Cut area with Ctrl held suggests a cut instead.
             let suggest = ed.tool == Tool::Suggest || (ed.tool == Tool::Area && mods.ctrl);
             use super::editor::areas::MarkKind;
@@ -2304,6 +2305,7 @@ Put the file back, or use Replace media."));
                     _ if suggest => th.mark_suggest,
                     Tool::Area => th.mark_area,
                     Tool::Highlight => th.mark_highlight,
+                    Tool::Shot => th.keyframe_social,
                     _ => th.mark_suggest,
                 };
                 ui.c.push_clip(lanes);
@@ -2319,6 +2321,14 @@ Put the file back, or use Replace media."));
                 if !ui.inp.down[0] && ed.tool == Tool::Highlight {
                     ed.area_new = None;
                     let msg = if b - a >= 0.2 && ed.add_highlight(a, b).is_some() { format!("Highlighted {:.1} s (in the Media Library under Highlights)", b - a) } else { "Drag across the timeline to highlight a stretch (at least 0.2 s)".to_string() };
+                    out.push(Action::Notify(msg));
+                } else if !ui.inp.down[0] && ed.tool == Tool::Shot {
+                    ed.area_new = None;
+                    let msg = if b - a >= 0.2 && ed.add_shot(a, b).is_some() {
+                        format!("Social {:.1} s — Vertical / Zoom tracking writes blue keys; export this Social to use them", b - a)
+                    } else {
+                        "Drag across the timeline to mark a Social (at least 0.2 s)".to_string()
+                    };
                     out.push(Action::Notify(msg));
                 } else if !ui.inp.down[0] {
                     ed.area_new = None;
@@ -2434,35 +2444,47 @@ Put the file back, or use Replace media."));
             }
         }
         Tool::Keyframe => {
-            // Click a clip: its picture keyed as it is there; a diamond: go there (Alt: remove it).
+            // Click a clip: orange (normal) key; diamond: go there (Alt: remove).
+            // Blue social diamonds: go there / Alt removes from the social lane only.
             if pressed {
                 let t = x2t(mx).max(0.0);
                 let hit = track_at(my).and_then(|tr| ed.clips.iter().position(|c| c.track == tr && t >= c.start && t < c.end()));
                 if let Some(ci) = hit {
                     let c = ed.clips[ci].clone();
+                    let near_s = c.social_keys.iter().position(|k| (t2x(c.t_at(k.src)) - mx).abs() <= 5 * s);
                     let near = c.keys.iter().position(|k| (t2x(c.t_at(k.src)) - mx).abs() <= 5 * s);
                     let half = 0.5 / ed.fps.max(1.0);
-                    match near {
-                        Some(i) if mods.alt => {
-                            ed.record_edit("Remove keyframe");
-                            let now = c.t_at(c.keys[i].src);
-                            let (nx, nf) = (super::compose::keyed(&c, now), super::compose::keyed_fx(&c, now));
-                            let cl = &mut ed.clips[ci];
-                            cl.keys.remove(i);
-                            if cl.keys.is_empty() {
-                                cl.xf = nx;
-                                cl.vfx = nf;
-                            }
-                            out.push(Action::Notify("Keyframe removed".into()));
+                    if let Some(i) = near_s {
+                        if mods.alt {
+                            ed.record_edit("Remove social keyframe");
+                            ed.clips[ci].social_keys.remove(i);
+                            out.push(Action::Notify("Social (blue) keyframe removed".into()));
+                        } else {
+                            ed.program.position = c.t_at(c.social_keys[i].src);
                         }
-                        Some(i) => ed.program.position = c.t_at(c.keys[i].src),
-                        None => {
-                            let t = ed.snap_frame(t).clamp(c.start, c.end());
-                            ed.record_edit("Add keyframe");
-                            let (nx, nf) = (super::compose::keyed(&c, t), super::compose::keyed_fx(&c, t));
-                            super::compose::set_key(&mut ed.clips[ci], t, &nx, &nf, half);
-                            ed.program.position = t;
-                            out.push(Action::Notify("Keyframe added: change the picture here (Crop tool on the preview, or the Inspector); it eases to the next keyframe".into()));
+                    } else {
+                        match near {
+                            Some(i) if mods.alt => {
+                                ed.record_edit("Remove keyframe");
+                                let now = c.t_at(c.keys[i].src);
+                                let (nx, nf) = (super::compose::keyed(&c, now), super::compose::keyed_fx(&c, now));
+                                let cl = &mut ed.clips[ci];
+                                cl.keys.remove(i);
+                                if cl.keys.is_empty() {
+                                    cl.xf = nx;
+                                    cl.vfx = nf;
+                                }
+                                out.push(Action::Notify("Keyframe removed".into()));
+                            }
+                            Some(i) => ed.program.position = c.t_at(c.keys[i].src),
+                            None => {
+                                let t = ed.snap_frame(t).clamp(c.start, c.end());
+                                ed.record_edit("Add keyframe");
+                                let (nx, nf) = (super::compose::keyed(&c, t), super::compose::keyed_fx(&c, t));
+                                super::compose::set_key(&mut ed.clips[ci], t, &nx, &nf, half);
+                                ed.program.position = t;
+                                out.push(Action::Notify("Keyframe added: change the picture here (Crop tool on the preview, or the Inspector); it eases to the next keyframe".into()));
+                            }
                         }
                     }
                 }
@@ -3112,12 +3134,18 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
                 let joined = at_start && ed.clip(cid).is_some_and(|c| ed.clips.iter().any(|p| p.track == c.track && p.id != c.id && (p.end() - c.start).abs() < half));
                 if joined {
                     row(ui, y, "On the cut");
-                    let mut cx = kx + 90 * s;
-                    for (a, label, tip) in [(-1i8, "Before", "Ends on the cut (the first clip's end mixes into the next clip's first frame)"), (0, "Centred", "Half before the cut, half after"), (1, "After", "Starts on the cut (the first clip's last frame mixes into the next clip)")] {
-                        let w = super::timeline_popups::chip_w(ui, label);
-                        let cr = Rect::new(cx, y, w, rh);
-                        ui.tip(cr, tip);
-                        if super::timeline_popups::chip(ui, id_n("insp-tr-align", (a + 1) as usize), cr, label, t.align == a) && t.align != a {
+                    let aligns: [(i8, &str, &str); 3] = [
+                        (-1, "Before", "Ends on the cut (the first clip's end mixes into the next clip's first frame)"),
+                        (0, "Centred", "Half before the cut, half after"),
+                        (1, "After", "Starts on the cut (the first clip's last frame mixes into the next clip)"),
+                    ];
+                    let labels: Vec<&str> = aligns.iter().map(|(_, l, _)| *l).collect();
+                    let tips: Vec<&str> = aligns.iter().map(|(_, _, t)| *t).collect();
+                    let cur = aligns.iter().position(|(a, ..)| t.align == *a).unwrap_or(1);
+                    let sw = crate::ui::form::select_w(ui, labels[cur], (kw - 90 * s).min(140 * s));
+                    if let Some(i) = crate::ui::form::select_tips(ui, id("insp-tr-align"), Rect::new(kx + 90 * s, y, sw, rh), &labels, &tips, cur, &[]) {
+                        let a = aligns[i].0;
+                        if t.align != a {
                             ed.record_edit("Transition placement");
                             if let Some(c) = ed.clips.iter_mut().find(|c| c.id == cid) {
                                 if let Some(tt) = c.tin.as_mut() {
@@ -3125,7 +3153,6 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
                                 }
                             }
                         }
-                        cx += w + 4 * s;
                     }
                     y += rh + 4 * s;
                 }
@@ -3232,19 +3259,21 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
             // Speed: the footage plays faster or slower; Freeze holds the first frame.
             ui.text_left(Rect::new(kx, y + 2 * s, kw, rh), "Speed", th.text_faint);
             y += rh + 2 * s;
-            let mut x = kx;
-            for (k, (label, v)) in [("Freeze", 0.0), ("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("1.5x", 1.5), ("2x", 2.0), ("4x", 4.0)].into_iter().enumerate() {
-                let cw = ui.measure(label) + 12 * s;
-                if x + cw > kx + kw && x > kx {
-                    x = kx;
-                    y += rh + 3 * s;
-                }
-                let cr = Rect::new(x, y, cw, rh);
-                if super::timeline_popups::chip(ui, id_n("insp-speed", k), cr, label, (c.speed - v).abs() < 1e-6) {
-                    ed.notice = Some(ed.set_speed(c.id, v));
-                }
-                ui.tip(cr, if v == 0.0 { "Freeze frame: the clip shows its first frame for its whole length (sound off)" } else { "Plays the clip's footage at this speed: the clip gets shorter or longer to fit (the sound keeps its pitch with Keep pitch, else it goes higher / lower like tape)" });
-                x += cw + 4 * s;
+            let speeds: [(&str, f64); 7] = [("Freeze", 0.0), ("0.25x", 0.25), ("0.5x", 0.5), ("1x", 1.0), ("1.5x", 1.5), ("2x", 2.0), ("4x", 4.0)];
+            let labels: Vec<&str> = speeds.iter().map(|(l, _)| *l).collect();
+            let cur = speeds.iter().position(|(_, v)| (c.speed - v).abs() < 1e-6).unwrap_or(3);
+            let tips = [
+                "Freeze frame: the clip shows its first frame for its whole length (sound off)",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+                "Plays the clip's footage at this speed: the clip gets shorter or longer to fit",
+            ];
+            let sw = crate::ui::form::select_w(ui, labels[cur], kw.min(140 * s));
+            if let Some(i) = crate::ui::form::select_tips(ui, id("insp-speed"), Rect::new(kx, y, sw, rh), &labels, &tips, cur, &[]) {
+                ed.notice = Some(ed.set_speed(c.id, speeds[i].1));
             }
             y += rh + 3 * s;
             if c.kind == TrackKind::Video {
@@ -3453,6 +3482,7 @@ fn tool_icon(t: Tool) -> Icon {
         Tool::Keyframe => Icon::Diamond,
         Tool::Crop => Icon::CropCorners,
         Tool::Highlight => Icon::Star,
+        Tool::Shot => Icon::Social,
     }
 }
 
@@ -3515,7 +3545,7 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let groups: [(&[Tool], u32); 4] = [
         (&[Tool::Select, Tool::Razor, Tool::Slip], th.accent),
         (&[Tool::Crop, Tool::Keyframe], th.keyframe),
-        (&[Tool::Area, Tool::Highlight], th.mark_area),
+        (&[Tool::Area, Tool::Highlight, Tool::Shot], th.mark_area),
         (&[Tool::Duck, Tool::Speed], th.mark_duck),
     ];
     // Columns on a fixed grid.
@@ -5327,6 +5357,107 @@ fn draw_fade_bumpers(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: 
     }
 }
 
+/// Social strips just above the highlight row: blue fill, phone badge,
+/// green→orange outline (inverted when selected), grabbers, click selects /
+/// plays, x removes. Vertical / Zoom tracking writes blue keys used only when
+/// this Social is exported.
+fn shot_strips(ui: &mut Ui, ed: &mut Editor, ruler: Rect, lanes: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, out: &mut Vec<Action>) {
+    let s = ui.s();
+    let th = ui.th;
+    let col = th.keyframe_social;
+    if !ui.inp.down[0] {
+        ed.shot_edge = None;
+    }
+    let ids: Vec<u64> = ed.shots.iter().map(|h| h.id).collect();
+    let at_play = ed.shot_at(ed.program.position).map(|s| s.id);
+    let mut remove = None;
+    ui.c.push_clip(Rect::new(lanes.x, ruler.y, lanes.w, ruler.h));
+    for sid in ids {
+        let Some(sh) = ed.shots.iter().find(|h| h.id == sid).cloned() else { continue };
+        let (xa, xb) = (t2x(sh.start), t2x(sh.end));
+        if xb < lanes.x || xa > lanes.right() {
+            continue;
+        }
+        let strip = Rect::new(xa, ruler.bottom() - 20 * s, (xb - xa).max(6 * s), 10 * s);
+        let rad = 3 * s;
+        let grab = (6 * s).min(strip.w / 3).max(2);
+        for (part, r) in [(0u8, Rect::new(strip.x - grab / 2, strip.y - 3 * s, grab, strip.h + 3 * s)), (1, Rect::new(strip.right() - grab / 2, strip.y - 3 * s, grab, strip.h + 3 * s))] {
+            let b = ui.behave(id_n(&format!("shot-edge-{part}"), sid as usize), r);
+            if b.hovered || b.held {
+                ui.st.cursor = Cursor::ResizeH;
+            }
+            if b.held && ui.inp.pressed[0] {
+                ed.record_edit("Adjust Social");
+                ed.shot_edge = Some((sid, part));
+            }
+            if b.held && ed.shot_edge == Some((sid, part)) {
+                let t = ed.snap_frame(x2t(ui.inp.mx).max(0.0));
+                ed.nudge_shot_edge(sid, part, t);
+            }
+        }
+        let xs = 12 * s;
+        let has_x = strip.w > xs + 3 * grab + 10 * s;
+        let xr = Rect::new(strip.right() - grab / 2 - xs - s, strip.y + strip.h / 2 - xs / 2, xs, xs);
+        let xbtn = if has_x { ui.behave(id_n("shot-x", sid as usize), xr) } else { crate::ui::Btn::default() };
+        let body_w = if has_x { xr.x - (strip.x + grab / 2) - s } else { strip.w - grab };
+        let body = Rect::new(strip.x + grab / 2, strip.y, body_w.max(1), strip.h);
+        let bb = ui.behave(id_n("shot-body", sid as usize), body);
+        let selected = ed.shot_sel == Some(sid) || at_play == Some(sid);
+        let hot = bb.hovered || ed.shot_edge.is_some_and(|e| e.0 == sid) || selected;
+        // Fill: social blue; selected / hot a touch brighter.
+        ui.c.fill_round_rect(strip, rad, with_alpha(col, if selected { 255 } else if hot { 230 } else { 190 }));
+        // Neon chrome: green→orange outline (inverted when selected / open).
+        ui.outline(strip, rad, selected || hot);
+        // Phone badge (vertical frame) on the left of the strip.
+        let badge = Rect::new(strip.x + 2 * s, strip.y + s, 6 * s, strip.h - 2 * s);
+        if badge.w >= 3 * s && strip.w > 14 * s {
+            ui.c.fill_round_rect(badge, s, with_alpha(th.clip_ink, if selected { 90 } else { 60 }));
+            ui.c.stroke_rect(badge, 1, th.clip_ink);
+            let screen = badge.shrink(s.max(1));
+            if screen.w > 1 && screen.h > 2 {
+                ui.c.fill_round_rect(screen, (s / 2).max(1), with_alpha(col, 255));
+            }
+        }
+        // Name when there is room.
+        let name_x = strip.x + if strip.w > 18 * s { 10 * s } else { 3 * s };
+        let name_r = Rect::new(name_x, strip.y, (if has_x { xr.x - name_x - s } else { strip.right() - name_x - grab }).max(0), strip.h);
+        if name_r.w > ui.measure(&sh.name) / 2 {
+            ui.c.push_clip(name_r);
+            ui.text_left(name_r, &sh.name, th.clip_ink);
+            ui.c.pop_clip();
+        }
+        if has_x {
+            ui.c.fill_round_rect(xr, xs / 2, if xbtn.hovered { th.danger } else { with_alpha(th.clip_ink, 140) });
+            let (p, q) = (xr.shrink(3 * s), s.max(1));
+            ui.c.line(p.x, p.y, p.right(), p.bottom(), q, th.clip_ink);
+            ui.c.line(p.x, p.bottom(), p.right(), p.y, q, th.clip_ink);
+            ui.tip(xr, "Remove this Social (blue keys stay on clips; Ctrl+Z brings it back)");
+            if xbtn.clicked {
+                remove = Some(sid);
+            }
+        }
+        ui.tip(body, &format!("Social: {} ({:.1} s) — click to select / watch; double-click to rename; Export > Range picks this for vertical + tracking. Drag its ends to adjust.", sh.name, sh.end - sh.start));
+        if bb.clicked {
+            let now = std::time::Instant::now();
+            if ed.shot_click.is_some_and(|(k, at)| k == sid && now.duration_since(at).as_millis() < 400) {
+                ed.shot_click = None;
+                ed.shot_sel = Some(sid);
+                ed.name_shot(sid, body.x, body.bottom() + 4 * s);
+            } else {
+                ed.shot_click = Some((sid, now));
+                ed.shot_sel = Some(sid);
+                ed.listen(sh.start, sh.end - sh.start);
+                out.push(Action::Notify(format!("Playing Social \"{}\"", sh.name)));
+            }
+        }
+    }
+    ui.c.pop_clip();
+    if let Some(id) = remove {
+        ed.delete_shot(id);
+        out.push(Action::Notify("Social removed (blue keys stay; Ctrl+Z brings it back)".into()));
+    }
+}
+
 /// Highlight strips at the bottom of the ruler: yellow, with grabbers at the
 /// ends (drag to adjust; the copy is taken again), a click plays it, the x
 /// removes it. Before the ruler takes its clicks.
@@ -5909,21 +6040,25 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, t2x: &dyn Fn(f64) ->
         let w = x1 - t2x(c.end() - tr.dur);
         mark(ui, x1 - w, x1, tr.label(), &tr.kind);
     }
-    // Keyframes: small diamonds along the clip's foot.
-    if !c.keys.is_empty() {
+    // Keyframes: orange (normal) and blue (social) diamonds along the clip's foot.
+    {
         let d = (3 * s).max(2);
         let yk = cr.bottom() - d - 2 * s;
-        for k in &c.keys {
-            let t = c.t_at(k.src);
-            if t < c.start - 1e-6 || t > c.end() + 1e-6 {
-                continue;
+        let draw = |ui: &mut Ui, keys: &[super::compose::XfKey], col: u32| {
+            for k in keys {
+                let t = c.t_at(k.src);
+                if t < c.start - 1e-6 || t > c.end() + 1e-6 {
+                    continue;
+                }
+                let xk = t2x(t);
+                ui.c.fill_triangle([(xk, yk - d), (xk + d, yk), (xk - d, yk)], col);
+                ui.c.fill_triangle([(xk - d, yk), (xk + d, yk), (xk, yk + d)], col);
             }
-            let xk = t2x(t);
-            ui.c.fill_triangle([(xk, yk - d), (xk + d, yk), (xk - d, yk)], ui.th.keyframe);
-            ui.c.fill_triangle([(xk - d, yk), (xk + d, yk), (xk, yk + d)], ui.th.keyframe);
-        }
+        };
+        draw(ui, &c.keys, ui.th.keyframe);
+        draw(ui, &c.social_keys, ui.th.keyframe_social);
     }
-    if c.kind == TrackKind::Video && (!c.vfx.is_empty() || !c.xf.is_identity() || !c.keys.is_empty()) {
+    if c.kind == TrackKind::Video && (!c.vfx.is_empty() || !c.xf.is_identity() || !c.keys.is_empty() || !c.social_keys.is_empty()) {
         let tag = "fx";
         let tw = ui.measure(tag) + 8 * s;
         if cr.w > tw + 10 * s {
