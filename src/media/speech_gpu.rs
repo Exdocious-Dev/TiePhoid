@@ -1,8 +1,9 @@
-//! Speech-model training on the GPU with our own OpenGL compute shaders. Same
-//! maths as the CPU path in `speech.rs` (checked by a test): the batch is
-//! padded to its longest clip, and every activation past a clip's own length
-//! is held at zero, which matches the CPU's per-clip "same" padding exactly.
-//! CTC runs on the CPU (it is small); everything else stays on the GPU.
+//! Speech-model training **and recognising** on the GPU with our own OpenGL
+//! compute shaders. Same maths as the CPU path in `speech.rs` (checked by a
+//! test): the batch is padded to its longest clip, and every activation past a
+//! clip's own length is held at zero, which matches the CPU's per-clip "same"
+//! padding exactly. CTC / beam decode run on the CPU (they are small); the
+//! convolutional forward (and for train, backward + Adam) stay on the GPU.
 
 use super::speech::{ctc, Model, VOCAB};
 use crate::platform::glcompute::{Buf, Gl, Prog};
@@ -414,6 +415,69 @@ impl GpuTrainer {
         }
     }
 
+    /// Forward only for recognising: logits channel-major `[VOCAB][to]`, same
+    /// layout as [`Model::infer`]. GPU-first path for Captions → Transcribe.
+    pub fn infer(&mut self, feats: &[f32], t: usize) -> (Vec<f32>, usize) {
+        let mels = self.layers[0].cin;
+        assert!(t > 0 && feats.len() >= mels * t, "features length");
+        let tin = t;
+        let t1 = tin.div_ceil(2);
+        let to = t1; // first layer stride 2; later layers stride 1
+        let b = 1usize;
+        let nl = self.layers.len();
+        let gl = &self.gl;
+        let mut x0 = vec![0f32; b * mels * tin];
+        for m in 0..mels {
+            x0[m * tin..m * tin + t].copy_from_slice(&feats[m * t..(m + 1) * t]);
+        }
+        let l0 = [tin as i32];
+        let l1 = [to as i32];
+        gl.ensure(&mut self.lens0, b);
+        gl.ensure(&mut self.lens1, b);
+        gl.upload(&self.lens0, 0, &l0);
+        gl.upload(&self.lens1, 0, &l1);
+        gl.ensure(&mut self.xs[0], x0.len());
+        gl.upload(&self.xs[0], 0, &x0);
+        for li in 0..nl {
+            let c = self.layers[li].cout;
+            gl.ensure(&mut self.zs[li], b * c * t1);
+            if li > 0 {
+                gl.ensure(&mut self.ns[li], b * self.layers[li].cin * t1);
+                gl.ensure(&mut self.rs[li], b * t1);
+            }
+            if li + 1 < nl {
+                gl.ensure(&mut self.xs[li + 1], b * c * t1);
+            }
+        }
+        for li in 0..nl {
+            let l = &self.layers[li];
+            let lt = if li == 0 { tin } else { t1 };
+            if self.norm && li > 0 {
+                let ints = [("C", l.cin as i32), ("T", t1 as i32), ("B", b as i32)];
+                gl.run(&self.p_nf, &[&self.xs[li], &self.ns[li], &self.rs[li], &self.lens1], &ints, &[], ((b * t1).div_ceil(256) as u32, 1, 1));
+            }
+            let cin_buf = if self.norm && li > 0 { &self.ns[li] } else { &self.xs[li] };
+            self.conv(l, cin_buf, &self.zs[li], b, lt, None);
+            if li + 1 < nl {
+                let n = b * l.cout * t1;
+                let ints = [("C", l.cout as i32), ("T", t1 as i32), ("n", n as i32), ("res", (li > 0) as i32)];
+                gl.run(&self.p_act, &[&self.zs[li], &self.xs[li], &self.xs[li + 1], &self.lens1], &ints, &[], (n.div_ceil(256) as u32, 1, 1));
+            }
+        }
+        let mut logits = vec![0f32; VOCAB * t1];
+        gl.download(&self.zs[nl - 1], 0, &mut logits);
+        // Trim padded frames (tin may be even; to matches real length).
+        if to < t1 {
+            let mut slim = vec![0f32; VOCAB * to];
+            for v in 0..VOCAB {
+                slim[v * to..(v + 1) * to].copy_from_slice(&logits[v * t1..v * t1 + to]);
+            }
+            (slim, to)
+        } else {
+            (logits, to)
+        }
+    }
+
     fn conv(&self, l: &Layer, x: &Buf, y: &Buf, b: usize, tin: usize, w: Option<(&Buf, usize, usize, usize, usize)>) {
         // w: (buffer, woff, boff, cin, cout) when not the layer's own weights
         let (wb, woff, boff, cin, cout, s, has_bias) = match w {
@@ -613,6 +677,24 @@ mod tests {
         for k in [5, 9] {
             gpu_matches_cpu_with(Model::with_kernel(32, 2, k));
         }
+    }
+
+    /// GPU infer matches CPU `Model::infer` on the same features.
+    #[test]
+    fn gpu_infer_matches_cpu() {
+        let model = Model::with_kernel(32, 2, 5);
+        let Ok(mut g) = GpuTrainer::new(&model) else {
+            eprintln!("no GPU compute: skipped");
+            return;
+        };
+        let t = 120usize;
+        let feats: Vec<f32> = (0..MELS * t).map(|k| ((k * 37) % 23) as f32 / 11.0 - 1.0).collect();
+        let (cg, ct) = model.infer(&feats, t);
+        let (gg, gt) = g.infer(&feats, t);
+        assert_eq!(ct, gt, "output length");
+        assert_eq!(cg.len(), gg.len());
+        let err = cg.iter().zip(&gg).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(err < 1e-3, "max abs logit err {err}");
     }
 
     fn gpu_matches_cpu_with(model: Model) {

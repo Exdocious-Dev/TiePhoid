@@ -449,7 +449,7 @@ pub fn label_speakers(mut lines: Vec<(usize, Caption)>, names: &[(usize, String)
 
 /// A running "captions from speech".
 pub struct SpeechJob {
-    rx: std::sync::mpsc::Receiver<Result<(Vec<Caption>, Vec<crate::media::speech::Word>), String>>,
+    rx: std::sync::mpsc::Receiver<Result<(Vec<Caption>, Vec<crate::media::speech::Word>, bool), String>>,
     /// Share done, in thousandths.
     pub progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -493,6 +493,7 @@ impl Editor {
         let total: f64 = clips.iter().map(|c| c.2.dur).sum::<f64>().max(1e-6);
         std::thread::spawn(move || {
             let mut done = 0.0;
+            let mut used_gpu = false;
             let mut words: Vec<(usize, crate::media::speech::Word)> = Vec::new();
             for (track, pcm, clip) in clips {
                 // The footage the clip shows, at its own pace; times back through
@@ -503,7 +504,10 @@ impl Editor {
                 pcm.read((inp * 48_000.0) as i64, &mut buf);
                 let mono = crate::media::speech::from_48k_stereo(&buf);
                 let report = |f: f64| p2.store((((done + f * dur) / total) * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
-                let got = crate::media::speech::transcribe_with(&model, &mono, &c2, &report);
+                let (got, on_gpu) = crate::media::speech::transcribe_with_device(&model, &mono, &c2, &report);
+                if on_gpu {
+                    used_gpu = true;
+                }
                 done += dur;
                 for w in got {
                     words.push((track, crate::media::speech::Word { start: clip.t_at(inp + w.start), end: clip.t_at(inp + w.end), text: w.text, doubt: w.doubt }));
@@ -519,10 +523,10 @@ impl Editor {
                 mine.sort_by(|a, b| a.start.total_cmp(&b.start));
                 lines.extend(lines_from_words(&mine).into_iter().map(|c| (t, c)));
             }
-            let _ = tx.send(Ok((label_speakers(lines, &names), all)));
+            let _ = tx.send(Ok((label_speakers(lines, &names), all, used_gpu)));
         });
         self.speech = Some(SpeechJob { rx, progress, cancel });
-        Ok("Listening for speech (Tiephoid's own recogniser)...".into())
+        Ok("Listening for speech (Tiephoid's own recogniser; GPU when available)...".into())
     }
 
     /// A finished recognition: its lines are added where there are no captions yet.
@@ -530,7 +534,7 @@ impl Editor {
         let r = self.speech.as_ref()?.rx.try_recv().ok()?;
         self.speech = None;
         Some(match r {
-            Ok((lines, words)) => {
+            Ok((lines, words, on_gpu)) => {
                 let new: Vec<Caption> = lines.into_iter().filter(|l| !self.captions.iter().any(|c| c.start < l.end && l.start < c.end)).collect();
                 let n = new.len();
                 // The words' times are kept where there were none yet.
@@ -542,7 +546,8 @@ impl Editor {
                     self.words.extend(new_words);
                     self.words.sort_by(|a, b| a.start.total_cmp(&b.start));
                 }
-                format!("{n} caption line(s) from speech; check them in Captions")
+                let where_ = if on_gpu { " on the GPU" } else { " on the CPU" };
+                format!("{n} caption line(s) from speech{where_}; check them in Captions")
             }
             Err(e) => e,
         })

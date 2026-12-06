@@ -895,26 +895,18 @@ pub fn transcribe(model: &Model, pcm: &[f32], cancel: &AtomicBool) -> Vec<Word> 
     transcribe_with(model, pcm, cancel, &|_| {})
 }
 
-/// One piece's words (times from the piece's start, **wall-clock**).
-/// Applies `stt_preprocess` so decode matches the train domain.
-fn transcribe_piece(model: &Model, pcm: &[f32]) -> Vec<Word> {
-    let pcm = stt_preprocess(pcm);
-    let (f, t) = features(&pcm);
-    if t <= 10 {
-        return Vec::new();
-    }
-    let (logits, to) = model.infer(&f, t);
+/// Decode logits into words (beam / greedy + unsure + wall-clock times).
+fn words_from_logits(logits: &[f32], to: usize) -> Vec<Word> {
     let words = match builtin_words() {
-        Some(lm) => beam_decode(&logits, to, lm, 24),
-        None => greedy(&logits, to),
+        Some(lm) => beam_decode(logits, to, lm, 24),
+        None => greedy(logits, to),
     };
-    // TIEPHOID_SPEECH_CONF: each word's confidence printed (for tuning UNSURE).
     if std::env::var_os("TIEPHOID_SPEECH_CONF").is_some() {
         for w in &words {
-            eprintln!("conf {:.3} {}", word_confidence(&logits, to, w), w.text);
+            eprintln!("conf {:.3} {}", word_confidence(logits, to, w), w.text);
         }
     }
-    mark_unsure(words, &logits, to)
+    mark_unsure(words, logits, to)
         .into_iter()
         .map(|w| Word {
             start: stt_time_to_source(w.start),
@@ -924,17 +916,77 @@ fn transcribe_piece(model: &Model, pcm: &[f32]) -> Vec<Word> {
         .collect()
 }
 
-/// As `transcribe`, reporting the share done (0..1) as pieces finish. The
-/// pieces (cut at quiet moments) are recognised on several cores at once;
-/// the words come out the same as one piece after another.
-pub fn transcribe_with(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
+/// One piece's words (times from the piece's start, **wall-clock**).
+/// Applies `stt_preprocess` so decode matches the train domain. CPU forward.
+fn transcribe_piece(model: &Model, pcm: &[f32]) -> Vec<Word> {
+    let pcm = stt_preprocess(pcm);
+    let (f, t) = features(&pcm);
+    if t <= 10 {
+        return Vec::new();
+    }
+    let (logits, to) = model.infer(&f, t);
+    words_from_logits(&logits, to)
+}
+
+/// Quiet-cut piece ranges for a PCM buffer (same cuts GPU and CPU use).
+fn transcribe_pieces(pcm: &[f32]) -> Vec<(usize, usize)> {
     let piece = 30 * RATE;
     let mut cuts = vec![0];
     while *cuts.last().unwrap() < pcm.len() {
         let at = *cuts.last().unwrap();
         cuts.push(quiet_cut(pcm, at + piece).max(at + 1));
     }
-    let pieces: Vec<(usize, usize)> = cuts.windows(2).map(|w| (w[0], w[1])).collect();
+    cuts.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// GPU-first recognising (standing rule): OpenGL compute forward when a
+/// compute context opens; else several CPU cores. Force CPU with `TIEPHOID_STT_CPU=1`.
+/// Returns (words, used_gpu).
+pub fn transcribe_with_device(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> (Vec<Word>, bool) {
+    if std::env::var_os("TIEPHOID_STT_CPU").is_none() {
+        if let Ok(mut gpu) = super::speech_gpu::GpuTrainer::new(model) {
+            return (transcribe_with_gpu(&mut gpu, pcm, cancel, progress), true);
+        }
+    }
+    (transcribe_with_cpu(model, pcm, cancel, progress), false)
+}
+
+/// As `transcribe`, reporting the share done (0..1) as pieces finish.
+/// GPU-first: convolutional forward on the graphics card when available.
+pub fn transcribe_with(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
+    transcribe_with_device(model, pcm, cancel, progress).0
+}
+
+fn transcribe_with_gpu(gpu: &mut super::speech_gpu::GpuTrainer, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
+    let pieces = transcribe_pieces(pcm);
+    let mut out = Vec::new();
+    let mut done = 0usize;
+    for (i, &(a, b)) in pieces.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let piece_pcm = stt_preprocess(&pcm[a..b]);
+        let (f, t) = features(&piece_pcm);
+        let words = if t <= 10 {
+            Vec::new()
+        } else {
+            let (logits, to) = gpu.infer(&f, t);
+            words_from_logits(&logits, to)
+        };
+        let off = a as f64 / RATE as f64;
+        for w in words {
+            out.push(Word { start: w.start + off, end: w.end + off, text: w.text, doubt: w.doubt });
+        }
+        done += b - a;
+        progress(done as f64 / pcm.len().max(1) as f64);
+        let _ = i;
+    }
+    out
+}
+
+/// CPU path: pieces recognised on several cores at once.
+fn transcribe_with_cpu(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
+    let pieces = transcribe_pieces(pcm);
     // A core is left for playback and drawing.
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(1, 8).min(pieces.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
