@@ -17,6 +17,7 @@ mod tracking_panel;
 pub mod areas_panel;
 pub mod compose;
 pub mod denoise;
+pub mod speech_prep;
 pub mod design;
 pub mod designer;
 pub mod home;

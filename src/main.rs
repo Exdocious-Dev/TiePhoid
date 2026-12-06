@@ -1139,11 +1139,56 @@ fn pack_speech(args: &[String]) -> i32 {
     }
 }
 
-/// `--transcribe <model.tiem> <file> [audio stream]`: prints the words with their times.
+/// `--prep-speech-train <in> <out.wav> [--stream N]`: clean audio for ASR
+/// training only (voice clean-up FX). Does not open or change a project /
+/// export. Writes 16 kHz mono PCM WAV for `--train-speech` / `.tielist`.
+fn prep_speech_train(args: &[String]) -> i32 {
+    let mut stream = None;
+    let mut paths = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == "--stream" {
+            stream = it.next().and_then(|s| s.parse().ok());
+        } else {
+            paths.push(a.as_str());
+        }
+    }
+    let (Some(input), Some(output)) = (paths.first(), paths.get(1)) else {
+        eprintln!("usage: tiephoid --prep-speech-train <audio|video> <out.wav> [--stream N]");
+        eprintln!("  Training-only render: rumble cut, noise reduction, de-esser, compressor,");
+        eprintln!("  limiter, click removal, noise gate, optional hum. Sequence/export untouched.");
+        return 2;
+    };
+    match app::speech_prep::prep_file(std::path::Path::new(input), std::path::Path::new(output), stream) {
+        Ok(secs) => {
+            println!("wrote {output} ({secs:.1} s, 16 kHz mono) for speech training only");
+            0
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            1
+        }
+    }
+}
+
+/// `--transcribe <model.tiem> <file> [audio stream] [--out words.txt]`:
+/// prints the words with their times (and writes `--out` when given — needed
+/// on Windows GUI builds where redirected stdout may be empty).
 fn transcribe(args: &[String]) -> i32 {
     use media::speech::*;
-    let (Some(m), Some(a)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: tiephoid --transcribe <model.tiem> <audio or video file> [audio stream index]");
+    let mut stream = None;
+    let mut out_path = None;
+    let mut paths = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--out" => out_path = it.next().map(|s| s.as_str()),
+            s if s.parse::<usize>().is_ok() && paths.len() >= 2 && stream.is_none() => stream = s.parse().ok(),
+            _ => paths.push(a.as_str()),
+        }
+    }
+    let (Some(m), Some(a)) = (paths.first(), paths.get(1)) else {
+        eprintln!("usage: tiephoid --transcribe <model.tiem> <audio or video file> [audio stream] [--out words.txt]");
         return 2;
     };
     let model = match Model::load(std::path::Path::new(m)) {
@@ -1153,7 +1198,6 @@ fn transcribe(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let stream = args.get(2).and_then(|s| s.parse::<usize>().ok());
     let pcm = match load_16k(std::path::Path::new(a), stream) {
         Ok(p) => p,
         Err(e) => {
@@ -1161,8 +1205,19 @@ fn transcribe(args: &[String]) -> i32 {
             return 1;
         }
     };
-    for w in media::speech::transcribe(&model, &pcm, &std::sync::atomic::AtomicBool::new(false)) {
-        println!("{:8.2} {:8.2}  {}", w.start, w.end, w.text);
+    let words = media::speech::transcribe(&model, &pcm, &std::sync::atomic::AtomicBool::new(false));
+    let mut text = String::new();
+    for w in &words {
+        let line = format!("{:8.2} {:8.2}  {}\n", w.start, w.end, w.text);
+        print!("{line}");
+        text.push_str(&line);
+    }
+    if let Some(p) = out_path {
+        if let Err(e) = std::fs::write(p, &text) {
+            eprintln!("could not write {p}: {e}");
+            return 1;
+        }
+        eprintln!("{} words -> {p}", words.len());
     }
     0
 }
@@ -1248,6 +1303,10 @@ fn main() {
         }
         std::process::exit(if ok { 0 } else { 1 });
     }
+    if args.first().map(|a| a == "--prep-speech-train").unwrap_or(false) {
+        attach_console();
+        std::process::exit(prep_speech_train(&args[1..]));
+    }
     if args.first().map(|a| a == "--train-speech").unwrap_or(false) {
         attach_console();
         std::process::exit(train_speech(&args[1..]));
@@ -1297,10 +1356,8 @@ fn main() {
         attach_console();
         std::process::exit(vp9_decode(&args[1..]));
     }
-    if args.first().map(|a| a.starts_with("--")).unwrap_or(false) {
-        attach_console();
-    }
     if args.first().map(|a| a == "--aac-encode").unwrap_or(false) {
+        attach_console();
         // --aac-encode <in> <out.mp4> [kbit/s]: sound through Tiephoid's own AAC encoder.
         let (Some(i), Some(o)) = (args.get(1), args.get(2)) else {
             eprintln!("usage: --aac-encode <in> <out.mp4> [kbit/s, 128]");
@@ -1318,9 +1375,11 @@ fn main() {
         std::process::exit(0);
     }
     if args.first().map(|a| a == "--h264-encode").unwrap_or(false) {
+        attach_console();
         std::process::exit(h264_encode(&args[1..]));
     }
     if args.first().map(|a| a == "--remux").unwrap_or(false) {
+        attach_console();
         // --remux <in> <out.mp4>: H.264 / AAC rewritten by Tiephoid's own MP4 writer.
         let (Some(i), Some(o)) = (args.get(1), args.get(2)) else {
             eprintln!("usage: --remux <in> <out.mp4>");
@@ -1336,9 +1395,11 @@ fn main() {
         std::process::exit(0);
     }
     if args.first().map(|a| a == "--probe").unwrap_or(false) {
+        attach_console();
         std::process::exit(probe(&args[1..]));
     }
     if args.first().map(|a| a == "--loudness").unwrap_or(false) {
+        attach_console();
         // --loudness <file> <stream index>: integrated loudness (LUFS), as Tiephoid measures it.
         let (Some(file), Some(stream)) = (args.get(1), args.get(2).and_then(|s| s.parse::<usize>().ok())) else {
             eprintln!("usage: --loudness <file> <stream index>");
@@ -1360,10 +1421,19 @@ fn main() {
         }
     }
     if args.first().map(|a| a == "--decode-audio").unwrap_or(false) {
+        attach_console();
         std::process::exit(decode_audio(&args[1..]));
     }
     if args.first().map(|a| a == "--av1-headers").unwrap_or(false) {
+        attach_console();
         std::process::exit(av1_headers(&args[1..]));
+    }
+    // Unknown --flag must never open the editor / installer (Windows GUI subsystem).
+    if let Some(a) = args.first().filter(|a| a.starts_with("--")) {
+        attach_console();
+        eprintln!("unknown option: {a}");
+        eprintln!("speech: --prep-speech-train | --train-speech | --build-lm | --eval-speech | --transcribe");
+        std::process::exit(2);
     }
     let (projects, files): (Vec<PathBuf>, Vec<PathBuf>) =
         args.iter().filter(|a| !a.starts_with("--")).map(PathBuf::from).partition(|p| app::browser::is_project(p));
