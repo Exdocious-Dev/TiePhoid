@@ -29,8 +29,8 @@ pub const FRAME: f64 = 0.02;
 // 2026-12-05 OBS conditioning sweep: time-stretch ~0.90× (`speed_090`) was the
 // best WER domain shift. Apply it on *every* path into features / CTC decode so
 // train and recognition hear the same audio. Wall-clock times are recovered with
-// `stt_time_to_source`. Stochastic augs such as `add_noise` stay train-only
-// extras (see `app::speech_prep`) — they must not run at decode.
+// `stt_time_to_source`. Stochastic augs (`augment`: SpecAugment + train noise)
+// stay train-only — they must not run at decode.
 
 /// Numerator / denominator of the matched speed (`from`/`to` for linear resample).
 /// `10/11` ≈ 0.909× playback (longer, lower) — same ratio as edit-bench `speed_090`.
@@ -1512,7 +1512,13 @@ pub fn error_rates_with(model: &Model, utts: &[&Utt], lm: Option<&Lm>) -> (f64, 
     (s.0 as f64 / s.1.max(1) as f64, s.2 as f64 / s.3.max(1) as f64)
 }
 
-/// SpecAugment-style masking: two frequency bands and two stretches of time set to 0.
+/// Train-only stochastic augs (SpecAugment + optional CC0 noise mix). Never call
+/// at decode — clean audio must stay the recognition domain (`stt_preprocess` only).
+///
+/// Noise: ~50% of clips get **CC0 synthetic** white-noise mix on log-mel at ~12 dB
+/// SNR (same ratio as edit-bench `add_noise`; no third-party noise corpus). Disable
+/// with `TIEPHOID_STT_NO_TRAIN_NOISE=1` for A/B WER gates. Matched `speed_090` stays
+/// in `stt_preprocess`, not here.
 pub fn augment(f: &mut [f32], t: usize, seed: &mut u64) {
     let mut rnd = |n: usize| -> usize {
         *seed ^= *seed << 13;
@@ -1534,6 +1540,53 @@ pub fn augment(f: &mut [f32], t: usize, seed: &mut u64) {
             f[m * t + t0..m * t + t0 + w].iter_mut().for_each(|v| *v = 0.0);
         }
     }
+    if train_noise_enabled() && rnd(2) == 0 && t > 0 {
+        train_noise(f, t, seed);
+    }
+}
+
+fn train_noise_enabled() -> bool {
+    std::env::var_os("TIEPHOID_STT_NO_TRAIN_NOISE").is_none()
+}
+
+/// CC0 synthetic white-noise mix on log-mel frames (~12 dB SNR vs feature RMS).
+/// Train only — never call from `transcribe` / `error_rates`.
+pub fn train_noise(f: &mut [f32], t: usize, seed: &mut u64) {
+    let n = MELS * t;
+    if n == 0 || f.len() < n {
+        return;
+    }
+    let rms = (f[..n].iter().map(|v| v * v).sum::<f32>() / n as f32).sqrt().max(1e-6);
+    let noise_rms = rms / 4.0; // ~12 dB
+    let amp = noise_rms * 1.732;
+    for v in &mut f[..n] {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        let n01 = ((*seed >> 11) as f32 / (1u64 << 53) as f32) * 2.0 - 1.0;
+        *v += n01 * amp;
+    }
+}
+
+/// One line for WER-gate before/after files (`--wer-gate` / `--eval-speech --out`).
+/// Format: `tag\tCER%\tWER%\tnote` (tab-separated; CER/WER as percent ×100).
+pub fn format_wer_gate_line(tag: &str, cer: f64, wer: f64, note: &str) -> String {
+    format!("{tag}\t{:.2}\t{:.2}\t{note}", cer * 100.0, wer * 100.0)
+}
+
+/// Write a small WER-gate snapshot (before or after a train change). Creates parent dirs.
+pub fn write_wer_gate_file(path: &Path, lines: &[String]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut body = String::from("# Tiephoid STT WER gate (CER% WER% are percent wrong)\n# tag\tCER%\tWER%\tnote\n");
+    for line in lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    std::fs::write(path, body)
 }
 
 /// Adam optimiser state.
@@ -1994,6 +2047,23 @@ mod half_tests {
 #[cfg(test)]
 mod stt_prep_tests {
     use super::*;
+
+    #[test]
+    fn train_noise_changes_features_deterministically() {
+        let t = 40;
+        let mut a = vec![0.5f32; MELS * t];
+        let mut b = a.clone();
+        let mut s1 = 0xC0FF_EEu64;
+        let mut s2 = 0xC0FF_EEu64;
+        train_noise(&mut a, t, &mut s1);
+        train_noise(&mut b, t, &mut s2);
+        assert_eq!(a, b, "same seed → same noise");
+        assert!(a.iter().zip(vec![0.5f32; MELS * t].iter()).any(|(x, y)| (x - y).abs() > 1e-4));
+        std::env::set_var("TIEPHOID_STT_NO_TRAIN_NOISE", "1");
+        assert!(!train_noise_enabled());
+        std::env::remove_var("TIEPHOID_STT_NO_TRAIN_NOISE");
+        assert!(train_noise_enabled());
+    }
 
     #[test]
     fn speed_090_length_and_time_map() {

@@ -928,16 +928,21 @@ fn train_speech(args: &[String]) -> i32 {
     use media::speech::*;
     let mut archives = Vec::new();
     let mut opts = std::collections::HashMap::new();
+    // Optional dir for WER-gate snapshots (wer-before.txt / wer-after.txt). Scaffolding
+    // only — do not launch a gate run unless the user explicitly asks.
+    let mut wer_gate: Option<std::path::PathBuf> = None;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
-        if let Some(k) = a.strip_prefix("--") {
+        if a.as_str() == "--wer-gate" {
+            wer_gate = it.next().map(std::path::PathBuf::from);
+        } else if let Some(k) = a.strip_prefix("--") {
             opts.insert(k.to_string(), it.next().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0));
         } else {
             archives.push(std::path::PathBuf::from(a));
         }
     }
     let (Some(out), false) = (args.first(), archives.is_empty()) else {
-        eprintln!("usage: tiephoid --train-speech <model.tiem> <archive.tar.gz>... [--channels 256] [--blocks 8] [--kernel 5] [--epochs 16] [--cpu 1] [--own-repeat 20] [--lr 50 (x 0.00001)] [--start-epoch 0]");
+        eprintln!("usage: tiephoid --train-speech <model.tiem> <archive.tar.gz>... [--channels 256] [--blocks 8] [--kernel 5] [--epochs 16] [--cpu 1] [--own-repeat 20] [--lr 50 (x 0.00001)] [--start-epoch 0] [--wer-gate <dir>]");
         return 2;
     };
     let opt = |k: &str, d: usize| opts.get(k).copied().filter(|v| *v > 0).unwrap_or(d);
@@ -969,6 +974,31 @@ fn train_speech(args: &[String]) -> i32 {
             "STT preprocess: matched speed_090 ({}/{}) on every clip — keep decode matched; resume with --start-epoch N",
             STT_SPEED_FROM, STT_SPEED_TO
         ));
+    }
+    if std::env::var_os("TIEPHOID_STT_NO_TRAIN_NOISE").is_some() {
+        log("train noise: off (TIEPHOID_STT_NO_TRAIN_NOISE) — SpecAugment only");
+    } else {
+        log("train noise: on (CC0 synthetic ~50% clips, ~12 dB on log-mel; train-only, never at decode)");
+    }
+    // WER-gate before snapshot (fixed holdouts; no train noise applied in error_rates).
+    if let Some(dir) = &wer_gate {
+        let mut lines = Vec::new();
+        if !held.is_empty() {
+            let (c, w) = error_rates(&model, &held);
+            lines.push(format_wer_gate_line("public", c, w, "before train"));
+            log(&format!("WER gate before (public): CER {:.1}% WER {:.1}%", c * 100.0, w * 100.0));
+        }
+        if !own_held.is_empty() {
+            let (c, w) = error_rates(&model, &own_held);
+            lines.push(format_wer_gate_line("own", c, w, "before train"));
+            log(&format!("WER gate before (own): CER {:.1}% WER {:.1}%", c * 100.0, w * 100.0));
+        }
+        let path = dir.join("wer-before.txt");
+        if let Err(e) = write_wer_gate_file(&path, &lines) {
+            eprintln!("could not write WER gate {}: {e}", path.display());
+        } else {
+            log(&format!("WER gate wrote {}", path.display()));
+        }
     }
     let mut adam = Adam::new(&model);
     // The GPU when it can (same maths, about ten times faster); else every CPU core.
@@ -1080,6 +1110,26 @@ fn train_speech(args: &[String]) -> i32 {
             log(&format!("epoch {epoch} your voices (held out): letters wrong {:.1}%, words wrong {:.1}%", c * 100.0, w * 100.0));
         }
     }
+    // WER-gate after snapshot — compare to wer-before.txt; keep change only if WER improved.
+    if let Some(dir) = &wer_gate {
+        let mut lines = Vec::new();
+        if !held.is_empty() {
+            let (c, w) = error_rates(&model, &held);
+            lines.push(format_wer_gate_line("public", c, w, "after train"));
+            log(&format!("WER gate after (public): CER {:.1}% WER {:.1}%", c * 100.0, w * 100.0));
+        }
+        if !own_held.is_empty() {
+            let (c, w) = error_rates(&model, &own_held);
+            lines.push(format_wer_gate_line("own", c, w, "after train"));
+            log(&format!("WER gate after (own): CER {:.1}% WER {:.1}%", c * 100.0, w * 100.0));
+        }
+        let path = dir.join("wer-after.txt");
+        if let Err(e) = write_wer_gate_file(&path, &lines) {
+            eprintln!("could not write WER gate {}: {e}", path.display());
+        } else {
+            log(&format!("WER gate wrote {} — keep change only if WER dropped vs wer-before.txt", path.display()));
+        }
+    }
     0
 }
 
@@ -1108,16 +1158,18 @@ fn build_lm(args: &[String]) -> i32 {
 fn eval_speech(args: &[String]) -> i32 {
     use media::speech::*;
     let (Some(m), Some(l)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: tiephoid --eval-speech <model.tiem> <words.tielm> <archive | list>... [--alpha 0.6] [--beta 1.5]");
+        eprintln!("usage: tiephoid --eval-speech <model.tiem> <words.tielm> <archive | list>... [--alpha 0.6] [--beta 1.5] [--out <wer-gate.txt>]");
         return 2;
     };
     let mut archives = Vec::new();
     let (mut alphas, mut betas) = (vec![0.6f32], vec![1.5f32]);
+    let mut out_path: Option<std::path::PathBuf> = None;
     let mut it = args[2..].iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--alpha" => alphas = it.next().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default(),
             "--beta" => betas = it.next().map(|v| v.split(',').filter_map(|x| x.parse().ok()).collect()).unwrap_or_default(),
+            "--out" => out_path = it.next().map(std::path::PathBuf::from),
             _ => archives.push(std::path::PathBuf::from(a)),
         }
     }
@@ -1126,20 +1178,31 @@ fn eval_speech(args: &[String]) -> i32 {
         return 1;
     };
     let corpus = load_corpus(&archives, &|s| println!("{s}"));
+    let mut gate_lines: Vec<String> = Vec::new();
     for (name, set) in [("public", corpus.iter().filter(|u| u.holdout && !u.own).take(1500).collect::<Vec<_>>()), ("your voices", corpus.iter().filter(|u| u.holdout && u.own).collect())] {
         if set.is_empty() {
             continue;
         }
         let (c, w) = error_rates(&model, &set);
         println!("{name} ({} clips) letter by letter: letters wrong {:.1}%, words wrong {:.1}%", set.len(), c * 100.0, w * 100.0);
+        let tag = if name == "public" { "public" } else { "own" };
+        gate_lines.push(format_wer_gate_line(tag, c, w, "greedy"));
         for &a in &alphas {
             for &b in &betas {
                 lm.alpha = a;
                 lm.beta = b;
                 let (c, w) = error_rates_with(&model, &set, Some(&lm));
                 println!("{name} with words (alpha {a}, beta {b}): letters wrong {:.1}%, words wrong {:.1}%", c * 100.0, w * 100.0);
+                gate_lines.push(format_wer_gate_line(tag, c, w, &format!("lm a{a} b{b}")));
             }
         }
+    }
+    if let Some(path) = out_path {
+        if let Err(e) = write_wer_gate_file(&path, &gate_lines) {
+            eprintln!("could not write {}: {e}", path.display());
+            return 1;
+        }
+        println!("WER gate wrote {}", path.display());
     }
     0
 }
