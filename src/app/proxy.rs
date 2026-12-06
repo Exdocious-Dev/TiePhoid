@@ -75,6 +75,25 @@ pub fn find_at(path: &Path, proxy_h: usize) -> Option<(PathBuf, usize)> {
     None
 }
 
+/// Every common proxy height that already exists on disk for `path` (tallest first).
+/// One probe for the video stream; then only file-existence checks (no re-probe).
+pub fn heights_present(path: &Path) -> Vec<usize> {
+    let Some(d) = dir() else { return Vec::new() };
+    if !d.is_dir() {
+        return Vec::new();
+    }
+    let Ok(info) = crate::media::probe(path) else { return Vec::new() };
+    let Some(st) = info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Video) else { return Vec::new() };
+    let mut out = Vec::new();
+    for &h in &[1440usize, 1080, 720, 540, 360] {
+        let Some(s) = stem_at(path, st.index, h) else { continue };
+        if ["mp4", "tiepx"].iter().any(|ext| d.join(format!("{s}.{ext}")).is_file()) {
+            out.push(h);
+        }
+    }
+    out
+}
+
 /// Deletes the proxy of `path` (if any). True when one was removed.
 pub fn delete(path: &Path) -> bool {
     match find(path) {
@@ -346,5 +365,13 @@ mod size_tests {
         assert_eq!(super::sizes_below(2160), vec![1440, 1080, 720, 540, 360]);
         assert_eq!(super::sizes_below(480), vec![360]);
         assert!(super::sizes_below(360).is_empty());
+    }
+
+    #[test]
+    fn heights_present_empty_without_proxy_dir_files() {
+        let p = std::env::temp_dir().join(format!("tie-no-proxy-{}", std::process::id()));
+        let _ = std::fs::write(&p, b"not a video");
+        assert!(super::heights_present(&p).is_empty());
+        let _ = std::fs::remove_file(&p);
     }
 }

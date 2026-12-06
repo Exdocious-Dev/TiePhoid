@@ -2318,7 +2318,14 @@ impl Tiephoid {
                     left.w -= cw + 12 * s;
                 }
             }
-            ui.text_left(left, &self.status, th.text_dim);
+            let status_line = if let Some(busy) = self.editor.proxy_busy_label() {
+                // Keep animating while proxies generate / buffer after a quality switch.
+                ui.st.animating = true;
+                format!("{busy}   ·   {}", self.status)
+            } else {
+                self.status.clone()
+            };
+            ui.text_left(left, &status_line, th.text_dim);
         }
 
         // --- menus (on top) ----------------------------------------------------

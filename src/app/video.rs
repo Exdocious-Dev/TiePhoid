@@ -754,6 +754,8 @@ pub struct VideoCache {
     pub cpu_rgb: bool,
     /// Proxy per media (checked once): (proxy file, the source stream it copies).
     proxies: HashMap<u64, Option<(PathBuf, usize)>>,
+    /// Heights on disk per media (Media Library "P" list); cleared when proxies change.
+    proxy_heights: HashMap<u64, Vec<usize>>,
     /// Preview from proxies when they exist (exports never use them).
     pub use_proxies: bool,
     /// Media whose file is missing: nothing is decoded or played for them.
@@ -794,6 +796,7 @@ impl Default for VideoCache {
             rx,
             cpu_rgb: true,
             proxies: HashMap::new(),
+            proxy_heights: HashMap::new(),
             use_proxies: true,
             offline: HashSet::new(),
         }
@@ -866,6 +869,7 @@ impl VideoCache {
         self.last.retain(|k, _| k.0 != pid);
         self.last_exact.retain(|k, _| k.0 != pid);
         self.proxies.insert(media, p);
+        self.proxy_heights.remove(&media);
     }
 
     /// Every proxy was deleted: back to the files.
@@ -880,6 +884,15 @@ impl VideoCache {
     pub fn forget_proxies(&mut self) {
         self.clear_proxies();
         self.proxies.clear();
+        self.proxy_heights.clear();
+    }
+
+    /// Proxy heights already on disk for `media` at `path` (cached; tallest first).
+    pub fn proxy_heights_for(&mut self, media: u64, path: &Path) -> &[usize] {
+        if !self.proxy_heights.contains_key(&media) {
+            self.proxy_heights.insert(media, super::proxy::heights_present(path));
+        }
+        self.proxy_heights.get(&media).map(|v| v.as_slice()).unwrap_or(&[])
     }
 
     /// Drop decoded frames and open players for `media` (and its proxy id) so

@@ -869,7 +869,8 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                 let sel = ed.lib.selection.contains(mid);
                 let current = ed.selected_media == Some(*mid);
                 draw_item(ui, ed, &m, sr, g.list, sel, b.hovered, on_timeline.contains(mid), current);
-                // Proxy: being made (a bar along the picture's foot) or ready ("P").
+                // Proxy: being made (a bar along the picture's foot) or ready ("P"
+                // with the heights on disk listed under it).
                 if kind_of(&m) == Kind::Video {
                     let img = if g.list {
                         let ih = sr.h - 6 * s;
@@ -881,13 +882,46 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                         let bar = Rect::new(img.x, img.bottom() - 4 * s, img.w, 4 * s);
                         ui.c.fill_rect(bar, with_alpha(0, 170));
                         ui.c.fill_rect(Rect::new(bar.x, bar.y, (bar.w as f32 * f) as i32, bar.h), th.accent_hover);
-                        ui.tip(img, &format!("Making a proxy: {:.0}%", f * 100.0));
-                    } else if ed.video.has_proxy(*mid, &m.info.path) {
-                        let bs = (img.h * 26 / 100).clamp(10 * s, 16 * s);
-                        let pb = Rect::new(img.right() - bs - 3 * s, img.y + 3 * s, bs, bs);
-                        ui.c.fill_round_rect(pb, 3 * s, with_alpha(rgb(60, 160, 90), 230));
-                        ui.text_center(pb, "P", rgb(255, 255, 255));
-                        ui.tip(pb, "Has a proxy: the preview plays a small copy (exports use the original)");
+                        let h = ed.proxy_jobs.iter().find(|j| j.media == *mid).map(|j| j.height).unwrap_or(super::proxy::height());
+                        ui.tip(img, &format!("Making a {h}p proxy: {:.0}%", f * 100.0));
+                        let lbl = format!("{h}p…");
+                        let tw = ui.measure(&lbl) + 6 * s;
+                        let tr = Rect::new(img.right() - tw - 3 * s, img.bottom() - ui.m.row_h - 6 * s, tw, ui.m.row_h);
+                        ui.c.fill_round_rect(tr, 2 * s, with_alpha(0, 180));
+                        ui.text_center(tr, &lbl, th.accent_hover);
+                    } else {
+                        let heights = ed.video.proxy_heights_for(*mid, &m.info.path).to_vec();
+                        if !heights.is_empty() || ed.video.has_proxy(*mid, &m.info.path) {
+                            let bs = (img.h * 26 / 100).clamp(10 * s, 16 * s);
+                            let pb = Rect::new(img.right() - bs - 3 * s, img.y + 3 * s, bs, bs);
+                            ui.c.fill_round_rect(pb, 3 * s, with_alpha(rgb(60, 160, 90), 230));
+                            ui.text_center(pb, "P", rgb(255, 255, 255));
+                            let list = if heights.is_empty() {
+                                format!("{}p", super::proxy::height())
+                            } else {
+                                heights.iter().map(|h| format!("{h}p")).collect::<Vec<_>>().join("\n")
+                            };
+                            let tip = if heights.is_empty() {
+                                "Has a proxy: the preview plays a small copy (exports use the original)".into()
+                            } else {
+                                format!(
+                                    "Proxies on disk: {}. Preview uses the size picked under the program monitor (exports use the original).",
+                                    heights.iter().map(|h| format!("{h}p")).collect::<Vec<_>>().join(", ")
+                                )
+                            };
+                            ui.tip(pb, &tip);
+                            // Heights listed under the P badge.
+                            let mut yy = pb.bottom() + 2 * s;
+                            for line in list.lines() {
+                                let tw = ui.measure(line) + 4 * s;
+                                let lr = Rect::new(img.right() - tw - 3 * s, yy, tw, ui.m.text_h());
+                                if lr.bottom() <= img.bottom() - 2 * s {
+                                    ui.c.fill_round_rect(lr, 2 * s, with_alpha(0, 160));
+                                    ui.text_center(lr, line, rgb(220, 255, 220));
+                                    yy = lr.bottom() + s;
+                                }
+                            }
+                        }
                     }
                 }
                 if let Some(bb) = badge {

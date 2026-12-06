@@ -561,6 +561,18 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
             path_mask_handles(ui, ed, frame);
         }
         ui.c.pop_clip();
+        // Non-blocking proxy busy chip on the picture (generation / quality switch).
+        if program {
+            if let Some(label) = ed.proxy_busy_label() {
+                let tw = ui.measure(&label) + 16 * s;
+                let chip = Rect::new(frame.x + 6 * s, frame.y + 6 * s, tw.min(frame.w - 12 * s), ui.m.row_h + 4 * s);
+                ui.c.fill_round_rect(chip, 4 * s, with_alpha(th.dark_ink, 200));
+                ui.c.stroke_rect(chip, 1, th.orange);
+                ui.text_center(chip, &label, th.orange);
+                ui.tip(chip, "Working in the background: the rest of the app stays usable");
+                ui.st.animating = true;
+            }
+        }
         // Under the picture: size and frame rate on the left, a note in the
         // middle, "decoding..." / "key frame preview" on the right.
         if !full && info_strip.h > 0 {

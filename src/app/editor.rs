@@ -824,6 +824,9 @@ pub struct Editor {
     /// Preview quality picked under the preview (0 = source) and its list open.
     pub preview_size: usize,
     pub preview_menu: bool,
+    /// Non-blocking "busy" chip after a proxy quality switch / while making proxies:
+    /// (label, when it started). Cleared once jobs and decode catch up.
+    pub proxy_ui_busy: Option<(String, std::time::Instant)>,
     /// Make proxies with the graphics card's encoder when there is one (Preferences).
     pub proxy_hw: bool,
     pub cap_burn: bool,
@@ -1094,6 +1097,7 @@ impl Default for Editor {
             proxy_jobs: Vec::new(),
             preview_size: 0,
             preview_menu: false,
+            proxy_ui_busy: None,
             proxy_hw: true,
             cap_burn: false,
             vol_click: None,
@@ -3001,6 +3005,7 @@ impl Editor {
             for id in &ids {
                 self.video.flush_media(*id);
             }
+            self.proxy_ui_busy = Some(("Loading source preview…".into(), std::time::Instant::now()));
             return "Preview: the source files".into();
         }
         super::proxy::set_height(h);
@@ -3016,20 +3021,52 @@ impl Editor {
             }
             self.video.flush_media(id);
         }
-        if making > 0 {
+        let msg = if making > 0 {
             format!("Preview at {h}p: re-proxying {making} clip(s) on the timeline (exports stay at source)")
         } else if ready > 0 {
             format!("Preview at {h}p: using {ready} proxy file(s) for the timeline")
         } else {
             format!("Preview at {h}p")
+        };
+        self.proxy_ui_busy = Some((
+            if making > 0 { format!("Making {h}p proxies…") } else { format!("Buffering {h}p preview…") },
+            std::time::Instant::now(),
+        ));
+        msg
+    }
+
+    /// Label for the non-blocking proxy busy chip, if any (generation or switch).
+    pub fn proxy_busy_label(&mut self) -> Option<String> {
+        if !self.proxy_jobs.is_empty() {
+            let n = self.proxy_jobs.len();
+            let f = self.proxy_jobs.iter().map(|j| j.fraction()).sum::<f32>() / n as f32;
+            let h = self.proxy_jobs[0].height;
+            return Some(format!("Making {h}p proxy… {:.0}% ({n})", f * 100.0));
         }
+        if self.video.busy() {
+            if let Some((label, _)) = &self.proxy_ui_busy {
+                return Some(label.clone());
+            }
+        }
+        if let Some((label, t)) = &self.proxy_ui_busy {
+            if t.elapsed() < std::time::Duration::from_millis(500) || self.video.busy() {
+                return Some(label.clone());
+            }
+            self.proxy_ui_busy = None;
+        }
+        None
     }
 
     /// Starts making a proxy for media `id` (its first video stream) at the
     /// current preview height. False when it has no video, already has one at
     /// that height, or one is being made.
     pub fn make_proxy(&mut self, id: u64) -> bool {
-        matches!(self.ensure_proxy_at(id, super::proxy::height()), EnsureProxy::Making)
+        let h = super::proxy::height();
+        let started = matches!(self.ensure_proxy_at(id, h), EnsureProxy::Making);
+        if started {
+            self.proxy_ui_busy = Some((format!("Making {h}p proxies…"), std::time::Instant::now()));
+        }
+        started
     }
 
     /// Ensure media `id` has a proxy at `h` lines: reuse one on disk, or start a job.
