@@ -65,8 +65,9 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
     let t = ed.program.position;
     // Settings and buttons take the bottom; the preview (and its sureness strip) the rest.
-    let gap = 4 * s;
-    let ctrl_h = 7 * (rh + gap) + 8 * s;
+    // One column of ± settings needs more rows than the old two-up layout.
+    let gap = 6 * s;
+    let ctrl_h = 11 * (rh + gap) + 12 * s;
     let (view, ctrl) = if inner.h > ctrl_h + 60 * s { (Rect::new(inner.x, inner.y, inner.w, inner.h - ctrl_h), Rect::new(inner.x, inner.bottom() - ctrl_h, inner.w, ctrl_h)) } else { (Rect::default(), inner) };
     let base = ed.subject_base(t);
     // The live path while this clip is being tracked.
@@ -227,10 +228,16 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
     }
     // ---- subjects, what it drives, settings, buttons
-    let mut y = ctrl.y + 4 * s;
-    let form = crate::ui::form::FormCol::new(ui, ctrl.x, ctrl.w, &["Subjects", "Source", "Drives", "Framing", "Smoothness", "Still zone", "Search", "Looks / s"]);
+    // Layout: left column = Source / Drives / ± settings; right = Framing + Start/End zoom.
+    let mut y = ctrl.y + 6 * s;
+    let form = crate::ui::form::FormCol::new(ui, ctrl.x, ctrl.w, &["Subjects", "Source", "Drives", "Framing", "Start", "End", "Smoothness", "Still zone", "Search", "Looks / s"]);
     let label_w = form.label_w + form.gap;
-    let row_step = rh + gap;
+    let row_step = rh + 6 * s;
+    let zl = form.label_w; // Start / End share the same label column as settings
+    let right_w = stepper_w(ui, zl).max(crate::ui::form::select_w(ui, "Zoom", 72 * s) + label_w);
+    let use_right = ctrl.w >= label_w + 160 * s + 16 * s + right_w;
+    let left_w = if use_right { (ctrl.w - right_w - 16 * s).max(label_w + 120 * s) } else { ctrl.w };
+    let right_x = ctrl.x + left_w + 16 * s;
     // Subjects of this clip: pick one; New (the next box / point makes another); Remove.
     ui.text_right(Rect::new(ctrl.x, y, form.label_w, rh), "Subjects", th.text_dim);
     let mut x = ctrl.x + label_w;
@@ -260,9 +267,11 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         out.push(Action::Notify("Subject removed".into()));
     }
     y += row_step;
+    let y_mid = y;
     // Source: selected clip, or a Social (range) — Vertical / Zoom write blue keys.
     {
-        let cr = form.label(ui, y, rh, "Source");
+        let left_form = crate::ui::form::FormCol::new(ui, ctrl.x, left_w, &["Source", "Drives", "Smoothness", "Still zone", "Search", "Looks / s"]);
+        let cr = left_form.label(ui, y, rh, "Source");
         let mut labels: Vec<String> = vec!["Selected clip".into()];
         let mut tips: Vec<String> = vec!["Track on the selected video clip. Vertical / Zoom still write blue social keys (normal export ignores them)".into()];
         let mut ids: Vec<Option<u64>> = vec![None];
@@ -282,7 +291,8 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     y += row_step;
     // What it drives (compact select; Vertical / Zoom first for shorts).
     {
-        let cr = form.label(ui, y, rh, "Drives");
+        let left_form = crate::ui::form::FormCol::new(ui, ctrl.x, left_w, &["Source", "Drives", "Smoothness", "Still zone", "Search", "Looks / s"]);
+        let cr = left_form.label(ui, y, rh, "Drives");
         let drives: [(u8, &str, &str); 5] = [
             (2, "Vertical", "Keeps the subject framed in a vertical 9:16 crop (blue social keys — export a Social to use them; normal export ignores them). Select the video, box the person, then Track"),
             (4, "Zoom", "Zooms in and keeps the subject centred (blue social keys; zooms further near edges so there are no bars). Export a Social to use them"),
@@ -310,9 +320,12 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
     }
     y += row_step;
-    // Framing preview + start/end zoom.
+    // Framing + Start/End zoom: stacked on the right when there is room, else under Drives.
     {
-        let cr = form.label(ui, y, rh, "Framing");
+        let (fx, fw) = if use_right { (right_x, right_w) } else { (ctrl.x, ctrl.w) };
+        let mut fy = if use_right { y_mid } else { y };
+        let right_form = crate::ui::form::FormCol::new(ui, fx, fw, &["Framing", "Start", "End"]);
+        let cr = right_form.label(ui, fy, rh, "Framing");
         let frames = [
             ("Off", "Only the picture and the subjects"),
             ("9:16", "What a vertical (short-form) crop following the subject keeps; the dimmed sides are cut away"),
@@ -321,26 +334,26 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         let labels: Vec<&str> = frames.iter().map(|(n, _)| *n).collect();
         let tips: Vec<&str> = frames.iter().map(|(_, t)| *t).collect();
         let cur = (ed.track_frame as usize).min(2);
-        let sw = crate::ui::form::select_w(ui, labels[cur], (cr.w / 3).max(72 * s));
+        let sw = crate::ui::form::select_w(ui, labels[cur], cr.w.min(100 * s));
         if let Some(i) = crate::ui::form::select_tips(ui, id("trk-frame"), Rect::new(cr.x, cr.y, sw, rh), &labels, &tips, cur, &[]) {
             ed.track_frame = i as u8;
         }
-        let zl = 44 * s;
-        let x = cr.x + sw + 8 * s;
-        if x + 2 * stepper_w(ui, zl) <= ctrl.right() {
-            let (d, x2) = stepper(ui, "trk-z0", x, y, "Start", zl, &format!("{:.2}x", ed.track_zoom), "The zoom where the tracked stretch starts: 1x keeps the whole height; more is a tighter shot (a far-away subject)");
-            let (d2, _) = stepper(ui, "trk-z1", x2 + 8 * s, y, "End", zl, &format!("{:.2}x", ed.track_zoom_end), "The zoom where the stretch ends: more than the start pushes in over the shot, less pulls out");
-            let was = ed.track_zoom;
-            ed.track_zoom = (ed.track_zoom + d as f32 * 0.25).clamp(1.0, 6.0);
-            if (ed.track_zoom_end - was).abs() < 1e-4 && d != 0 {
-                ed.track_zoom_end = ed.track_zoom;
-            } else {
-                ed.track_zoom_end = (ed.track_zoom_end + d2 as f32 * 0.25).clamp(1.0, 6.0);
-            }
+        fy += row_step;
+        let (d, _) = stepper(ui, "trk-z0", fx, fy, "Start", zl, &format!("{:.2}x", ed.track_zoom), "The zoom where the tracked stretch starts: 1x keeps the whole height; more is a tighter shot (a far-away subject)");
+        fy += row_step;
+        let (d2, _) = stepper(ui, "trk-z1", fx, fy, "End", zl, &format!("{:.2}x", ed.track_zoom_end), "The zoom where the stretch ends: more than the start pushes in over the shot, less pulls out");
+        let was = ed.track_zoom;
+        ed.track_zoom = (ed.track_zoom + d as f32 * 0.25).clamp(1.0, 6.0);
+        if (ed.track_zoom_end - was).abs() < 1e-4 && d != 0 {
+            ed.track_zoom_end = ed.track_zoom;
+        } else {
+            ed.track_zoom_end = (ed.track_zoom_end + d2 as f32 * 0.25).clamp(1.0, 6.0);
+        }
+        if !use_right {
+            y = fy + row_step;
         }
     }
-    y += row_step;
-    // Settings, two to a row when there's room.
+    // Settings: one aligned column (same label width as FormCol).
     let set = ed.track_set;
     let items: [(&str, String, &str); 4] = [
         ("Smoothness", format!("{:.0}%", set.smooth * 100.0), "How softly it follows: low snaps to every look, high eases (no jumps)"),
@@ -348,10 +361,10 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         ("Search", format!("{} px", set.reach), "How far the subject may move between looks: larger for fast subjects, smaller is steadier"),
         ("Looks / s", format!("{:.0}", set.rate), "How often it looks (and keys): more for fast or shaky shots, fewer is quicker to track"),
     ];
-    let two = ctrl.w >= 2 * stepper_w(ui, label_w) + 16 * s;
+    let set_form = crate::ui::form::FormCol::new(ui, ctrl.x, left_w, &["Smoothness", "Still zone", "Search", "Looks / s"]);
+    let set_lw = set_form.label_w + set_form.gap;
     for (k, (name, val, tip)) in items.iter().enumerate() {
-        let xx = if two && k % 2 == 1 { ctrl.x + stepper_w(ui, label_w) + 16 * s } else { ctrl.x };
-        let (d, _) = stepper(ui, &format!("trk-set{k}"), xx, y, name, label_w, val, tip);
+        let (d, _) = stepper(ui, &format!("trk-set{k}"), ctrl.x, y, name, set_lw, val, tip);
         let st = &mut ed.track_set;
         let d = d as f32;
         match k {
@@ -360,11 +373,9 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
             2 => st.reach = (st.reach + d as i32 * 2).clamp(4, 48),
             _ => st.rate = (st.rate + d * if st.rate + d * 0.5 >= 12.0 { 6.0 } else { 2.0 }).clamp(4.0, 60.0),
         }
-        if !two || k % 2 == 1 {
-            y += row_step;
-        }
+        y += row_step;
     }
-    // Follow size.
+    // Follow size / turn.
     let mut size = ed.track_set.size;
     let cb = Rect::new(ctrl.x, y, (ui.measure("Follow its size") + rh + 16 * s).min(ctrl.w), rh);
     ui.tip(cb, "Follow the subject getting nearer or further: overlays and shapes grow and shrink with it; the zoom keeps it the same size on screen");

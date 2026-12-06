@@ -1089,14 +1089,17 @@ fn row_heights(m: &crate::ui::Metrics, scale: f64) -> (i32, i32) {
     (f(m.track_h * 17 / 10), f(m.track_h + 10 * m.s))
 }
 
-/// Timeline rows: video tracks in the top section, audio tracks below a
-/// fixed divider. Each section scrolls on its own. If one kind fits in half
-/// the height it keeps all its rows and the other gets the rest; otherwise
-/// they get half each.
+/// Timeline rows: an optional Areas bar under the ruler, video tracks, a
+/// divider, optional Captions lane, then audio. Each track section scrolls on
+/// its own. If one kind fits in half the height it keeps all its rows and the
+/// other gets the rest; otherwise they get half each.
 struct Geo {
     /// Section rects: [video, audio].
     sec: [Rect; 2],
     divider: Rect,
+    /// Cut / quiet / review bar under the ruler (0 high when there are no areas).
+    /// One physical lane: banners and their handles live inside this rect.
+    bar: Rect,
     /// The Captions lane under the divider (0 high when captions aren't shown on the timeline).
     cc: Rect,
     /// (track, row rect on screen - may extend outside its section, section index).
@@ -1111,15 +1114,21 @@ impl Geo {
         Geo::with_split(ed, lanes, s, hv, ha, scroll, ed.tl_split)
     }
 
+    /// Height of the Areas timeline bar (banners + a little padding).
+    fn areas_bar_h(ed: &Editor, s: i32) -> i32 {
+        if ed.areas.is_empty() { 0 } else { 22 * s }
+    }
+
     /// `split`: share of the height for the video section (None = automatic).
     fn with_split(ed: &Editor, lanes: Rect, s: i32, hv: i32, ha: i32, scroll: [i32; 2], split: Option<f32>) -> Geo {
         let vt: Vec<usize> = (0..ed.tracks.len()).filter(|i| ed.tracks[*i].kind == TrackKind::Video).collect();
         let at: Vec<usize> = (0..ed.tracks.len()).filter(|i| ed.tracks[*i].kind == TrackKind::Audio).collect();
         let (cv, ca) = (vt.len() as i32 * hv, at.len() as i32 * ha);
         let div = if vt.is_empty() || at.is_empty() { 0 } else { 6 * s };
+        let bar_h = Geo::areas_bar_h(ed, s);
         // As tall as a line of text, plus 3 px above and below.
         let cc_h = if ed.cap_timeline && !ed.captions.is_empty() { (crate::gfx::font::line_height(s) + 6 * s).min(lanes.h / 3) } else { 0 };
-        let avail = (lanes.h - div - cc_h).max(0);
+        let avail = (lanes.h - div - cc_h - bar_h).max(0);
         let half = avail / 2;
         let min = (24 * s).min(avail / 2);
         let hvs = if at.is_empty() {
@@ -1135,7 +1144,8 @@ impl Geo {
         } else {
             half
         };
-        let vsec = Rect::new(lanes.x, lanes.y, lanes.w, hvs);
+        let bar = Rect::new(lanes.x, lanes.y, lanes.w, bar_h);
+        let vsec = Rect::new(lanes.x, bar.bottom(), lanes.w, hvs);
         let divider = Rect::new(lanes.x, vsec.bottom(), lanes.w, div);
         let cc = Rect::new(lanes.x, divider.bottom(), lanes.w, cc_h);
         let asec = Rect::new(lanes.x, cc.bottom(), lanes.w, (lanes.bottom() - cc.bottom()).max(0));
@@ -1148,7 +1158,7 @@ impl Geo {
         for (k, &t) in at.iter().enumerate() {
             rows.push((t, Rect::new(lanes.x, asec.y + k as i32 * ha - sc[1], lanes.w, ha), 1));
         }
-        Geo { sec: [vsec, asec], divider, cc, rows, max_v, row_h: [hv, ha] }
+        Geo { sec: [vsec, asec], divider, bar, cc, rows, max_v, row_h: [hv, ha] }
     }
 
     /// Row rect of `track` and the section it is drawn in.
@@ -1397,8 +1407,8 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         let hit = Rect::new(headers.x, geo.divider.y - 2 * s, body.right() - headers.x, geo.divider.h + 4 * s);
         let b = ui.behave(id("tl-divider"), hit);
         if b.held {
-            let avail = (lanes.h - geo.divider.h - geo.cc.h).max(1);
-            let f = (ui.inp.my - lanes.y - geo.divider.h / 2) as f32 / avail as f32;
+            let avail = (lanes.h - geo.divider.h - geo.cc.h - geo.bar.h).max(1);
+            let f = (ui.inp.my - geo.sec[0].y - geo.divider.h / 2) as f32 / avail as f32;
             ed.tl_split = Some(f.clamp(0.0, 1.0));
             geo = Geo::new(ed, lanes, s, hv, ha, ed.vscroll);
         }
@@ -2049,7 +2059,7 @@ Put the file back, or use Replace media."));
     if ed.hl_timeline {
         highlight_tint(ui, ed, lanes, &t2x);
     }
-    let area_rclick = draw_areas(ui, ed, lanes, ruler, geo.sec[0], &t2x, &x2t, pxps);
+    let area_rclick = draw_areas(ui, ed, lanes, ruler, geo.bar, headers, &t2x, &x2t, pxps);
     // ---- level points on audio tracks (the mixer follows them)
     let level_rclick = draw_levels(ui, ed, lanes, &geo, &t2x, &x2t);
     let level_rclick = draw_ducks(ui, ed, lanes, &geo, &t2x, &x2t) || level_rclick;
@@ -4431,11 +4441,13 @@ mod tests {
         assert_eq!((r3(h.video(1.0).start), r3(h.video(5.0).start)), (1.0, 5.0));
     }
 
-    /// Where the area / cut banners sit (just under the time ruler), as the panel lays them out.
+    /// Where the area / cut banners sit: centre of the Areas timeline bar.
     fn strip_y(h: &Harness) -> i32 {
         let m = Metrics::new(1);
-        // lanes_rect starts at ruler.bottom(); banners are strip_top + strip_h/2.
-        lanes_rect(h.r, &m).y + 2 + 18 / 2
+        let (hv, ha) = row_heights(&m, 1.0);
+        let g = Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll);
+        assert!(g.bar.h > 0, "Areas bar should appear when there are areas");
+        g.bar.cy()
     }
 
     #[test]
@@ -6213,38 +6225,48 @@ fn area_col(q: &super::editor::areas::Area) -> u32 {
     }
 }
 
-/// Flagged areas: shaded over the tracks (hatched while closed = cut), a strip
-/// and a flag in the ruler (filled = closed), and a cut / quiet / review banner
-/// just under the time ruler (below shot and highlight strips on the bar):
-/// click it to open / close the flag, drag its middle to move it, its ends to
-/// resize; the bin deletes it (detected ones don't come back).
-fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, pxps: f64) -> bool {
+/// Flagged areas: one physical **Areas** bar under the ruler (like the
+/// Captions lane) holds every cut / quiet / review banner and its handles.
+/// Tracks below still get a tint / hatch and the ruler still shows flags.
+/// Click a banner to open / close the flag, drag its middle (with Ctrl) to
+/// move it, its ends to resize; the bin deletes it.
+fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, bar: Rect, headers: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, pxps: f64) -> bool {
     use super::editor::areas::{AreaPart, MarkKind};
-    if ed.areas.is_empty() {
+    if ed.areas.is_empty() || bar.h <= 0 {
         ed.area_drag = None;
         return false;
     }
     let mut rclick = false;
+    let th = ui.th;
     let s = ui.s();
-    let strip_h = 18 * s;
+    let pad = 2 * s;
+    let strip_h = (bar.h - 2 * pad).max(14 * s);
     let grab = 4 * s;
-    // Stagger under the ruler: shots / highlights sit on the bar; this banner
-    // sits in the top of the lanes, directly beneath that line.
-    let strip_top = ruler.bottom() + 2 * s;
+    let strip_top = bar.y + pad;
     let strip_box = |xa: i32, xb: i32| Rect::new(xa, strip_top, xb - xa, strip_h);
+    // Track region under the bar (tint / hatch / edge lines stay off the bar chrome).
+    let tracks = Rect::new(lanes.x, bar.bottom(), lanes.w, (lanes.bottom() - bar.bottom()).max(0));
+    // Continuous bar chrome across the timeline (headers label + lane face).
+    ui.c.fill_rect(Rect::new(headers.x, bar.y, lanes.right() - headers.x, bar.h), th.lane_alt);
+    ui.c.hline(headers.x, lanes.right(), bar.bottom() - 1, 1, th.border);
+    ui.text_left(Rect::new(headers.x + 8 * s, bar.y, headers.w - 8 * s, bar.h), &format!("Areas ({})", ed.areas.len()), th.text_dim);
+    ui.tip(
+        Rect::new(headers.x, bar.y, headers.w, bar.h),
+        "Areas: cut / quiet / review banners live on this bar. Click a banner to cut or keep; hold Ctrl for handles; right-click for more.",
+    );
     // Over the tracks and in the ruler.
     for q in &ed.areas {
         let (sa, sb) = (t2x(q.start), t2x(q.end));
         let (xa, xb) = (sa.max(lanes.x), sb.min(lanes.right()));
-        if xb <= xa {
+        if xb <= xa || tracks.h <= 0 {
             continue;
         }
         let col = area_col(q);
-        let over = Rect::new(xa, lanes.y, xb - xa, lanes.h);
-        ui.c.push_clip(lanes);
+        let over = Rect::new(xa, tracks.y, xb - xa, tracks.h);
+        ui.c.push_clip(tracks);
         ui.c.fill_rect(over, with_alpha(col, if q.remove { 38 } else { 14 }));
         if q.remove {
-            ui.c.push_clip(over.intersect(&lanes));
+            ui.c.push_clip(over.intersect(&tracks));
             let step = 12 * s;
             let mut x = over.x - over.h - ((over.x - lanes.x) % step);
             while x < over.right() {
@@ -6255,7 +6277,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
         }
         for x in [sa, sb] {
             if x >= lanes.x && x <= lanes.right() {
-                ui.c.vline(x, lanes.y, lanes.bottom(), 1, with_alpha(col, 160));
+                ui.c.vline(x, tracks.y, tracks.bottom(), 1, with_alpha(col, 160));
             }
         }
         ui.c.pop_clip();
@@ -6275,7 +6297,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
         }
         ui.c.pop_clip();
     }
-    // Strips: interaction first (the bin wins over the strip it's on), then drawing.
+    // Banners inside the bar: interaction first (the bin wins), then drawing.
     let snap = if ed.snapping && !ui.inp.mods.shift { ed.view.snap_px * s as f64 / pxps } else { 0.0 };
     let mut toggle = None;
     let mut select = None;
@@ -6289,10 +6311,10 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
         if sb - sa < 6 * s || sb < lanes.x || sa > lanes.right() {
             continue;
         }
-        let strip = strip_box(sa.max(lanes.x), sb.min(lanes.right()));
+        let strip = strip_box(sa.max(lanes.x), sb.min(lanes.right())).intersect(&bar);
         // An editor's recommendation: a pencil to write its note.
         if q.kind == MarkKind::Review && strip.w >= 70 * s {
-            let pen = Rect::new(strip.right() - grab - 31 * s, strip.y, 14 * s, strip.h).intersect(&lanes);
+            let pen = Rect::new(strip.right() - grab - 31 * s, strip.y, 14 * s, strip.h).intersect(&bar);
             let b = ui.behave(id_n("area-pen", i), pen);
             ui.tip(pen, "Write a short note on this recommendation");
             if b.hovered {
@@ -6307,7 +6329,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
             }
         }
         if strip.w >= 40 * s {
-            let bin = Rect::new(strip.right() - grab - 15 * s, strip.y, 14 * s, strip.h).intersect(&lanes);
+            let bin = Rect::new(strip.right() - grab - 15 * s, strip.y, 14 * s, strip.h).intersect(&bar);
             let b = ui.behave(id_n("area-bin", i), bin);
             ui.tip(bin, "Delete this area (a deleted quiet area won't come back when you find quiet times again)");
             if b.hovered {
@@ -6327,7 +6349,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
             (AreaPart::End, strip_box(sb - grab, sb + grab)),
             (AreaPart::Body, if resizing { strip_box(sa + grab, sb - grab) } else { strip_box(sa, sb) }),
         ] {
-            let r = r.intersect(&lanes);
+            let r = r.intersect(&bar);
             if r.w <= 0 || (part != AreaPart::Body && !resizing) {
                 continue;
             }
@@ -6388,21 +6410,21 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
     }
     if let Some(i) = select {
         ed.select_area(i);
-    } else if ui.inp.pressed[0] && lanes.contains(ui.inp.mx, ui.inp.my) && hot.is_none() && bin_hot.is_none() {
+    } else if ui.inp.pressed[0] && (bar.contains(ui.inp.mx, ui.inp.my) || tracks.contains(ui.inp.mx, ui.inp.my)) && hot.is_none() && bin_hot.is_none() {
         // A press anywhere else on the timeline lets go of the area.
         ed.area_sel = None;
     }
     let sel_area = ed.selected_area();
     let resizing = ui.inp.mods.ctrl || ed.area_drag.is_some();
     let active = ed.area_drag.as_ref().map(|d| (d.index, d.part));
-    ui.c.push_clip(lanes);
+    ui.c.push_clip(bar);
     for (i, q) in ed.areas.iter().enumerate() {
         let (sa, sb) = (t2x(q.start), t2x(q.end));
         if sb - sa < 6 * s || sb < lanes.x || sa > lanes.right() {
             continue;
         }
         let col = area_col(q);
-        let strip = strip_box(sa.max(lanes.x), sb.min(lanes.right()));
+        let strip = strip_box(sa.max(lanes.x), sb.min(lanes.right())).intersect(&bar);
         // Dark body with the flag's colour as the border: white text stays readable.
         ui.c.fill_round_rect(strip, 3 * s, with_alpha(col, if q.remove { 255 } else { 190 }));
         ui.c.fill_round_rect(strip.shrink(s), 2 * s, with_alpha(0, 150));
@@ -6425,7 +6447,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
         }
         if strip.w > 50 * s {
             let room = Rect::new(strip.x + 8 * s, strip.y, strip.w - 30 * s - pen_room, strip.h);
-            ui.c.push_clip(room.intersect(&lanes));
+            ui.c.push_clip(room.intersect(&bar));
             ui.text_center(room, &label, ui.th.clip_ink);
             ui.c.pop_clip();
         }
@@ -6440,10 +6462,10 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
             ui.c.fill_rect(Rect::new(cx - 4 * s, cy - 4 * s, 8 * s, s.max(1)), ink);
             ui.c.stroke_rect(Rect::new(cx - 3 * s, cy - 2 * s, 6 * s, 7 * s), 1, ink);
         }
-        // Its own transition: a lit bow tie just under the banner (with a speaker for a sound).
+        // Its own transition: a lit bow tie on the banner's trailing edge.
         if let Some(t) = &q.tr {
-            let bx = Rect::new(sa.max(lanes.x) + 2 * s, strip.bottom() + 2 * s, 18 * s, 13 * s);
-            if bx.bottom() <= lanes.bottom() {
+            let bx = Rect::new(sa.max(lanes.x) + 2 * s, strip.y + (strip.h - 13 * s) / 2, 18 * s, 13 * s).intersect(&bar);
+            if bx.w > 4 * s {
                 let ink = if q.remove { ui.th.mark_highlight } else { with_alpha(ui.th.mark_highlight, 110) };
                 ui.c.fill_round_rect(bx, 3 * s, with_alpha(0, 190));
                 ui.c.line(bx.x + 3 * s, bx.y + 3 * s, bx.right() - 3 * s, bx.bottom() - 3 * s, 1, ink);
@@ -6451,8 +6473,10 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
                 ui.c.stroke_rect(bx, 1, ink);
                 let mut tip = format!("{} ({:.2} s) on this cut", t.label(), t.dur);
                 if let Some(snd) = &t.sound {
-                    let sr = Rect::new(bx.right() + s, bx.y, 13 * s, 13 * s);
-                    ui.icon(sr, Icon::Speaker, ink);
+                    let sr = Rect::new(bx.right() + s, bx.y, 13 * s, 13 * s).intersect(&bar);
+                    if sr.w > 0 {
+                        ui.icon(sr, Icon::Speaker, ink);
+                    }
                     tip.push_str(&format!(", sound {snd} ({:+.0} dB)", t.sound_db));
                 }
                 tip.push_str(". Right-click the banner to change it.");
@@ -6467,14 +6491,14 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
             for (x, part, t) in [(sa, AreaPart::Start, q.start), (sb, AreaPart::End, q.end)] {
                 let h = hot == Some((i, part)) || active == Some((i, part));
                 let w = if h { 7 * s } else { 5 * s };
-                let gr = Rect::new(x - w / 2, strip.y - s, w, strip.h + 2 * s);
+                let gr = Rect::new(x - w / 2, strip.y - s, w, strip.h + 2 * s).intersect(&bar);
                 ui.c.fill_rect(gr, if h { ui.th.clip_ink } else { col });
                 ui.c.stroke_rect(gr, 1, with_alpha(0, 220));
                 let tc = short_tc(t, ed.fps);
                 let tw = ui.measure(&tc) + 8 * s;
                 let tx = if part == AreaPart::Start { x - tw - 3 * s } else { x + 3 * s };
-                // Times under the banner (banner is already at the top of the lanes).
-                let tr = Rect::new(tx, strip.bottom() + 2 * s, tw, ui.m.text_h() + 2 * s);
+                // Times just under the bar into the tracks (still readable).
+                let tr = Rect::new(tx, bar.bottom() + s, tw, ui.m.text_h() + 2 * s);
                 if tr.bottom() <= lanes.bottom() {
                     ui.c.fill_round_rect(tr, 2 * s, with_alpha(0, 190));
                     ui.text_center(tr, &tc, ui.th.clip_ink);
@@ -6489,7 +6513,7 @@ fn draw_areas(ui: &mut Ui, ed: &mut Editor, lanes: Rect, ruler: Rect, _vsec: Rec
             let (sa, sb) = (t2x(q.start), t2x(q.end));
             let w = (sb - sa).max(220 * s).min(lanes.w);
             let x = sa.max(lanes.x).min(lanes.right() - w);
-            let fr = strip_box(x, x + w).shrink_xy(0, -2 * s);
+            let fr = strip_box(x, x + w).intersect(&bar);
             let ev = f.ui(ui, fr, "A short note (Enter keeps it)");
             if ev.enter {
                 let note: String = f.text.trim().to_string();
