@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** hardware decode no longer hangs on H.264 High 10 / High 4:2:2 / High 4:4:4 (Media Foundation open then stuck in ReadSample); those streams use Tiephoid’s own decoder so preview works (Hi422FREXT17).
 - **Fixed:** STT dead-code CI break — unfinished Conformer scaffolding removed; BPE sidecar `--bpe-train` keeps train/save/reload; proxy ACCESS_VIOLATION wording is honest (mitigated, needs smoke); transition frame budget restored to 20 ms.
 
 ## [0.2.3] (pre-release)
