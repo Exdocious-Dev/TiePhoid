@@ -5,7 +5,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 ## Next
 
 1. **Tidying and speed**: VP9 on several cores, quick code clean-ups.
-2. **More formats in Tiephoid's own decoders**: 4:4:4 H.264.
+2. **The last rare H.264 kinds**: lossless 4:2:0 / 4:2:2, 11 to 14-bit, RGB.
 3. **Tracking, finishing touches**: optional Mask.rot for box/ellipse (path masks and titles already turn); decode-ahead if tracking is still decode-bound.
 4. **Linux**: hardware decoding.
 5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
@@ -30,7 +30,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
   tracker was, set how smoothly overlays, masks, vertical reframing and titles follow it.
 - **Compound clips**, titles that follow a subject, adjustment layers graded as one picture; Speed, Keyframe and
   Crop tools; Finish as a dialog.
-- **More formats read by Tiephoid itself**: 10-bit and 4:2:2 H.264, every HEVC range extension (4:2:2, 4:4:4, up to
+- **More formats read by Tiephoid itself**: 10-bit, 4:2:2 and 4:4:4 H.264, every HEVC range extension (4:2:2, 4:4:4, up to
   16-bit), AV1 film grain and superres, all checked bit for bit against the official test streams.
 - **Interlaced H.264** (1080i from camcorders and TV): field pictures and MBAFF, decoded by Tiephoid itself and
   checked bit for bit against the official test streams.
