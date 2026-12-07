@@ -1732,8 +1732,8 @@ mod tests {
             ed.add_track(TrackKind::Audio, "A");
         }
         ed.captions = vec![
-            crate::app::captions::Caption { start: 1.0, end: 2.0, text: "in the cut".into(), top: false, color: 0, check: false },
-            crate::app::captions::Caption { start: 6.0, end: 7.0, text: "after".into(), top: false, color: 0, check: false },
+            crate::app::captions::Caption { start: 1.0, end: 2.0, text: "in the cut".into(), top: false, color: 0, check: false, who: String::new() },
+            crate::app::captions::Caption { start: 6.0, end: 7.0, text: "after".into(), top: false, color: 0, check: false, who: String::new() },
         ];
         ed.titles = vec![crate::app::titles::Title { start: 6.5, end: 8.0, design: crate::app::design::builtin_presets()[0].clone() }];
         let ai = ed.tracks.iter().position(|t| t.kind == TrackKind::Audio).unwrap();

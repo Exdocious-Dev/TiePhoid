@@ -96,8 +96,8 @@ pub fn split_caption(caps: &mut Vec<Caption>, i: usize, t: f64) -> bool {
     let words: Vec<&str> = c.text.split_whitespace().collect();
     let k = (((t - c.start) / (c.end - c.start)) * words.len() as f64).round() as usize;
     let k = k.clamp(usize::from(words.len() > 1), words.len().saturating_sub(usize::from(words.len() > 1)));
-    caps[i] = Caption { start: c.start, end: t, text: words[..k].join(" "), top: false, color: 0, check: false };
-    caps.insert(i + 1, Caption { start: t, end: c.end, text: words[k..].join(" "), top: false, color: 0, check: false });
+    caps[i] = Caption { start: c.start, end: t, text: words[..k].join(" "), top: false, color: 0, check: false, who: c.who.clone() };
+    caps.insert(i + 1, Caption { start: t, end: c.end, text: words[k..].join(" "), top: false, color: 0, check: false, who: c.who });
     true
 }
 
@@ -108,6 +108,10 @@ pub fn join_caption(caps: &mut Vec<Caption>, i: usize) -> bool {
     }
     let next = caps.remove(i + 1);
     let c = &mut caps[i];
+    // Two people's lines as one: nobody's in particular.
+    if c.who != next.who {
+        c.who.clear();
+    }
     c.end = c.end.max(next.end);
     c.text = format!("{} {}", c.text.trim(), next.text.trim()).trim().to_string();
     true
@@ -473,6 +477,17 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             }
             bx -= bw + 3 * s;
         }
+        // Who says it, where there's room between the length and the buttons.
+        let wx = tr.right() + 60 * s;
+        let room = bx + bw - 3 * s - wx;
+        if room >= 48 * s {
+            let name = if c.who.is_empty() { "Who?" } else { c.who.as_str() };
+            let b = Rect::new(wx, top.y + s, (ui.measure(name) + 14 * s).min(room), rh - 2 * s);
+            ui.tip(b, &format!("Who says this line: {}. Click for the next speaker (the names of the speech channels on the timeline)", if c.who.is_empty() { "not set" } else { name }));
+            if ui.button(id_n("tr-who", i), b, name) {
+                action = Some((i, 8));
+            }
+        }
         // Bottom row: the text.
         let text_r = Rect::new(rr.x + 6 * s, ry + rh + s, rr.w - 12 * s, text_h - 2 * s);
         if tv.editing == Some(i) {
@@ -583,6 +598,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                 let k = COLOURS.iter().position(|c| *c == ed.captions[i].color).map_or(1, |k| (k + 1) % COLOURS.len());
                 ed.captions[i].color = COLOURS[k];
             }
+            8 => ed.next_speaker(i),
             _ => tv.start_edit(ed, i),
         }
     }
@@ -872,7 +888,7 @@ use super::captions::CaptionStyle;
 const SAMPLE_TEXT: &str = "This is how your captions look on the video, and here is the second line of a longer caption";
 
 fn sample_caption() -> super::captions::Caption {
-    super::captions::Caption { start: 0.0, end: 2.0, text: SAMPLE_TEXT.into(), top: false, color: 0, check: false }
+    super::captions::Caption { start: 0.0, end: 2.0, text: SAMPLE_TEXT.into(), top: false, color: 0, check: false, who: String::new() }
 }
 
 /// The sample frame's dusk colours: rows `y0..` of a frame `h` tall.
@@ -1097,7 +1113,7 @@ mod tests {
 
     #[test]
     fn split_and_join_lines() {
-        let mut caps = vec![Caption { start: 0.0, end: 4.0, text: "one two three four".into(), top: false, color: 0, check: false }, Caption { start: 5.0, end: 6.0, text: "five".into(), top: false, color: 0, check: false }];
+        let mut caps = vec![Caption { start: 0.0, end: 4.0, text: "one two three four".into(), top: false, color: 0, check: false, who: String::new() }, Caption { start: 5.0, end: 6.0, text: "five".into(), top: false, color: 0, check: false, who: String::new() }];
         assert!(split_caption(&mut caps, 0, 2.0));
         assert_eq!(caps.len(), 3);
         assert_eq!((caps[0].text.as_str(), caps[0].end), ("one two", 2.0));
@@ -1106,5 +1122,13 @@ mod tests {
         assert!(join_caption(&mut caps, 1));
         assert_eq!((caps[1].text.as_str(), caps[1].start, caps[1].end), ("three four five", 2.0, 6.0));
         assert!(!join_caption(&mut caps, 1));
+        // The speaker stays with both halves; joining two people's lines leaves it open.
+        caps[0].who = "Ann".into();
+        assert!(split_caption(&mut caps, 0, 1.0));
+        assert_eq!((caps[0].who.as_str(), caps[1].who.as_str()), ("Ann", "Ann"));
+        assert!(join_caption(&mut caps, 0));
+        assert_eq!(caps[0].who, "Ann");
+        assert!(join_caption(&mut caps, 0));
+        assert_eq!(caps[0].who, "");
     }
 }

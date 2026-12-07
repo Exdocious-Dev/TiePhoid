@@ -2517,7 +2517,8 @@ impl Tiephoid {
                 BrowserResult::Open(p) if for_srt => {
                     self.browser = None;
                     let vtt = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtt"));
-                    let caps = std::fs::read_to_string(&p).map(|t| if vtt { captions::from_vtt(&t) } else { captions::from_srt(&t) }).unwrap_or_default();
+                    let mut caps = std::fs::read_to_string(&p).map(|t| if vtt { captions::from_vtt(&t) } else { captions::from_srt(&t) }).unwrap_or_default();
+                    captions::speakers_from_text(&mut caps, &self.editor.speaker_names());
                     if caps.is_empty() {
                         self.status = format!("No captions found in {}", p.display());
                     } else {

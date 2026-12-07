@@ -269,7 +269,7 @@ impl ExportJob {
                             .captions
                             .iter()
                             .filter(|c| c.end > a && c.start < b)
-                            .map(|c| super::captions::Caption { start: (c.start - a).max(0.0), end: c.end.min(b) - a, text: c.text.clone(), top: false, color: 0, check: false })
+                            .map(|c| super::captions::Caption { start: (c.start - a).max(0.0), end: c.end.min(b) - a, text: c.text.clone(), top: false, color: 0, check: false, who: String::new() })
                             .collect();
                         if let Err(e) = std::fs::write(self.path.with_extension("srt"), super::captions::to_srt(&caps)) {
                             extra += &format!("; the captions file (.srt) could not be written: {e}");
@@ -1849,8 +1849,8 @@ mod tests {
         // TIEPHOID_CC=1: two captions, burned in (and an .srt next to the video).
         if std::env::var("TIEPHOID_CC").is_ok() {
             ed.captions = vec![
-                super::super::captions::Caption { start: 0.5, end: 1.8, text: "Scene four, take one.".into(), top: false, color: 0, check: false },
-                super::super::captions::Caption { start: 4.5, end: 7.0, text: "A longer caption that wraps onto a second line when the frame is narrow.".into(), top: false, color: 0, check: false },
+                super::super::captions::Caption { start: 0.5, end: 1.8, text: "Scene four, take one.".into(), top: false, color: 0, check: false, who: String::new() },
+                super::super::captions::Caption { start: 4.5, end: 7.0, text: "A longer caption that wraps onto a second line when the frame is narrow.".into(), top: false, color: 0, check: false, who: String::new() },
             ];
             ed.cap_burn = true;
         }
@@ -1962,7 +1962,7 @@ mod tests {
         pip.xf.mask = Some(super::super::compose::Mask { feather: 0.1, ..super::super::compose::Mask::new(true) });
         pip.xf.blend = 1;
         ed.clips.push(pip);
-        ed.captions.push(super::super::captions::Caption { start: 0.3, end: 3.5, text: "Scene four, take one.".into(), top: false, color: 0, check: false });
+        ed.captions.push(super::super::captions::Caption { start: 0.3, end: 3.5, text: "Scene four, take one.".into(), top: false, color: 0, check: false, who: String::new() });
         ed.cap_burn = true;
         let dir = std::env::temp_dir().join(format!("tie-gpuexp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
