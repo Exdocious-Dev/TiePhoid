@@ -375,8 +375,11 @@ impl Editor {
     }
 }
 
-/// The speech model: a speech.tiem in the settings folder or beside
-/// tiephoid.exe. None is built in (it would be most of the download).
+/// Load a speech.tiem from the settings folder or beside tiephoid.exe.
+/// None is built in (it would be most of the download).
+///
+/// Captions → Transcribe does **not** call this on the UI thread (roadmap C8):
+/// `start_speech` only checks [`model_path`] there and loads inside the worker.
 pub fn load_model() -> Result<crate::media::speech::Model, String> {
     match model_path() {
         Some(p) => crate::media::speech::Model::load(&p),
@@ -515,12 +518,21 @@ impl Editor {
 
     /// Starts recognising the tracks marked CC Captions, and only those: with
     /// none marked, nothing runs (game sound and music are never transcribed).
+    ///
+    /// Roadmap C8: the UI thread only checks that a `speech.tiem` path exists and
+    /// gathers clip PCM; the 24 MB model is read on the speech worker so Transcribe
+    /// does not freeze the window. GPU-first recognise and matched preprocess stay
+    /// inside `transcribe_with_device` / `transcribe_piece`.
     pub fn start_speech(&mut self) -> Result<String, String> {
         let tracks = self.cc_tracks();
         if tracks.is_empty() {
             return Err(NO_CC.into());
         }
-        let model = load_model()?;
+        // Cheap existence check only — do not `Model::load` / `load_model` here (C8).
+        if model_path().is_none() {
+            let dir = super::prefs::config_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the settings folder".into());
+            return Err(format!("No speech model yet: put a speech.tiem in {dir} (or beside tiephoid.exe), then Transcribe again"));
+        }
         let mut clips = Vec::new();
         // Freeze frames are silent; sped-up clips are heard at their natural pace;
         // backwards speech can't be understood.
@@ -543,6 +555,19 @@ impl Editor {
         let p2 = progress.clone();
         let total: f64 = clips.iter().map(|c| c.2.dur).sum::<f64>().max(1e-6);
         std::thread::spawn(move || {
+            // 24 MB `.tiem` read happens here, not on the UI thread (C8).
+            let model = match load_model() {
+                Ok(m) => m,
+                Err(e) => {
+                    let msg = if e.contains("No speech model") {
+                        e
+                    } else {
+                        format!("Could not load the speech model: {e}")
+                    };
+                    let _ = tx.send(Err(msg));
+                    return;
+                }
+            };
             let mut done = 0.0;
             let mut used_gpu = false;
             let mut words: Vec<(usize, crate::media::speech::Word)> = Vec::new();
@@ -1366,6 +1391,55 @@ mod tests {
         assert_eq!(ed.speech_tracks(), vec![a[0]], "a Voice flag wins over names");
         ed.tracks[a[1]].cc = true;
         assert_eq!(ed.speech_tracks(), vec![a[1]], "CC wins over Voice");
+    }
+
+    /// C8: without a speech.tiem the UI path fails before spawning (cheap check).
+    #[test]
+    fn start_speech_needs_a_model_file() {
+        use crate::app::editor::{tests_support::add, Editor, TrackKind};
+        use crate::media::audio::Pcm;
+        let mut e = Editor::default();
+        let mid = add(&mut e, 1, 2.0);
+        e.insert_media(mid, 0.0, None);
+        let mic = e.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().clone();
+        e.tracks[mic.track].cc = true;
+        e.audio.insert_pcm(mic.media, mic.stream, std::sync::Arc::new(Pcm::from_samples(48_000, vec![0i16; 48_000 * 2 * 2])));
+        // Test config_dir has no speech.tiem.
+        let _ = std::fs::remove_file(crate::app::prefs::config_dir().unwrap().join("speech.tiem"));
+        let err = e.start_speech().unwrap_err();
+        assert!(err.contains("speech.tiem") || err.contains("No speech model"), "{err}");
+        assert!(e.speech.is_none());
+    }
+
+    /// C8: Transcribe returns at once; a bad .tiem is loaded on the worker and
+    /// the failure arrives through poll_speech (not as a UI-thread freeze).
+    #[test]
+    fn start_speech_loads_model_on_the_worker() {
+        use crate::app::editor::{tests_support::add, Editor, TrackKind};
+        use crate::media::audio::Pcm;
+        let mut e = Editor::default();
+        let mid = add(&mut e, 1, 2.0);
+        e.insert_media(mid, 0.0, None);
+        let mic = e.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().clone();
+        e.tracks[mic.track].cc = true;
+        e.audio.insert_pcm(mic.media, mic.stream, std::sync::Arc::new(Pcm::from_samples(48_000, vec![0i16; 48_000 * 2 * 2])));
+        let path = crate::app::prefs::config_dir().unwrap().join("speech.tiem");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"not-a-tiephoid-speech-model").unwrap();
+        let msg = e.start_speech().expect("UI returns before Model::load");
+        assert!(msg.contains("Listening"), "{msg}");
+        assert!(e.speech.is_some());
+        let mut got = None;
+        for _ in 0..200 {
+            if let Some(s) = e.poll_speech() {
+                got = Some(s);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let got = got.expect("worker finishes");
+        assert!(got.contains("Could not load") || got.contains("not a Tiephoid"), "{got}");
+        let _ = std::fs::remove_file(path);
     }
 
     /// Captions stay with their speech: a move takes them along, a left trim
