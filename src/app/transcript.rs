@@ -53,6 +53,15 @@ impl TranscriptView {
     pub fn typing(&self) -> bool {
         self.editing.is_some()
     }
+    /// Drop selection / edit / scroll state when every line is cleared.
+    pub fn clear_lines_ui(&mut self) {
+        self.selected = None;
+        self.editing = None;
+        self.followed = None;
+        self.scroll = 0;
+        self.last_click = None;
+        self.want_scroll = None;
+    }
     /// Show line `i` (Transcript tab, scrolled to it, outlined).
     pub fn focus(&mut self, i: usize) {
         self.tab = 0;
@@ -85,6 +94,11 @@ impl Editor {
 #[cfg(test)]
 pub fn set_tab(tv: &mut TranscriptView, tab: usize) {
     tv.tab = tab;
+}
+
+#[cfg(test)]
+pub fn selected_line(tv: &TranscriptView) -> Option<usize> {
+    tv.selected
 }
 
 /// Split caption `i` at time `t`: the words are shared out by time.
@@ -399,15 +413,18 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         let cr = Rect::new(r.x, y, cw, rh);
         ui.tip(cr, "Remove every transcript line (and the word times from speech). One undo brings them all back");
         if ui.button(id("tr-clear"), cr, cl) {
-            tv.selected = None;
-            tv.editing = None;
+            // Panel holds `tv` via mem::take; clear the live copy here. Also refresh
+            // `n` below — a stale pre-clear count indexed past an emptied Vec.
             let k = ed.clear_captions();
+            tv.clear_lines_ui();
             out.push(Action::Notify(format!("Cleared {k} line(s) from the transcript (Undo brings them back)")));
         }
     }
     ui.text_right(Rect::new(pr.right(), y, r.right() - pr.right(), rh), &txt, th.text_dim);
     y += rh + 2 * s;
 
+    // Re-read after Clear: a count taken before clear must not drive the list.
+    let n = ed.captions.len();
     // The lines.
     let list = Rect::new(r.x, y, r.w, (r.bottom() - y).max(rh * 2));
     ui.c.fill_rect(list, th.panel_alt);

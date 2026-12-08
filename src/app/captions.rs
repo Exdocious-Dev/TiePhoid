@@ -1203,6 +1203,8 @@ impl Editor {
             self.captions.clear();
             // The recogniser's word times go too (they'd come back as cuts by text).
             self.words.clear();
+            // Transcript selection / edit indices would otherwise point past the list.
+            self.transcript.clear_lines_ui();
         }
         n
     }
@@ -1398,7 +1400,10 @@ impl CaptionsWindow {
         } else {
             if ui.button(id("cc-clear"), cr, clear) {
                 let n = ed.clear_captions();
+                // List above already used the pre-clear count; drop edit state for next frame.
                 self.editing = None;
+                self.last_click = None;
+                self.scroll = 0;
                 res = CaptionsUi::Notify(format!("Cleared {n} caption line(s); Ctrl+Z brings them back"));
             }
             ui.tip(cr, "Remove every caption line (one undo step: Ctrl+Z brings them back)");
@@ -1719,6 +1724,39 @@ mod tests {
         ed.undo();
         assert_eq!(ed.captions.len(), 2, "undo brings them back");
         assert_eq!(crate::app::editor::Editor::default().clear_captions(), 0);
+    }
+
+    /// Regression: Transcript "Clear all" used to keep the pre-clear line count and
+    /// then index `ed.captions[i]` for `0..stale_n`, panicking and closing the app.
+    #[test]
+    fn clear_transcriptions_does_not_leave_stale_line_indices() {
+        use crate::media::speech::Word;
+        let mut ed = crate::app::editor::Editor::default();
+        ed.add_caption(1.0, "one");
+        ed.add_caption(4.0, "two");
+        ed.words = vec![
+            Word { start: 1.0, end: 1.4, text: "one".into(), doubt: false },
+            Word { start: 4.0, end: 4.5, text: "two".into(), doubt: false },
+        ];
+        ed.transcript.focus(1);
+        assert_eq!(crate::app::transcript::selected_line(&ed.transcript), Some(1));
+        // UI pattern that crashed: capture count, clear, then only index 0..live_len.
+        let stale = ed.captions.len();
+        assert_eq!(stale, 2);
+        assert_eq!(ed.clear_captions(), 2);
+        assert!(ed.captions.is_empty() && ed.words.is_empty());
+        assert_eq!(crate::app::transcript::selected_line(&ed.transcript), None);
+        assert!(!ed.transcript.typing());
+        let live = ed.captions.len();
+        assert_eq!(live, 0);
+        for i in 0..live {
+            let _ = ed.captions[i].clone();
+        }
+        // A stale pre-clear count must not be used after clear (would panic).
+        assert!(ed.captions.get(stale.saturating_sub(1)).is_none());
+        ed.undo();
+        assert_eq!(ed.captions.len(), 2);
+        assert_eq!(ed.words.len(), 2);
     }
 
     use super::*;

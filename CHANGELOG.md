@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** Transcript → Clear all no longer panics (stale line count after emptying captions); selection / edit state is cleared with the lines.
 - **Added:** transcript lines can be confirmed (type, Enter, or Transcript → Confirm all lines); only confirmed lines count as voice-training material. Imports stay unconfirmed until you agree.
 - **Fixed:** Captions → Transcribe loads the speech model on the speech worker (not the UI thread), so the window stays responsive while the ~24 MB `.tiem` is read.
 - **Fixed:** Split / Razor keep the full blue social key list on both pieces (not trimmed to each piece’s in/out), so Social export still eases across the cut.
