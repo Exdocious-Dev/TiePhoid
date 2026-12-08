@@ -1525,8 +1525,8 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
     geo = Geo::new(ed, lanes, s, hv, ha, ed.vscroll);
 
-    // Far-left banner toggles: minimize / expand the strip only (never dock
-    // fields, Captions window, or Transcript). Hit-tested before ruler / clips.
+    // Far-left Bar height toggles: shrink / grow the strip only (never dock
+    // panels, Captions window, or Transcript). Hit-tested before ruler / clips.
     if geo.bar.h > 0
         && lane_popout(
             ui,
@@ -1534,9 +1534,9 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
             geo.bar,
             "tl-bar-pop",
             if ed.areas_bar_exp {
-                "Minimize the Areas banner (cut / quiet / review, highlights, socials)"
+                "Bar height: shrink the Areas bar (thin range lines stay on the timeline)"
             } else {
-                "Expand the Areas banner (cut / quiet / review, highlights, socials)"
+                "Bar height: grow the Areas bar"
             },
             ed.areas_bar_exp,
         )
@@ -1550,9 +1550,9 @@ fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
             geo.cc,
             "tl-cc-pop",
             if ed.cap_bar_exp {
-                "Minimize the Captions banner"
+                "Bar height: shrink the Captions bar"
             } else {
-                "Expand the Captions banner"
+                "Bar height: grow the Captions bar"
             },
             ed.cap_bar_exp,
         )
@@ -4929,28 +4929,46 @@ mod tests {
         // Click Areas ▶ (headers column, bar y) → expand again.
         let btn = (headers_x_for(&h) + 8, g1.bar.y + g1.bar.h / 2);
         h.click(btn);
-        assert!(h.ed.areas_bar_exp, "Areas ▶ expands the strip");
-        assert!(!h.ed.cap_bar_exp, "Areas ▶ does not touch Captions expand");
+        assert!(h.ed.areas_bar_exp, "Areas Bar height grow expands the strip");
+        assert!(!h.ed.cap_bar_exp, "Areas Bar height does not touch Captions");
 
-        // Click Captions ▶ → expand captions only.
+        // Click Captions Bar height → grow captions only.
         let g2 = Geo::new(&h.ed, lanes, 1, hv, ha, h.ed.vscroll);
         let cc_btn = (headers_x_for(&h) + 8, g2.cc.y + g2.cc.h / 2);
         let acts_cc = h.frame_actions_at_click(cc_btn);
-        assert!(h.ed.cap_bar_exp, "Captions ▶ expands the Captions banner");
-        assert!(h.ed.areas_bar_exp, "Captions ▶ does not collapse Areas");
+        assert!(h.ed.cap_bar_exp, "Captions Bar height grow expands the Captions bar");
+        assert!(h.ed.areas_bar_exp, "Captions Bar height does not collapse Areas");
         assert!(
             !acts_cc.iter().any(|a| matches!(a, Action::TogglePanel(_) | Action::OpenCaptions | Action::ShowCaption(_))),
-            "Captions ▶ never opens fields / Captions window / Transcript: {acts_cc:?}"
+            "Captions Bar height never opens panels / Captions window / Transcript: {acts_cc:?}"
         );
 
-        // Minimize Areas again and confirm no panel action.
+        // Shrink Areas again and confirm no panel action.
         let g3 = Geo::new(&h.ed, lanes, 1, hv, ha, h.ed.vscroll);
         let acts_ar = h.frame_actions_at_click((headers_x_for(&h) + 8, g3.bar.y + g3.bar.h / 2));
-        assert!(!h.ed.areas_bar_exp, "Areas ▶ minimizes the strip");
+        assert!(!h.ed.areas_bar_exp, "Areas Bar height shrink collapses the strip");
         assert!(
             !acts_ar.iter().any(|a| matches!(a, Action::TogglePanel(_) | Action::OpenCaptions)),
-            "Areas ▶ never opens fields or Captions window: {acts_ar:?}"
+            "Areas Bar height never opens panels or Captions window: {acts_ar:?}"
         );
+    }
+
+    /// Shrunk Areas bar still has ranges to draw (thin lines + track marks).
+    #[test]
+    fn minimized_areas_bar_keeps_range_marks() {
+        let mut h = Harness::new();
+        h.ed.add_area(1.0, 3.0, crate::app::editor::areas::MarkKind::Quiet, "", true);
+        h.ed.add_area(4.0, 5.0, crate::app::editor::areas::MarkKind::Review, "", false);
+        h.ed.areas_bar_exp = false;
+        h.frame();
+        let m = Metrics::new(1);
+        let (hv, ha) = row_heights(&m, 1.0);
+        let g = Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll);
+        assert_eq!(g.bar.h, Geo::banner_header_h(1), "shrunk to header height");
+        let items = h.ed.areas_stagger_items();
+        assert_eq!(items.len(), 2, "ranges remain while bar height is shrunk");
+        assert!(items.iter().any(|i| matches!(i.kind, crate::app::editor::areas::StaggerKind::Quiet)));
+        assert!(items.iter().any(|i| matches!(i.kind, crate::app::editor::areas::StaggerKind::Review)));
     }
 
     /// Double-click an area banner toggles the Areas field only (not Captions).
@@ -5692,9 +5710,10 @@ fn draw_fade_bumpers(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: 
     }
 }
 
-/// Far-left expand / minimize control on a lane header (`headers` column).
+/// Far-left Bar height control on a lane header (`headers` column).
 /// Uses `press` so the first claim wins — call this before ruler / clip hits.
-/// `expanded` picks ChevronDown vs ChevronRight; never opens panels or menus.
+/// Expanded → Minus (shrink bar height); minimized → Plus (grow bar height).
+/// Never opens panels or menus.
 fn lane_popout(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, tip: &str, expanded: bool) -> bool {
     if lane.h <= 0 || headers.w < 8 {
         return false;
@@ -5706,8 +5725,16 @@ fn lane_popout(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, tip: &str, exp
     let b = ui.press(id(wid), btn);
     ui.tip(btn, tip);
     ui.c.fill_round_rect(btn, 3 * s, if b.hovered || b.held { th.button_hover } else { with_alpha(th.button, 180) });
-    let icon = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
-    ui.icon(btn.shrink(2 * s), icon, if b.hovered { th.text } else { th.text_dim });
+    // Minus = shrink bar height; Plus = grow. Clearer than chevrons alone.
+    let icon = if expanded { Icon::Close } else { Icon::Plus };
+    // Close looks like ×; for shrink draw a short horizontal bar instead.
+    if expanded {
+        let cy = btn.cy();
+        let ink = if b.hovered { th.text } else { th.text_dim };
+        ui.c.fill_rect(Rect::new(btn.x + 3 * s, cy - s.max(1) / 2, btn.w - 6 * s, s.max(1) + 1), ink);
+    } else {
+        ui.icon(btn.shrink(2 * s), icon, if b.hovered { th.text } else { th.text_dim });
+    }
     b.clicked
 }
 
@@ -5933,7 +5960,8 @@ fn social_tint(ui: &mut Ui, ed: &Editor, lanes: Rect, t2x: &dyn Fn(f64) -> i32) 
     ui.c.pop_clip();
 }
 
-/// When the Areas bar is minimized: thin coloured lines for every visible range.
+/// When the Areas bar is minimized: thin coloured lines for every visible range
+/// inside the collapsed strip (track tints / ruler flags are drawn separately).
 fn draw_minimized_area_lines(ui: &mut Ui, ed: &Editor, bar: Rect, lanes: Rect, t2x: &dyn Fn(f64) -> i32) {
     use super::editor::areas::{stagger_lanes, StaggerKind};
     let items = ed.areas_stagger_items();
@@ -5943,11 +5971,13 @@ fn draw_minimized_area_lines(ui: &mut Ui, ed: &Editor, bar: Rect, lanes: Rect, t
     let lanes_assign = stagger_lanes(&items);
     let n = (lanes_assign.iter().copied().max().unwrap_or(0) + 1) as i32;
     let s = ui.s();
-    let line_h = (2 * s).max(1);
+    // Keep lines inside the header: one or more 2–3 px rows, staggered when needed.
+    let line_h = (3 * s).max(2).min((bar.h - 2).max(1));
     let gap = 1.max(s / 2);
-    let usable = (bar.h - 2 * s).max(line_h);
-    let step = (line_h + gap).min(usable / n.max(1)).max(line_h);
-    ui.c.push_clip(Rect::new(lanes.x, bar.y, lanes.w, bar.h));
+    let usable = (bar.h - 2).max(line_h);
+    let step = ((line_h + gap).min(usable / n.max(1))).max(line_h);
+    let band = Rect::new(lanes.x, bar.y, lanes.w, bar.h);
+    ui.c.push_clip(band);
     for (item, &lane) in items.iter().zip(&lanes_assign) {
         let (xa, xb) = (t2x(item.start), t2x(item.end));
         if xb < lanes.x || xa > lanes.right() {
@@ -5957,14 +5987,75 @@ fn draw_minimized_area_lines(ui: &mut Ui, ed: &Editor, bar: Rect, lanes: Rect, t
             StaggerKind::Social => ui.th.keyframe_social,
             StaggerKind::Highlight => ui.th.mark_highlight,
             StaggerKind::Quiet => ui.th.mark_quiet,
-            StaggerKind::Cut | StaggerKind::Review => ui.th.mark_area,
+            StaggerKind::Cut | StaggerKind::Review => {
+                // Match open/closed colours used on the timeline tints.
+                if let Some(q) = ed.areas.get(item.index) {
+                    area_col(q)
+                } else {
+                    ui.th.mark_area
+                }
+            }
         };
-        let y = bar.y + s + lane as i32 * step;
+        let y = (bar.y + 1 + lane as i32 * step).min(bar.bottom() - line_h);
         let a = xa.max(lanes.x);
-        let w = (xb.min(lanes.right()) - a).max(1);
-        ui.c.fill_rect(Rect::new(a, y.min(bar.bottom() - line_h), w, line_h), with_alpha(col, 220));
+        let w = (xb.min(lanes.right()) - a).max(2);
+        ui.c.fill_rect(Rect::new(a, y, w, line_h), with_alpha(col, 235));
     }
     ui.c.pop_clip();
+}
+
+/// Quiet / cut / review marks over the tracks and on the ruler (always, even
+/// when the Areas bar is shrunk — banners alone are hidden when minimized).
+fn draw_area_track_and_ruler(ui: &mut Ui, ed: &Editor, lanes: Rect, ruler: Rect, bar: Rect, t2x: &dyn Fn(f64) -> i32) {
+    if ed.areas.is_empty() {
+        return;
+    }
+    let s = ui.s();
+    let tracks = Rect::new(lanes.x, bar.bottom(), lanes.w, (lanes.bottom() - bar.bottom()).max(0));
+    for q in &ed.areas {
+        let (sa, sb) = (t2x(q.start), t2x(q.end));
+        let (xa, xb) = (sa.max(lanes.x), sb.min(lanes.right()));
+        if xb <= xa {
+            continue;
+        }
+        let col = area_col(q);
+        if tracks.h > 0 {
+            let over = Rect::new(xa, tracks.y, xb - xa, tracks.h);
+            ui.c.push_clip(tracks);
+            ui.c.fill_rect(over, with_alpha(col, if q.remove { 38 } else { 14 }));
+            if q.remove {
+                ui.c.push_clip(over.intersect(&tracks));
+                let step = 12 * s;
+                let mut x = over.x - over.h - ((over.x - lanes.x) % step);
+                while x < over.right() {
+                    ui.c.line(x, over.bottom(), x + over.h, over.y, 1, with_alpha(col, 60));
+                    x += step;
+                }
+                ui.c.pop_clip();
+            }
+            for x in [sa, sb] {
+                if x >= lanes.x && x <= lanes.right() {
+                    ui.c.vline(x, tracks.y, tracks.bottom(), 1, with_alpha(col, 160));
+                }
+            }
+            ui.c.pop_clip();
+        }
+        ui.c.push_clip(ruler);
+        let rs = Rect::new(xa, ruler.bottom() - 5 * s, xb - xa, 5 * s);
+        ui.c.fill_rect(rs, if q.remove { col } else { with_alpha(col, 120) });
+        if sa >= lanes.x - 1 {
+            let top = ruler.bottom() - 15 * s;
+            ui.c.vline(sa, top, ruler.bottom(), (s + s / 2).max(1), col);
+            let cloth = [(sa + s, top), (sa + 9 * s, top + 3 * s + s / 2), (sa + s, top + 7 * s)];
+            if q.remove {
+                ui.c.fill_triangle(cloth, col);
+            } else {
+                ui.c.line(cloth[0].0, cloth[0].1, cloth[1].0, cloth[1].1, 1, col);
+                ui.c.line(cloth[1].0, cloth[1].1, cloth[2].0, cloth[2].1, 1, col);
+            }
+        }
+        ui.c.pop_clip();
+    }
 }
 
 /// Transitions on clips: click a mark to select it (Delete removes it; the
@@ -6552,10 +6643,12 @@ fn draw_areas_bar(
     ui.text_left(Rect::new(label_x, bar.y, (headers.right() - label_x).max(0), bar.h), &format!("Areas ({n})"), th.text_dim);
     ui.tip(
         Rect::new(label_x, bar.y, (headers.right() - label_x).max(0), bar.h),
-        "Areas bar: Socials, Highlights, and cut / quiet / review. Overlapping markers stagger so each stays visible (confirmed quiet + recommended cuts stay linked). Toolbar chips hide kinds or the whole bar. ▶ expands or minimizes this strip (thin lines remain when minimized). Double-click an area banner for the Areas field.",
+        "Areas bar: Socials, Highlights, and cut / quiet / review. Overlapping markers stagger so each stays visible (confirmed quiet + recommended cuts stay linked). Toolbar chips hide kinds or the whole bar. Bar height shrink / grow keeps thin range lines and track marks when shrunk. Double-click an area banner for the Areas panel.",
     );
+    // Track tints / ruler flags always (expanded banners are optional).
+    draw_area_track_and_ruler(ui, ed, lanes, ruler, bar, t2x);
     if !ed.areas_bar_exp {
-        // Minimized: chrome + ▶ + thin range lines (no full strips / hits).
+        // Minimized: chrome + Bar height control + thin range lines (no full strips / hits).
         draw_minimized_area_lines(ui, ed, bar, lanes, t2x);
         return false;
     }
@@ -6576,7 +6669,7 @@ fn draw_areas_bar(
         // Full stagger height so banners can sit on their assigned lanes.
         let depth = (lane_of.iter().copied().max().unwrap_or(0) + 1) as i32;
         let row = Rect::new(lanes.x, y0, lanes.w, depth * row_h);
-        area_rclick = draw_areas(ui, ed, lanes, ruler, bar, row, t2x, x2t, pxps, out, &items, &lane_of);
+        area_rclick = draw_areas(ui, ed, lanes, bar, row, t2x, x2t, pxps, out, &items, &lane_of);
     }
     // Socials / highlights: one band per assigned lane (only that item's id).
     for (it, &lane) in items.iter().zip(&lane_of) {
@@ -6605,7 +6698,6 @@ fn draw_areas(
     ui: &mut Ui,
     ed: &mut Editor,
     lanes: Rect,
-    ruler: Rect,
     bar: Rect,
     row: Rect,
     t2x: &dyn Fn(f64) -> i32,
@@ -6638,51 +6730,8 @@ fn draw_areas(
         let top = row.y + area_lane(i) * row_h + pad;
         Rect::new(xa, top, xb - xa, strip_h)
     };
-    // Track region under the bar (tint / hatch / edge lines stay off the bar chrome).
+    // Track / ruler marks are drawn once in draw_areas_bar (including when shrunk).
     let tracks = Rect::new(lanes.x, bar.bottom(), lanes.w, (lanes.bottom() - bar.bottom()).max(0));
-    // Over the tracks and in the ruler.
-    for q in &ed.areas {
-        let (sa, sb) = (t2x(q.start), t2x(q.end));
-        let (xa, xb) = (sa.max(lanes.x), sb.min(lanes.right()));
-        if xb <= xa || tracks.h <= 0 {
-            continue;
-        }
-        let col = area_col(q);
-        let over = Rect::new(xa, tracks.y, xb - xa, tracks.h);
-        ui.c.push_clip(tracks);
-        ui.c.fill_rect(over, with_alpha(col, if q.remove { 38 } else { 14 }));
-        if q.remove {
-            ui.c.push_clip(over.intersect(&tracks));
-            let step = 12 * s;
-            let mut x = over.x - over.h - ((over.x - lanes.x) % step);
-            while x < over.right() {
-                ui.c.line(x, over.bottom(), x + over.h, over.y, 1, with_alpha(col, 60));
-                x += step;
-            }
-            ui.c.pop_clip();
-        }
-        for x in [sa, sb] {
-            if x >= lanes.x && x <= lanes.right() {
-                ui.c.vline(x, tracks.y, tracks.bottom(), 1, with_alpha(col, 160));
-            }
-        }
-        ui.c.pop_clip();
-        ui.c.push_clip(ruler);
-        let rs = Rect::new(xa, ruler.bottom() - 5 * s, xb - xa, 5 * s);
-        ui.c.fill_rect(rs, if q.remove { col } else { with_alpha(col, 120) });
-        if sa >= lanes.x - 1 {
-            let top = ruler.bottom() - 15 * s;
-            ui.c.vline(sa, top, ruler.bottom(), (s + s / 2).max(1), col);
-            let cloth = [(sa + s, top), (sa + 9 * s, top + 3 * s + s / 2), (sa + s, top + 7 * s)];
-            if q.remove {
-                ui.c.fill_triangle(cloth, col);
-            } else {
-                ui.c.line(cloth[0].0, cloth[0].1, cloth[1].0, cloth[1].1, 1, col);
-                ui.c.line(cloth[1].0, cloth[1].1, cloth[2].0, cloth[2].1, 1, col);
-            }
-        }
-        ui.c.pop_clip();
-    }
     // Banners inside the bar: interaction first (the bin wins), then drawing.
     let snap = if ed.snapping && !ui.inp.mods.shift { ed.view.snap_px * s as f64 / pxps } else { 0.0 };
     let mut toggle = None;

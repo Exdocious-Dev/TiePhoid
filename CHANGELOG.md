@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** shrinking Areas bar height still shows open/closed ranges (thin lines in the strip plus track tints / ruler flags); Bar height control uses shrink / grow wording (not “fields”).
 - **Changed:** Areas bar markers (Socials, Highlights, quiet / cut / review) stagger so overlaps stay visible; confirmed quiet + recommended cuts stay linked; minimized bar still shows thin range lines; Socials tint the tracks light blue like Highlights.
 - **Fixed:** clip volume line stays below the audio clip name so it does not cover the label.
 - **Changed:** Transcript “who” defaults to the only speech channel when there is one; with several, a compact dropdown (same style as Caption style’s font pick).
