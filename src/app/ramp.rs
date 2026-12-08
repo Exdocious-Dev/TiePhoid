@@ -436,11 +436,8 @@ impl Editor {
             }
         }
         if edit_wide {
-            for t in &mut self.titles {
-                let len = t.end - t.start;
-                t.start = edit_map(t.start);
-                t.end = t.start + len;
-            }
+            // Titles re-pin via `follow_clips` (same as areas / captions); only
+            // In / Out still need an edit-wide map here.
             for m in [&mut self.mark_in, &mut self.mark_out].into_iter().flatten() {
                 *m = edit_map(*m);
             }

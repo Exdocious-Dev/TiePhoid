@@ -2080,12 +2080,12 @@ Second <00:05.000>line
 
 impl Editor {
     /// Everything marked stays with the media it marks after an edit of the
-    /// clips (`before`: the clips as they were): captions, areas, markers,
-    /// highlights, and on each track placed effects, volume zones and level
-    /// points. Each is pinned to its place in the source of the clip under it;
-    /// it goes where that place now is (a move, ripple, slip, trim or split),
-    /// and it goes away when that was deleted or trimmed off. Marks over no
-    /// clip are left as they are. (The caller records the undo step.)
+    /// clips (`before`: the clips as they were): captions, titles, areas,
+    /// markers, highlights, socials, and on each track placed effects, volume
+    /// zones and level points. Each is pinned to its place in the source of the
+    /// clip under it; it goes where that place now is (a move, ripple, slip,
+    /// trim or split), and it goes away when that was deleted or trimmed off.
+    /// Marks over no clip are left as they are. (The caller records the undo step.)
     pub fn follow_clips(&mut self, before: &[super::editor::Clip]) {
         self.follow_clips_with(before, None);
     }
@@ -2301,6 +2301,35 @@ impl Editor {
                 sh.end = (sh.end + d).max(sh.start + 0.05);
             }
         }
+        // Titles follow the main picture (V1 / lowest video under them), same as
+        // highlights: they move while and after that channel is edited.
+        let mut titles_out = Vec::with_capacity(self.titles.len());
+        let mut titles_changed = false;
+        for t in std::mem::take(&mut self.titles) {
+            let mid = (t.start + t.end) / 2.0;
+            match pick(mid, &[]).map(|old| follow_shift(old, &self.clips, mid)) {
+                None => {
+                    let d = by_gap(mid);
+                    titles_changed |= d.abs() > 1e-9;
+                    let mut n = t;
+                    n.start = (n.start + d).max(0.0);
+                    n.end = (n.end + d).max(n.start + 0.05);
+                    titles_out.push(n);
+                }
+                Some(Some((d, _))) => {
+                    titles_changed |= d.abs() > 1e-9;
+                    let mut n = t;
+                    n.start = (n.start + d).max(0.0);
+                    n.end = (n.end + d).max(n.start + 0.05);
+                    titles_out.push(n);
+                }
+                Some(None) => titles_changed = true, // picture under it is gone
+            }
+        }
+        if titles_changed {
+            titles_out.sort_by(|a, b| a.start.total_cmp(&b.start));
+        }
+        self.titles = titles_out;
 
         // The measured quiet levels move with their voice clips too, so a
         // settings change re-marks the areas where the voice now is. If a voice

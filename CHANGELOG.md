@@ -4,7 +4,11 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** titles follow the V1 channel while and after clips are moved; partial placed effects (e.g. a blur on only part of a clip) move with their clip instead of staying behind.
 - **Changed:** Subject / tracking controls sit in a content-hugging left | middle | right box (Source/Drives/Follow | Smoothness settings | Framing/Start/End) instead of a tall left stack with a void on the right.
+- **Fixed:** Areas and Captions Bar height Minus / Plus stay visible (chrome fill no longer paints over them).
+- **Changed:** Areas bar Socials / Highlights use the same trash-can remove control as cut / quiet / review (no X).
+- **Changed:** Areas size handles show and resize by default again (no Ctrl hold); Ctrl+drag still moves the whole banner.
 - **Added:** Preferences → Training page: material minutes, add from files (timing check / ~0.5 s shift), Start gated until stage 6 (no auto overnight train).
 - **Added:** Transcript → Add to training list writes confirmed lines as source-timed `.tielist` pieces (cuts/speed via `src_at`; skips reverse, numbers, inaudible, cross-talk).
 - **Added:** Preferences > Captions & Words → People: name list and channel→person links so “Microphone” and “Mic 1” feed the same voice; track keeps the person when renamed. (One shared personal model for now.)

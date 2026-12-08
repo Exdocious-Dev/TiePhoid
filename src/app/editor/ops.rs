@@ -913,7 +913,18 @@ impl Editor {
     /// Closes the stretches `spans` (clips just taken out there): everything
     /// after each moves back by its length, as far as what stays on each
     /// track allows (marks and markers with it).
-    pub(crate) fn close_spans(&mut self, mut spans: Vec<(f64, f64)>) {
+    pub(crate) fn close_spans(&mut self, spans: Vec<(f64, f64)>) {
+        self.close_spans_with(spans, true);
+    }
+
+    /// Like `close_spans`, but only the remaining clips pull in — marks stay
+    /// put for `follow_clips` to re-pin (used when moving clips, so titles and
+    /// partial placed effects on the vacated span are not deleted).
+    pub(crate) fn close_spans_clips(&mut self, spans: Vec<(f64, f64)>) {
+        self.close_spans_with(spans, false);
+    }
+
+    fn close_spans_with(&mut self, mut spans: Vec<(f64, f64)>, marks: bool) {
         spans.sort_by(|a, b| a.0.total_cmp(&b.0));
         let mut merged: Vec<(f64, f64)> = Vec::new();
         for (a, b) in spans {
@@ -928,7 +939,9 @@ impl Editor {
                 for c in self.clips.iter_mut().filter(|c| moving.contains(&c.id)) {
                     c.start -= d;
                 }
-                self.shift_marks_after(b, d);
+                if marks {
+                    self.shift_marks_after(b, d);
+                }
             }
         }
     }
@@ -1316,6 +1329,75 @@ impl Editor {
 mod tests {
     use super::super::tests_support::*;
     use super::*;
+
+    /// Titles on the Titles row follow the V1 (main picture) clip under them
+    /// while and after that clip is moved — including when another clip pulls
+    /// into the vacated gap (so gap-close must not delete the title).
+    #[test]
+    fn titles_follow_v1_while_moved() {
+        use crate::app::titles::Title;
+        let mut e = Editor::default();
+        let a = add(&mut e, 1, 4.0);
+        let b = add(&mut e, 1, 4.0);
+        assert!(e.insert_media(a, 0.0, None));
+        assert!(e.insert_media(b, 4.0, None));
+        let design = crate::app::design::builtin_presets()[0].clone();
+        e.titles.push(Title { start: 1.0, end: 3.0, design: design.clone() });
+        e.titles.push(Title { start: 5.0, end: 7.0, design });
+        // Drag a (with b after it) 10 s later: a's title comes along live, b's
+        // title pulls back with b into the closed gap.
+        let group: Vec<Clip> = e.clips.iter().filter(|c| c.media == a).cloned().collect();
+        e.begin_drag(crate::app::editor::DragKind::Move { kind: TrackKind::Video }, group, (0, 0), None, 0);
+        e.update_drag(10.0, 0, 0.0);
+        let starts = |e: &Editor| -> Vec<f64> { e.titles.iter().map(|t| t.start).collect() };
+        let mut live = starts(&e);
+        live.sort_by(|x, y| x.total_cmp(y));
+        assert_eq!(live, vec![1.0, 11.0], "live while dragged: {live:?}");
+        assert!(e.end_drag().is_some());
+        let mut after = starts(&e);
+        after.sort_by(|x, y| x.total_cmp(y));
+        assert_eq!(after, vec![1.0, 11.0], "after drop: {after:?}");
+        e.undo();
+        let mut back = starts(&e);
+        back.sort_by(|x, y| x.total_cmp(y));
+        assert_eq!(back, vec![1.0, 5.0]);
+    }
+
+    /// A partial placed effect (not the whole clip) moves with the clip under
+    /// it — even when something follows and the vacated span is closed.
+    #[test]
+    fn partial_effects_follow_a_moved_clip() {
+        use crate::app::fxregion::{FxRegion, RegionFx};
+        let mut e = Editor::default();
+        let a = add(&mut e, 1, 4.0);
+        let b = add(&mut e, 1, 4.0);
+        assert!(e.insert_media(a, 0.0, None));
+        assert!(e.insert_media(b, 4.0, None));
+        let v1 = e.clips.iter().find(|c| c.kind == TrackKind::Video && c.media == a).unwrap().track;
+        e.tracks[v1].fx.push(FxRegion::new(
+            "partial blur",
+            1.0,
+            1.5,
+            RegionFx::Video(crate::app::videofx::VideoFx { blur: 8.0, ..Default::default() }),
+        ));
+        e.tracks[v1].fx.push(FxRegion::new(
+            "on b",
+            5.0,
+            1.0,
+            RegionFx::Video(crate::app::videofx::VideoFx { blur: 2.0, ..Default::default() }),
+        ));
+        let group: Vec<Clip> = e.clips.iter().filter(|c| c.media == a).cloned().collect();
+        e.begin_drag(crate::app::editor::DragKind::Move { kind: TrackKind::Video }, group, (0, 0), None, 0);
+        e.update_drag(10.0, 0, 0.0);
+        let live: Vec<(String, f64)> = e.tracks[v1].fx.iter().map(|g| (g.label.clone(), g.start)).collect();
+        assert_eq!(live.len(), 2, "{live:?}");
+        assert!((live.iter().find(|x| x.0 == "partial blur").unwrap().1 - 11.0).abs() < 1e-6, "{live:?}");
+        assert!((live.iter().find(|x| x.0 == "on b").unwrap().1 - 1.0).abs() < 1e-6, "{live:?}");
+        assert!(e.end_drag().is_some());
+        let after: Vec<(String, f64)> = e.tracks[v1].fx.iter().map(|g| (g.label.clone(), g.start)).collect();
+        assert!((after.iter().find(|x| x.0 == "partial blur").unwrap().1 - 11.0).abs() < 1e-6, "{after:?}");
+        assert!((after.iter().find(|x| x.0 == "on b").unwrap().1 - 1.0).abs() < 1e-6, "{after:?}");
+    }
 
     /// Everything marked on a clip follows it when it is dragged: quiet and cut
     /// areas, markers, highlights, volume zones, level points and placed

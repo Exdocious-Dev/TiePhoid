@@ -2584,22 +2584,28 @@ impl Editor {
                 self.restore(d.before.clone());
                 let min_start = d.orig.iter().map(|c| c.start).fold(f64::MAX, f64::min);
                 let dt = self.snap_frame(self.snap_move(&d.orig, dt, snap_tol).max(-min_start));
-                if self.move_place(&d, dt, *kind, dtrack) {
+                let placed = if self.move_place(&d, dt, *kind, dtrack) {
                     if let Some(dr) = self.drag.as_mut() {
                         dr.last_ok = Some((dt, dtrack));
                     }
-                    dt
+                    Some(dt)
                 } else {
                     // Nowhere to go there: where it last could go.
                     self.restore(d.before.clone());
                     match d.last_ok {
-                        Some((ldt, ltr)) if self.move_place(&d, ldt, *kind, ltr) => ldt,
+                        Some((ldt, ltr)) if self.move_place(&d, ldt, *kind, ltr) => Some(ldt),
                         _ => {
                             self.restore(d.before.clone());
-                            0.0
+                            None
                         }
                     }
+                };
+                // Titles, partial placed effects and the other marks follow the
+                // clips live while they are dragged (same re-pin as on drop).
+                if placed.is_some() {
+                    self.follow_clips(&d.before.clips);
                 }
+                placed.unwrap_or(0.0)
             }
             DragKind::Trim(edge) => {
                 let at = if *edge == Edge::Left {
@@ -2660,8 +2666,11 @@ impl Editor {
         self.clips.retain(|c| !moving.contains(&c.id));
         // What followed the moved clips closes up behind them (as a ripple
         // delete), so a small move doesn't push its neighbours along.
+        // Clips only: marks (titles, partial placed effects, …) stay at their
+        // press places and are re-pinned by `follow_clips` — closing the gap
+        // must not delete what sat on the vacated span (that is for real deletes).
         let spans: Vec<(f64, f64)> = d.orig.iter().map(|c| (c.start, c.end())).collect();
-        self.close_spans(spans);
+        self.close_spans_clips(spans);
         // A new video track inserted at `at`: the placed clips' tracks follow.
         let shift_for = |placed: &mut Vec<Clip>, at: usize| {
             for n in placed.iter_mut() {
@@ -2773,12 +2782,48 @@ impl Editor {
             return None;
         }
         let label = d.before.label.clone();
-        // Captions follow their speech (moved, trimmed, slipped...).
+        // Captions, titles, partial effects and the rest follow their media
+        // (moved, trimmed, slipped...). Reset marks to the press first so a
+        // live Move preview that already called `follow_clips` is not applied
+        // twice, and so a new video track from the drop keeps the right fx.
         let old = d.before.clips.clone();
+        self.reset_marks_for_follow(&d.before, d.added_at);
         self.commit(d.before);
         self.follow_clips(&old);
         self.update_duration();
         Some(label)
+    }
+
+    /// Put timeline marks back as they were in `before` (accounting for a
+    /// video track inserted at `added_at` during a move), so `follow_clips`
+    /// can re-pin them from a known placement.
+    fn reset_marks_for_follow(&mut self, before: &Snapshot, added_at: Option<usize>) {
+        self.titles = before.titles.clone();
+        self.captions = before.captions.clone();
+        self.markers = before.markers.clone();
+        (self.mark_in, self.mark_out) = before.marks;
+        self.areas = before.areas.clone();
+        self.invalid = before.invalid.clone();
+        self.words = before.words.clone();
+        self.beats = before.beats.clone();
+        self.highlights = before.highlights.clone();
+        self.shots = before.shots.clone();
+        let cur = |bi: usize| match added_at {
+            Some(at) if bi >= at => bi + 1,
+            _ => bi,
+        };
+        for t in &mut self.tracks {
+            t.fx.clear();
+            t.ducks.clear();
+            t.levels.clear();
+        }
+        for (bi, bt) in before.tracks.iter().enumerate() {
+            if let Some(t) = self.tracks.get_mut(cur(bi)) {
+                t.fx = bt.fx.clone();
+                t.ducks = bt.ducks.clone();
+                t.levels = bt.levels.clone();
+            }
+        }
     }
 
     /// Cancel the drag (Escape): everything goes back.
