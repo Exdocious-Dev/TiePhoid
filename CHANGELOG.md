@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** Split / Razor keep the full blue social key list on both pieces (not trimmed to each piece’s in/out), so Social export still eases across the cut.
 - **Added:** every transcript line knows who says it: set from the channel when transcribing or importing, changed with a click in the Transcript, saved in the project.
 - **Fixed:** hardware decode no longer hangs on H.264 High 10 / High 4:2:2 / High 4:4:4 (Media Foundation open then stuck in ReadSample); those streams use Tiephoid’s own decoder so preview works (Hi422FREXT17).
 - **Fixed:** H.264 4:4:4 leftovers — I_PCM sets chroma `nzc_c444` for CAVLC nC (lossless_cavlc 50/50); MBAFF skips 8x8 mid chroma edges like progressive (mbaff10 / interlaced8 bit-exact).

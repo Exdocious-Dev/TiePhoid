@@ -2502,9 +2502,14 @@ impl Editor {
         let new_link = if in_compound { self.clip(clip).map_or(0, |c| c.link) } else { self.new_id() };
         let mut new_clips = Vec::new();
         let mut subject_pairs = Vec::new();
+        let mut social_pairs: Vec<(u64, u64, Vec<super::compose::XfKey>)> = Vec::new();
         for id in targets {
             let nid = self.new_id();
             if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
+                // S6: remember the full blue list before the cut (clone would
+                // also copy it; we re-apply so a later orange-key trim cannot
+                // silently time-filter social keys on either piece).
+                let social_whole = c.social_keys.clone();
                 let mut r = c.clone();
                 r.id = nid;
                 r.link = new_link;
@@ -2517,6 +2522,9 @@ impl Editor {
                 c.dur = t - c.start;
                 c.tout = None;
                 subject_pairs.push((id, nid));
+                if !social_whole.is_empty() {
+                    social_pairs.push((id, nid, social_whole));
+                }
                 new_clips.push(r);
             }
         }
@@ -2524,6 +2532,9 @@ impl Editor {
         // Tracked subjects stay with the clip id: the right piece gets its own copies.
         for (left, right) in subject_pairs {
             self.carry_subjects_across_split(left, right);
+        }
+        for (left, right, whole) in social_pairs {
+            self.keep_social_keys_whole_across_split(left, right, &whole);
         }
         true
     }

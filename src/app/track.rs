@@ -5,7 +5,7 @@
 //! taken out so light changes don't throw it), and the shape's place is
 //! written as the clip's keyframes.
 
-use super::compose::{keyed, XfKey};
+use super::compose::{keyed, Transform, XfKey};
 use super::editor::{Clip, Editor, TrackKind};
 use super::tracker::{Luma, TrackPt, Tracker};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -268,6 +268,18 @@ impl Editor {
         for mut s in copies {
             s.id = self.new_id();
             self.subjects.push(s);
+        }
+    }
+
+    /// Roadmap S6: after Split / Razor, both pieces keep the full blue social
+    /// key list (source times unchanged) — not trimmed to each piece's in/out.
+    /// Social export over a cut still eases across keys that sit on the other
+    /// side of the cut.
+    pub fn keep_social_keys_whole_across_split(&mut self, left: u64, right: u64, whole: &[super::compose::XfKey]) {
+        for id in [left, right] {
+            if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
+                c.social_keys = whole.to_vec();
+            }
         }
     }
 
@@ -978,6 +990,55 @@ mod tests {
             e.subjects.iter().map(|q| q.clip).collect::<Vec<_>>(),
             rights
         );
+    }
+
+    /// S6: blue social keys spanning both sides of a cut stay whole on each piece
+    /// (Razor), not trimmed to that piece's in/out.
+    #[test]
+    fn social_keys_stay_whole_across_a_razor() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let xf = e.clip(c.id).unwrap().xf;
+        let fx = e.clip(c.id).unwrap().vfx.clone();
+        // Keys at source 0.5 (left of cut) and 3.5 (right of cut).
+        let whole = vec![
+            XfKey::of(0.5, &Transform { scale: 1.5, ..xf }, &fx),
+            XfKey::of(3.5, &Transform { scale: 2.5, ..xf }, &fx),
+        ];
+        e.clips.iter_mut().find(|q| q.id == c.id).unwrap().social_keys = whole.clone();
+        assert!(e.razor_at(c.id, 2.0));
+        let left = e.clip(c.id).unwrap();
+        let right = e.clips.iter().find(|q| q.kind == TrackKind::Video && q.id != c.id).expect("right piece");
+        assert!(left.src_end() <= 2.0 + 1e-6, "left ends at the cut in source");
+        assert!(right.in_point >= 2.0 - 1e-6, "right starts at the cut in source");
+        assert_eq!(left.social_keys.len(), 2, "left keeps both blue keys");
+        assert_eq!(right.social_keys.len(), 2, "right keeps both blue keys");
+        assert!((left.social_keys[0].src - 0.5).abs() < 1e-9 && (left.social_keys[1].src - 3.5).abs() < 1e-9);
+        assert!((right.social_keys[0].src - 0.5).abs() < 1e-9 && (right.social_keys[1].src - 3.5).abs() < 1e-9);
+        assert!((left.social_keys[0].scale - 1.5).abs() < 1e-6 && (right.social_keys[1].scale - 2.5).abs() < 1e-6);
+    }
+
+    /// S6: same whole-copy rule for Split (S / split_all), not only the Razor tool.
+    #[test]
+    fn social_keys_stay_whole_across_split_all() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let xf = e.clip(c.id).unwrap().xf;
+        let fx = e.clip(c.id).unwrap().vfx.clone();
+        let whole = vec![
+            XfKey::of(0.5, &Transform { scale: 1.2, ..xf }, &fx),
+            XfKey::of(1.5, &Transform { scale: 1.8, ..xf }, &fx),
+            XfKey::of(3.5, &Transform { scale: 2.4, ..xf }, &fx),
+        ];
+        e.clips.iter_mut().find(|q| q.id == c.id).unwrap().social_keys = whole.clone();
+        assert!(e.split_all(2.0, None));
+        let left = e.clip(c.id).unwrap();
+        let right = e.clips.iter().find(|q| q.kind == TrackKind::Video && q.id != c.id).expect("right piece");
+        assert_eq!(left.social_keys.len(), 3);
+        assert_eq!(right.social_keys.len(), 3);
+        let srcs = |c: &Clip| c.social_keys.iter().map(|k| (k.src * 100.0).round() as i64).collect::<Vec<_>>();
+        assert_eq!(srcs(left), vec![50, 150, 350]);
+        assert_eq!(srcs(right), vec![50, 150, 350]);
     }
 
     /// Overlay with only the subject video selected: clear error, Drives unchanged

@@ -756,6 +756,7 @@ impl Editor {
         }
         let mut added = Vec::new();
         let mut subject_pairs = Vec::new();
+        let mut social_pairs: Vec<(u64, u64, Vec<crate::app::compose::XfKey>)> = Vec::new();
         for i in 0..self.clips.len() {
             let c = self.clips[i].clone();
             if !cut_groups.contains(&c.link) || !targeted(self, &c) {
@@ -766,6 +767,7 @@ impl Editor {
                 self.clips[i].link = nl;
             } else if c.end() > t + EPS {
                 let left = t - c.start;
+                let social_whole = c.social_keys.clone();
                 let mut right = c.clone();
                 right.start = t;
                 right.in_point = c.piece_in(t, c.end());
@@ -776,17 +778,23 @@ impl Editor {
                 self.clips[i].dur = left;
                 self.clips[i].in_point = c.piece_in(c.start, t);
                 self.clips[i].tout = None;
-                // New id assigned when pushed; remember the left id for subjects.
-                added.push((c.id, right));
+                // New id assigned when pushed; remember the left id for subjects / S6.
+                added.push((c.id, right, social_whole));
             }
         }
-        for (left_id, mut c) in added {
+        for (left_id, mut c, social_whole) in added {
             c.id = self.new_id();
             subject_pairs.push((left_id, c.id));
+            if !social_whole.is_empty() {
+                social_pairs.push((left_id, c.id, social_whole));
+            }
             self.clips.push(c);
         }
         for (left, right) in subject_pairs {
             self.carry_subjects_across_split(left, right);
+        }
+        for (left, right, whole) in social_pairs {
+            self.keep_social_keys_whole_across_split(left, right, &whole);
         }
         true
     }
