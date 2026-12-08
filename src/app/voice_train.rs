@@ -276,24 +276,233 @@ pub fn to_tielist(pieces: &[TrainPiece]) -> String {
     s
 }
 
+/// Rough speech-onset times from 16 kHz mono: rising energy above a local floor.
+pub fn speech_onsets(pcm16: &[f32], min_gap: f64) -> Vec<f64> {
+    const WIN: usize = 400; // 25 ms
+    const HOP: usize = 160; // 10 ms
+    if pcm16.len() < WIN * 2 {
+        return Vec::new();
+    }
+    let mut energy = Vec::new();
+    let mut i = 0;
+    while i + WIN <= pcm16.len() {
+        let e: f32 = pcm16[i..i + WIN].iter().map(|x| x * x).sum::<f32>() / WIN as f32;
+        energy.push(e.sqrt());
+        i += HOP;
+    }
+    if energy.is_empty() {
+        return Vec::new();
+    }
+    let mut sorted = energy.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let floor = sorted[sorted.len() / 10].max(1e-5);
+    let thr = floor * 4.0;
+    let mut onsets = Vec::new();
+    let mut last = -min_gap;
+    let mut was = false;
+    for (k, &e) in energy.iter().enumerate() {
+        let speak = e >= thr;
+        let t = k as f64 * HOP as f64 / speech::RATE as f64;
+        if speak && !was && t - last >= min_gap {
+            onsets.push(t);
+            last = t;
+        }
+        was = speak;
+    }
+    onsets
+}
+
+/// Best constant shift (caption time + offset ≈ onset) in about ±1.5 s.
+/// Returns None when there is too little to judge.
+pub fn estimate_caption_offset(pcm16: &[f32], caps: &[Caption]) -> Option<(f64, String)> {
+    let starts: Vec<f64> = caps.iter().filter(|c| !c.text.trim().is_empty()).map(|c| c.start).collect();
+    if starts.len() < 2 {
+        return None;
+    }
+    let onsets = speech_onsets(pcm16, 0.25);
+    if onsets.len() < 2 {
+        return None;
+    }
+    let mut best = (0.0_f64, f64::INFINITY);
+    let mut o = -1.5;
+    while o <= 1.5 + 1e-9 {
+        let mut cost = 0.0;
+        for &s in &starts {
+            let t = s + o;
+            let d = onsets.iter().map(|u| (u - t).abs()).fold(f64::INFINITY, f64::min);
+            cost += d.min(0.75);
+        }
+        if cost < best.1 {
+            best = (o, cost);
+        }
+        o += 0.05;
+    }
+    let mean = best.1 / starts.len() as f64;
+    if mean > 0.45 {
+        return Some((best.0, format!("timing looks loose (mean {mean:.2} s); check the transcription")));
+    }
+    if best.0.abs() >= 0.15 {
+        Some((best.0, format!("transcription looks about {:+.2} s off; times will be shifted", best.0)))
+    } else {
+        Some((0.0, "timing looks close enough".into()))
+    }
+}
+
+/// Apply a constant time shift to captions (for file imports that are early/late).
+pub fn shift_captions(caps: &mut [Caption], offset: f64) {
+    if offset.abs() < 1e-9 {
+        return;
+    }
+    for c in caps {
+        c.start = (c.start + offset).max(0.0);
+        c.end = (c.end + offset).max(c.start + 0.05);
+    }
+}
+
+/// Build pieces from a media file + its captions (already timed in file time).
+/// `stream` is `-1` for a plain audio file.
+pub fn pieces_from_file(path: &Path, stream: i64, caps: &[Caption], person: &str, names: &[String]) -> (Vec<TrainPiece>, Vec<TrainSkip>) {
+    let mut pieces = Vec::new();
+    let mut skips = Vec::new();
+    for cap in caps.iter().filter(|c| is_training_material(c)) {
+        let text = match train_text(&cap.text, names) {
+            Ok(t) => t,
+            Err(reason) => {
+                skips.push(TrainSkip { start: cap.start, end: cap.end, reason: reason.into() });
+                continue;
+            }
+        };
+        let (a, b) = (cap.start, cap.end);
+        if b - a < MIN_SECS {
+            skips.push(TrainSkip { start: a, end: b, reason: "shorter than 0.5 s".into() });
+            continue;
+        }
+        for (sa, sb) in split_long(a, b, &[]) {
+            if sb - sa < MIN_SECS || sb - sa > MAX_SECS + 1e-6 {
+                if sb - sa > MAX_SECS {
+                    skips.push(TrainSkip { start: sa, end: sb, reason: "longer than 16 s without a pause".into() });
+                }
+                continue;
+            }
+            pieces.push(TrainPiece {
+                path: path.to_path_buf(),
+                stream,
+                src_start: sa,
+                src_end: sb,
+                holdout: false,
+                text: text.clone(),
+                person: person.to_string(),
+            });
+        }
+    }
+    (join_short(pieces), skips)
+}
+
+/// Load 16 kHz mono for timing checks (CPU only; no GPU).
+pub fn load_16k_for_timing(path: &Path, stream: Option<usize>) -> Result<Vec<f32>, String> {
+    speech::load_16k(path, stream)
+}
+
+fn skip_summary(skips: &[TrainSkip]) -> String {
+    if skips.is_empty() {
+        return String::new();
+    }
+    let mut reasons: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for s in skips {
+        *reasons.entry(s.reason.as_str()).or_default() += 1;
+    }
+    let mut out = format!(", {} skipped", skips.len());
+    for (r, n) in reasons {
+        out.push_str(&format!("; {n}× {r}"));
+    }
+    out
+}
+
 /// Write a `.tielist` beside `dir` (creates the folder). Returns path + skip summary.
 pub fn write_timeline_list(ed: &Editor, dir: &Path, name: &str) -> Result<(PathBuf, usize, usize, String), String> {
     let (pieces, skips) = pieces_from_timeline(ed);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(if name.ends_with(".tielist") { name.to_string() } else { format!("{name}.tielist") });
     crate::app::safe_write::write_atomic(&path, to_tielist(&pieces)).map_err(|e| e.to_string())?;
-    let mut summary = format!("{} piece(s)", pieces.len());
-    if !skips.is_empty() {
-        summary.push_str(&format!(", {} skipped", skips.len()));
-        let mut reasons: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-        for s in &skips {
-            *reasons.entry(s.reason.as_str()).or_default() += 1;
+    let summary = format!("{} piece(s){}", pieces.len(), skip_summary(&skips));
+    Ok((path, pieces.len(), skips.len(), summary))
+}
+
+/// Append pieces to an existing `.tielist` (or create it).
+pub fn append_pieces(path: &Path, pieces: &[TrainPiece]) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let mut body = if path.exists() { std::fs::read_to_string(path).map_err(|e| e.to_string())? } else { String::new() };
+    if !body.is_empty() && !body.ends_with('\n') {
+        body.push('\n');
+    }
+    body.push_str(&to_tielist(pieces));
+    crate::app::safe_write::write_atomic(path, body).map_err(|e| e.to_string())
+}
+
+/// Total minutes of source audio listed under `dir` (`*.tielist`).
+pub fn training_minutes(dir: &Path) -> f64 {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0.0 };
+    let mut secs = 0.0;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().and_then(|x| x.to_str()) != Some("tielist") {
+            continue;
         }
-        for (r, n) in reasons {
-            summary.push_str(&format!("; {n}× {r}"));
+        let Ok(text) = std::fs::read_to_string(&p) else { continue };
+        for line in text.lines() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 6 {
+                continue;
+            }
+            let (Ok(a), Ok(b)) = (f[2].parse::<f64>(), f[3].parse::<f64>()) else { continue };
+            if b > a {
+                secs += b - a;
+            }
         }
     }
-    Ok((path, pieces.len(), skips.len(), summary))
+    secs / 60.0
+}
+
+/// Usual training folder beside preferences.
+pub fn training_dir() -> Option<PathBuf> {
+    super::prefs::config_dir().map(|d| d.join("training"))
+}
+
+/// Check a file + .srt for timing, optionally shift, append pieces for `person`.
+/// Confirms every imported line first (file imports start unconfirmed).
+pub fn add_file_material(media: &Path, stream: i64, srt: &Path, person: &str, apply_shift: bool) -> Result<String, String> {
+    let mut caps = super::captions::from_srt(&std::fs::read_to_string(srt).map_err(|e| e.to_string())?);
+    if caps.is_empty() {
+        return Err("no lines in that transcription".into());
+    }
+    for c in &mut caps {
+        c.confirmed = true;
+        if c.who.is_empty() {
+            c.who = person.to_string();
+        }
+    }
+    let st = if stream >= 0 { Some(stream as usize) } else { None };
+    let pcm = load_16k_for_timing(media, st)?;
+    let mut note = String::new();
+    if let Some((off, msg)) = estimate_caption_offset(&pcm, &caps) {
+        note = msg;
+        if apply_shift && off.abs() >= 0.15 {
+            shift_captions(&mut caps, off);
+        }
+    }
+    let (pieces, skips) = pieces_from_file(media, stream, &caps, person, &[person.to_string()]);
+    let dir = training_dir().ok_or("no settings folder")?;
+    let list = dir.join("from-files.tielist");
+    append_pieces(&list, &pieces)?;
+    Ok(format!(
+        "{} piece(s) from {}{}\n{}",
+        pieces.len(),
+        media.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        skip_summary(&skips),
+        if note.is_empty() { "Timing not judged (need more lines)".into() } else { note }
+    ))
 }
 
 #[cfg(test)]
@@ -483,5 +692,32 @@ mod tests {
         }];
         let text = to_tielist(&pieces);
         assert_eq!(text, "a.wav\t-1\t1.250000\t3.500000\t0\thello world\n");
+    }
+
+    #[test]
+    fn half_second_shift_is_noticed_and_corrected() {
+        // Synthetic speech bursts at 1.0, 3.0, 5.0 s; captions written 0.5 s late.
+        let rate = speech::RATE;
+        let mut pcm = vec![0.0f32; rate * 7];
+        for &t in &[1.0, 3.0, 5.0] {
+            let i0 = (t * rate as f64) as usize;
+            for i in i0..i0 + rate / 5 {
+                pcm[i] = 0.4;
+            }
+        }
+        let caps = vec![
+            Caption { start: 1.5, end: 2.2, text: "one".into(), top: false, color: 0, check: false, confirmed: true, who: String::new() },
+            Caption { start: 3.5, end: 4.2, text: "two".into(), top: false, color: 0, check: false, confirmed: true, who: String::new() },
+            Caption { start: 5.5, end: 6.2, text: "three".into(), top: false, color: 0, check: false, confirmed: true, who: String::new() },
+        ];
+        let (off, note) = estimate_caption_offset(&pcm, &caps).expect("offset");
+        assert!(off < -0.25 && off > -0.75, "off={off} note={note}");
+        let mut fixed = caps.clone();
+        shift_captions(&mut fixed, off);
+        assert!((fixed[0].start - 1.0).abs() < 0.2, "{:?}", fixed[0]);
+        let (pieces, skips) = pieces_from_file(Path::new("talk.wav"), -1, &fixed, "Alice", &[]);
+        assert!(skips.is_empty(), "{skips:?}");
+        assert_eq!(pieces.len(), 3);
+        assert_eq!(pieces[0].person, "Alice");
     }
 }

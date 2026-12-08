@@ -7,9 +7,10 @@ use crate::gfx::{font, with_alpha, Rect};
 use crate::platform::Key;
 use crate::ui::{id, id_n, Ui};
 
-const PAGES: [&str; 9] = ["General", "Timeline", "Playback", "Import", "Export", "Performance", "Quiet & Effects", "Captions & Words", "Keyboard"];
+const PAGES: [&str; 10] = ["General", "Timeline", "Playback", "Import", "Export", "Performance", "Quiet & Effects", "Captions & Words", "Training", "Keyboard"];
 const QUIET_PAGE: usize = 6;
 const WORDS_PAGE: usize = 7;
+const TRAIN_PAGE: usize = 8;
 
 pub struct PrefsDialog {
     pub draft: Prefs,
@@ -30,6 +31,12 @@ pub struct PrefsDialog {
     channel_field: crate::ui::textfield::TextField,
     /// Person picked for a new channel alias (index into draft.voice_people).
     channel_person: u8,
+    /// Training page: media path, transcription path, person index for file add.
+    train_media: crate::ui::textfield::TextField,
+    train_srt: crate::ui::textfield::TextField,
+    train_person: u8,
+    /// Last training status line (Add / Start).
+    train_note: Option<String>,
     /// The audio tracks ticked at first ("1", "5, 14, 38", "Microphone").
     tracks_field: crate::ui::textfield::TextField,
     /// The offices folder being typed.
@@ -78,6 +85,10 @@ impl PrefsDialog {
             person_field: Default::default(),
             channel_field: Default::default(),
             channel_person: 0,
+            train_media: Default::default(),
+            train_srt: Default::default(),
+            train_person: 0,
+            train_note: None,
             tracks_field: {
                 let mut f = crate::ui::textfield::TextField::default();
                 f.set(&p.import_tracks);
@@ -164,6 +175,7 @@ impl PrefsDialog {
             5 => self.page_performance(ui, body, &mut y),
             QUIET_PAGE => self.page_quiet(ui, body, &mut y),
             WORDS_PAGE => self.page_words(ui, body, &mut y),
+            TRAIN_PAGE => self.page_training(ui, body, &mut y),
             _ => self.page_keys(ui, body, &mut y),
         }
         let content_h = y - content_top;
@@ -915,6 +927,110 @@ impl PrefsDialog {
 
     pub fn show_keyboard(&mut self) {
         self.set_page(PAGES.len() - 1);
+    }
+
+    /// Voice-training stage 5: material summary, add from timeline / files; Start waits for stage 6.
+    fn page_training(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        let s = ui.s();
+        let th = ui.th;
+        let rh = ui.m.row_h;
+        heading(ui, r, y, "Voice training");
+        ui.text_wrap(
+            Rect::new(r.x, *y, r.w - 10 * s, 3 * ui.m.text_h() + 4 * s),
+            "Material stays on this PC (settings/training). One shared personal model for now. Start is gated until safe hold-out runs (stage 6) — nothing trains overnight by itself.",
+            th.text_faint,
+        );
+        *y += 3 * ui.m.text_h() + 12 * s;
+        let mins = super::voice_train::training_dir().map(|d| super::voice_train::training_minutes(&d)).unwrap_or(0.0);
+        let people_n = self.draft.voice_people.len();
+        heading(ui, r, y, "Material");
+        ui.text_left(
+            Rect::new(r.x, *y, r.w - 10 * s, rh),
+            &format!("{people_n} person(s) · {mins:.1} minute(s) on disk"),
+            th.text,
+        );
+        *y += rh + 4 * s;
+        if mins < 2.0 {
+            ui.text_wrap(
+                Rect::new(r.x, *y, r.w - 10 * s, 2 * ui.m.text_h()),
+                "Too little material yet to help much — aim for a few minutes of confirmed speech per person.",
+                th.caution_text,
+            );
+            *y += 2 * ui.m.text_h() + 8 * s;
+        }
+        let add_r = Rect::new(r.x, *y, 200 * s, rh);
+        if ui.button(id("p-tr-tl"), add_r, "Add from timeline") {
+            self.train_note = Some("Use Transcript → Add to training list while a project is open (Preferences only stores the list).".into());
+        }
+        ui.tip(add_r, "Confirmed lines → settings/training/from-timeline.tielist (Transcript panel)");
+        *y += rh + 14 * s;
+        heading(ui, r, y, "Add from files");
+        ui.text_wrap(
+            Rect::new(r.x, *y, r.w - 10 * s, 2 * ui.m.text_h()),
+            "Recording or video path, its .srt / .vtt, and who speaks. Timing is checked against the sound; a ~0.5 s shift is noticed and corrected.",
+            th.text_faint,
+        );
+        *y += 2 * ui.m.text_h() + 8 * s;
+        let mw = (r.w - 10 * s).clamp(120 * s, 520 * s);
+        let ev_m = self.train_media.ui(ui, Rect::new(r.x, *y, mw, rh), "Media path (wav / video)");
+        *y += rh + 4 * s;
+        let ev_s = self.train_srt.ui(ui, Rect::new(r.x, *y, mw, rh), "Transcription (.srt / .vtt)");
+        *y += rh + 6 * s;
+        if !self.draft.voice_people.is_empty() {
+            let names: Vec<&str> = self.draft.voice_people.iter().map(|p| p.name.as_str()).collect();
+            if self.train_person as usize >= names.len() {
+                self.train_person = 0;
+            }
+            let pr = Rect::new(r.x, *y, 140 * s, rh);
+            if let Some(pick) = crate::ui::form::select(ui, id("p-tr-who"), pr, &names, self.train_person as usize) {
+                self.train_person = pick as u8;
+            }
+            ui.tip(pr, "Who speaks in this recording");
+            let go = Rect::new(pr.right() + 8 * s, *y, 160 * s, rh);
+            let click = ui.button(id("p-tr-add"), go, "Check & add");
+            ui.tip(go, "Check timing against the sound, shift if needed, append to from-files.tielist");
+            if click || ev_m.enter || ev_s.enter {
+                let person = self.draft.voice_people.get(self.train_person as usize).map(|p| p.name.clone());
+                match person {
+                    Some(name) => {
+                        let media = self.train_media.text.trim();
+                        let srt = self.train_srt.text.trim();
+                        if media.is_empty() || srt.is_empty() {
+                            self.train_note = Some("Type both a media path and a transcription path".into());
+                        } else {
+                            match super::voice_train::add_file_material(std::path::Path::new(media), -1, std::path::Path::new(srt), &name, true) {
+                                Ok(msg) => {
+                                    self.train_note = Some(msg);
+                                    self.train_media.set("");
+                                    self.train_srt.set("");
+                                }
+                                Err(e) => self.train_note = Some(e),
+                            }
+                        }
+                    }
+                    None => self.train_note = Some("Add a person on Captions & Words first".into()),
+                }
+            }
+            *y += rh + 10 * s;
+        } else {
+            ui.text_left(Rect::new(r.x, *y, r.w - 10 * s, rh), "Add a person on Captions & Words first.", th.text_faint);
+            *y += rh + 10 * s;
+        }
+        heading(ui, r, y, "Run");
+        let start_r = Rect::new(r.x, *y, 120 * s, rh);
+        if ui.button(id("p-tr-start"), start_r, "Start") {
+            self.train_note = Some("Safe training runs are stage 6 (hold-out checks). Not started — no overnight GPU train.".into());
+        }
+        ui.tip(start_r, "Stage 6 will start training only when it helps; overnight this stays off");
+        let stop_r = Rect::new(start_r.right() + 8 * s, *y, 120 * s, rh);
+        if ui.button(id("p-tr-stop"), stop_r, "Stop") {
+            self.train_note = Some("Nothing is training right now.".into());
+        }
+        *y += rh + 10 * s;
+        if let Some(n) = &self.train_note {
+            ui.text_wrap(Rect::new(r.x, *y, r.w - 10 * s, 4 * ui.m.text_h()), n, th.text);
+            *y += 4 * ui.m.text_h() + 8 * s;
+        }
     }
 
     /// Voice-training stage 2: people list + channel → person (shared model assumption).
