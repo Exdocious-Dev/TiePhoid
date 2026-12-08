@@ -395,7 +395,11 @@ impl Editor {
         let next = self.captions.iter().map(|c| c.start).filter(|s| *s > t + MIN_LEN).fold(f64::MAX, f64::min);
         let end = (t + 2.5).min(next);
         self.record_edit("Add caption");
-        self.captions.push(Caption { start: t, end: end.max(t + MIN_LEN), text: text.to_string(), top: false, color: 0, check: false, confirmed: false, who: String::new() });
+        let who = {
+            let names = self.speaker_names();
+            if names.len() == 1 { names[0].clone() } else { String::new() }
+        };
+        self.captions.push(Caption { start: t, end: end.max(t + MIN_LEN), text: text.to_string(), top: false, color: 0, check: false, confirmed: false, who });
         self.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
         self.captions.iter().position(|c| c.start == t).unwrap_or(0)
     }
@@ -540,17 +544,27 @@ impl Editor {
         out
     }
 
-    /// Line `i` goes to the next speaker (after the last: nobody). One undo step.
-    pub fn next_speaker(&mut self, i: usize) {
-        let names = self.speaker_names();
+    /// Set who says line `i` (empty = nobody). One undo step when it changes.
+    pub fn set_speaker(&mut self, i: usize, who: String) {
         let Some(c) = self.captions.get(i) else { return };
-        let who = match names.iter().position(|n| *n == c.who) {
-            Some(k) => names.get(k + 1).cloned().unwrap_or_default(),
-            None => names.first().cloned().unwrap_or_default(),
-        };
-        if who != c.who {
-            self.record_edit("Who says the line");
-            self.captions[i].who = who;
+        if c.who == who {
+            return;
+        }
+        self.record_edit("Who says the line");
+        self.captions[i].who = who;
+    }
+
+    /// With exactly one speaker available, give unset lines that speaker (no undo).
+    pub fn default_speaker_when_alone(&mut self) {
+        let names = self.speaker_names();
+        if names.len() != 1 {
+            return;
+        }
+        let only = names[0].clone();
+        for c in &mut self.captions {
+            if c.who.is_empty() {
+                c.who = only.clone();
+            }
         }
     }
 
@@ -1822,15 +1836,33 @@ mod tests {
         }
         assert_eq!(e.speaker_names(), ["Ann", "Ben"]);
         e.add_caption(1.0, "hello there");
-        for want in ["Ann", "Ben", "", "Ann"] {
-            e.next_speaker(0);
+        assert_eq!(e.captions[0].who, "", "several speakers: leave unset until picked");
+        for want in ["Ann", "Ben", ""] {
+            e.set_speaker(0, want.into());
             assert_eq!(e.captions[0].who, want);
         }
+        e.set_speaker(0, "Ben".into());
+        assert_eq!(e.captions[0].who, "Ben");
         let mut again = Editor::default();
         again.load_project_text(&e.project_text(None, true), None).unwrap();
         assert_eq!(again.captions, e.captions, "saved with the project");
         e.undo();
         assert_eq!(e.captions[0].who, "");
+    }
+
+    #[test]
+    fn one_speaker_defaults_on_new_lines() {
+        use crate::app::editor::TrackKind;
+        let mut e = Editor::default();
+        let audio: Vec<usize> = (0..e.tracks.len()).filter(|&t| e.tracks[t].kind == TrackKind::Audio).collect();
+        e.tracks[audio[0]].label = "Mic".into();
+        e.tracks[audio[0]].cc = true;
+        assert_eq!(e.speaker_names(), ["Mic"]);
+        e.add_caption(1.0, "alone");
+        assert_eq!(e.captions[0].who, "Mic");
+        e.captions[0].who.clear();
+        e.default_speaker_when_alone();
+        assert_eq!(e.captions[0].who, "Mic");
     }
 
     #[test]
@@ -2199,6 +2231,18 @@ impl Editor {
             if let Some(d) = d {
                 h.start = (h.start + d).max(0.0);
                 h.end = (h.end + d).max(h.start + 0.05);
+            }
+        }
+        // Socials (shots) follow the same way as highlights: stay relative to the clip under them.
+        for sh in &mut self.shots {
+            let mid = (sh.start + sh.end) / 2.0;
+            let d = match pick(mid, &[]) {
+                Some(old) => follow_shift(old, &self.clips, mid).map(|x| x.0),
+                None => Some(by_gap(mid)),
+            };
+            if let Some(d) = d {
+                sh.start = (sh.start + d).max(0.0);
+                sh.end = (sh.end + d).max(sh.start + 0.05);
             }
         }
 

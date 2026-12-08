@@ -4,6 +4,10 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** Areas bar markers (Socials, Highlights, quiet / cut / review) stagger so overlaps stay visible; confirmed quiet + recommended cuts stay linked; minimized bar still shows thin range lines; Socials tint the tracks light blue like Highlights.
+- **Fixed:** clip volume line stays below the audio clip name so it does not cover the label.
+- **Changed:** Transcript “who” defaults to the only speech channel when there is one; with several, a compact dropdown (same style as Caption style’s font pick).
+- **Fixed:** Socials follow moved / cut clips the same way Highlights do.
 - **Fixed:** Transcript → Clear all no longer panics (stale line count after emptying captions); selection / edit state is cleared with the lines.
 - **Added:** transcript lines can be confirmed (type, Enter, or Transcript → Confirm all lines); only confirmed lines count as voice-training material. Imports stay unconfirmed until you agree.
 - **Fixed:** Captions → Transcribe loads the speech model on the speech worker (not the UI thread), so the window stays responsive while the ~24 MB `.tiem` is read.

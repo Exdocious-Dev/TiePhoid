@@ -256,6 +256,8 @@ fn grouped_rows(ui: &mut Ui, key: &str, r: Rect, groups: &[(&str, &[GroupButton]
 }
 
 fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out: &mut Vec<Action>) {
+    // One speech channel: unset lines belong to that person.
+    ed.default_speaker_when_alone();
     let th = ui.th;
     let s = ui.s();
     let rh = ui.m.row_h;
@@ -511,15 +513,34 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             }
             bx -= bw + 3 * s;
         }
-        // Who says it, where there's room between the length and the buttons.
+        // Who says it: one speaker → that name (auto); several → compact dropdown (like Caption style font).
         let wx = tr.right() + 60 * s;
         let room = bx + bw - 3 * s - wx;
         if room >= 48 * s {
-            let name = if c.who.is_empty() { "Who?" } else { c.who.as_str() };
-            let b = Rect::new(wx, top.y + s, (ui.measure(name) + 14 * s).min(room), rh - 2 * s);
-            ui.tip(b, &format!("Who says this line: {}. Click for the next speaker (the names of the speech channels on the timeline)", if c.who.is_empty() { "not set" } else { name }));
-            if ui.button(id_n("tr-who", i), b, name) {
-                action = Some((i, 8));
+            let speakers = ed.speaker_names();
+            if speakers.len() == 1 {
+                let name = if c.who.is_empty() { speakers[0].as_str() } else { c.who.as_str() };
+                let b = Rect::new(wx, top.y + s, (ui.measure(name).max(ui.measure("Who?")) + 14 * s).min(room), rh - 2 * s);
+                ui.text_left(b.shrink_xy(4 * s, 0), name, th.text_dim);
+                ui.tip(b, "Who says this line (only one speech channel on the timeline)");
+            } else if !speakers.is_empty() {
+                let mut opts: Vec<&str> = vec!["Who?"];
+                for n in &speakers {
+                    opts.push(n.as_str());
+                }
+                let cur = if c.who.is_empty() {
+                    0
+                } else {
+                    speakers.iter().position(|n| *n == c.who).map(|k| k + 1).unwrap_or(0)
+                };
+                let face = if cur == 0 { "Who?" } else { opts[cur] };
+                let sw = form::select_w(ui, face, room.min(160 * s));
+                let b = Rect::new(wx, top.y + s, sw.min(room), rh - 2 * s);
+                ui.tip(b, "Who says this line (speech channels on the timeline)");
+                if let Some(pick) = form::select(ui, id_n("tr-who", i), b, &opts, cur) {
+                    let who = if pick == 0 { String::new() } else { speakers[pick - 1].clone() };
+                    ed.set_speaker(i, who);
+                }
             }
         }
         // Bottom row: the text.
@@ -632,7 +653,6 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                 let k = COLOURS.iter().position(|c| *c == ed.captions[i].color).map_or(1, |k| (k + 1) % COLOURS.len());
                 ed.captions[i].color = COLOURS[k];
             }
-            8 => ed.next_speaker(i),
             _ => tv.start_edit(ed, i),
         }
     }

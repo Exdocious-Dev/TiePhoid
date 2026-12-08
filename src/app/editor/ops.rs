@@ -1340,6 +1340,7 @@ mod tests {
             Marker { t: 17.0, name: "Look".into(), kind: MarkerKind::Editor },
         ];
         e.highlights.push(crate::app::highlights::Highlight { id: 1, name: "H".into(), clips: Vec::new(), len: 1.0, start: 18.0, end: 19.0 });
+        e.shots.push(crate::app::shots::Shot { id: 2, name: "S".into(), start: 17.0, end: 18.5 });
         e.tracks[atrack].ducks.push(crate::app::audio::Duck { start: 12.5, end: 13.5, db: -6.0, fade_in: 0.1, fade_out: 0.1 });
         e.tracks[atrack].levels.push((16.5, 0.5));
         e.tracks[atrack].fx.push(FxRegion::new("fx", 14.0, 1.0, RegionFx::Audio(crate::app::audiofx::AudioFx::default())));
@@ -1353,6 +1354,7 @@ mod tests {
         let ts: Vec<f64> = e.markers.iter().map(|m| m.t).collect();
         assert_eq!(ts, vec![0.0, 31.0, 34.0, 37.0], "markers moved, the first chapter stayed at 0");
         assert_eq!((e.highlights[0].start, e.highlights[0].end), (38.0, 39.0));
+        assert_eq!((e.shots[0].start, e.shots[0].end), (37.0, 38.5), "social follows the clip");
         assert_eq!((e.tracks[atrack].ducks[0].start, e.tracks[atrack].ducks[0].end), (32.5, 33.5), "volume zone");
         assert_eq!(e.tracks[atrack].levels, vec![(36.5, 0.5)], "level point");
         assert_eq!(e.tracks[atrack].fx[0].start, 34.0, "placed effect");

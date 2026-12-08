@@ -1151,3 +1151,172 @@ mod colour_tests {
         assert_eq!(ed.areas[0].end, 9.0);
     }
 }
+
+/// Timeline overlay kind that shares the Areas-bar stagger stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StaggerKind {
+    Social,
+    Highlight,
+    Quiet,
+    Cut,
+    Review,
+}
+
+/// One range in the stagger stack (Social / Highlight / quiet / cut / review).
+#[derive(Clone, Debug)]
+pub struct StaggerItem {
+    pub start: f64,
+    pub end: f64,
+    pub kind: StaggerKind,
+    /// Closed flag (cut) for Quiet / Review; false for Social / Highlight / open flags.
+    pub confirmed: bool,
+    /// Index into shots / highlights / areas for the matching kind.
+    pub index: usize,
+}
+
+fn ranges_overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> bool {
+    a0 < b1 - EPS && b0 < a1 - EPS
+}
+
+/// Confirmed quiet cut + confirmed recommended cut share a lane when both active and overlapping.
+pub fn linked_confirm_pair(a: &StaggerItem, b: &StaggerItem) -> bool {
+    if !a.confirmed || !b.confirmed || !ranges_overlap(a.start, a.end, b.start, b.end) {
+        return false;
+    }
+    matches!(
+        (a.kind, b.kind),
+        (StaggerKind::Quiet, StaggerKind::Review) | (StaggerKind::Review, StaggerKind::Quiet)
+    )
+}
+
+/// Assign a vertical lane per item so overlapping markers stay visible.
+/// Linked confirmed quiet + recommended cuts may share a lane; everything else staggers.
+pub fn stagger_lanes(items: &[StaggerItem]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&i, &j| {
+        items[i]
+            .start
+            .total_cmp(&items[j].start)
+            .then(items[i].end.total_cmp(&items[j].end))
+            .then((items[i].kind as u8).cmp(&(items[j].kind as u8)))
+    });
+    let mut lane = vec![0usize; items.len()];
+    let mut on_lane: Vec<Vec<usize>> = Vec::new();
+    for &i in &order {
+        let item = &items[i];
+        let mut placed = None;
+        for (l, members) in on_lane.iter().enumerate() {
+            let conflict = members.iter().any(|&j| {
+                let other = &items[j];
+                ranges_overlap(item.start, item.end, other.start, other.end) && !linked_confirm_pair(item, other)
+            });
+            if !conflict {
+                placed = Some(l);
+                break;
+            }
+        }
+        let l = match placed {
+            Some(l) => l,
+            None => {
+                on_lane.push(Vec::new());
+                on_lane.len() - 1
+            }
+        };
+        on_lane[l].push(i);
+        lane[i] = l;
+    }
+    lane
+}
+
+impl Editor {
+    /// Visible Areas-bar stagger items (respects Highlights / Socials / Areas chips).
+    pub fn areas_stagger_items(&self) -> Vec<StaggerItem> {
+        if !self.area_timeline {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if self.shot_timeline {
+            for (index, sh) in self.shots.iter().enumerate() {
+                out.push(StaggerItem {
+                    start: sh.start,
+                    end: sh.end,
+                    kind: StaggerKind::Social,
+                    confirmed: false,
+                    index,
+                });
+            }
+        }
+        if self.hl_timeline {
+            for (index, h) in self.highlights.iter().enumerate() {
+                out.push(StaggerItem {
+                    start: h.start,
+                    end: h.end,
+                    kind: StaggerKind::Highlight,
+                    confirmed: false,
+                    index,
+                });
+            }
+        }
+        for (index, q) in self.areas.iter().enumerate() {
+            let kind = match q.kind {
+                MarkKind::Quiet => StaggerKind::Quiet,
+                MarkKind::Cut => StaggerKind::Cut,
+                MarkKind::Review => StaggerKind::Review,
+            };
+            out.push(StaggerItem {
+                start: q.start,
+                end: q.end,
+                kind,
+                confirmed: q.remove,
+                index,
+            });
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod stagger_tests {
+    use super::*;
+
+    fn item(kind: StaggerKind, a: f64, b: f64, confirmed: bool, index: usize) -> StaggerItem {
+        StaggerItem { start: a, end: b, kind, confirmed, index }
+    }
+
+    #[test]
+    fn overlapping_kinds_stagger_onto_separate_lanes() {
+        let items = vec![
+            item(StaggerKind::Social, 0.0, 2.0, false, 0),
+            item(StaggerKind::Quiet, 1.0, 3.0, false, 0),
+            item(StaggerKind::Highlight, 1.5, 2.5, false, 0),
+        ];
+        let lanes = stagger_lanes(&items);
+        assert_eq!(lanes.iter().copied().max(), Some(2), "three overlaps need three lanes: {lanes:?}");
+        assert_ne!(lanes[0], lanes[1]);
+        assert_ne!(lanes[0], lanes[2]);
+        assert_ne!(lanes[1], lanes[2]);
+    }
+
+    #[test]
+    fn confirmed_quiet_and_review_share_a_lane() {
+        let items = vec![
+            item(StaggerKind::Quiet, 1.0, 3.0, true, 0),
+            item(StaggerKind::Review, 1.5, 2.5, true, 0),
+            item(StaggerKind::Social, 1.2, 2.0, false, 0),
+        ];
+        let lanes = stagger_lanes(&items);
+        assert_eq!(lanes[0], lanes[1], "linked confirms stay together: {lanes:?}");
+        assert_ne!(lanes[0], lanes[2], "social still staggers off the pair: {lanes:?}");
+    }
+
+    #[test]
+    fn non_overlapping_markers_share_one_lane() {
+        let items = vec![
+            item(StaggerKind::Social, 0.0, 1.0, false, 0),
+            item(StaggerKind::Highlight, 2.0, 3.0, false, 0),
+            item(StaggerKind::Quiet, 4.0, 5.0, false, 0),
+        ];
+        let lanes = stagger_lanes(&items);
+        assert!(lanes.iter().all(|&l| l == 0), "{lanes:?}");
+    }
+}
