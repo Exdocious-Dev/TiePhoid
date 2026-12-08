@@ -288,6 +288,15 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                     (8, "Cut fillers", "Cut filler words (\"um\", \"uh\") as areas; silences are left to Quiet times (one undo step; the Areas panel can keep any). Exact with captions from speech; from an .srt they're suggestions to look at. The word list: Preferences > Captions", false),
                 ],
             ),
+            (
+                "Training",
+                &[(
+                    10,
+                    "Add to training list",
+                    "Writes confirmed lines as source-timed pieces into the settings folder (training/from-timeline.tielist), following cuts and speed. Skips reversed clips, numbers, (inaudible), and overlapping speakers. Does not start training.",
+                    false,
+                )],
+            ),
         ],
     );
     match hit {
@@ -357,6 +366,22 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         Some(6) => {
             let (r, f) = ed.flag_retakes_and_foul();
             out.push(Action::Notify(if r + f == 0 { "No new retakes or foul words found in the captions".into() } else { format!("Flagged {r} retake(s) and {f} line(s) with foul words (blue suggestions on the timeline; Areas panel lists them)") }));
+        }
+        Some(10) => {
+            let msg = match super::prefs::config_dir() {
+                Some(dir) => match super::voice_train::write_timeline_list(ed, &dir.join("training"), "from-timeline") {
+                    Ok((path, n, _sk, summary)) => {
+                        if n == 0 {
+                            format!("No training pieces yet ({summary})")
+                        } else {
+                            format!("Training list updated ({summary}) → {}", path.display())
+                        }
+                    }
+                    Err(e) => format!("Could not write the training list: {e}"),
+                },
+                None => "No settings folder for the training list".into(),
+            };
+            out.push(Action::Notify(msg));
         }
         _ => {}
     }
