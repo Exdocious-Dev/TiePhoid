@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** Subject / tracking controls sit in a content-hugging left | middle | right box (Source/Drives/Follow | Smoothness settings | Framing/Start/End) instead of a tall left stack with a void on the right.
 - **Added:** Preferences → Training page: material minutes, add from files (timing check / ~0.5 s shift), Start gated until stage 6 (no auto overnight train).
 - **Added:** Transcript → Add to training list writes confirmed lines as source-timed `.tielist` pieces (cuts/speed via `src_at`; skips reverse, numbers, inaudible, cross-talk).
 - **Added:** Preferences > Captions & Words → People: name list and channel→person links so “Microphone” and “Mic 1” feed the same voice; track keeps the person when renamed. (One shared personal model for now.)
