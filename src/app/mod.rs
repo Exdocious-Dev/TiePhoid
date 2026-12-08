@@ -2524,9 +2524,13 @@ impl Tiephoid {
                     } else {
                         self.editor.record_edit("Import captions");
                         let n = caps.len();
+                        // Stage 1: imports stay unconfirmed until the user types/Enter
+                        // or chooses Transcript → Confirm all lines.
                         self.editor.captions.extend(caps);
                         self.editor.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
-                        self.status = format!("{n} caption(s) imported");
+                        self.status = format!(
+                            "{n} caption(s) imported (not confirmed for training yet — Transcript → Confirm all lines if you trust them, or Enter on each)"
+                        );
                     }
                 }
                 BrowserResult::Save(p) if for_export => {

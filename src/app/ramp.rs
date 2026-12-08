@@ -712,7 +712,7 @@ mod tests {
         let v = e.clips.iter().find(|c| c.media == a && c.kind == TrackKind::Video).unwrap().clone();
         let next = e.clips.iter().find(|c| c.media == b && c.kind == TrackKind::Video).unwrap().id;
         // A caption on the speech at 8 s (after the zone).
-        e.captions = vec![Caption { start: 8.0, end: 9.0, text: "after".into(), top: false, color: 0, check: false, who: String::new() }];
+        e.captions = vec![Caption { start: 8.0, end: 9.0, text: "after".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
         // 2..6 s of footage at 2x (steps in and out).
         let keys = vec![RampKey { at: 2.0, speed: 1.0 }, RampKey { at: 2.0, speed: 2.0 }, RampKey { at: 6.0, speed: 2.0 }, RampKey { at: 6.0, speed: 1.0 }];
         let msg = e.set_ramp(v.id, keys, "Speed zone");

@@ -653,6 +653,9 @@ impl Editor {
             if c.check {
                 r = r.s("check", "1");
             }
+            if c.confirmed {
+                r = r.s("confirmed", "1");
+            }
             if !c.who.is_empty() {
                 r = r.s("who", &c.who);
             }
@@ -987,7 +990,7 @@ impl Editor {
                 "caption" => {
                     let (a, b) = (f.f64("start", 0.0).max(0.0), f.f64("end", 0.0));
                     if b > a {
-                        fresh.captions.push(crate::app::captions::Caption { start: a, end: b, text: f.s("text"), top: f.s("top") == "1", color: u32::from_str_radix(&f.s("color"), 16).unwrap_or(0), check: f.s("check") == "1", who: f.s("who") });
+                        fresh.captions.push(crate::app::captions::Caption { start: a, end: b, text: f.s("text"), top: f.s("top") == "1", color: u32::from_str_radix(&f.s("color"), 16).unwrap_or(0), check: f.s("check") == "1", confirmed: f.s("confirmed") == "1", who: f.s("who") });
                     }
                 }
                 "title" => {

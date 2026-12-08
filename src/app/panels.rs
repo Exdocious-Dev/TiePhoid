@@ -4832,8 +4832,8 @@ mod tests {
     fn captions_lane_times_a_caption_by_its_edge() {
         let mut h = Harness::new();
         h.ed.captions = vec![
-            crate::app::captions::Caption { start: 1.0, end: 2.0, text: "one".into(), top: false, color: 0, check: false, who: String::new() },
-            crate::app::captions::Caption { start: 5.0, end: 6.0, text: "two".into(), top: false, color: 0, check: false, who: String::new() },
+            crate::app::captions::Caption { start: 1.0, end: 2.0, text: "one".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            crate::app::captions::Caption { start: 5.0, end: 6.0, text: "two".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
         ];
         h.frame();
         let m = Metrics::new(1);
@@ -4909,8 +4909,7 @@ mod tests {
             text: "hi".into(),
             top: false,
             color: 0,
-            check: false,
-            who: String::new(),
+            check: false, confirmed: false, who: String::new(),
         }];
         h.frame();
         let m = Metrics::new(1);
@@ -5309,9 +5308,9 @@ mod tests {
             save("titles.png", &c, 360, 900);
         }
         h.ed.captions = vec![
-            crate::app::captions::Caption { start: 0.2, end: 2.4, text: "ja so this is the first line of the talk".into(), top: false, color: 0, check: false, who: "Microphone".into() },
-            crate::app::captions::Caption { start: 2.6, end: 5.0, text: "and the second one, where the playhead is".into(), top: false, color: 0, check: false, who: String::new() },
-            crate::app::captions::Caption { start: 5.2, end: 8.0, text: "".into(), top: false, color: 0, check: false, who: String::new() },
+            crate::app::captions::Caption { start: 0.2, end: 2.4, text: "ja so this is the first line of the talk".into(), top: false, color: 0, check: false, confirmed: false, who: "Microphone".into() },
+            crate::app::captions::Caption { start: 2.6, end: 5.0, text: "and the second one, where the playhead is".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            crate::app::captions::Caption { start: 5.2, end: 8.0, text: "".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
         ];
         h.ed.program.position = 3.0;
         for (tab, th, name) in [(0, &DARK, "transcript0"), (1, &DARK, "transcript1"), (0, &crate::ui::theme::NEON_LIGHT, "transcript0_light")] {
@@ -5363,8 +5362,8 @@ mod tests {
         save("clipmenu_short.png", &c, 520, 300);
         // The Captions window with two lines.
         h.ed.captions = vec![
-            crate::app::captions::Caption { start: 0.5, end: 2.0, text: "Hello and welcome to the show.".into(), top: false, color: 0, check: false, who: String::new() },
-            crate::app::captions::Caption { start: 2.5, end: 4.0, text: String::new(), top: false, color: 0, check: false, who: String::new() },
+            crate::app::captions::Caption { start: 0.5, end: 2.0, text: "Hello and welcome to the show.".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            crate::app::captions::Caption { start: 2.5, end: 4.0, text: String::new(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
         ];
         let mut c = Canvas::new(600, 560);
         let mut cw = crate::app::captions::CaptionsWindow::new();

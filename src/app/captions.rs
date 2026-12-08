@@ -28,6 +28,11 @@ pub struct Caption {
     /// The recogniser wasn't sure of a word in it: Check words stops here
     /// until the line is edited or confirmed.
     pub check: bool,
+    /// A person agreed this line is right (typed it, pressed Enter as-is, or
+    /// confirmed a whole import). Voice-training stage 1: only confirmed lines
+    /// count as training material. `check == false` alone only means the
+    /// recogniser was sure — not that a person agreed.
+    pub confirmed: bool,
     /// Who says it: the name of their channel (empty = not known).
     pub who: String,
 }
@@ -38,14 +43,62 @@ pub fn needs_check(c: &Caption) -> bool {
     c.check || c.text.contains("(inaudible)")
 }
 
-/// A line typed into is finished: the new text, and checked (Enter on it as it
-/// is confirms it). One undo step when anything changes.
+/// Voice-training stage 1: a line a person has agreed is right enough to learn from.
+pub fn is_training_material(c: &Caption) -> bool {
+    c.confirmed && !c.text.trim().is_empty()
+}
+
+/// Confirmed captions only (future timeline/file training uses this filter).
+pub fn training_material(caps: &[Caption]) -> Vec<&Caption> {
+    caps.iter().filter(|c| is_training_material(c)).collect()
+}
+
+/// Mark every caption confirmed (choice for a whole imported transcription, or
+/// "I checked them all"). One undo step. Returns how many newly confirmed.
+pub fn confirm_all_captions(ed: &mut super::editor::Editor) -> usize {
+    let n = ed.captions.iter().filter(|c| !c.confirmed).count();
+    if n == 0 {
+        return 0;
+    }
+    ed.record_edit("Confirm all captions");
+    for c in &mut ed.captions {
+        c.confirmed = true;
+        c.check = false;
+    }
+    n
+}
+
+/// Mark captions in `idxs` confirmed. One undo step. Returns how many newly confirmed.
+pub fn confirm_captions(ed: &mut super::editor::Editor, idxs: &[usize]) -> usize {
+    let n = idxs.iter().filter(|&&i| ed.captions.get(i).is_some_and(|c| !c.confirmed)).count();
+    if n == 0 {
+        return 0;
+    }
+    ed.record_edit("Confirm captions");
+    for &i in idxs {
+        if let Some(c) = ed.captions.get_mut(i) {
+            c.confirmed = true;
+            c.check = false;
+        }
+    }
+    n
+}
+
+/// A line typed into is finished: the new text, and a person has confirmed it
+/// (Enter on it as it is, or a retype). One undo step when anything changes.
 pub fn commit_line(ed: &mut super::editor::Editor, i: usize, text: String) {
     let Some(c) = ed.captions.get(i) else { return };
-    if c.text != text || c.check {
-        ed.record_edit(if c.text != text { "Edit caption" } else { "Line checked" });
+    if c.text != text || c.check || !c.confirmed {
+        ed.record_edit(if c.text != text {
+            "Edit caption"
+        } else if c.check {
+            "Line checked"
+        } else {
+            "Confirm caption"
+        });
         ed.captions[i].text = text;
         ed.captions[i].check = false;
+        ed.captions[i].confirmed = true;
     }
 }
 
@@ -146,6 +199,7 @@ pub fn cut_removed_words(ed: &mut super::editor::Editor, i: usize, text: String)
     ed.record_edit("Cut words by text");
     ed.captions[i].text = text;
     ed.captions[i].check = false;
+    ed.captions[i].confirmed = true;
     if all_known {
         ed.cut_areas_now(add.into_iter().map(|q| mk(q, true)).collect());
     } else {
@@ -221,7 +275,7 @@ pub fn from_srt(text: &str) -> Vec<Caption> {
         let (Some(a), Some(b)) = (parse_srt_time(a), parse_srt_time(b.split_whitespace().next().unwrap_or(""))) else { continue };
         let body = lines[ti + 1..].join("\n");
         if b > a && !body.trim().is_empty() {
-            out.push(Caption { start: a, end: b, text: body.trim().to_string(), top: false, color: 0, check: false, who: String::new() });
+            out.push(Caption { start: a, end: b, text: body.trim().to_string(), top: false, color: 0, check: false, confirmed: false, who: String::new() });
         }
     }
     out.sort_by(|x, y| x.start.total_cmp(&y.start));
@@ -357,7 +411,7 @@ impl Editor {
         let next = self.captions.iter().map(|c| c.start).filter(|s| *s > t + MIN_LEN).fold(f64::MAX, f64::min);
         let end = (t + 2.5).min(next);
         self.record_edit("Add caption");
-        self.captions.push(Caption { start: t, end: end.max(t + MIN_LEN), text: text.to_string(), top: false, color: 0, check: false, who: String::new() });
+        self.captions.push(Caption { start: t, end: end.max(t + MIN_LEN), text: text.to_string(), top: false, color: 0, check: false, confirmed: false, who: String::new() });
         self.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
         self.captions.iter().position(|c| c.start == t).unwrap_or(0)
     }
@@ -369,7 +423,7 @@ impl Editor {
             .iter()
             .filter_map(|c| {
                 let (a, b) = (super::editor::areas::map_to_play(&cuts, c.start), super::editor::areas::map_to_play(&cuts, c.end));
-                (b - a >= MIN_LEN * 0.5).then(|| Caption { start: a, end: b, text: c.text.clone(), top: false, color: 0, check: false, who: c.who.clone() })
+                (b - a >= MIN_LEN * 0.5).then(|| Caption { start: a, end: b, text: c.text.clone(), top: false, color: 0, check: false, confirmed: false, who: c.who.clone() })
             })
             .collect()
     }
@@ -414,7 +468,7 @@ pub fn lines_from_words(words: &[crate::media::speech::Word]) -> Vec<Caption> {
                 c.end = w.end;
                 c.check |= w.doubt;
             }
-            _ => out.push(Caption { start: w.start, end: w.end.max(w.start + MIN_LEN), text: w.text.clone(), top: false, color: 0, check: w.doubt, who: String::new() }),
+            _ => out.push(Caption { start: w.start, end: w.end.max(w.start + MIN_LEN), text: w.text.clone(), top: false, color: 0, check: w.doubt, confirmed: false, who: String::new() }),
         }
     }
     for c in &mut out {
@@ -1379,6 +1433,123 @@ impl CaptionsWindow {
 
 #[cfg(test)]
 mod tests {
+    /// Voice-training stage 1: only lines a person confirmed count as material.
+    #[test]
+    fn confirmed_lines_are_training_material() {
+        use super::{confirm_all_captions, confirm_captions, is_training_material, training_material, Caption};
+        use crate::app::editor::Editor;
+
+        let cap = |t: &str, conf: bool| Caption {
+            start: 0.0,
+            end: 1.0,
+            text: t.into(),
+            top: false,
+            color: 0,
+            check: false,
+            confirmed: conf,
+            who: String::new(),
+        };
+        assert!(!is_training_material(&cap("hello", false)));
+        assert!(is_training_material(&cap("hello", true)));
+        assert!(!is_training_material(&cap("   ", true)), "empty text is never material");
+
+        let mut ed = Editor::default();
+        ed.captions = vec![
+            cap("guess from speech", false),
+            cap("typed by hand", true),
+            cap("", true),
+        ];
+        let mat: Vec<&str> = training_material(&ed.captions).iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(mat, ["typed by hand"]);
+
+        assert_eq!(confirm_captions(&mut ed, &[0]), 1);
+        assert!(ed.captions[0].confirmed && !ed.captions[0].check);
+        assert_eq!(confirm_captions(&mut ed, &[0]), 0, "already confirmed");
+        ed.undo();
+        assert!(!ed.captions[0].confirmed);
+
+        ed.captions[0].check = true;
+        assert_eq!(confirm_all_captions(&mut ed), 1, "only the speech guess was still open");
+        assert!(ed.captions.iter().all(|c| c.confirmed && !c.check));
+        assert_eq!(confirm_all_captions(&mut ed), 0);
+        ed.undo();
+        assert!(!ed.captions[0].confirmed && ed.captions[0].check);
+        assert!(ed.captions[1].confirmed);
+    }
+
+    #[test]
+    fn typing_or_enter_confirms_a_line() {
+        use super::{commit_line, Caption};
+        use crate::app::editor::Editor;
+
+        let mut ed = Editor::default();
+        ed.captions = vec![Caption {
+            start: 0.0,
+            end: 2.0,
+            text: "from speech".into(),
+            top: false,
+            color: 0,
+            check: true,
+            confirmed: false,
+            who: String::new(),
+        }];
+        // Enter as-is: person agrees the line is right.
+        commit_line(&mut ed, 0, "from speech".into());
+        assert!(ed.captions[0].confirmed && !ed.captions[0].check);
+        ed.undo();
+        assert!(!ed.captions[0].confirmed && ed.captions[0].check);
+
+        // Retype: also confirms.
+        commit_line(&mut ed, 0, "from speech fixed".into());
+        assert_eq!(ed.captions[0].text, "from speech fixed");
+        assert!(ed.captions[0].confirmed && !ed.captions[0].check);
+    }
+
+    #[test]
+    fn confirmed_survives_project_save() {
+        use super::Caption;
+        use crate::app::editor::Editor;
+
+        let mut ed = Editor::default();
+        ed.captions = vec![
+            Caption {
+                start: 1.0,
+                end: 2.0,
+                text: "kept".into(),
+                top: false,
+                color: 0,
+                check: false,
+                confirmed: true,
+                who: "Mic".into(),
+            },
+            Caption {
+                start: 3.0,
+                end: 4.0,
+                text: "not yet".into(),
+                top: false,
+                color: 0,
+                check: true,
+                confirmed: false,
+                who: String::new(),
+            },
+        ];
+        let text = ed.project_text(None, false);
+        let mut back = Editor::default();
+        back.load_project_text(&text, None).unwrap();
+        assert_eq!(back.captions.len(), 2);
+        assert!(back.captions[0].confirmed && back.captions[0].who == "Mic");
+        assert!(!back.captions[1].confirmed && back.captions[1].check);
+    }
+
+    #[test]
+    fn srt_import_leaves_lines_unconfirmed() {
+        use super::from_srt;
+        let srt = "1\n00:00:01,000 --> 00:00:02,000\nHello\n\n";
+        let caps = from_srt(srt);
+        assert_eq!(caps.len(), 1);
+        assert!(!caps[0].confirmed, "imports wait for Confirm all or Enter");
+    }
+
     #[test]
     fn speech_tracks_prefer_flags_then_mic_names() {
         use crate::app::editor::{Editor, TrackKind};
@@ -1460,7 +1631,7 @@ mod tests {
         assert!(is_foul_in(&l, "fricking"), "a * entry matches word starts");
         assert!(!is_foul_in(&l, "damn"), "removed");
         assert!(!is_foul_in(&l, "shitty") && is_foul_in(&l, "shit"), "never foul wins");
-        let cap = |t: f64, s: &str| Caption { start: t, end: t + 1.5, text: s.into(), top: false, color: 0, check: false, who: String::new() };
+        let cap = |t: f64, s: &str| Caption { start: t, end: t + 1.5, text: s.into(), top: false, color: 0, check: false, confirmed: false, who: String::new() };
         let caps = vec![cap(0.0, "So the plan for today is"), cap(2.0, "Sorry, let me try that again."), cap(4.0, "Today we build a house")];
         assert_eq!(find_retakes_with(&caps, &d.retake), vec![(0, 1)], "the line before the phrase is the retake");
         assert_eq!(retake_phrase_lines(&caps, &d.retake), vec![1]);
@@ -1472,7 +1643,7 @@ mod tests {
     /// and karaoke colouring only the spoken part.
     #[test]
     fn caption_styles_shape_the_burned_caption() {
-        let cap = Caption { start: 0.0, end: 2.0, text: "one two three four five six seven eight nine ten".into(), top: false, color: 0, check: false, who: String::new() };
+        let cap = Caption { start: 0.0, end: 2.0, text: "one two three four five six seven eight nine ten".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() };
         let st = CaptionStyle::default();
         let (w, h) = (640usize, 360usize);
         let base = caption_patches(w, h, &cap, 1.0, &st, false);
@@ -1500,7 +1671,7 @@ mod tests {
         e.insert_media(a, 0.0, None);
         let mic = e.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().track;
         e.tracks[mic].cc = true;
-        e.captions = vec![Caption { start: 2.0, end: 3.0, text: "spoken".into(), top: false, color: 0, check: false, who: String::new() }, Caption { start: 30.0, end: 31.0, text: "typed after the clips".into(), top: false, color: 0, check: false, who: String::new() }];
+        e.captions = vec![Caption { start: 2.0, end: 3.0, text: "spoken".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }, Caption { start: 30.0, end: 31.0, text: "typed after the clips".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
         // A second audio track, so the mic track can be deleted.
         e.add_track(TrackKind::Audio, "");
         assert!(e.delete_track(mic));
@@ -1519,8 +1690,8 @@ mod tests {
         e.insert_media(a, 0.0, None);
         e.insert_media(b, 10.0, None);
         e.captions = vec![
-            Caption { start: 2.0, end: 3.0, text: "first clip".into(), top: false, color: 0, check: false, who: String::new() },
-            Caption { start: 12.0, end: 13.0, text: "second clip".into(), top: false, color: 0, check: false, who: String::new() },
+            Caption { start: 2.0, end: 3.0, text: "first clip".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            Caption { start: 12.0, end: 13.0, text: "second clip".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
         ];
         let group_b: Vec<_> = e.clips.iter().filter(|c| c.media == b).cloned().collect();
         // Move the second clip 5 s later: its caption goes along.
@@ -1575,7 +1746,7 @@ mod tests {
         if !e.tracks.iter().any(|t| t.kind == super::super::editor::TrackKind::Audio) {
             e.add_track(super::super::editor::TrackKind::Audio, "A");
         }
-        e.captions = vec![Caption { start: 1.0, end: 3.0, text: "oh shit that hurt".into(), top: false, color: 0, check: false, who: String::new() }, Caption { start: 4.0, end: 5.0, text: "all fine".into(), top: false, color: 0, check: false, who: String::new() }];
+        e.captions = vec![Caption { start: 1.0, end: 3.0, text: "oh shit that hurt".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }, Caption { start: 4.0, end: 5.0, text: "all fine".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
         // Muted only on tracks marked CC Captions.
         let a = e.tracks.iter().position(|t| t.kind == super::super::editor::TrackKind::Audio).unwrap();
         e.tracks[a].cc = true;
@@ -1595,7 +1766,7 @@ mod tests {
 
     #[test]
     fn speakers_are_named_when_they_change() {
-        let c = |a: f64, t: &str| Caption { start: a, end: a + 1.0, text: t.into(), top: false, color: 0, check: false, who: String::new() };
+        let c = |a: f64, t: &str| Caption { start: a, end: a + 1.0, text: t.into(), top: false, color: 0, check: false, confirmed: false, who: String::new() };
         let names = vec![(2, "Microphone".to_string()), (3, "Brother".to_string())];
         let out = label_speakers(vec![(2, c(0.0, "Hi")), (3, c(1.5, "Hey")), (3, c(3.0, "how are you")), (2, c(5.0, "Good"))], &names);
         let t: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
@@ -1665,7 +1836,7 @@ mod tests {
     #[test]
     fn fillers_from_caption_lines_are_only_suggested() {
         let mut ed = Editor::default();
-        ed.captions = vec![Caption { start: 0.0, end: 2.0, text: "well uh okay".into(), top: false, color: 0, check: false, who: String::new() }];
+        ed.captions = vec![Caption { start: 0.0, end: 2.0, text: "well uh okay".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
         let (f, exact) = ed.cut_fillers();
         assert_eq!((f, exact), (1, false));
         let a = &ed.areas[0];
@@ -1681,7 +1852,7 @@ mod tests {
         ed.insert_media(m, 0.0, None);
         let end = |e: &Editor| e.clips.iter().map(|c| c.end()).fold(0.0, f64::max);
         let len0 = end(&ed);
-        ed.captions = vec![Caption { start: 1.0, end: 4.0, text: "so I went to teh shop yesterday".into(), top: false, color: 0, check: false, who: String::new() }];
+        ed.captions = vec![Caption { start: 1.0, end: 4.0, text: "so I went to teh shop yesterday".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
         ed.words = vec![w(1.0, 1.2, "so"), w(1.3, 1.4, "I"), w(1.5, 1.8, "went"), w(1.9, 2.0, "to"), w(2.1, 2.3, "teh"), w(2.4, 2.8, "shop"), w(3.0, 3.8, "yesterday")];
         // "teh" fixed (not cut); "so I" and "yesterday" taken out: cut from the timeline at once.
         let r = cut_removed_words(&mut ed, 0, "went to the shop".into());
@@ -1716,7 +1887,7 @@ mod tests {
     #[test]
     fn retakes_and_foul_words_become_flags_once() {
         use super::Caption;
-        let cap = |a: f64, b: f64, t: &str| Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, who: String::new() };
+        let cap = |a: f64, b: f64, t: &str| Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, confirmed: false, who: String::new() };
         let mut ed = super::Editor::default();
         ed.captions = vec![
             cap(0.0, 2.0, "So today we are going"),
@@ -1757,8 +1928,8 @@ Second <00:05.000>line
     #[test]
     fn srt_round_trips() {
         let caps = vec![
-            Caption { start: 1.5, end: 3.25, text: "Hello and welcome".into(), top: false, color: 0, check: false, who: String::new() },
-            Caption { start: 3661.001, end: 3662.5, text: "Two\nlines".into(), top: false, color: 0, check: false, who: String::new() },
+            Caption { start: 1.5, end: 3.25, text: "Hello and welcome".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            Caption { start: 3661.001, end: 3662.5, text: "Two\nlines".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
         ];
         let s = to_srt(&caps);
         assert!(s.starts_with("1\r\n00:00:01,500 --> 00:00:03,250\r\nHello and welcome"), "{s}");
@@ -1773,9 +1944,9 @@ Second <00:05.000>line
     fn captions_follow_closed_flags() {
         let mut e = Editor::default();
         e.captions = vec![
-            Caption { start: 1.0, end: 2.0, text: "a".into(), top: false, color: 0, check: false, who: String::new() },
-            Caption { start: 3.0, end: 3.5, text: "inside the cut".into(), top: false, color: 0, check: false, who: String::new() },
-            Caption { start: 6.0, end: 7.0, text: "b".into(), top: false, color: 0, check: false, who: String::new() },
+            Caption { start: 1.0, end: 2.0, text: "a".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            Caption { start: 3.0, end: 3.5, text: "inside the cut".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            Caption { start: 6.0, end: 7.0, text: "b".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
         ];
         e.areas.push(super::super::editor::areas::Area { start: 2.5, end: 4.5, remove: true, kind: super::super::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
         let p = e.played_captions();

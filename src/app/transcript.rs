@@ -96,8 +96,9 @@ pub fn split_caption(caps: &mut Vec<Caption>, i: usize, t: f64) -> bool {
     let words: Vec<&str> = c.text.split_whitespace().collect();
     let k = (((t - c.start) / (c.end - c.start)) * words.len() as f64).round() as usize;
     let k = k.clamp(usize::from(words.len() > 1), words.len().saturating_sub(usize::from(words.len() > 1)));
-    caps[i] = Caption { start: c.start, end: t, text: words[..k].join(" "), top: false, color: 0, check: false, who: c.who.clone() };
-    caps.insert(i + 1, Caption { start: t, end: c.end, text: words[k..].join(" "), top: false, color: 0, check: false, who: c.who });
+    let conf = c.confirmed;
+    caps[i] = Caption { start: c.start, end: t, text: words[..k].join(" "), top: false, color: 0, check: false, confirmed: conf, who: c.who.clone() };
+    caps.insert(i + 1, Caption { start: t, end: c.end, text: words[k..].join(" "), top: false, color: 0, check: false, confirmed: conf, who: c.who });
     true
 }
 
@@ -112,6 +113,8 @@ pub fn join_caption(caps: &mut Vec<Caption>, i: usize) -> bool {
     if c.who != next.who {
         c.who.clear();
     }
+    c.confirmed = c.confirmed && next.confirmed;
+    c.check = c.check || next.check;
     c.end = c.end.max(next.end);
     c.text = format!("{} {}", c.text.trim(), next.text.trim()).trim().to_string();
     true
@@ -261,7 +264,8 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             (
                 "Check",
                 &[
-                    (7, &unsure_label, "Go to the next line to check (marked orange): \"(inaudible)\" where a word couldn't be made out, or a word the recogniser wasn't sure of. Retype it (double-click), or press Enter on it if it's right; it then leaves the list", false),
+                    (7, &unsure_label, "Go to the next line to check (marked orange): \"(inaudible)\" where a word couldn't be made out, or a word the recogniser wasn't sure of. Retype it (double-click), or press Enter on it if it's right; it then leaves the list and counts as confirmed for voice training", false),
+                    (9, "Confirm all lines", "Mark every caption as confirmed by you (for a whole import you trust, or after you have checked them). Only confirmed lines will be used as voice-training material. One undo step", false),
                     (4, &foul_label, "Go to the next line with a foul word (they're marked red in the list), to keep the video within YouTube's rules", false),
                     (5, "Censor", "Mask foul words in the lines (\"f***\") and mute them on the CC tracks (one undo step)", false),
                     (6, "Find retakes", "Flag lines said again soon after (the earlier take, to cut) and lines with foul words, as suggestions on the timeline (one undo step)", false),
@@ -282,6 +286,14 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         }
         Some(2) => out.push(Action::ImportSrt),
         Some(3) => out.push(Action::ExportSrt),
+        Some(9) => {
+            let n = super::captions::confirm_all_captions(ed);
+            out.push(Action::Notify(if n == 0 {
+                "Every line is already confirmed for training".into()
+            } else {
+                format!("{n} line(s) confirmed for voice training (one undo takes that back)")
+            }));
+        }
         Some(4) => {
             // The next line with a foul word after the selected one (round again at the end).
             // Foul markers on the timeline at each line with one (one undo step, never twice).
@@ -888,7 +900,7 @@ use super::captions::CaptionStyle;
 const SAMPLE_TEXT: &str = "This is how your captions look on the video, and here is the second line of a longer caption";
 
 fn sample_caption() -> super::captions::Caption {
-    super::captions::Caption { start: 0.0, end: 2.0, text: SAMPLE_TEXT.into(), top: false, color: 0, check: false, who: String::new() }
+    super::captions::Caption { start: 0.0, end: 2.0, text: SAMPLE_TEXT.into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }
 }
 
 /// The sample frame's dusk colours: rows `y0..` of a frame `h` tall.
@@ -1113,7 +1125,7 @@ mod tests {
 
     #[test]
     fn split_and_join_lines() {
-        let mut caps = vec![Caption { start: 0.0, end: 4.0, text: "one two three four".into(), top: false, color: 0, check: false, who: String::new() }, Caption { start: 5.0, end: 6.0, text: "five".into(), top: false, color: 0, check: false, who: String::new() }];
+        let mut caps = vec![Caption { start: 0.0, end: 4.0, text: "one two three four".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }, Caption { start: 5.0, end: 6.0, text: "five".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
         assert!(split_caption(&mut caps, 0, 2.0));
         assert_eq!(caps.len(), 3);
         assert_eq!((caps[0].text.as_str(), caps[0].end), ("one two", 2.0));
