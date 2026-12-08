@@ -1125,13 +1125,13 @@ impl Geo {
         (lanes.iter().copied().max().unwrap_or(0) + 1) as i32
     }
 
-    /// Header-only strip height when minimized (▶ stays visible; shorter than a content row).
+    /// Header-only strip height when minimized (Bar height control stays visible; shorter than a content row).
     fn banner_header_h(s: i32) -> i32 {
         14 * s
     }
 
     /// Height of the Areas timeline bar (one row per kind present + padding).
-    /// Minimized (`!areas_bar_exp`): header only so the ▶ toggle stays visible.
+    /// Minimized (`!areas_bar_exp`): header only so the Bar height control stays visible.
     fn areas_bar_h(ed: &Editor, s: i32) -> i32 {
         if !ed.area_timeline {
             return 0;
@@ -2236,17 +2236,19 @@ Put the file back, or use Replace media."));
     // ---- the Captions lane (between video and audio): a block per caption.
     // Click: show it in the Transcript panel; drag its sides to time it, its
     // middle to move it; a line across every track shows the edge being set.
-    // Far-left ▶ only expands / minimizes this banner (never Captions window).
+    // Far-left Bar height only expands / minimizes this banner (never Captions window).
     if geo.cc.h > 0 {
         let lane = geo.cc;
         ui.c.fill_rect(Rect::new(headers.x, lane.y, lanes.right() - headers.x, lane.h), th.lane_alt);
         ui.c.hline(headers.x, lanes.right(), lane.bottom() - 1, 1, th.border);
+        // After chrome fill so Minus / Plus stays visible (hit claimed earlier).
+        draw_lane_height(ui, headers, lane, "tl-cc-pop", ed.cap_bar_exp);
         let cc_label_x = headers.x + 22 * s;
         let cc_label = Rect::new(cc_label_x, lane.y, (headers.right() - cc_label_x).max(0), lane.h);
         ui.text_left(cc_label, &format!("Captions ({})", ed.captions.len()), th.text_dim);
         ui.tip(
             cc_label,
-            "Captions lane. ▶ expands or minimizes this banner. Click a caption (or this label) for Transcript details; toolbar Captions chip hides the lane. Top-right menus open the Captions window.",
+            "Captions lane. Far-left Bar height shrinks or grows this banner. Click a caption (or this label) for Transcript details; toolbar Captions chip hides the lane. Top-right menus open the Captions window.",
         );
         // Label click: Transcript details (not the Captions window).
         if ui.press(id("tl-cc-label"), cc_label).clicked && !ed.captions.is_empty() {
@@ -4730,12 +4732,9 @@ mod tests {
         assert!((h.ed.areas[0].start - 2.0).abs() < 1e-6 && (h.ed.areas[0].end - 4.0).abs() < 1e-6, "{:?}", h.ed.areas[0]);
         assert!(!h.ed.areas[0].remove, "a drag doesn't toggle");
         assert_eq!(h.ed.history.len(), undo_before + 1);
-        // The ends have handles only while Ctrl is held: a plain drag there
-        // leaves the time as it is, with Ctrl it changes it.
+        // Size handles are always live: a plain drag on the end changes time.
         h.drag((h.x(4.0), y), (h.x(5.0), y), 0, Mods::default());
-        assert!((h.ed.areas[0].end - 4.0).abs() < 1e-6, "no handle without Ctrl: {:?}", h.ed.areas[0]);
-        h.drag((h.x(4.0), y), (h.x(5.0), y), 0, Mods { ctrl: true, ..Mods::default() });
-        assert!((h.ed.areas[0].end - 5.0).abs() < 1e-6, "{:?}", h.ed.areas[0]);
+        assert!((h.ed.areas[0].end - 5.0).abs() < 1e-6, "end handle without Ctrl: {:?}", h.ed.areas[0]);
         // Alt+click: selected for the Inspector, not toggled.
         let open = h.ed.areas[0].remove;
         h.drag((h.x(3.0), y), (h.x(3.0), y), 0, Mods { alt: true, ..Mods::default() });
@@ -4896,7 +4895,7 @@ mod tests {
         assert_eq!(Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll).bar.h, 0, "Areas chip off → no bar");
     }
 
-    /// Far-left ▶ only expands / minimizes banner strips (never panels / Captions window).
+    /// Far-left Bar height only expands / minimizes banner strips (never panels / Captions window).
     #[test]
     fn banner_toggles_minimize_only() {
         let mut h = Harness::new();
@@ -4922,11 +4921,11 @@ mod tests {
         h.ed.areas_bar_exp = false;
         h.ed.cap_bar_exp = false;
         let g1 = Geo::new(&h.ed, lanes, 1, hv, ha, h.ed.vscroll);
-        assert_eq!(g1.bar.h, Geo::banner_header_h(1), "minimized Areas keeps header (▶ visible)");
-        assert_eq!(g1.cc.h, Geo::banner_header_h(1), "minimized Captions keeps header (▶ visible)");
+        assert_eq!(g1.bar.h, Geo::banner_header_h(1), "minimized Areas keeps header (Bar height visible)");
+        assert_eq!(g1.cc.h, Geo::banner_header_h(1), "minimized Captions keeps header (Bar height visible)");
         assert!(g1.bar.h < areas_full && g1.cc.h < cc_full);
 
-        // Click Areas ▶ (headers column, bar y) → expand again.
+        // Click Areas Bar height (headers column, bar y) → expand again.
         let btn = (headers_x_for(&h) + 8, g1.bar.y + g1.bar.h / 2);
         h.click(btn);
         assert!(h.ed.areas_bar_exp, "Areas Bar height grow expands the strip");
@@ -5710,37 +5709,62 @@ fn draw_fade_bumpers(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: 
     }
 }
 
-/// Far-left Bar height control on a lane header (`headers` column).
-/// Uses `press` so the first claim wins — call this before ruler / clip hits.
-/// Expanded → Minus (shrink bar height); minimized → Plus (grow bar height).
-/// Never opens panels or menus.
-fn lane_popout(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, tip: &str, expanded: bool) -> bool {
+/// Far-left Bar height button rect on a lane header (`headers` column).
+fn lane_height_btn(headers: Rect, lane: Rect, s: i32) -> Option<Rect> {
     if lane.h <= 0 || headers.w < 8 {
-        return false;
+        return None;
     }
-    let s = ui.s();
-    let th = ui.th;
-    let sz = (lane.h - 4 * s).clamp(12 * s, 18 * s);
-    let btn = Rect::new(headers.x + 2 * s, lane.y + (lane.h - sz) / 2, sz, sz);
+    let sz = (lane.h - 2 * s).clamp(14 * s, 20 * s);
+    Some(Rect::new(headers.x + 2 * s, lane.y + (lane.h - sz) / 2, sz, sz))
+}
+
+/// Hit-test + tip for Bar height. Uses `press` so the first claim wins —
+/// call this before ruler / clip hits. Drawing is separate (`draw_lane_height`)
+/// because Areas / Captions chrome fills paint over early draws.
+/// Never opens panels or menus.
+fn lane_popout(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, tip: &str, _expanded: bool) -> bool {
+    let Some(btn) = lane_height_btn(headers, lane, ui.s()) else {
+        return false;
+    };
     let b = ui.press(id(wid), btn);
     ui.tip(btn, tip);
-    ui.c.fill_round_rect(btn, 3 * s, if b.hovered || b.held { th.button_hover } else { with_alpha(th.button, 180) });
-    // Minus = shrink bar height; Plus = grow. Clearer than chevrons alone.
-    let icon = if expanded { Icon::Close } else { Icon::Plus };
-    // Close looks like ×; for shrink draw a short horizontal bar instead.
+    b.clicked
+}
+
+/// Draw Bar height chrome after lane fills so the control stays visible.
+/// Expanded → Minus (shrink); minimized → Plus (grow).
+fn draw_lane_height(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, expanded: bool) {
+    let Some(btn) = lane_height_btn(headers, lane, ui.s()) else {
+        return;
+    };
+    let s = ui.s();
+    let th = ui.th;
+    let b = ui.behave(id(wid), btn);
+    let rad = 3 * s;
+    // Same face + green→orange outline as other buttons (reads on lane_alt).
+    ui.button_face(btn, rad, &b, true);
+    let ink = th.text;
     if expanded {
         let cy = btn.cy();
-        let ink = if b.hovered { th.text } else { th.text_dim };
-        ui.c.fill_rect(Rect::new(btn.x + 3 * s, cy - s.max(1) / 2, btn.w - 6 * s, s.max(1) + 1), ink);
+        let bar_h = (2 * s).max(2);
+        ui.c.fill_rect(Rect::new(btn.x + 3 * s, cy - bar_h / 2, btn.w - 6 * s, bar_h), ink);
     } else {
-        ui.icon(btn.shrink(2 * s), icon, if b.hovered { th.text } else { th.text_dim });
+        ui.icon(btn.shrink(2 * s), Icon::Plus, ink);
     }
-    b.clicked
+}
+
+/// Trash-can glyph for timeline remove (Areas / Socials / Highlights).
+/// Same lid + body as cut/quiet/review banners — never an X on these strips.
+fn draw_trash_can(ui: &mut Ui, r: Rect, ink: u32) {
+    let s = ui.s();
+    let (cx, cy) = (r.cx(), r.cy());
+    ui.c.fill_rect(Rect::new(cx - 4 * s, cy - 4 * s, 8 * s, s.max(1)), ink);
+    ui.c.stroke_rect(Rect::new(cx - 3 * s, cy - 2 * s, 6 * s, 7 * s), 1, ink);
 }
 
 /// Social strips inside an Areas-bar row: blue fill, phone badge,
 /// green→orange outline (inverted when selected), grabbers, click selects /
-/// plays, x removes. Vertical / Zoom tracking writes blue keys used only when
+/// plays, trash removes. Vertical / Zoom tracking writes blue keys used only when
 /// this Social is exported.
 fn shot_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, out: &mut Vec<Action>, only: Option<&[u64]>) {
     if !ed.shot_timeline || band.h <= 0 {
@@ -5786,11 +5810,11 @@ fn shot_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: &dyn 
                 ed.nudge_shot_edge(sid, part, t);
             }
         }
-        let xs = 12 * s;
-        let has_x = strip.w > xs + 3 * grab + 10 * s;
-        let xr = Rect::new(strip.right() - grab / 2 - xs - s, strip.y + strip.h / 2 - xs / 2, xs, xs);
-        let xbtn = if has_x { ui.behave(id_n("shot-x", sid as usize), xr) } else { crate::ui::Btn::default() };
-        let body_w = if has_x { xr.x - (strip.x + grab / 2) - s } else { strip.w - grab };
+        let bin_s = 12 * s;
+        let has_bin = strip.w > bin_s + 3 * grab + 10 * s;
+        let br = Rect::new(strip.right() - grab / 2 - bin_s - s, strip.y + strip.h / 2 - bin_s / 2, bin_s, bin_s);
+        let bin_btn = if has_bin { ui.behave(id_n("shot-bin", sid as usize), br) } else { crate::ui::Btn::default() };
+        let body_w = if has_bin { br.x - (strip.x + grab / 2) - s } else { strip.w - grab };
         let body = Rect::new(strip.x + grab / 2, strip.y, body_w.max(1), strip.h);
         let bb = ui.behave(id_n("shot-body", sid as usize), body);
         let selected = ed.shot_sel == Some(sid) || at_play == Some(sid);
@@ -5811,19 +5835,18 @@ fn shot_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: &dyn 
         }
         // Name when there is room.
         let name_x = strip.x + if strip.w > 18 * s { 10 * s } else { 3 * s };
-        let name_r = Rect::new(name_x, strip.y, (if has_x { xr.x - name_x - s } else { strip.right() - name_x - grab }).max(0), strip.h);
+        let name_r = Rect::new(name_x, strip.y, (if has_bin { br.x - name_x - s } else { strip.right() - name_x - grab }).max(0), strip.h);
         if name_r.w > ui.measure(&sh.name) / 2 {
             ui.c.push_clip(name_r);
             ui.text_left(name_r, &sh.name, th.clip_ink);
             ui.c.pop_clip();
         }
-        if has_x {
-            ui.c.fill_round_rect(xr, xs / 2, if xbtn.hovered { th.danger } else { with_alpha(th.clip_ink, 140) });
-            let (p, q) = (xr.shrink(3 * s), s.max(1));
-            ui.c.line(p.x, p.y, p.right(), p.bottom(), q, th.clip_ink);
-            ui.c.line(p.x, p.bottom(), p.right(), p.y, q, th.clip_ink);
-            ui.tip(xr, "Remove this Social (blue keys stay on clips; Ctrl+Z brings it back)");
-            if xbtn.clicked {
+        if has_bin {
+            ui.c.fill_round_rect(br, bin_s / 2, if bin_btn.hovered { th.danger } else { with_alpha(th.clip_ink, 140) });
+            let ink = th.clip_ink;
+            draw_trash_can(ui, br, ink);
+            ui.tip(br, "Remove this Social (blue keys stay on clips; Ctrl+Z brings it back)");
+            if bin_btn.clicked {
                 remove = Some(sid);
             }
         }
@@ -5850,7 +5873,7 @@ fn shot_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: &dyn 
 }
 
 /// Highlight strips inside an Areas-bar row: yellow, with grabbers at the
-/// ends (drag to adjust; the copy is taken again), a click plays it, the x
+/// ends (drag to adjust; the copy is taken again), a click plays it, trash
 /// removes it.
 fn highlight_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: &dyn Fn(f64) -> i32, x2t: &dyn Fn(i32) -> f64, out: &mut Vec<Action>, only: Option<&[u64]>) {
     if !ed.hl_timeline || band.h <= 0 {
@@ -5901,25 +5924,23 @@ fn highlight_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: 
                 }
             }
         }
-        // The x: its own button at the strip's right end, always shown when there's room.
-        let xs = 12 * s;
-        let has_x = strip.w > xs + 3 * grab;
-        let xr = Rect::new(strip.right() - grab / 2 - xs - s, strip.y + strip.h / 2 - xs / 2, xs, xs);
-        let xb = if has_x { ui.behave(id_n("hl-x", hid as usize), xr) } else { crate::ui::Btn::default() };
-        let body_w = if has_x { xr.x - (strip.x + grab / 2) - s } else { strip.w - grab };
+        // Trash: same affordance as cut/quiet/review area banners (not an X).
+        let bin_s = 12 * s;
+        let has_bin = strip.w > bin_s + 3 * grab;
+        let br = Rect::new(strip.right() - grab / 2 - bin_s - s, strip.y + strip.h / 2 - bin_s / 2, bin_s, bin_s);
+        let bin_btn = if has_bin { ui.behave(id_n("hl-bin", hid as usize), br) } else { crate::ui::Btn::default() };
+        let body_w = if has_bin { br.x - (strip.x + grab / 2) - s } else { strip.w - grab };
         let body = Rect::new(strip.x + grab / 2, strip.y, body_w.max(1), strip.h);
         let bb = ui.behave(id_n("hl-body", hid as usize), body);
         let hot = bb.hovered || ed.hl_edge.is_some_and(|e| e.0 == hid);
         ui.c.fill_round_rect(strip, 2 * s, with_alpha(col, if hot { 255 } else { 210 }));
         ui.c.fill_rect(Rect::new(strip.x, strip.y, 2 * s, strip.h), rgb(120, 90, 0));
         ui.c.fill_rect(Rect::new(strip.right() - 2 * s, strip.y, 2 * s, strip.h), rgb(120, 90, 0));
-        if has_x {
-            ui.c.fill_round_rect(xr, xs / 2, if xb.hovered { ui.th.danger } else { rgb(90, 60, 10) });
-            let (p, q) = (xr.shrink(3 * s), s.max(1));
-            ui.c.line(p.x, p.y, p.right(), p.bottom(), q, ui.th.clip_ink);
-            ui.c.line(p.x, p.bottom(), p.right(), p.y, q, ui.th.clip_ink);
-            ui.tip(xr, "Remove this highlight (its clips stay; Ctrl+Z brings it back)");
-            if xb.clicked {
+        if has_bin {
+            ui.c.fill_round_rect(br, bin_s / 2, if bin_btn.hovered { ui.th.danger } else { rgb(90, 60, 10) });
+            draw_trash_can(ui, br, ui.th.clip_ink);
+            ui.tip(br, "Remove this highlight (its clips stay; Ctrl+Z brings it back)");
+            if bin_btn.clicked {
                 remove = Some(hid);
             }
         }
@@ -6638,12 +6659,14 @@ fn draw_areas_bar(
     // Continuous bar chrome (pop-out control already claimed hits earlier).
     ui.c.fill_rect(Rect::new(headers.x, bar.y, lanes.right() - headers.x, bar.h), th.lane_alt);
     ui.c.hline(headers.x, lanes.right(), bar.bottom() - 1, 1, th.border);
+    // After chrome fill so Minus / Plus stays visible (hit claimed earlier).
+    draw_lane_height(ui, headers, bar, "tl-bar-pop", ed.areas_bar_exp);
     let label_x = headers.x + 22 * s;
     let n = ed.areas.len() + ed.highlights.len() + ed.shots.len();
     ui.text_left(Rect::new(label_x, bar.y, (headers.right() - label_x).max(0), bar.h), &format!("Areas ({n})"), th.text_dim);
     ui.tip(
         Rect::new(label_x, bar.y, (headers.right() - label_x).max(0), bar.h),
-        "Areas bar: Socials, Highlights, and cut / quiet / review. Overlapping markers stagger so each stays visible (confirmed quiet + recommended cuts stay linked). Toolbar chips hide kinds or the whole bar. Bar height shrink / grow keeps thin range lines and track marks when shrunk. Double-click an area banner for the Areas panel.",
+        "Areas bar: Socials, Highlights, and cut / quiet / review. Overlapping markers stagger so each stays visible (confirmed quiet + recommended cuts stay linked). Toolbar chips hide kinds or the whole bar. Far-left Bar height shrink / grow keeps thin range lines and track marks when shrunk. Double-click an area banner for the Areas panel.",
     );
     // Track tints / ruler flags always (expanded banners are optional).
     draw_area_track_and_ruler(ui, ed, lanes, ruler, bar, t2x);
@@ -6775,17 +6798,15 @@ fn draw_areas(
                 delete = Some(i);
             }
         }
-        // The resize handles exist only while Ctrl is held (an overview for
-        // changing times); otherwise the banner is one piece: click it to cut /
-        // keep, Alt+click to see it in the Inspector.
-        let resizing = ui.inp.mods.ctrl || ed.area_drag.is_some();
+        // Size handles are always live (Areas bar is separate from clips; can
+        // be minimized). Body click still toggles keep/cut; Ctrl+drag moves.
         for (part, r) in [
             (AreaPart::Start, strip_box(i, sa - grab, sa + grab)),
             (AreaPart::End, strip_box(i, sb - grab, sb + grab)),
-            (AreaPart::Body, if resizing { strip_box(i, sa + grab, sb - grab) } else { strip_box(i, sa, sb) }),
+            (AreaPart::Body, strip_box(i, sa + grab, sb - grab)),
         ] {
             let r = r .intersect(&row);
-            if r.w <= 0 || (part != AreaPart::Body && !resizing) {
+            if r.w <= 0 {
                 continue;
             }
             let wid = id_n(match part {
@@ -6796,8 +6817,8 @@ fn draw_areas(
             let b = ui.behave(wid, r);
             if bin_hot != Some(i) {
                 ui.tip(r, match part {
-                    AreaPart::Body if q.remove => "Closed flag: cut when playing and exporting. Click to keep it; double-click for the Areas field; Alt+click for the Inspector; hold Ctrl for its handles; right-click for more.",
-                    AreaPart::Body => "Open flag: kept. Click to cut it; double-click for the Areas field; Alt+click for the Inspector; hold Ctrl for its handles; right-click for more.",
+                    AreaPart::Body if q.remove => "Closed flag: cut when playing and exporting. Click to keep it; double-click for the Areas field; Alt+click for the Inspector; Ctrl+drag to move; right-click for more.",
+                    AreaPart::Body => "Open flag: kept. Click to cut it; double-click for the Areas field; Alt+click for the Inspector; Ctrl+drag to move; right-click for more.",
                     _ => "Drag to change the area's time",
                 });
             }
@@ -6859,7 +6880,6 @@ fn draw_areas(
         ed.area_sel = None;
     }
     let sel_area = ed.selected_area();
-    let resizing = ui.inp.mods.ctrl || ed.area_drag.is_some();
     let active = ed.area_drag.as_ref().map(|d| (d.index, d.part));
     ui.c.push_clip(row);
     for (i, q) in ed.areas.iter().enumerate() {
@@ -6901,10 +6921,7 @@ fn draw_areas(
                 ui.c.fill_round_rect(bin.shrink_xy(0, s), 2 * s, ui.th.mark_area_hot);
             }
             let ink = if bin_hot == Some(i) { ui.th.clip_ink } else { with_alpha(ui.th.clip_ink, 220) };
-            // A little bin: lid and body.
-            let (cx, cy) = (bin.cx(), bin.cy());
-            ui.c.fill_rect(Rect::new(cx - 4 * s, cy - 4 * s, 8 * s, s.max(1)), ink);
-            ui.c.stroke_rect(Rect::new(cx - 3 * s, cy - 2 * s, 6 * s, 7 * s), 1, ink);
+            draw_trash_can(ui, bin, ink);
         }
         // Its own transition: a lit bow tie on the banner's trailing edge.
         if let Some(t) = &q.tr {
@@ -6930,23 +6947,21 @@ fn draw_areas(
         if sel_area == Some(i) {
             ui.c.stroke_rect(strip.shrink(-s), 2 * s, ui.th.clip_ink);
         }
-        // The handles, with their times, only while Ctrl is held.
-        if resizing {
-            for (x, part, t) in [(sa, AreaPart::Start, q.start), (sb, AreaPart::End, q.end)] {
-                let h = hot == Some((i, part)) || active == Some((i, part));
-                let w = if h { 7 * s } else { 5 * s };
-                let gr = Rect::new(x - w / 2, strip.y - s, w, strip.h + 2 * s) .intersect(&row);
-                ui.c.fill_rect(gr, if h { ui.th.clip_ink } else { col });
-                ui.c.stroke_rect(gr, 1, with_alpha(0, 220));
-                let tc = short_tc(t, ed.fps);
-                let tw = ui.measure(&tc) + 8 * s;
-                let tx = if part == AreaPart::Start { x - tw - 3 * s } else { x + 3 * s };
-                // Times just under the bar into the tracks (still readable).
-                let tr = Rect::new(tx, bar.bottom() + s, tw, ui.m.text_h() + 2 * s);
-                if tr.bottom() <= lanes.bottom() {
-                    ui.c.fill_round_rect(tr, 2 * s, with_alpha(0, 190));
-                    ui.text_center(tr, &tc, ui.th.clip_ink);
-                }
+        // Size handles always drawn (with times under the bar).
+        for (x, part, t) in [(sa, AreaPart::Start, q.start), (sb, AreaPart::End, q.end)] {
+            let h = hot == Some((i, part)) || active == Some((i, part));
+            let w = if h { 7 * s } else { 5 * s };
+            let gr = Rect::new(x - w / 2, strip.y - s, w, strip.h + 2 * s) .intersect(&row);
+            ui.c.fill_rect(gr, if h { ui.th.clip_ink } else { col });
+            ui.c.stroke_rect(gr, 1, with_alpha(0, 220));
+            let tc = short_tc(t, ed.fps);
+            let tw = ui.measure(&tc) + 8 * s;
+            let tx = if part == AreaPart::Start { x - tw - 3 * s } else { x + 3 * s };
+            // Times just under the bar into the tracks (still readable).
+            let tr = Rect::new(tx, bar.bottom() + s, tw, ui.m.text_h() + 2 * s);
+            if tr.bottom() <= lanes.bottom() {
+                ui.c.fill_round_rect(tr, 2 * s, with_alpha(0, 190));
+                ui.text_center(tr, &tc, ui.th.clip_ink);
             }
         }
     }
