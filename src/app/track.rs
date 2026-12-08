@@ -5,7 +5,7 @@
 //! taken out so light changes don't throw it), and the shape's place is
 //! written as the clip's keyframes.
 
-use super::compose::{keyed, Transform, XfKey};
+use super::compose::{keyed, XfKey};
 use super::editor::{Clip, Editor, TrackKind};
 use super::tracker::{Luma, TrackPt, Tracker};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -874,6 +874,7 @@ impl Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::compose::Transform;
 
     fn subject_clip(e: &mut Editor) -> Clip {
         use super::super::editor::tests_support;

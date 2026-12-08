@@ -288,10 +288,15 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         Some(3) => out.push(Action::ExportSrt),
         Some(9) => {
             let n = super::captions::confirm_all_captions(ed);
+            let mat = super::captions::training_material(&ed.captions).len();
             out.push(Action::Notify(if n == 0 {
-                "Every line is already confirmed for training".into()
+                if mat == 0 {
+                    "No lines confirmed for training yet".into()
+                } else {
+                    format!("Every line is already confirmed ({mat} for training)")
+                }
             } else {
-                format!("{n} line(s) confirmed for voice training (one undo takes that back)")
+                format!("{n} line(s) confirmed ({mat} for voice training; one undo takes that back)")
             }));
         }
         Some(4) => {

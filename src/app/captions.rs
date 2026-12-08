@@ -68,22 +68,6 @@ pub fn confirm_all_captions(ed: &mut super::editor::Editor) -> usize {
     n
 }
 
-/// Mark captions in `idxs` confirmed. One undo step. Returns how many newly confirmed.
-pub fn confirm_captions(ed: &mut super::editor::Editor, idxs: &[usize]) -> usize {
-    let n = idxs.iter().filter(|&&i| ed.captions.get(i).is_some_and(|c| !c.confirmed)).count();
-    if n == 0 {
-        return 0;
-    }
-    ed.record_edit("Confirm captions");
-    for &i in idxs {
-        if let Some(c) = ed.captions.get_mut(i) {
-            c.confirmed = true;
-            c.check = false;
-        }
-    }
-    n
-}
-
 /// A line typed into is finished: the new text, and a person has confirmed it
 /// (Enter on it as it is, or a retype). One undo step when anything changes.
 pub fn commit_line(ed: &mut super::editor::Editor, i: usize, text: String) {
@@ -1436,7 +1420,7 @@ mod tests {
     /// Voice-training stage 1: only lines a person confirmed count as material.
     #[test]
     fn confirmed_lines_are_training_material() {
-        use super::{confirm_all_captions, confirm_captions, is_training_material, training_material, Caption};
+        use super::{commit_line, confirm_all_captions, is_training_material, training_material, Caption};
         use crate::app::editor::Editor;
 
         let cap = |t: &str, conf: bool| Caption {
@@ -1462,15 +1446,17 @@ mod tests {
         let mat: Vec<&str> = training_material(&ed.captions).iter().map(|c| c.text.as_str()).collect();
         assert_eq!(mat, ["typed by hand"]);
 
-        assert_eq!(confirm_captions(&mut ed, &[0]), 1);
+        // Enter as-is confirms one line (same path as the Transcript).
+        commit_line(&mut ed, 0, "guess from speech".into());
         assert!(ed.captions[0].confirmed && !ed.captions[0].check);
-        assert_eq!(confirm_captions(&mut ed, &[0]), 0, "already confirmed");
+        assert_eq!(training_material(&ed.captions).len(), 2);
         ed.undo();
         assert!(!ed.captions[0].confirmed);
 
         ed.captions[0].check = true;
         assert_eq!(confirm_all_captions(&mut ed), 1, "only the speech guess was still open");
         assert!(ed.captions.iter().all(|c| c.confirmed && !c.check));
+        assert_eq!(training_material(&ed.captions).len(), 2, "empty line still excluded");
         assert_eq!(confirm_all_captions(&mut ed), 0);
         ed.undo();
         assert!(!ed.captions[0].confirmed && ed.captions[0].check);
