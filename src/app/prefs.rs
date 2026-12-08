@@ -437,6 +437,18 @@ impl Keymap {
 // ---------------------------------------------------------------------------
 // Preferences
 
+/// Someone whose voice is trained / attributed (Preferences > Captions & Words).
+/// Stage 2: name + language; channel aliases point here. Overnight: one shared
+/// personal model still (see voice-training-plan.md) — per-person models later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VoicePerson {
+    /// Stable id (`p1`…); survives renames of the display name.
+    pub id: String,
+    pub name: String,
+    /// Language tag (`en` today; stage 7 deferred).
+    pub language: String,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Prefs {
     // General
@@ -568,6 +580,10 @@ pub struct Prefs {
     pub fine_words: Vec<String>,
     pub retake_phrases: Vec<String>,
     pub filler_words: Vec<String>,
+    /// Voice people (stage 2): name + language; channel aliases map labels → id.
+    pub voice_people: Vec<VoicePerson>,
+    /// Channel label → person id (e.g. "Microphone" and "Mic 1" → same person).
+    pub voice_channels: Vec<(String, String)>,
     // Keyboard
     pub keys: Keymap,
 }
@@ -644,6 +660,8 @@ impl Default for Prefs {
             fine_words: super::captions::WordLists::default().fine,
             retake_phrases: super::captions::WordLists::default().retake,
             filler_words: super::captions::WordLists::default().filler,
+            voice_people: Vec::new(),
+            voice_channels: Vec::new(),
             keys: Keymap::default(),
         }
     }
@@ -833,6 +851,32 @@ impl Prefs {
                 "words.filler" => p.filler_words = word_list(v),
                 // (Cut fillers no longer cuts pauses: an old setting is ignored.)
                 "words.pause" => {}
+                "voice.person" => {
+                    // id|name|language
+                    let parts: Vec<&str> = v.splitn(3, '|').collect();
+                    if parts.len() >= 2 {
+                        let id = parts[0].trim();
+                        let name = parts[1].trim();
+                        let language = parts.get(2).map(|s| s.trim()).filter(|s| !s.is_empty()).unwrap_or("en");
+                        if !id.is_empty() && !name.is_empty() && !p.voice_people.iter().any(|x| x.id == id) {
+                            p.voice_people.push(VoicePerson {
+                                id: id.to_string(),
+                                name: name.to_string(),
+                                language: language.to_ascii_lowercase(),
+                            });
+                        }
+                    }
+                }
+                "voice.channel" => {
+                    // channel|person_id
+                    if let Some((c, id)) = v.split_once('|') {
+                        let (c, id) = (c.trim(), id.trim());
+                        if !c.is_empty() && !id.is_empty() {
+                            p.voice_channels.retain(|(x, _)| !x.eq_ignore_ascii_case(c));
+                            p.voice_channels.push((c.to_string(), id.to_string()));
+                        }
+                    }
+                }
                 _ => {
                     if let Some(id) = k.strip_prefix("keys.") {
                         if let Some(ci) = CMDS.iter().find(|i| i.id == id && (new_layout || !i.id.starts_with("tool_"))) {
@@ -929,6 +973,12 @@ impl Prefs {
         kv("words.fine", self.fine_words.join(", "));
         kv("words.retake", self.retake_phrases.join(", "));
         kv("words.filler", self.filler_words.join(", "));
+        for p in &self.voice_people {
+            kv("voice.person", format!("{}|{}|{}", p.id, p.name, p.language));
+        }
+        for (c, id) in &self.voice_channels {
+            kv("voice.channel", format!("{c}|{id}"));
+        }
         kv("keys.layout", "2".into());
         for (cmd, combos) in &self.keys.binds {
             let list: Vec<String> = combos.iter().map(|c| c.file_label()).collect();
@@ -992,6 +1042,18 @@ mod tests {
         assert!(back.fine_words.is_empty(), "an emptied list stays empty");
         // An older settings file (no lists): the built-in ones.
         assert_eq!(Prefs::from_text("general.status_bar = true").foul_words, Prefs::default().foul_words);
+    }
+
+    #[test]
+    fn voice_people_and_channels_round_trip() {
+        let mut p = Prefs::default();
+        p.voice_people.push(VoicePerson { id: "p1".into(), name: "Alice".into(), language: "en".into() });
+        p.voice_people.push(VoicePerson { id: "p2".into(), name: "Bob".into(), language: "en".into() });
+        p.voice_channels.push(("Microphone".into(), "p1".into()));
+        p.voice_channels.push(("Mic 1".into(), "p1".into()));
+        let back = Prefs::from_text(&p.to_text());
+        assert_eq!(back.voice_people, p.voice_people);
+        assert_eq!(back.voice_channels, p.voice_channels);
     }
 
     #[test]

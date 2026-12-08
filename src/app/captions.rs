@@ -528,20 +528,37 @@ impl Editor {
         if l.is_empty() { tr.name.clone() } else { l.to_string() }
     }
 
-    /// The speakers a line can be given to: the speech channels, else every audio channel.
+    /// The speakers a line can be given to: Preferences people first, then speech
+    /// channels (else every audio channel) not already covered by a person name.
     pub fn speaker_names(&self) -> Vec<String> {
         let mut tracks = self.speech_tracks();
         if tracks.is_empty() {
             tracks = (0..self.tracks.len()).filter(|&t| self.tracks[t].kind == super::editor::TrackKind::Audio).collect();
         }
-        let mut out: Vec<String> = Vec::new();
+        let mut channels: Vec<String> = Vec::new();
         for t in tracks {
             let n = self.speaker_name(t);
-            if !out.contains(&n) {
-                out.push(n);
+            if !channels.iter().any(|c| c == &n) {
+                channels.push(n);
             }
         }
-        out
+        super::voice_people::speaker_choices(&self.voice_people, &channels)
+    }
+
+    /// Who a confirmed line belongs to for training: person name when linked,
+    /// else the line's `who` / channel label.
+    pub fn training_person_for(&self, cap: &Caption) -> String {
+        let audio = |t: usize| self.tracks[t].kind == super::editor::TrackKind::Audio;
+        let t = if !cap.who.is_empty() {
+            (0..self.tracks.len()).find(|&t| audio(t) && self.speaker_name(t).eq_ignore_ascii_case(&cap.who))
+        } else {
+            self.speech_tracks().into_iter().next()
+        };
+        let (track_person, channel) = match t {
+            Some(t) => (self.tracks[t].person.clone(), self.speaker_name(t)),
+            None => (String::new(), String::new()),
+        };
+        super::voice_people::person_name_for(&cap.who, &track_person, &channel, &self.voice_people, &self.voice_channels)
     }
 
     /// Set who says line `i` (empty = nobody). One undo step when it changes.
@@ -1823,6 +1840,45 @@ mod tests {
         // One speaker: no names in the text, but still known.
         let out = label_speakers(vec![(2, c(0.0, "Hi")), (2, c(2.0, "again"))], &names);
         assert_eq!((out[0].text.as_str(), out[1].who.as_str()), ("Hi", "Microphone"));
+    }
+
+    #[test]
+    fn two_projects_channel_names_feed_the_same_person() {
+        use crate::app::editor::TrackKind;
+        use crate::app::prefs::VoicePerson;
+        use crate::app::voice_people::apply_channel_people_to_tracks;
+        let people = vec![VoicePerson { id: "p1".into(), name: "Alice".into(), language: "en".into() }];
+        let aliases = vec![("Microphone".into(), "p1".into()), ("Mic 1".into(), "p1".into())];
+        let mut a = Editor::default();
+        let mut b = Editor::default();
+        a.voice_people = people.clone();
+        a.voice_channels = aliases.clone();
+        b.voice_people = people.clone();
+        b.voice_channels = aliases.clone();
+        let ta = (0..a.tracks.len()).find(|&t| a.tracks[t].kind == TrackKind::Audio).unwrap();
+        let tb = (0..b.tracks.len()).find(|&t| b.tracks[t].kind == TrackKind::Audio).unwrap();
+        a.tracks[ta].label = "Microphone".into();
+        a.tracks[ta].cc = true;
+        b.tracks[tb].label = "Mic 1".into();
+        b.tracks[tb].cc = true;
+        apply_channel_people_to_tracks(&mut a.tracks, &people, &aliases);
+        apply_channel_people_to_tracks(&mut b.tracks, &people, &aliases);
+        assert_eq!(a.tracks[ta].person, "p1");
+        assert_eq!(b.tracks[tb].person, "p1");
+        // Rename project A's channel: person id stays.
+        a.tracks[ta].label = "Studio mic".into();
+        a.add_caption(0.0, "hello from A");
+        a.captions[0].confirmed = true;
+        a.captions[0].who.clear();
+        b.add_caption(0.0, "hello from B");
+        b.captions[0].confirmed = true;
+        b.captions[0].who.clear();
+        assert_eq!(a.training_person_for(&a.captions[0]), "Alice");
+        assert_eq!(b.training_person_for(&b.captions[0]), "Alice");
+        // Line who wins when another person speaks on Alice's channel.
+        a.voice_people.push(VoicePerson { id: "p2".into(), name: "Bob".into(), language: "en".into() });
+        a.captions[0].who = "Bob".into();
+        assert_eq!(a.training_person_for(&a.captions[0]), "Bob");
     }
 
     #[test]

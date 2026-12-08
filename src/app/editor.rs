@@ -133,6 +133,8 @@ pub struct Track {
     pub voice: bool,
     /// Make closed captions from this track's speech.
     pub cc: bool,
+    /// Voice person id from Preferences (stage 2); empty = unset. Survives label renames.
+    pub person: String,
     /// No captions from this track inside quiet areas.
     pub cc_skip_quiet: bool,
     /// Whether the track is cut with the media (split of everything at the
@@ -802,6 +804,10 @@ pub struct Editor {
     pub hl_click: Option<(u64, std::time::Instant)>,
     /// Captions over the preview / burned into exports.
     pub cap_show: bool,
+    /// Voice people from Preferences (stage 2); synced on Apply / startup.
+    pub voice_people: Vec<super::prefs::VoicePerson>,
+    /// Channel label → person id aliases from Preferences.
+    pub voice_channels: Vec<(String, String)>,
     /// New volume zones start at this level (dB; Preferences).
     pub zone_db: f32,
     /// The program playhead is being dragged this frame (sound scrubs along).
@@ -1100,6 +1106,8 @@ impl Default for Editor {
             speech: None,
             transcript: Default::default(),
             cap_show: true,
+            voice_people: Vec::new(),
+            voice_channels: Vec::new(),
             zone_db: -12.0,
             scrubbing: false,
             grade_clipboard: None,
@@ -1991,6 +1999,7 @@ impl Editor {
             pan: 0.0,
             voice: false,
             cc: false,
+            person: String::new(),
             cc_skip_quiet: true,
             follow: Follow::Auto,
             titles: false,

@@ -518,11 +518,18 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         let room = bx + bw - 3 * s - wx;
         if room >= 48 * s {
             let speakers = ed.speaker_names();
+            let trains_as = ed.training_person_for(&c);
             if speakers.len() == 1 {
-                let name = if c.who.is_empty() { speakers[0].as_str() } else { c.who.as_str() };
+                let name = if !c.who.is_empty() {
+                    c.who.as_str()
+                } else if !trains_as.is_empty() {
+                    trains_as.as_str()
+                } else {
+                    speakers[0].as_str()
+                };
                 let b = Rect::new(wx, top.y + s, (ui.measure(name).max(ui.measure("Who?")) + 14 * s).min(room), rh - 2 * s);
                 ui.text_left(b.shrink_xy(4 * s, 0), name, th.text_dim);
-                ui.tip(b, "Who says this line (only one speech channel on the timeline)");
+                ui.tip(b, &format!("Who says this line — trains as {trains_as}"));
             } else if !speakers.is_empty() {
                 let mut opts: Vec<&str> = vec!["Who?"];
                 for n in &speakers {
@@ -536,7 +543,12 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                 let face = if cur == 0 { "Who?" } else { opts[cur] };
                 let sw = form::select_w(ui, face, room.min(160 * s));
                 let b = Rect::new(wx, top.y + s, sw.min(room), rh - 2 * s);
-                ui.tip(b, "Who says this line (speech channels on the timeline)");
+                let tip = if trains_as.is_empty() {
+                    "Who says this line (Preferences people and speech channels)".to_string()
+                } else {
+                    format!("Who says this line — trains as {trains_as}")
+                };
+                ui.tip(b, &tip);
                 if let Some(pick) = form::select(ui, id_n("tr-who", i), b, &opts, cur) {
                     let who = if pick == 0 { String::new() } else { speakers[pick - 1].clone() };
                     ed.set_speaker(i, who);

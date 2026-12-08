@@ -521,6 +521,7 @@ impl Editor {
                 .f("pan", t.pan)
                 .f("voice", t.voice as u8)
                 .f("cc", t.cc as u8)
+                .s("person", &t.person)
                 .f("ccquiet", t.cc_skip_quiet as u8)
                 .f("titles", t.titles as u8)
                 .f("adjust", t.adjust as u8)
@@ -743,6 +744,9 @@ impl Editor {
             gpu: self.gpu,
             // (Projects from before Auto transitions were saved keep the current settings.)
             smooth: self.smooth.clone(),
+            // Voice people live in Preferences, not the project file.
+            voice_people: self.voice_people.clone(),
+            voice_channels: self.voice_channels.clone(),
             ..Editor::default()
         };
         fresh.video.cpu_rgb = self.video.cpu_rgb;
@@ -854,6 +858,7 @@ impl Editor {
                         pan: f.f64("pan", 0.0).clamp(-1.0, 1.0) as f32,
                         voice: f.b("voice", false),
                         cc: f.b("cc", false),
+                        person: f.s("person"),
                         cc_skip_quiet: f.b("ccquiet", true),
                         titles: f.b("titles", false),
                         adjust: f.b("adjust", false),
@@ -1108,6 +1113,7 @@ impl Editor {
                 }
             }
         }
+        crate::app::voice_people::apply_channel_people_to_tracks(&mut fresh.tracks, &fresh.voice_people, &fresh.voice_channels);
         fresh.update_duration();
         *self = fresh;
         Ok(report)

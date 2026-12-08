@@ -25,6 +25,11 @@ pub struct PrefsDialog {
     search: crate::ui::textfield::TextField,
     /// What is being typed for the foul / never foul / retake lists.
     word_fields: [crate::ui::textfield::TextField; 4],
+    /// Voice people: name being typed, and channel label for an alias.
+    person_field: crate::ui::textfield::TextField,
+    channel_field: crate::ui::textfield::TextField,
+    /// Person picked for a new channel alias (index into draft.voice_people).
+    channel_person: u8,
     /// The audio tracks ticked at first ("1", "5, 14, 38", "Microphone").
     tracks_field: crate::ui::textfield::TextField,
     /// The offices folder being typed.
@@ -61,7 +66,40 @@ impl PrefsDialog {
     }
 
     pub fn new(p: &Prefs) -> Self {
-        PrefsDialog { draft: p.clone(), page: 0, scroll: 0, capture: None, replace: None, picked: None, search: Default::default(), word_fields: Default::default(), tracks_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.import_tracks); f }, offices_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.offices_dir); f }, name_field: { let mut f = crate::ui::textfield::TextField::default(); f.set(&p.user_name); f }, shared: None, note: None, content_h: 0, detached: false, on_top: false, proxies_cleared: false }
+        PrefsDialog {
+            draft: p.clone(),
+            page: 0,
+            scroll: 0,
+            capture: None,
+            replace: None,
+            picked: None,
+            search: Default::default(),
+            word_fields: Default::default(),
+            person_field: Default::default(),
+            channel_field: Default::default(),
+            channel_person: 0,
+            tracks_field: {
+                let mut f = crate::ui::textfield::TextField::default();
+                f.set(&p.import_tracks);
+                f
+            },
+            offices_field: {
+                let mut f = crate::ui::textfield::TextField::default();
+                f.set(&p.offices_dir);
+                f
+            },
+            name_field: {
+                let mut f = crate::ui::textfield::TextField::default();
+                f.set(&p.user_name);
+                f
+            },
+            shared: None,
+            note: None,
+            content_h: 0,
+            detached: false,
+            on_top: false,
+            proxies_cleared: false,
+        }
     }
 
     pub fn draw(&mut self, ui: &mut Ui, saved: &Prefs) -> PrefsResult {
@@ -244,6 +282,11 @@ impl PrefsDialog {
                 p.fine_words = d.fine_words.clone();
                 p.retake_phrases = d.retake_phrases.clone();
                 p.filler_words = d.filler_words.clone();
+                p.voice_people = d.voice_people.clone();
+                p.voice_channels = d.voice_channels.clone();
+                self.person_field.set("");
+                self.channel_field.set("");
+                self.channel_person = 0;
             }
             _ => {
                 p.keys = Keymap::default();
@@ -874,10 +917,130 @@ impl PrefsDialog {
         self.set_page(PAGES.len() - 1);
     }
 
+    /// Voice-training stage 2: people list + channel → person (shared model assumption).
+    fn page_people(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        use super::voice_people::{add_person, remove_person, set_channel_person};
+        let s = ui.s();
+        let th = ui.th;
+        let rh = ui.m.row_h;
+        heading(ui, r, y, &format!("People ({})", self.draft.voice_people.len()));
+        ui.text_wrap(
+            Rect::new(r.x, *y, r.w - 10 * s, 3 * ui.m.text_h() + 4 * s),
+            "Names for voices you train. Link channel labels (Microphone, Mic 1, …) so different projects feed the same person. One shared personal model for now; Training page comes later.",
+            th.text_faint,
+        );
+        *y += 3 * ui.m.text_h() + 10 * s;
+        // Add person: name + Add.
+        let fr = Rect::new(r.x, *y, (r.w - 100 * s).clamp(80 * s, 320 * s), rh);
+        let ev = self.person_field.ui(ui, fr, "Person's name");
+        let ar = Rect::new(fr.right() + 6 * s, *y, 70 * s, rh);
+        let add = ui.button(id("p-padd"), ar, "Add");
+        ui.tip(ar, "Add this person to the list");
+        if add || ev.enter {
+            match add_person(&mut self.draft.voice_people, &self.person_field.text, "en") {
+                Ok(()) => {
+                    self.person_field.set("");
+                    self.note = None;
+                }
+                Err(msg) => self.note = Some(msg.into()),
+            }
+        }
+        *y += rh + 8 * s;
+        // People rows: name · language · remove.
+        let people = self.draft.voice_people.clone();
+        if people.is_empty() {
+            ui.text_left(Rect::new(r.x, *y, r.w - 10 * s, rh), "(none yet — add yourself first)", th.text_faint);
+            *y += rh + 8 * s;
+        } else {
+            for (i, p) in people.iter().enumerate() {
+                let row = Rect::new(r.x, *y, r.w - 10 * s, rh);
+                ui.c.fill_round_rect(row, 3 * s, th.panel_alt);
+                ui.text_left(Rect::new(row.x + 8 * s, row.y, row.w - 100 * s, rh), &format!("{}  ({})", p.name, p.language), th.text);
+                let xr = Rect::new(row.right() - rh - 4 * s, row.y + 2 * s, rh - 4 * s, rh - 4 * s);
+                let b = ui.behave(id_n("p-prem", i), xr);
+                ui.c.fill_round_rect(xr, 3 * s, if b.hovered { th.danger } else { th.button });
+                ui.text_center(xr, "x", th.text);
+                ui.tip(xr, "Remove this person and their channel links");
+                if b.clicked {
+                    remove_person(&mut self.draft.voice_people, &mut self.draft.voice_channels, &p.id);
+                    if self.channel_person as usize >= self.draft.voice_people.len() {
+                        self.channel_person = 0;
+                    }
+                }
+                *y += rh + 4 * s;
+            }
+            *y += 4 * s;
+        }
+        heading(ui, r, y, &format!("Channels → people ({})", self.draft.voice_channels.len()));
+        ui.text_wrap(
+            Rect::new(r.x, *y, r.w - 10 * s, 2 * ui.m.text_h() + 4 * s),
+            "Type a channel label exactly as it appears on the timeline (or after rename). Apply links matching audio tracks; renaming a linked track keeps the person.",
+            th.text_faint,
+        );
+        *y += 2 * ui.m.text_h() + 10 * s;
+        if self.draft.voice_people.is_empty() {
+            ui.text_left(Rect::new(r.x, *y, r.w - 10 * s, rh), "Add a person above before linking channels.", th.text_faint);
+            *y += rh + 12 * s;
+            return;
+        }
+        let names: Vec<&str> = self.draft.voice_people.iter().map(|p| p.name.as_str()).collect();
+        if self.channel_person as usize >= names.len() {
+            self.channel_person = 0;
+        }
+        let cfr = Rect::new(r.x, *y, (r.w - 220 * s).clamp(80 * s, 240 * s), rh);
+        let cev = self.channel_field.ui(ui, cfr, "Channel label (e.g. Microphone)");
+        let pr = Rect::new(cfr.right() + 6 * s, *y, 100 * s, rh);
+        if let Some(pick) = crate::ui::form::select(ui, id("p-chwho"), pr, &names, self.channel_person as usize) {
+            self.channel_person = pick as u8;
+        }
+        ui.tip(pr, "Person this channel belongs to");
+        let link_r = Rect::new(pr.right() + 6 * s, *y, 70 * s, rh);
+        let link = ui.button(id("p-chadd"), link_r, "Link");
+        ui.tip(link_r, "Link this channel label to the selected person");
+        if link || cev.enter {
+            let pid = self.draft.voice_people.get(self.channel_person as usize).map(|p| p.id.clone());
+            if let Some(pid) = pid {
+                match set_channel_person(&mut self.draft.voice_channels, &self.channel_field.text, &pid, &self.draft.voice_people) {
+                    Ok(()) => {
+                        self.channel_field.set("");
+                        self.note = None;
+                    }
+                    Err(msg) => self.note = Some(msg.into()),
+                }
+            }
+        }
+        *y += rh + 8 * s;
+        let aliases = self.draft.voice_channels.clone();
+        let people = self.draft.voice_people.clone();
+        if aliases.is_empty() {
+            ui.text_left(Rect::new(r.x, *y, r.w - 10 * s, rh), "(no channel links yet)", th.text_faint);
+            *y += rh + 12 * s;
+        } else {
+            for (i, (ch, pid)) in aliases.iter().enumerate() {
+                let who = people.iter().find(|p| p.id == *pid).map(|p| p.name.as_str()).unwrap_or("?");
+                let label = format!("{ch}  →  {who}");
+                let row = Rect::new(r.x, *y, r.w - 10 * s, rh);
+                ui.c.fill_round_rect(row, 3 * s, th.panel_alt);
+                ui.text_left(Rect::new(row.x + 8 * s, row.y, row.w - 100 * s, rh), &label, th.text);
+                let xr = Rect::new(row.right() - rh - 4 * s, row.y + 2 * s, rh - 4 * s, rh - 4 * s);
+                let b = ui.behave(id_n("p-chrem", i), xr);
+                ui.c.fill_round_rect(xr, 3 * s, if b.hovered { th.danger } else { th.button });
+                ui.text_center(xr, "x", th.text);
+                ui.tip(xr, "Remove this channel link");
+                if b.clicked {
+                    self.draft.voice_channels.retain(|(c, _)| c != ch);
+                }
+                *y += rh + 4 * s;
+            }
+            *y += 8 * s;
+        }
+    }
+
     fn page_words(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
         let s = ui.s();
         let th = ui.th;
         let rh = ui.m.row_h;
+        self.page_people(ui, r, y);
         heading(ui, r, y, "Captions");
         let p = &mut self.draft;
         toggle(ui, r, y, "Captions on the preview at start", "The caption under the playhead is shown over the picture when Tiephoid opens.", "p-capshow", &mut p.cap_show);

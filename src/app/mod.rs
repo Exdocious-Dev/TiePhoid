@@ -59,6 +59,7 @@ pub mod sounds;
 pub mod sync;
 mod timeline_popups;
 pub mod transcript;
+pub mod voice_people;
 pub mod transitions;
 pub mod titles;
 pub mod video;
@@ -477,6 +478,9 @@ impl Tiephoid {
         }
         ed.lib.zoom = p.lib_zoom;
         captions::set_word_lists(captions::WordLists { foul: p.foul_words.clone(), fine: p.fine_words.clone(), retake: p.retake_phrases.clone(), filler: p.filler_words.clone() });
+        ed.voice_people = p.voice_people.clone();
+        ed.voice_channels = p.voice_channels.clone();
+        voice_people::apply_channel_people_to_tracks(&mut ed.tracks, &p.voice_people, &p.voice_channels);
         if startup {
             ed.cap_show = p.cap_show;
             ed.cap_timeline = p.cap_timeline;

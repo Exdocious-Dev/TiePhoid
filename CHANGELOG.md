@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** Preferences > Captions & Words → People: name list and channel→person links so “Microphone” and “Mic 1” feed the same voice; track keeps the person when renamed. (One shared personal model for now.)
 - **Fixed:** shrinking Areas bar height still shows open/closed ranges (thin lines in the strip plus track tints / ruler flags); Bar height control uses shrink / grow wording (not “fields”).
 - **Changed:** Areas bar markers (Socials, Highlights, quiet / cut / review) stagger so overlaps stay visible; confirmed quiet + recommended cuts stay linked; minimized bar still shows thin range lines; Socials tint the tracks light blue like Highlights.
 - **Fixed:** clip volume line stays below the audio clip name so it does not cover the label.
