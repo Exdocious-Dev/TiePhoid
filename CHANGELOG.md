@@ -8,7 +8,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Changed:** HEVC default uni/bi-prediction weighting uses AVX2 (was a stub); explicit weighted prediction still scalar.
 - **Changed:** HEVC SAO edge-offset rows use real AVX2 (was a stub that fell through to scalar); bit-exact vs the scalar path.
 - **Added:** Thumbnail title preset (white letters with Base Black outline); built-in title outlines / boxes use Exact Base Black `#0A120E`.
-- **Added:** art-pack transitions — Brand wipe (hard edge at the 0.47 slant) and Dip to Base Black (#0A120E).
+- **Added:** art-pack transitions — Brand wipe, Soft brand wipe (0.47 slant), and Dip to Base Black (#0A120E).
 - **Changed:** own H.264 encoder: SSE2 whole-sample SAD (reference and packed 16×16), faster plane load, calm-motion early exit in the diamond search, and higher SAD gates before B/P partition searches (~10% faster on 720p Cinestudy at matched quality).
 - **Changed:** Tiephoid’s own H.264 encoder tags exports as limited-range BT.709 in the SPS VUI (primaries / transfer / matrix = 1), and the MP4 writer adds a matching `colr` / `nclx` box on the video sample entry.
 - **Added:** TrueType `kern` format 0 pair kerning (UI text and title designs) when the font ships a legacy kern table.

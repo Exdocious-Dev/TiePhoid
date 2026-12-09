@@ -481,8 +481,8 @@ void dip(float a, float b, float l, int lv) { mode = 3; wa = a; wb = b; wl = l; 
 void pick(float x, float y, float W, float H) {
     precise float hw = W / 2.0;
     precise float hh = H / 2.0;
-    if (kind == 1 || kind == 2 || kind == 35) {
-        int lv = kind == 2 ? 1 : (kind == 35 ? 2 : 0);
+    if (kind == 1 || kind == 2 || kind == 36) {
+        int lv = kind == 2 ? 1 : (kind == 36 ? 2 : 0);
         if (p < 0.5) { precise float k = p * 2.0; dip(1.0 - k, 0.0, k, lv); }
         else { precise float k = (p - 0.5) * 2.0; dip(0.0, k, 1.0 - k, lv); }
     } else if (kind == 3) { mode = 0; m = smooth3(0.2, 0.8, p); }
@@ -563,14 +563,15 @@ void pick(float x, float y, float W, float H) {
         precise float zx = hw + fdiv(x - hw, z);
         precise float zy = hh + fdiv(y - hh, z);
         mode = 4; qx = int(zx); qy = int(zy); m = smooth3(0.0, 1.0, p);
-    } else if (kind == 34) {
-        // Brand wipe: 0.47 px sideways per 1 px of height.
+    } else if (kind == 34 || kind == 35) {
+        // Brand wipe / soft brand wipe: 0.47 px sideways per 1 px of height.
         const float SLANT = 0.47;
         precise float along = x - SLANT * y;
         precise float min_a = -SLANT * H;
         precise float max_a = W;
         precise float t = fdiv(along - min_a, max(max_a - min_a, 1.0));
-        hard(t < p);
+        if (kind == 34) hard(t < p);
+        else { precise float e = p * 1.2 - 0.1; mode = 0; m = 1.0 - smooth3(e - 0.08, e + 0.08, t); }
     } else { mode = 0; m = p; }
 }
 void main() {
@@ -1339,7 +1340,7 @@ mod tests {
     fn transitions_match_the_cpu() {
         let (w, h) = (192, 108);
         let Some(mut g) = gpu(w, h) else { return };
-        let kinds = ["dissolve", "dip_black", "dip_white", "dissolve_fast", "wipe_left", "wipe_right", "wipe_up", "wipe_down", "soft_left", "soft_right", "clock", "slide_left", "slide_right", "slide_up", "slide_down", "iris_open", "iris_close", "doors_open", "doors_close", "box", "circle_crop", "diag_tl", "diag_br", "slices_left", "slices_up", "cover_left", "reveal_left", "squeeze_h", "squeeze_v", "wind_left", "wind_right", "grain", "pixelize", "zoom_in", "wipe_slant", "dip_brand"];
+        let kinds = ["dissolve", "dip_black", "dip_white", "dissolve_fast", "wipe_left", "wipe_right", "wipe_up", "wipe_down", "soft_left", "soft_right", "clock", "slide_left", "slide_right", "slide_up", "slide_down", "iris_open", "iris_close", "doors_open", "doors_close", "box", "circle_crop", "diag_tl", "diag_br", "slices_left", "slices_up", "cover_left", "reveal_left", "squeeze_h", "squeeze_v", "wind_left", "wind_right", "grain", "pixelize", "zoom_in", "wipe_slant", "soft_slant", "dip_brand"];
         for kind in kinds {
             for p in [0.13f32, 0.5, 0.77] {
                 let (a, b) = (picture(w, h, 5), picture(w, h, 9));

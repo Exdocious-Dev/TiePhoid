@@ -94,6 +94,7 @@ pub const KINDS: &[Kind] = &[
     k("wipe_up", "Wipe up", "Wipes", "A hard edge sweeps upwards."),
     k("wipe_down", "Wipe down", "Wipes", "A hard edge sweeps downwards."),
     k("wipe_slant", "Brand wipe", "Wipes", "A hard edge at the brand slant (0.47 sideways per height) sweeps across."),
+    k("soft_slant", "Soft brand wipe", "Wipes", "A feathered edge at the brand slant sweeps across."),
     k("soft_left", "Soft wipe left", "Wipes", "A feathered wipe to the left."),
     k("soft_right", "Soft wipe right", "Wipes", "A feathered wipe to the right."),
     k("clock", "Clock wipe", "Wipes", "Sweeps round like a clock hand."),
@@ -307,6 +308,7 @@ enum K {
     Pixelize,
     ZoomIn,
     WipeSlant,
+    SoftSlant,
     DipBrand,
 }
 
@@ -351,6 +353,7 @@ fn kind_of(id: &str) -> K {
         "pixelize" => K::Pixelize,
         "zoom_in" => K::ZoomIn,
         "wipe_slant" => K::WipeSlant,
+        "soft_slant" => K::SoftSlant,
         "dip_brand" => K::DipBrand,
         _ => K::Dissolve,
     }
@@ -373,13 +376,18 @@ fn pick(kind: K, p: f32, x: f32, y: f32, w: f32, h: f32) -> Pick {
                 Pick::Dip(0.0, k, 1.0 - k, level)
             }
         }
-        K::WipeSlant => {
+        K::WipeSlant | K::SoftSlant => {
             // Edge at brand slant; sweeps so both corners clear across p = 0..1.
             let along = x - BRAND_SLANT * y;
             let min_a = -BRAND_SLANT * h;
             let max_a = w;
             let t = (along - min_a) / (max_a - min_a).max(1.0);
-            hard(t < p)
+            if kind == K::WipeSlant {
+                hard(t < p)
+            } else {
+                let edge = p * 1.2 - 0.1;
+                Pick::Mix(1.0 - smooth(edge - 0.08, edge + 0.08, t))
+            }
         }
         K::DissolveFast => Pick::Mix(smooth(0.2, 0.8, p)),
         K::WipeLeft => hard(x >= w * (1.0 - p)),
@@ -699,6 +707,7 @@ mod tests {
         assert_eq!(a[0], 200, "top-left revealed");
         assert_eq!(a[(h - 1) * w + (w - 1)], 10, "bottom-right still outgoing");
         assert_eq!(kind_index("wipe_slant"), K::WipeSlant as i32);
+        assert_eq!(kind_index("soft_slant"), K::SoftSlant as i32);
         assert_eq!(kind_index("dip_brand"), K::DipBrand as i32);
     }
 
