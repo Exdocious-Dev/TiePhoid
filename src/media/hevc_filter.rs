@@ -359,11 +359,11 @@ thread_local! {
 
 /// Edge offsets along one row inside a CTB (both neighbours in it, no
 /// lossless samples): `out` is the row from sample `base` of `src` on;
-/// neighbours at `oa` / `ob` samples away. Branch-free, so it vectorises.
+/// neighbours at `oa` / `ob` samples away. AVX2 when samples fit in i16.
 fn eo_row(src: &[u16], base: usize, oa: isize, ob: isize, eo: [i32; 5], max: i32, out: &mut [u16]) {
     #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is present (checked above).
+    if max <= 0x7FFF && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present; samples and max fit signed 16-bit compares.
         return unsafe { eo_row_avx2(src, base, oa, ob, eo, max, out) };
     }
     eo_row_body(src, base, oa, ob, eo, max, out)
@@ -372,7 +372,43 @@ fn eo_row(src: &[u16], base: usize, oa: isize, ob: isize, eo: [i32; 5], max: i32
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn eo_row_avx2(src: &[u16], base: usize, oa: isize, ob: isize, eo: [i32; 5], max: i32, out: &mut [u16]) {
-    eo_row_body(src, base, oa, ob, eo, max, out)
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let (ia, ib) = ((base as isize + oa) as usize, (base as isize + ob) as usize);
+    let max_v = _mm256_set1_epi16(max as i16);
+    let zero = _mm256_setzero_si256();
+    let eo_m2 = _mm256_set1_epi16(eo[0] as i16);
+    let eo_m1 = _mm256_set1_epi16(eo[1] as i16);
+    let eo_p1 = _mm256_set1_epi16(eo[3] as i16);
+    let eo_p2 = _mm256_set1_epi16(eo[4] as i16);
+    let c_m2 = _mm256_set1_epi16(-2);
+    let c_m1 = _mm256_set1_epi16(-1);
+    let c_p1 = _mm256_set1_epi16(1);
+    let c_p2 = _mm256_set1_epi16(2);
+    let mut i = 0;
+    while i + 16 <= n {
+        let v = _mm256_loadu_si256(src.as_ptr().add(base + i) as *const __m256i);
+        let x = _mm256_loadu_si256(src.as_ptr().add(ia + i) as *const __m256i);
+        let y = _mm256_loadu_si256(src.as_ptr().add(ib + i) as *const __m256i);
+        // cmpgt → 0xFFFF / 0; logical >> 15 → 1 / 0.
+        let px = _mm256_srli_epi16::<15>(_mm256_cmpgt_epi16(v, x));
+        let nx = _mm256_srli_epi16::<15>(_mm256_cmpgt_epi16(x, v));
+        let py = _mm256_srli_epi16::<15>(_mm256_cmpgt_epi16(v, y));
+        let ny = _mm256_srli_epi16::<15>(_mm256_cmpgt_epi16(y, v));
+        let e = _mm256_sub_epi16(_mm256_add_epi16(px, py), _mm256_add_epi16(nx, ny));
+        let o = _mm256_or_si256(
+            _mm256_or_si256(_mm256_and_si256(_mm256_cmpeq_epi16(e, c_m2), eo_m2), _mm256_and_si256(_mm256_cmpeq_epi16(e, c_m1), eo_m1)),
+            _mm256_or_si256(_mm256_and_si256(_mm256_cmpeq_epi16(e, c_p1), eo_p1), _mm256_and_si256(_mm256_cmpeq_epi16(e, c_p2), eo_p2)),
+        );
+        // Saturating add so a negative offset on 0 does not wrap before the clamp.
+        let sum = _mm256_adds_epi16(v, o);
+        let clipped = _mm256_min_epi16(_mm256_max_epi16(sum, zero), max_v);
+        _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, clipped);
+        i += 16;
+    }
+    if i < n {
+        eo_row_body(src, base + i, oa, ob, eo, max, &mut out[i..]);
+    }
 }
 
 #[inline(always)]
@@ -564,4 +600,33 @@ pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
     }
     st.pic.planes = planes;
     if super::hevc_ctu::profiling() { FPROF[2].fetch_add(t_s.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
+}
+
+#[cfg(test)]
+mod eo_row_tests {
+    use super::{eo_row, eo_row_body};
+
+    #[test]
+    fn avx2_edge_offsets_match_scalar() {
+        // Three rows of 64: neighbours above / below the middle row.
+        let mut src = vec![40u16; 64 * 3];
+        for i in 0..64 {
+            src[64 + i] = (20 + (i % 17) * 7) as u16;
+            src[i] = src[64 + i].saturating_sub(5);
+            src[128 + i] = (src[64 + i] + 9).min(255);
+        }
+        let eo = [-4, -1, 0, 2, 6];
+        let mut got = vec![0u16; 48];
+        let mut want = vec![0u16; 48];
+        // Horizontal neighbours (oa=-1, ob=1) along the middle row.
+        eo_row_body(&src, 64 + 4, -1, 1, eo, 255, &mut want);
+        eo_row(&src, 64 + 4, -1, 1, eo, 255, &mut got);
+        assert_eq!(got, want);
+        // Vertical neighbours; length not a multiple of 16.
+        let mut got = vec![0u16; 20];
+        let mut want = vec![0u16; 20];
+        eo_row_body(&src, 64 + 8, -64, 64, eo, 255, &mut want);
+        eo_row(&src, 64 + 8, -64, 64, eo, 255, &mut got);
+        assert_eq!(got, want);
+    }
 }
