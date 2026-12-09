@@ -2352,7 +2352,7 @@ unsafe fn block_inter_prediction_avx2(
     if w < 8 {
         return block_inter_prediction_body(refp, last_x, last_y, x, y, x_step, y_step, w, h, filt, round0, round1, tmp, pred);
     }
-    // Scaled refs: horizontal gather stays scalar; vertical MAC is AVX2.
+    // Scaled refs: horizontal uses contiguous MAC when taps sit inside; vertical MAC is AVX2.
     if x_step != 1024 || y_step != 1024 {
         return block_inter_prediction_scaled_avx2(refp, last_x, last_y, x, y, x_step, y_step, w, h, filt, round0, round1, tmp, pred);
     }
@@ -2497,6 +2497,19 @@ unsafe fn block_inter_prediction_avx2(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
+/// Eight consecutive samples × 8-tap filter → one i32 sum (no round).
+#[target_feature(enable = "avx2")]
+unsafe fn scaled_h_mac8(row: &[u16], base: usize, filter: &[i16; 8]) -> i32 {
+    use std::arch::x86_64::*;
+    let a = _mm_loadu_si128(row.as_ptr().add(base) as *const __m128i);
+    let f = _mm_loadu_si128(filter.as_ptr() as *const __m128i);
+    let prod = _mm_madd_epi16(a, f); // four i32 partial sums of adjacent pairs
+    let hi = _mm_shuffle_epi32(prod, 0b11_10_11_10);
+    let s2 = _mm_add_epi32(prod, hi);
+    let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0b01_01_01_01));
+    _mm_cvtsi128_si32(s1)
+}
+
 unsafe fn block_inter_prediction_scaled_avx2(
     refp: &Plane, last_x: i64, last_y: i64, x: i64, y: i64, x_step: i64, y_step: i64, w: usize, h: usize, filt: [u8; 2],
     round0: u32, round1: u32, tmp: &mut Vec<i32>, pred: &mut Vec<i32>,
@@ -2521,17 +2534,29 @@ unsafe fn block_inter_prediction_scaled_avx2(
     let stride = refp.stride;
     let data = &refp.data;
     let y0 = (y >> 10) - 3;
+    // Horizontal: when the 8 taps for a sample sit inside the plane, one
+    // contiguous u16 load + madd replaces eight scalar clamps.
+    let h_inside = |p: i64| {
+        let b = (p >> 10) - 3;
+        b >= 0 && b + 7 <= last_x
+    };
     for r in 0..inter_h {
         let ry = (y0 + r as i64).clamp(0, last_y) as usize;
         let row = &data[ry * stride..];
         for c in 0..w {
             let p = x + x_step * c as i64;
             let filter = &SUBPEL_FILTERS[fx_idx][((p >> 6) & 15) as usize];
-            let mut s = 0i32;
-            for t in 0..8 {
-                let xx = ((p >> 10) + t as i64 - 3).clamp(0, last_x) as usize;
-                s += filter[t] as i32 * row[xx] as i32;
-            }
+            let s = if h_inside(p) {
+                let base = ((p >> 10) - 3) as usize;
+                scaled_h_mac8(row, base, filter)
+            } else {
+                let mut s = 0i32;
+                for t in 0..8 {
+                    let xx = ((p >> 10) + t as i64 - 3).clamp(0, last_x) as usize;
+                    s += filter[t] as i32 * row[xx] as i32;
+                }
+                s
+            };
             tmp[r * w + c] = (s + r0) >> round0;
         }
     }
@@ -2902,5 +2927,12 @@ mod scaled_tests {
         }
         assert_eq!(pred_a, pred_b);
         assert_eq!(tmp_a, tmp_b);
+        // Near the left edge so horizontal clamps fire (MAC path skipped).
+        let (x2, y2) = (64i64, 2i64 << 10);
+        block_inter_prediction_body(&plane, 63, 63, x2, y2, x_step, y_step, 16, 8, filt, 3, 3, &mut tmp_a, &mut pred_a);
+        unsafe {
+            block_inter_prediction_scaled_avx2(&plane, 63, 63, x2, y2, x_step, y_step, 16, 8, filt, 3, 3, &mut tmp_b, &mut pred_b);
+        }
+        assert_eq!(pred_a, pred_b);
     }
 }
