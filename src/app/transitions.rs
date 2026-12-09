@@ -87,11 +87,13 @@ pub const KINDS: &[Kind] = &[
     k("dissolve", "Cross dissolve", "Dissolves", "The classic: one shot melts into the next."),
     k("dip_black", "Dip to black", "Dissolves", "Fades down to black, then up into the next shot."),
     k("dip_white", "Dip to white", "Dissolves", "A flash to white between the shots."),
+    k("dip_brand", "Dip to Base Black", "Dissolves", "Fades through Exdocious Base Black (#0A120E), then up into the next shot."),
     k("dissolve_fast", "Quick dissolve", "Dissolves", "A dissolve that hurries through the middle."),
     k("wipe_left", "Wipe left", "Wipes", "A hard edge sweeps right to left."),
     k("wipe_right", "Wipe right", "Wipes", "A hard edge sweeps left to right."),
     k("wipe_up", "Wipe up", "Wipes", "A hard edge sweeps upwards."),
     k("wipe_down", "Wipe down", "Wipes", "A hard edge sweeps downwards."),
+    k("wipe_slant", "Brand wipe", "Wipes", "A hard edge at the brand slant (0.47 sideways per height) sweeps across."),
     k("soft_left", "Soft wipe left", "Wipes", "A feathered wipe to the left."),
     k("soft_right", "Soft wipe right", "Wipes", "A feathered wipe to the right."),
     k("clock", "Clock wipe", "Wipes", "Sweeps round like a clock hand."),
@@ -240,10 +242,23 @@ enum Pick {
     A(i32, i32),
     /// Incoming picture at (x, y).
     B(i32, i32),
-    /// Toward a level: (picture weight a, picture weight b, level weight, level).
-    Dip(f32, f32, f32, bool),
+    /// Toward a level: (picture weight a, picture weight b, level weight, level kind).
+    /// Level: 0 = black, 1 = white, 2 = brand Base Black (#0A120E).
+    Dip(f32, f32, f32, u8),
     /// Outgoing picture at (x, y), mixed with the incoming one here (weight m).
     AMix(i32, i32, f32),
+}
+
+/// Brand stripe slant from the art pack: 0.47 px sideways per 1 px of height.
+const BRAND_SLANT: f32 = 0.47;
+
+/// Limited-range luma for dip levels (chroma stays near 128).
+fn dip_luma(level: u8) -> f32 {
+    match level {
+        1 => 235.0,
+        2 => 30.0, // Base Black #0A120E ≈ Y 30
+        _ => 16.0,
+    }
 }
 
 /// A steady pseudo-random number 0..1 for an integer (rows, grain).
@@ -291,6 +306,8 @@ enum K {
     Grain,
     Pixelize,
     ZoomIn,
+    WipeSlant,
+    DipBrand,
 }
 
 /// The transition's number for the GPU shader (the order of `K`).
@@ -333,6 +350,8 @@ fn kind_of(id: &str) -> K {
         "grain" => K::Grain,
         "pixelize" => K::Pixelize,
         "zoom_in" => K::ZoomIn,
+        "wipe_slant" => K::WipeSlant,
+        "dip_brand" => K::DipBrand,
         _ => K::Dissolve,
     }
 }
@@ -340,15 +359,27 @@ fn kind_of(id: &str) -> K {
 fn pick(kind: K, p: f32, x: f32, y: f32, w: f32, h: f32) -> Pick {
     let hard = |inside: bool| Pick::Mix(if inside { 1.0 } else { 0.0 });
     match kind {
-        K::DipBlack | K::DipWhite => {
-            let white = kind == K::DipWhite;
+        K::DipBlack | K::DipWhite | K::DipBrand => {
+            let level = match kind {
+                K::DipWhite => 1u8,
+                K::DipBrand => 2,
+                _ => 0,
+            };
             if p < 0.5 {
                 let k = p * 2.0;
-                Pick::Dip(1.0 - k, 0.0, k, white)
+                Pick::Dip(1.0 - k, 0.0, k, level)
             } else {
                 let k = (p - 0.5) * 2.0;
-                Pick::Dip(0.0, k, 1.0 - k, white)
+                Pick::Dip(0.0, k, 1.0 - k, level)
             }
+        }
+        K::WipeSlant => {
+            // Edge at brand slant; sweeps so both corners clear across p = 0..1.
+            let along = x - BRAND_SLANT * y;
+            let min_a = -BRAND_SLANT * h;
+            let max_a = w;
+            let t = (along - min_a) / (max_a - min_a).max(1.0);
+            hard(t < p)
         }
         K::DissolveFast => Pick::Mix(smooth(0.2, 0.8, p)),
         K::WipeLeft => hard(x >= w * (1.0 - p)),
@@ -402,10 +433,10 @@ fn pick(kind: K, p: f32, x: f32, y: f32, w: f32, h: f32) -> Pick {
             let r = (dx * dx + dy * dy).sqrt() / ((w * w + h * h).sqrt() / 2.0);
             if p < 0.5 {
                 let inside = r < 1.0 - 2.0 * p;
-                Pick::Dip(if inside { 1.0 } else { 0.0 }, 0.0, if inside { 0.0 } else { 1.0 }, false)
+                Pick::Dip(if inside { 1.0 } else { 0.0 }, 0.0, if inside { 0.0 } else { 1.0 }, 0)
             } else {
                 let inside = r < 2.0 * p - 1.0;
-                Pick::Dip(0.0, if inside { 1.0 } else { 0.0 }, if inside { 0.0 } else { 1.0 }, false)
+                Pick::Dip(0.0, if inside { 1.0 } else { 0.0 }, if inside { 0.0 } else { 1.0 }, 0)
             }
         }
         K::DiagTl => hard((x / w + y / h) / 2.0 < p),
@@ -470,13 +501,11 @@ pub fn blend_i420(kind: &str, p: f32, out: &mut [u8], b: &[u8], w: usize, h: usi
     let k = kind_of(kind);
     let (wf, hf) = (w as f32, h as f32);
     let ysz = w * h;
-    let level = |white: bool, chroma: bool| -> f32 {
+    let level = |lv: u8, chroma: bool| -> f32 {
         if chroma {
             128.0
-        } else if white {
-            235.0
         } else {
-            16.0
+            dip_luma(lv)
         }
     };
     // One plane: luma (1 sample per pixel) or a chroma plane (half size each way).
@@ -498,7 +527,7 @@ pub fn blend_i420(kind: &str, p: f32, out: &mut [u8], b: &[u8], w: usize, h: usi
                         Pick::Mix(m) => a[i] as f32 * (1.0 - m) + b[i] as f32 * m,
                         Pick::A(qx, qy) => at(&a, qx, qy, c),
                         Pick::B(qx, qy) => at(b, qx, qy, c),
-                        Pick::Dip(wa, wb, wl, white) => a[i] as f32 * wa + b[i] as f32 * wb + level(white, chroma) * wl,
+                        Pick::Dip(wa, wb, wl, lv) => a[i] as f32 * wa + b[i] as f32 * wb + level(lv, chroma) * wl,
                         Pick::AMix(qx, qy, m) => at(&a, qx, qy, c) * (1.0 - m) + b[i] as f32 * m,
                     };
                     out[i] = v.round().clamp(0.0, 255.0) as u8;
@@ -534,11 +563,15 @@ pub fn blend_rgb(kind: &str, p: f32, a: &crate::media::video::Image, b: &crate::
                 Pick::Mix(m) => mix(sample(a, xi, yi), sample(b, xi, yi), m),
                 Pick::A(qx, qy) => sample(a, qx, qy),
                 Pick::B(qx, qy) => sample(b, qx, qy),
-                Pick::Dip(wa, wb, wl, white) => {
+                Pick::Dip(wa, wb, wl, lv) => {
                     let (ca, cb) = (sample(a, xi, yi), sample(b, xi, yi));
-                    let lv = if white { 235.0 } else { 16.0 };
-                    let ch = |sh: u32| (((ca >> sh) & 255) as f32 * wa + ((cb >> sh) & 255) as f32 * wb + lv * wl).round().clamp(0.0, 255.0) as u32;
-                    0xFF00_0000 | ch(16) << 16 | ch(8) << 8 | ch(0)
+                    let (lr, lg, lb) = match lv {
+                        1 => (235.0, 235.0, 235.0),
+                        2 => (10.0, 18.0, 14.0), // Base Black #0A120E
+                        _ => (16.0, 16.0, 16.0),
+                    };
+                    let ch = |sh: u32, level: f32| (((ca >> sh) & 255) as f32 * wa + ((cb >> sh) & 255) as f32 * wb + level * wl).round().clamp(0.0, 255.0) as u32;
+                    0xFF00_0000 | ch(16, lr) << 16 | ch(8, lg) << 8 | ch(0, lb)
                 }
                 Pick::AMix(qx, qy, m) => mix(sample(a, qx, qy), sample(b, xi, yi), m),
             };
@@ -653,6 +686,30 @@ mod tests {
             blend_i420(k.id, 1.0, &mut out, &b, w, h);
             assert!(out[..w * h].iter().all(|v| *v == 200), "{} at 1: {:?}", k.id, &out[..w * h]);
         }
+    }
+
+    #[test]
+    fn brand_wipe_uses_the_art_pack_slant() {
+        let (w, h) = (40, 20);
+        let ysz = w * h;
+        let mut a = vec![10u8; ysz + ysz / 2];
+        let b = vec![200u8; ysz + ysz / 2];
+        blend_i420("wipe_slant", 0.5, &mut a, &b, w, h);
+        // Mid progress: top-left of the slant corridor is B, bottom-right still A.
+        assert_eq!(a[0], 200, "top-left revealed");
+        assert_eq!(a[(h - 1) * w + (w - 1)], 10, "bottom-right still outgoing");
+        assert_eq!(kind_index("wipe_slant"), K::WipeSlant as i32);
+        assert_eq!(kind_index("dip_brand"), K::DipBrand as i32);
+    }
+
+    #[test]
+    fn dip_brand_passes_through_base_black_luma() {
+        let (w, h) = (8, 4);
+        let ysz = w * h;
+        let mut a = vec![100u8; ysz + ysz / 2];
+        let b = vec![180u8; ysz + ysz / 2];
+        blend_i420("dip_brand", 0.5, &mut a, &b, w, h);
+        assert!(a[..ysz].iter().all(|&v| v == 30), "mid dip is Base Black Y≈30: {:?}", &a[..ysz]);
     }
 
     #[test]

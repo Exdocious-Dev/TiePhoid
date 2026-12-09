@@ -461,8 +461,9 @@ layout(std430, binding = 1) readonly buffer A { uint ia[]; };
 layout(std430, binding = 2) readonly buffer B { uint ib[]; };
 uniform int kind, w, h, ysz, csz;
 uniform float p;
-// pick: mode 0 Mix(m), 1 A(qx, qy), 2 B(qx, qy), 3 Dip(wa, wb, wl, white), 4 AMix(qx, qy, m)
-int mode, qx, qy; float m, wa, wb, wl; bool white;
+// pick: mode 0 Mix(m), 1 A(qx, qy), 2 B(qx, qy), 3 Dip(wa, wb, wl, dip_lv), 4 AMix(qx, qy, m)
+// dip_lv: 0 black, 1 white, 2 brand Base Black
+int mode, qx, qy, dip_lv; float m, wa, wb, wl;
 float smooth3(float e0, float e1, float x) {
     precise float t = clamp(fdiv(x - e0, e1 - e0), 0.0, 1.0);
     precise float r = t * t * (3.0 - 2.0 * t);
@@ -476,13 +477,14 @@ float noise(uint n) {
     return float(x & 0xFFFFu) / 65536.0;
 }
 void hard(bool inside) { mode = 0; m = inside ? 1.0 : 0.0; }
-void dip(float a, float b, float l, bool wh) { mode = 3; wa = a; wb = b; wl = l; white = wh; }
+void dip(float a, float b, float l, int lv) { mode = 3; wa = a; wb = b; wl = l; dip_lv = lv; }
 void pick(float x, float y, float W, float H) {
     precise float hw = W / 2.0;
     precise float hh = H / 2.0;
-    if (kind == 1 || kind == 2) {
-        if (p < 0.5) { precise float k = p * 2.0; dip(1.0 - k, 0.0, k, kind == 2); }
-        else { precise float k = (p - 0.5) * 2.0; dip(0.0, k, 1.0 - k, kind == 2); }
+    if (kind == 1 || kind == 2 || kind == 35) {
+        int lv = kind == 2 ? 1 : (kind == 35 ? 2 : 0);
+        if (p < 0.5) { precise float k = p * 2.0; dip(1.0 - k, 0.0, k, lv); }
+        else { precise float k = (p - 0.5) * 2.0; dip(0.0, k, 1.0 - k, lv); }
     } else if (kind == 3) { mode = 0; m = smooth3(0.2, 0.8, p); }
     else if (kind == 4) { precise float e = W * (1.0 - p); hard(x >= e); }
     else if (kind == 5) { precise float e = W * p; hard(x < e); }
@@ -514,8 +516,8 @@ void pick(float x, float y, float W, float H) {
         precise float dx = x - hw;
         precise float dy = y - hh;
         precise float r = fdiv(fsqrt(dx * dx + dy * dy), fsqrt(W * W + H * H) / 2.0);
-        if (p < 0.5) { precise float e = 1.0 - 2.0 * p; bool ins = r < e; dip(ins ? 1.0 : 0.0, 0.0, ins ? 0.0 : 1.0, false); }
-        else { precise float e = 2.0 * p - 1.0; bool ins = r < e; dip(0.0, ins ? 1.0 : 0.0, ins ? 0.0 : 1.0, false); }
+        if (p < 0.5) { precise float e = 1.0 - 2.0 * p; bool ins = r < e; dip(ins ? 1.0 : 0.0, 0.0, ins ? 0.0 : 1.0, 0); }
+        else { precise float e = 2.0 * p - 1.0; bool ins = r < e; dip(0.0, ins ? 1.0 : 0.0, ins ? 0.0 : 1.0, 0); }
     } else if (kind == 21) { precise float q = (fdiv(x, W) + fdiv(y, H)) / 2.0; hard(q < p); }
     else if (kind == 22) { precise float q = ((2.0 - fdiv(x, W)) - fdiv(y, H)) / 2.0; hard(q < p); }
     else if (kind == 23 || kind == 24) {
@@ -561,6 +563,14 @@ void pick(float x, float y, float W, float H) {
         precise float zx = hw + fdiv(x - hw, z);
         precise float zy = hh + fdiv(y - hh, z);
         mode = 4; qx = int(zx); qy = int(zy); m = smooth3(0.0, 1.0, p);
+    } else if (kind == 34) {
+        // Brand wipe: 0.47 px sideways per 1 px of height.
+        const float SLANT = 0.47;
+        precise float along = x - SLANT * y;
+        precise float min_a = -SLANT * H;
+        precise float max_a = W;
+        precise float t = fdiv(along - min_a, max(max_a - min_a, 1.0));
+        hard(t < p);
     } else { mode = 0; m = p; }
 }
 void main() {
@@ -571,13 +581,13 @@ void main() {
     int pw = chroma ? w / 2 : w, ph = chroma ? h / 2 : h;
     int px = (i - base) % pw, py = (i - base) / pw;
     float sc = chroma ? 2.0 : 1.0;
-    mode = 0; qx = 0; qy = 0; m = 0.0; wa = 0.0; wb = 0.0; wl = 0.0; white = false;
+    mode = 0; qx = 0; qy = 0; dip_lv = 0; m = 0.0; wa = 0.0; wb = 0.0; wl = 0.0;
     precise float x = (float(px) + 0.5) * sc;
     precise float y = (float(py) + 0.5) * sc;
     pick(x, y, float(w), float(h));
     int ax = min(int(max(trunc(float(qx) / sc), 0.0)), pw - 1), ay = min(int(max(trunc(float(qy) / sc), 0.0)), ph - 1);
     int qi = base + ay * pw + ax;
-    float lv = chroma ? 128.0 : (white ? 235.0 : 16.0);
+    float lv = chroma ? 128.0 : (dip_lv == 1 ? 235.0 : (dip_lv == 2 ? 30.0 : 16.0));
     precise float v;
     if (mode == 0) v = float(ia[i]) * (1.0 - m) + float(ib[i]) * m;
     else if (mode == 1) v = float(ia[qi]);
@@ -1329,7 +1339,7 @@ mod tests {
     fn transitions_match_the_cpu() {
         let (w, h) = (192, 108);
         let Some(mut g) = gpu(w, h) else { return };
-        let kinds = ["dissolve", "dip_black", "dip_white", "dissolve_fast", "wipe_left", "wipe_right", "wipe_up", "wipe_down", "soft_left", "soft_right", "clock", "slide_left", "slide_right", "slide_up", "slide_down", "iris_open", "iris_close", "doors_open", "doors_close", "box", "circle_crop", "diag_tl", "diag_br", "slices_left", "slices_up", "cover_left", "reveal_left", "squeeze_h", "squeeze_v", "wind_left", "wind_right", "grain", "pixelize", "zoom_in"];
+        let kinds = ["dissolve", "dip_black", "dip_white", "dissolve_fast", "wipe_left", "wipe_right", "wipe_up", "wipe_down", "soft_left", "soft_right", "clock", "slide_left", "slide_right", "slide_up", "slide_down", "iris_open", "iris_close", "doors_open", "doors_close", "box", "circle_crop", "diag_tl", "diag_br", "slices_left", "slices_up", "cover_left", "reveal_left", "squeeze_h", "squeeze_v", "wind_left", "wind_right", "grain", "pixelize", "zoom_in", "wipe_slant", "dip_brand"];
         for kind in kinds {
             for p in [0.13f32, 0.5, 0.77] {
                 let (a, b) = (picture(w, h, 5), picture(w, h, 9));

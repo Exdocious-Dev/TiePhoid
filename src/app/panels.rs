@@ -367,6 +367,7 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                     match kind {
                         "dip_black" => dim = Some((0, (k * 255.0) as u8)),
                         "dip_white" => dim = Some((rgb(240, 240, 240), (k * 255.0) as u8)),
+                        "dip_brand" => dim = Some((rgb(0x0A, 0x12, 0x0E), (k * 255.0) as u8)),
                         _ => note = Some(format!("{} (exact on export)", super::transitions::info(kind).map_or("Transition", |k| k.label))),
                     }
                     Some((c.media, c.stream, st, c.label.clone()))

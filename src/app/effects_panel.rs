@@ -2167,7 +2167,7 @@ mod tests {
         // Every transition that isn't a plain blend shows both pictures part-way
         // (more than one colour), not a single flat colour.
         for k in transitions::KINDS {
-            if matches!(k.id, "dissolve" | "dissolve_fast" | "dip_black" | "dip_white" | "none") {
+            if matches!(k.id, "dissolve" | "dissolve_fast" | "dip_black" | "dip_white" | "dip_brand" | "none") {
                 continue;
             }
             let (px, _) = thumb(k.id, TileKind::Transition, true, 0.45 / 0.8);
