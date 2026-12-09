@@ -1,10 +1,11 @@
 //! Tiephoid's own TrueType reader and anti-aliased rasteriser (no FreeType):
 //! enough of the format for the interface text - `head`, `maxp`, `hhea`,
 //! `hmtx`, `cmap` (formats 4 and 12), `loca`, `glyf` (simple and composite
-//! glyphs, quadratic curves), and `kern` format 0 pair kerning. Glyphs are
-//! filled by signed-area accumulation, which gives exact coverage per pixel.
-//! No hinting: positions are kept on whole pixels instead (baseline, pen),
-//! which reads well at UI sizes.
+//! glyphs, quadratic curves), legacy `kern` format 0, and OpenType GPOS
+//! PairPos (`kern` feature, formats 1 / 2 and type-9 extensions) for fonts
+//! that only ship GPOS. Glyphs are filled by signed-area accumulation, which
+//! gives exact coverage per pixel. No hinting: positions are kept on whole
+//! pixels instead (baseline, pen), which reads well at UI sizes.
 
 use std::collections::HashMap;
 
@@ -88,6 +89,382 @@ fn parse_kern(d: &[u8], o: usize) -> HashMap<(u16, u16), i16> {
     out
 }
 
+fn value_record_size(fmt: u16) -> usize {
+    (fmt.count_ones() as usize) * 2
+}
+
+/// XAdvance from a ValueRecord (0 when that bit is off).
+fn value_x_advance(d: &[u8], o: usize, fmt: u16) -> i16 {
+    if fmt & 0x0004 == 0 {
+        return 0;
+    }
+    let mut off = o;
+    if fmt & 0x0001 != 0 {
+        off += 2;
+    }
+    if fmt & 0x0002 != 0 {
+        off += 2;
+    }
+    i16_at(d, off)
+}
+
+/// Class id for a glyph (format 1 array or format 2 ranges); 0 = class 0.
+fn class_of(d: &[u8], class_def: usize, glyph: u16) -> u16 {
+    if class_def + 2 > d.len() {
+        return 0;
+    }
+    match u16_at(d, class_def) {
+        1 => {
+            let start = u16_at(d, class_def + 2);
+            let n = u16_at(d, class_def + 4) as usize;
+            let base = class_def + 6;
+            if glyph < start || base + n * 2 > d.len() {
+                return 0;
+            }
+            let i = (glyph - start) as usize;
+            if i >= n {
+                return 0;
+            }
+            u16_at(d, base + i * 2)
+        }
+        2 => {
+            let n = u16_at(d, class_def + 2) as usize;
+            let base = class_def + 4;
+            if base + n * 6 > d.len() {
+                return 0;
+            }
+            let mut lo = 0usize;
+            let mut hi = n;
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                let start = u16_at(d, base + mid * 6);
+                let end = u16_at(d, base + mid * 6 + 2);
+                if glyph < start {
+                    hi = mid;
+                } else if glyph > end {
+                    lo = mid + 1;
+                } else {
+                    return u16_at(d, base + mid * 6 + 4);
+                }
+            }
+            0
+        }
+        _ => 0,
+    }
+}
+
+fn apply_pair_subtable(d: &[u8], sub: usize, out: &mut HashMap<(u16, u16), i16>) {
+    if sub + 2 > d.len() {
+        return;
+    }
+    match u16_at(d, sub) {
+        1 => {
+            if sub + 10 > d.len() {
+                return;
+            }
+            let cov = sub + u16_at(d, sub + 2) as usize;
+            let vf1 = u16_at(d, sub + 4);
+            let vf2 = u16_at(d, sub + 6);
+            let n_sets = u16_at(d, sub + 8) as usize;
+            let v1s = value_record_size(vf1);
+            let v2s = value_record_size(vf2);
+            let rec = 2 + v1s + v2s;
+            if vf1 & 0x0004 == 0 && vf2 & 0x0004 == 0 {
+                return; // no XAdvance to harvest
+            }
+            let sets_base = sub + 10;
+            if sets_base + n_sets * 2 > d.len() {
+                return;
+            }
+            // Walk coverage glyphs in order (index i → glyph).
+            let glyphs = coverage_glyphs(d, cov, n_sets);
+            for (i, &left) in glyphs.iter().enumerate() {
+                if i >= n_sets {
+                    break;
+                }
+                let pair_set = sub + u16_at(d, sets_base + i * 2) as usize;
+                if pair_set + 2 > d.len() {
+                    continue;
+                }
+                let n_pairs = u16_at(d, pair_set) as usize;
+                let mut q = pair_set + 2;
+                for _ in 0..n_pairs {
+                    if q + rec > d.len() {
+                        break;
+                    }
+                    let right = u16_at(d, q);
+                    let mut adj = value_x_advance(d, q + 2, vf1);
+                    adj = adj.wrapping_add(value_x_advance(d, q + 2 + v1s, vf2));
+                    if adj != 0 {
+                        out.entry((left, right)).or_insert(adj);
+                    }
+                    q += rec;
+                }
+            }
+        }
+        2 => {
+            if sub + 16 > d.len() {
+                return;
+            }
+            let cov = sub + u16_at(d, sub + 2) as usize;
+            let vf1 = u16_at(d, sub + 4);
+            let vf2 = u16_at(d, sub + 6);
+            let class1 = sub + u16_at(d, sub + 8) as usize;
+            let class2 = sub + u16_at(d, sub + 10) as usize;
+            let c1n = u16_at(d, sub + 12) as usize;
+            let c2n = u16_at(d, sub + 14) as usize;
+            let v1s = value_record_size(vf1);
+            let v2s = value_record_size(vf2);
+            let rec = v1s + v2s;
+            if vf1 & 0x0004 == 0 && vf2 & 0x0004 == 0 {
+                return;
+            }
+            let matrix = sub + 16;
+            if matrix + c1n * c2n * rec > d.len() || c1n == 0 || c2n == 0 {
+                return;
+            }
+            // Expand class×class into glyph pairs via coverage (left glyphs only).
+            let lefts = coverage_glyphs(d, cov, 4096);
+            // Build class2 → glyphs by scanning a generous glyph id range is too
+            // heavy; instead store class-pair advances and resolve at kern lookup
+            // time. For the overnight map we expand lefts × a class2 glyph list
+            // gathered from ClassDef2 ranges / array.
+            let rights_by_class = class_glyphs(d, class2, c2n);
+            for &left in &lefts {
+                let c1 = class_of(d, class1, left) as usize;
+                if c1 >= c1n {
+                    continue;
+                }
+                for c2 in 0..c2n {
+                    let off = matrix + (c1 * c2n + c2) * rec;
+                    let mut adj = value_x_advance(d, off, vf1);
+                    adj = adj.wrapping_add(value_x_advance(d, off + v1s, vf2));
+                    if adj == 0 {
+                        continue;
+                    }
+                    for &right in &rights_by_class[c2] {
+                        out.entry((left, right)).or_insert(adj);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Glyphs listed in a Coverage table (capped).
+fn coverage_glyphs(d: &[u8], cov: usize, cap: usize) -> Vec<u16> {
+    let mut out = Vec::new();
+    if cov + 4 > d.len() {
+        return out;
+    }
+    match u16_at(d, cov) {
+        1 => {
+            let n = (u16_at(d, cov + 2) as usize).min(cap);
+            let base = cov + 4;
+            if base + n * 2 > d.len() {
+                return out;
+            }
+            for i in 0..n {
+                out.push(u16_at(d, base + i * 2));
+            }
+        }
+        2 => {
+            let n = u16_at(d, cov + 2) as usize;
+            let base = cov + 4;
+            if base + n * 6 > d.len() {
+                return out;
+            }
+            for i in 0..n {
+                let start = u16_at(d, base + i * 6);
+                let end = u16_at(d, base + i * 6 + 2);
+                for g in start..=end {
+                    out.push(g);
+                    if out.len() >= cap {
+                        return out;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Per-class glyph lists from a ClassDef (class 0 stays empty — unused in PairPos2).
+fn class_glyphs(d: &[u8], class_def: usize, class_count: usize) -> Vec<Vec<u16>> {
+    let mut out = vec![Vec::new(); class_count];
+    if class_def + 2 > d.len() || class_count == 0 {
+        return out;
+    }
+    match u16_at(d, class_def) {
+        1 => {
+            let start = u16_at(d, class_def + 2);
+            let n = u16_at(d, class_def + 4) as usize;
+            let base = class_def + 6;
+            if base + n * 2 > d.len() {
+                return out;
+            }
+            for i in 0..n {
+                let c = u16_at(d, base + i * 2) as usize;
+                if c > 0 && c < class_count {
+                    out[c].push(start.wrapping_add(i as u16));
+                }
+            }
+        }
+        2 => {
+            let n = u16_at(d, class_def + 2) as usize;
+            let base = class_def + 4;
+            if base + n * 6 > d.len() {
+                return out;
+            }
+            for i in 0..n {
+                let start = u16_at(d, base + i * 6);
+                let end = u16_at(d, base + i * 6 + 2);
+                let c = u16_at(d, base + i * 6 + 4) as usize;
+                if c == 0 || c >= class_count {
+                    continue;
+                }
+                for g in start..=end {
+                    out[c].push(g);
+                    if out[c].len() > 4096 {
+                        break;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn apply_pair_lookup(d: &[u8], lookup: usize, out: &mut HashMap<(u16, u16), i16>) {
+    if lookup + 6 > d.len() {
+        return;
+    }
+    let lookup_type = u16_at(d, lookup);
+    let flag = u16_at(d, lookup + 2);
+    let n_sub = u16_at(d, lookup + 4) as usize;
+    let offs = lookup + 6;
+    if offs + n_sub * 2 > d.len() {
+        return;
+    }
+    // MarkFilteringSet present when bit 4 of lookupFlag is set — skip past it later if needed.
+    let _ = flag;
+    for i in 0..n_sub {
+        let sub = lookup + u16_at(d, offs + i * 2) as usize;
+        match lookup_type {
+            2 => apply_pair_subtable(d, sub, out),
+            9 => {
+                // Extension positioning: posFormat, extensionLookupType, Offset32.
+                if sub + 8 > d.len() || u16_at(d, sub) != 1 {
+                    continue;
+                }
+                let ext_type = u16_at(d, sub + 2);
+                let ext = sub + u32_at(d, sub + 4) as usize;
+                if ext_type == 2 {
+                    apply_pair_subtable(d, ext, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Horizontal pair XAdvances from the GPOS `kern` feature (PairPos only).
+fn parse_gpos_kern(d: &[u8], gpos: usize) -> HashMap<(u16, u16), i16> {
+    let mut out = HashMap::new();
+    if gpos + 10 > d.len() || u16_at(d, gpos) != 1 {
+        return out;
+    }
+    let script_list = gpos + u16_at(d, gpos + 4) as usize;
+    let feature_list = gpos + u16_at(d, gpos + 6) as usize;
+    let lookup_list = gpos + u16_at(d, gpos + 8) as usize;
+    if script_list + 2 > d.len() || feature_list + 2 > d.len() || lookup_list + 2 > d.len() {
+        return out;
+    }
+    // Prefer Latin default LangSys; else first script's default.
+    let n_scripts = u16_at(d, script_list) as usize;
+    let mut lang = None;
+    let mut fallback = None;
+    for i in 0..n_scripts {
+        let rec = script_list + 2 + i * 6;
+        if rec + 6 > d.len() {
+            break;
+        }
+        let tag = [d[rec], d[rec + 1], d[rec + 2], d[rec + 3]];
+        let script = script_list + u16_at(d, rec + 4) as usize;
+        if script + 2 > d.len() {
+            continue;
+        }
+        let def = u16_at(d, script);
+        if def == 0 {
+            continue;
+        }
+        let ls = script + def as usize;
+        if tag == *b"latn" {
+            lang = Some(ls);
+            break;
+        }
+        if fallback.is_none() {
+            fallback = Some(ls);
+        }
+    }
+    let Some(lang) = lang.or(fallback) else {
+        return out;
+    };
+    if lang + 6 > d.len() {
+        return out;
+    }
+    let n_feat = u16_at(d, lang + 4) as usize;
+    let feat_idx_base = lang + 6;
+    if feat_idx_base + n_feat * 2 > d.len() {
+        return out;
+    }
+    let n_features = u16_at(d, feature_list) as usize;
+    let mut kern_lookups: Vec<u16> = Vec::new();
+    for i in 0..n_feat {
+        let fi = u16_at(d, feat_idx_base + i * 2) as usize;
+        if fi >= n_features {
+            continue;
+        }
+        let frec = feature_list + 2 + fi * 6;
+        if frec + 6 > d.len() {
+            continue;
+        }
+        let tag = [d[frec], d[frec + 1], d[frec + 2], d[frec + 3]];
+        if tag != *b"kern" {
+            continue;
+        }
+        let feature = feature_list + u16_at(d, frec + 4) as usize;
+        if feature + 4 > d.len() {
+            continue;
+        }
+        let n_look = u16_at(d, feature + 2) as usize;
+        let lbase = feature + 4;
+        if lbase + n_look * 2 > d.len() {
+            continue;
+        }
+        for j in 0..n_look {
+            kern_lookups.push(u16_at(d, lbase + j * 2));
+        }
+    }
+    let n_lookups = u16_at(d, lookup_list) as usize;
+    for li in kern_lookups {
+        let i = li as usize;
+        if i >= n_lookups {
+            continue;
+        }
+        let off_pos = lookup_list + 2 + i * 2;
+        if off_pos + 2 > d.len() {
+            continue;
+        }
+        let lookup = lookup_list + u16_at(d, off_pos) as usize;
+        apply_pair_lookup(d, lookup, &mut out);
+    }
+    out
+}
+
 /// A rendered glyph: coverage (0..255) in a w x h box placed at (ox, oy)
 /// from the pen on the baseline; `adv` = advance in pixels.
 #[derive(Clone, Debug, Default)]
@@ -138,7 +515,13 @@ impl Font {
                 best = Some((rank, if fmt == 12 { Cmap::F12(off) } else { Cmap::F4(off) }));
             }
         }
-        let kern = t(b"kern").map(|o| parse_kern(d, o)).unwrap_or_default();
+        // GPOS PairPos first (modern fonts); legacy `kern` overrides on conflict.
+        let mut kern = t(b"GPOS").map(|o| parse_gpos_kern(d, o)).unwrap_or_default();
+        if let Some(o) = t(b"kern") {
+            for (k, v) in parse_kern(d, o) {
+                kern.insert(k, v);
+            }
+        }
         let mut f = Font {
             upem,
             num_glyphs: u16_at(d, maxp + 4),
@@ -642,10 +1025,27 @@ mod tests {
     #[test]
     fn kern_table_loads_when_present() {
         let Some(f) = system_font() else { return };
-        // Arial / Tahoma / Segoe typically kern "AV" or "To"; GPOS-only fonts skip.
+        // Arial / Tahoma / Segoe typically kern "AV" or "To".
         let pairs = [('A', 'V'), ('T', 'o'), ('W', 'A'), ('L', 'T')];
         let hit = pairs.iter().copied().find(|&(a, b)| f.kern_units(a, b) != 0.0);
         let Some((a, b)) = hit else { return };
         assert_eq!(f.kern_px(a, b, f.em()), f.kern_units(a, b));
+    }
+
+    /// GPOS-only proportional fonts (Carlito / Caladea) still kern via PairPos.
+    #[test]
+    fn gpos_kern_loads_when_no_kern_table() {
+        let paths = [
+            r"C:\Windows\Fonts\Carlito-Regular.ttf",
+            r"C:\Windows\Fonts\Caladea-Regular.ttf",
+            r"C:\Windows\Fonts\comic.ttf",
+        ];
+        let Some(data) = paths.iter().find_map(|p| std::fs::read(p).ok()) else {
+            return;
+        };
+        let Some(f) = Font::parse(data) else { return };
+        let pairs = [('A', 'V'), ('T', 'o'), ('W', 'A'), ('L', 'T'), ('A', 'T'), ('F', 'A')];
+        let hit = pairs.iter().copied().find(|&(a, b)| f.kern_units(a, b) != 0.0);
+        assert!(hit.is_some(), "expected a GPOS kern pair in a GPOS-only font");
     }
 }
