@@ -232,7 +232,7 @@ impl<'a> SymbolDecoder<'a> {
         }
         let n = cdf.len() - 1;
         let value = (self.dif >> self.cnt) as u32;
-        // Binary CDFs (bools, many flags): one compare instead of the loop.
+        // Tiny alphabets (bools / ternary flags): unrolled compares.
         let (symbol, prev, cur) = if n == 2 {
             let f = (1u32 << 15) - cdf[0] as u32;
             let cur0 = (((self.range >> 8) * (f >> 6)) >> 1) + 4;
@@ -240,6 +240,20 @@ impl<'a> SymbolDecoder<'a> {
                 (0usize, self.range, cur0)
             } else {
                 (1usize, cur0, 0u32)
+            }
+        } else if n == 3 {
+            let f0 = (1u32 << 15) - cdf[0] as u32;
+            let cur0 = (((self.range >> 8) * (f0 >> 6)) >> 1) + 8;
+            if value >= cur0 {
+                (0usize, self.range, cur0)
+            } else {
+                let f1 = (1u32 << 15) - cdf[1] as u32;
+                let cur1 = (((self.range >> 8) * (f1 >> 6)) >> 1) + 4;
+                if value >= cur1 {
+                    (1usize, cur0, cur1)
+                } else {
+                    (2usize, cur1, 0u32)
+                }
             }
         } else {
             let mut cur = self.range;

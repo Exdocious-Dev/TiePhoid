@@ -4,7 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Changed:** AV1 binary symbol decode takes one compare instead of the general CDF loop (bit-exact vs ffmpeg on Sample_1).
+- **Changed:** AV1 binary and ternary symbol decode use unrolled CDF compares (bit-exact vs ffmpeg on Sample_1).
 - **Changed:** HEVC SAO edge-offset rows use real AVX2 (was a stub that fell through to scalar); bit-exact vs the scalar path.
 - **Added:** Thumbnail title preset (white letters with Base Black outline); built-in title outlines / boxes use Exact Base Black `#0A120E`.
 - **Added:** art-pack transitions — Brand wipe (hard edge at the 0.47 slant) and Dip to Base Black (#0A120E).
