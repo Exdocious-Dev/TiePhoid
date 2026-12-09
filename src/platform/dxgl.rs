@@ -6,7 +6,7 @@
 //! the compositor keeps uploading planar YUV from CPU memory.
 
 #![cfg(windows)]
-#![allow(non_snake_case)]
+#![allow(non_snake_case, dead_code)] // smoke + helpers are called from tests today; compositor wiring next
 
 use super::gl::dx_interop_entry_points;
 use super::mfcom;
