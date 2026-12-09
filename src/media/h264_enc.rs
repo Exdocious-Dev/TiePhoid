@@ -1433,18 +1433,21 @@ fn clip1(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+/// Fold the two 64-bit `psadbw` lanes into one SAD.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn sad_fold_m128(sum: std::arch::x86_64::__m128i) -> u32 {
+    use std::arch::x86_64::{_mm_cvtsi128_si64, _mm_unpackhi_epi64};
+    let lo = _mm_cvtsi128_si64(sum) as u64;
+    let hi = _mm_cvtsi128_si64(_mm_unpackhi_epi64(sum, sum)) as u64;
+    (lo + hi) as u32
+}
+
 /// 16x16 whole-sample SAD with early exit (SSE2 `psadbw` on each row).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
 unsafe fn sad_ref_sse2(cur: &[u8], cw: usize, refr: &[u8], rw: usize, x0: usize, y0: usize, rx: usize, ry: usize, best: u32) -> u32 {
-    use std::arch::x86_64::{
-        __m128i, _mm_add_epi64, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128, _mm_unpackhi_epi64,
-    };
-    let fold = |sum: __m128i| -> u32 {
-        let lo = _mm_cvtsi128_si64(sum) as u64;
-        let hi = _mm_cvtsi128_si64(_mm_unpackhi_epi64(sum, sum)) as u64;
-        (lo + hi) as u32
-    };
+    use std::arch::x86_64::{__m128i, _mm_add_epi64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128};
     let mut sum = _mm_setzero_si128();
     for y in 0..16 {
         let a = _mm_loadu_si128(cur.as_ptr().add((y0 + y) * cw + x0) as *const __m128i);
@@ -1452,13 +1455,27 @@ unsafe fn sad_ref_sse2(cur: &[u8], cw: usize, refr: &[u8], rw: usize, x0: usize,
         sum = _mm_add_epi64(sum, _mm_sad_epu8(a, b));
         // Check every four rows so a bad candidate still aborts early.
         if (y & 3) == 3 {
-            let s = fold(sum);
+            let s = sad_fold_m128(sum);
             if s >= best {
                 return s;
             }
         }
     }
-    fold(sum)
+    sad_fold_m128(sum)
+}
+
+/// 16x16 SAD against a packed prediction block (SSE2 `psadbw`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn sad16_sse2(cur: &[u8], cw: usize, pred: &[u8; 256], x0: usize, y0: usize) -> u32 {
+    use std::arch::x86_64::{_mm_add_epi64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128};
+    let mut sum = _mm_setzero_si128();
+    for y in 0..16 {
+        let a = _mm_loadu_si128(cur.as_ptr().add((y0 + y) * cw + x0) as *const _);
+        let b = _mm_loadu_si128(pred.as_ptr().add(y * 16) as *const _);
+        sum = _mm_add_epi64(sum, _mm_sad_epu8(a, b));
+    }
+    sad_fold_m128(sum)
 }
 
 const LOG2_MAX_FRAME_NUM: u32 = 16;
@@ -2155,9 +2172,15 @@ impl Encoder {
 
     fn sad16(&self, pred: &[u8; 256], mbx: usize, mby: usize) -> u32 {
         let c = &self.cur[0];
+        let (x0, y0) = (mbx * 16, mby * 16);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 present; each load is 16 bytes inside cur / pred rows.
+            return unsafe { sad16_sse2(&c.d, c.w, pred, x0, y0) };
+        }
         let mut s = 0u32;
         for y in 0..16 {
-            let row = &c.d[(mby * 16 + y) * c.w + mbx * 16..(mby * 16 + y) * c.w + mbx * 16 + 16];
+            let row = &c.d[(y0 + y) * c.w + x0..(y0 + y) * c.w + x0 + 16];
             for (a, b) in row.iter().zip(&pred[y * 16..y * 16 + 16]) {
                 s += (*a as i32 - *b as i32).unsigned_abs();
             }

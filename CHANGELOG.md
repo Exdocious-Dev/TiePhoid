@@ -5,7 +5,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 ## [Unreleased]
 
 - **Added:** art-pack transitions — Brand wipe (hard edge at the 0.47 slant) and Dip to Base Black (#0A120E).
-- **Changed:** own H.264 encoder: SSE2 whole-sample SAD, faster plane load, calm-motion early exit in the diamond search, and higher SAD gates before B/P partition searches (~10% faster on 720p Cinestudy at matched quality).
+- **Changed:** own H.264 encoder: SSE2 whole-sample SAD (reference and packed 16×16), faster plane load, calm-motion early exit in the diamond search, and higher SAD gates before B/P partition searches (~10% faster on 720p Cinestudy at matched quality).
 - **Changed:** Tiephoid’s own H.264 encoder tags exports as limited-range BT.709 in the SPS VUI (primaries / transfer / matrix = 1), and the MP4 writer adds a matching `colr` / `nclx` box on the video sample entry.
 - **Added:** TrueType `kern` format 0 pair kerning (UI text and title designs) when the font ships a legacy kern table.
 - **Added:** File → Export Still… writes one program frame at the playhead as PNG or JPEG (same layering / titles / burned captions as a video export; safe-zone guide never included).
