@@ -37,6 +37,70 @@ pub struct Caption {
     pub who: String,
 }
 
+/// Trimmed speaker key for row / overlap grouping (empty = unassigned).
+pub fn speaker_key(who: &str) -> &str {
+    who.trim()
+}
+
+/// Same speaker keys (case-insensitive; empty matches empty).
+pub fn same_speaker(a: &str, b: &str) -> bool {
+    speaker_key(a).eq_ignore_ascii_case(speaker_key(b))
+}
+
+/// Stable Captions-bar rows: one per speaker, in order of first appearance.
+pub fn caption_speaker_rows(caps: &[Caption]) -> Vec<String> {
+    let mut order: Vec<usize> = (0..caps.len()).collect();
+    order.sort_by(|&i, &j| caps[i].start.total_cmp(&caps[j].start).then(i.cmp(&j)));
+    let mut rows: Vec<String> = Vec::new();
+    for i in order {
+        let key = speaker_key(&caps[i].who).to_string();
+        if !rows.iter().any(|r| r.eq_ignore_ascii_case(&key)) {
+            rows.push(key);
+        }
+    }
+    rows
+}
+
+/// Row index of caption `i` within [`caption_speaker_rows`].
+pub fn caption_row_of(caps: &[Caption], i: usize, rows: &[String]) -> usize {
+    let Some(c) = caps.get(i) else {
+        return 0;
+    };
+    let key = speaker_key(&c.who);
+    rows.iter().position(|r| r.eq_ignore_ascii_case(key)).unwrap_or(0)
+}
+
+/// Neighbour bounds for dragging caption `i` (same speaker only — other speakers may overlap).
+pub fn same_speaker_neighbors(caps: &[Caption], i: usize) -> (f64, f64) {
+    let Some(c) = caps.get(i) else {
+        return (0.0, f64::MAX);
+    };
+    let key = speaker_key(&c.who);
+    let mut idxs: Vec<usize> = caps
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| speaker_key(&o.who).eq_ignore_ascii_case(key))
+        .map(|(j, _)| j)
+        .collect();
+    idxs.sort_by(|&a, &b| caps[a].start.total_cmp(&caps[b].start).then(a.cmp(&b)));
+    let pos = idxs.iter().position(|&j| j == i).unwrap_or(0);
+    let lo = if pos > 0 { caps[idxs[pos - 1]].end } else { 0.0 };
+    let hi = idxs.get(pos + 1).map(|&j| caps[j].start).unwrap_or(f64::MAX);
+    (lo, hi)
+}
+
+/// Captions active at `t` (non-empty text), oldest start first — last entry is primary (most recent start).
+pub fn active_caption_indices(caps: &[Caption], t: f64) -> Vec<usize> {
+    let mut v: Vec<usize> = caps
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| t >= c.start && t < c.end && !c.text.trim().is_empty())
+        .map(|(i, _)| i)
+        .collect();
+    v.sort_by(|&i, &j| caps[i].start.total_cmp(&caps[j].start).then(i.cmp(&j)));
+    v
+}
+
 /// A line to look at: it has "(inaudible)" (a word the recogniser couldn't
 /// make out) or a word it wasn't sure of, not yet edited or confirmed.
 pub fn needs_check(c: &Caption) -> bool {
@@ -388,17 +452,23 @@ impl Editor {
         }
     }
 
-    /// A new caption at `t` (2.5 s, shorter if the next one starts sooner).
+    /// A new caption at `t` (2.5 s, shorter if the next same-speaker line starts sooner).
     /// Returns its index.
     pub fn add_caption(&mut self, t: f64, text: &str) -> usize {
         let t = self.snap_frame(t.max(0.0));
-        let next = self.captions.iter().map(|c| c.start).filter(|s| *s > t + MIN_LEN).fold(f64::MAX, f64::min);
-        let end = (t + 2.5).min(next);
-        self.record_edit("Add caption");
         let who = {
             let names = self.speaker_names();
             if names.len() == 1 { names[0].clone() } else { String::new() }
         };
+        let next = self
+            .captions
+            .iter()
+            .filter(|c| same_speaker(&c.who, &who))
+            .map(|c| c.start)
+            .filter(|s| *s > t + MIN_LEN)
+            .fold(f64::MAX, f64::min);
+        let end = (t + 2.5).min(next);
+        self.record_edit("Add caption");
         self.captions.push(Caption { start: t, end: end.max(t + MIN_LEN), text: text.to_string(), top: false, color: 0, check: false, confirmed: false, who });
         self.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
         self.captions.iter().position(|c| c.start == t).unwrap_or(0)
@@ -680,7 +750,13 @@ impl Editor {
         self.speech = None;
         Some(match r {
             Ok((lines, words, on_gpu)) => {
-                let new: Vec<Caption> = lines.into_iter().filter(|l| !self.captions.iter().any(|c| c.start < l.end && l.start < c.end)).collect();
+                // Keep overlapping lines when they are different speakers; same-speaker overlap still drops.
+                let new: Vec<Caption> = lines
+                    .into_iter()
+                    .filter(|l| {
+                        !self.captions.iter().any(|c| c.start < l.end && l.start < c.end && same_speaker(&c.who, &l.who))
+                    })
+                    .collect();
                 let n = new.len();
                 // The words' times are kept where there were none yet.
                 let new_words: Vec<crate::media::speech::Word> = words.into_iter().filter(|w| !self.words.iter().any(|o| o.start < w.end && w.start < o.end)).collect();
@@ -829,6 +905,54 @@ pub fn burn_styled(buf: &mut [u8], w: usize, h: usize, c: &Caption, t: f64, st: 
     for p in caption_patches(w, h, c, t, st, top) {
         super::design::blend_patch_i420(buf, w, h, &p);
     }
+}
+
+/// Burns every caption active at `t`, stacked so the most recently started speaker
+/// sits at the home caption position and earlier still-active speakers step away
+/// (up from the bottom, or down from the top). Single active caption = classic burn.
+pub fn burn_active_stack(buf: &mut [u8], w: usize, h: usize, caps: &[Caption], t: f64, st: &CaptionStyle, top: bool) {
+    let ids = active_caption_indices(caps, t);
+    if ids.len() == 1 {
+        burn_styled(buf, w, h, &caps[ids[0]], t, st, top);
+        return;
+    }
+    for p in active_caption_patches(w, h, caps, t, st, top) {
+        super::design::blend_patch_i420(buf, w, h, &p);
+    }
+}
+
+/// Patches for every active caption at `t` (stacked). Empty when none.
+pub fn active_caption_patches(w: usize, h: usize, caps: &[Caption], t: f64, st: &CaptionStyle, top: bool) -> Vec<super::design::Patch> {
+    let ids = active_caption_indices(caps, t);
+    if ids.is_empty() {
+        return Vec::new();
+    }
+    let n = ids.len();
+    // Step = one caption block + a small gap (from the primary / last entry).
+    let home = caption_patches(w, h, &caps[ids[n - 1]], t, st, top);
+    let block_h = home.iter().map(|p| p.h).max().unwrap_or((st.size * h as f32) as i32).max(1);
+    let step = block_h + ((st.size * h as f32) * 0.25).round() as i32;
+    let mut out = Vec::new();
+    for (rank, &i) in ids.iter().enumerate() {
+        // rank 0 = oldest → furthest from home; last = primary at home (shift 0).
+        let from_home = (n - 1 - rank) as i32;
+        let at_top = top || st.top || caps[i].top;
+        let shift = if at_top { from_home * step } else { -from_home * step };
+        let secondary = from_home > 0;
+        for mut p in caption_patches(w, h, &caps[i], t, st, top) {
+            p.y += shift;
+            if secondary {
+                // Soften overlapping speakers so the active (primary) line stays dominant.
+                for px in &mut p.px {
+                    let a = (*px >> 24) as u32;
+                    let na = ((a * 200) / 255).min(255);
+                    *px = (*px & 0x00FF_FFFF) | (na << 24);
+                }
+            }
+            out.push(p);
+        }
+    }
+    out
 }
 
 /// A caption drawn for a w x h frame at time `t`: its box, its letters and
@@ -1456,6 +1580,63 @@ impl CaptionsWindow {
 
 #[cfg(test)]
 mod tests {
+    use super::{active_caption_indices, caption_row_of, caption_speaker_rows, same_speaker, same_speaker_neighbors, Caption};
+
+    fn cap(a: f64, b: f64, text: &str, who: &str) -> Caption {
+        Caption { start: a, end: b, text: text.into(), top: false, color: 0, check: false, confirmed: false, who: who.into() }
+    }
+
+    #[test]
+    fn speaker_rows_keep_one_lane_per_who() {
+        let caps = vec![
+            cap(0.0, 2.0, "hello", "Ann"),
+            cap(1.0, 3.0, "hi", "Ben"),
+            cap(4.0, 5.0, "again", "Ann"),
+            cap(6.0, 7.0, "solo", ""),
+        ];
+        let rows = caption_speaker_rows(&caps);
+        assert_eq!(rows, ["Ann", "Ben", ""]);
+        assert_eq!(caption_row_of(&caps, 0, &rows), 0);
+        assert_eq!(caption_row_of(&caps, 1, &rows), 1);
+        assert_eq!(caption_row_of(&caps, 2, &rows), 0);
+        assert_eq!(caption_row_of(&caps, 3, &rows), 2);
+    }
+
+    #[test]
+    fn active_stack_orders_oldest_first_newest_primary() {
+        let caps = vec![
+            cap(0.0, 5.0, "Ann talking", "Ann"),
+            cap(2.0, 4.0, "Ben overlaps", "Ben"),
+            cap(10.0, 11.0, "later", "Ann"),
+        ];
+        let at = active_caption_indices(&caps, 3.0);
+        assert_eq!(at, [0, 1], "both speakers active; Ann older, Ben primary (last)");
+        assert!(active_caption_indices(&caps, 10.5) == [2]);
+        assert!(active_caption_indices(&caps, 6.0).is_empty());
+    }
+
+    #[test]
+    fn same_speaker_neighbors_ignore_other_voices() {
+        let caps = vec![
+            cap(0.0, 2.0, "a", "Ann"),
+            cap(1.0, 3.0, "b", "Ben"),
+            cap(4.0, 6.0, "c", "Ann"),
+        ];
+        let (lo, hi) = same_speaker_neighbors(&caps, 0);
+        assert!((lo - 0.0).abs() < 1e-9);
+        assert!((hi - 4.0).abs() < 1e-9, "Ann's next is at 4, not Ben at 1: hi={hi}");
+        let (lo2, hi2) = same_speaker_neighbors(&caps, 1);
+        assert!((lo2 - 0.0).abs() < 1e-9 && hi2 == f64::MAX, "Ben alone on their lane: lo={lo2} hi={hi2}");
+        assert!(same_speaker("Ann", "ann") && !same_speaker("Ann", "Ben"));
+    }
+
+    #[test]
+    fn single_speaker_rows_stay_one_lane() {
+        let caps = vec![cap(0.0, 1.0, "one", "Mic"), cap(2.0, 3.0, "two", "Mic")];
+        assert_eq!(caption_speaker_rows(&caps).len(), 1);
+        assert_eq!(active_caption_indices(&caps, 0.5), [0]);
+    }
+
     /// Voice-training stage 1: only lines a person confirmed count as material.
     #[test]
     fn confirmed_lines_are_training_material() {

@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** overlapping speaker captions — Captions bar uses one row per speaker (Areas-style); preview and burned exports stack active lines with the latest start primary; speech merge keeps cross-speaker overlaps.
 - **Changed:** Areas / Captions Bar height uses expand / collapse chevrons (same icon size in both states) instead of Plus / Minus.
 - **Changed:** Tools panel drops the bottom help strip; each tool shows its help as a hover tip.
 - **Changed:** Areas markers: confirmed cut is red, recommended cut is pink (Socials stay light blue).

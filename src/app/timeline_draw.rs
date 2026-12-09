@@ -126,6 +126,7 @@ impl Geo {
     }
 
     /// Captions lane height (0 when chip off / empty). Minimized: header only.
+    /// Expanded: one row per speaker so overlapping talk stays readable (Areas-style).
     pub(crate) fn captions_lane_h(ed: &Editor, s: i32, lanes_h: i32) -> i32 {
         if !ed.cap_timeline || ed.captions.is_empty() {
             return 0;
@@ -133,7 +134,9 @@ impl Geo {
         if !ed.cap_bar_exp {
             return Geo::banner_header_h(s);
         }
-        (crate::gfx::font::line_height(s) + 6 * s).min(lanes_h / 3).max(Geo::banner_header_h(s))
+        let rows = super::captions::caption_speaker_rows(&ed.captions).len().max(1) as i32;
+        let row_h = crate::gfx::font::line_height(s) + 6 * s;
+        (rows * row_h + 4 * s).min((lanes_h / 2).max(row_h + 4 * s)).max(Geo::banner_header_h(s))
     }
 
     /// `split`: share of the height for the video section (None = automatic).
@@ -1227,7 +1230,7 @@ Put the file back, or use Replace media."));
         ui.text_left(cc_label, &format!("Captions ({})", ed.captions.len()), th.text_dim);
         ui.tip(
             cc_label,
-            "Captions lane. Far-left Bar height shrinks or grows this banner. Click a caption (or this label) for Transcript details; toolbar Captions chip hides the lane. Top-right menus open the Captions window.",
+            "Captions lane: one row per speaker so overlapping talk stays readable. Far-left Bar height shrinks or grows this banner. Click a caption (or this label) for Transcript details; toolbar Captions chip hides the lane.",
         );
         // Label click: Transcript details (not the Captions window).
         if ui.press(id("tl-cc-label"), cc_label).clicked && !ed.captions.is_empty() {
@@ -1237,18 +1240,23 @@ Put the file back, or use Replace media."));
         if !ui.inp.down[0] {
             ed.cap_drag = None;
         }
+        let speaker_rows = super::captions::caption_speaker_rows(&ed.captions);
+        let n_rows = speaker_rows.len().max(1) as i32;
         if ed.cap_bar_exp {
         ui.c.push_clip(lane);
         let mut go = None;
         let n = ed.captions.len();
         let grab = (5 * s).max(3);
+        let row_h = ((lane.h - 2 * s) / n_rows).max(crate::gfx::font::line_height(s) + 2 * s);
         for i in 0..n {
             let c = ed.captions[i].clone();
             let (xa, xb) = (t2x(c.start), t2x(c.end));
             if xb < lanes.x || xa > lanes.right() {
                 continue;
             }
-            let r = Rect::new(xa, lane.y + s, (xb - xa).max(3), lane.h - 2 * s);
+            let row = super::captions::caption_row_of(&ed.captions, i, &speaker_rows) as i32;
+            let ry = lane.y + s + row * row_h;
+            let r = Rect::new(xa, ry, (xb - xa).max(3), (row_h - s).max(8 * s).min(lane.bottom() - ry));
             let now = ed.program.position >= c.start && ed.program.position < c.end;
             let dragging = ed.cap_drag.is_some_and(|d| d.0 == i);
             let mut hovered = false;
@@ -1274,13 +1282,19 @@ Put the file back, or use Replace media."));
             ui.c.fill_rect(Rect::new(r.right() - 3 * s, r.y + r.h / 4, s.max(1) * 2, r.h / 2), with_alpha(0, 120));
             if r.w > 20 * s {
                 ui.c.push_clip(r.shrink_xy(4 * s, 0).intersect(&lane));
-                ui.text_left(r.shrink_xy(5 * s, 0), &c.text.replace('\n', " "), th.dark_ink);
+                let label = if !c.who.is_empty() && speaker_rows.len() > 1 && !c.text.starts_with(&format!("{}:", c.who)) {
+                    format!("{}: {}", c.who, c.text.replace('\n', " "))
+                } else {
+                    c.text.replace('\n', " ")
+                };
+                ui.text_left(r.shrink_xy(5 * s, 0), &label, th.dark_ink);
                 ui.c.pop_clip();
             }
-            ui.tip_hot(r, &format!("{}  ({:.1} s) - drag the sides to time it, the middle to move it; click: Transcript", c.text, c.end - c.start));
+            let who_bit = if c.who.is_empty() { String::new() } else { format!("{} · ", c.who) };
+            ui.tip_hot(r, &format!("{who_bit}{}  ({:.1} s) - drag the sides to time it, the middle to move it; click: Transcript", c.text, c.end - c.start));
         }
         ui.c.pop_clip();
-        // Dragging: within its neighbours, at least MIN_LEN long, snapped to frames
+        // Dragging: within same-speaker neighbours, at least MIN_LEN long, snapped to frames
         // (Shift: free), with a line over every track at the edge being set.
         if let Some((i, part, off, recorded)) = ed.cap_drag {
             let moved = ed.banner_press.is_some_and(|x| (ui.inp.mx - x).abs() > 3 * s);
@@ -1293,8 +1307,7 @@ Put the file back, or use Replace media."));
                 let raw = x2t(ui.inp.mx).max(0.0);
                 let t = if ui.inp.mods.shift { raw } else { ed.snap_frame(raw) };
                 let min = super::captions::MIN_LEN;
-                let lo = if i > 0 { ed.captions[i - 1].end } else { 0.0 };
-                let hi = ed.captions.get(i + 1).map_or(f64::MAX, |c| c.start);
+                let (lo, hi) = super::captions::same_speaker_neighbors(&ed.captions, i);
                 let (a, b) = (ed.captions[i].start, ed.captions[i].end);
                 let (na, nb) = match part {
                     0 => (t.clamp(lo, b - min), b),
@@ -1318,7 +1331,28 @@ Put the file back, or use Replace media."));
         if let Some(i) = go {
             out.push(Action::ShowCaption(i));
         }
-        } // cap_bar_exp: caption blocks
+        } else {
+            // Minimized: thin range lines per caption, coloured like the expanded blocks.
+            let line_h = (3 * s).max(2).min((lane.h - 2).max(1));
+            let gap = 1.max(s / 2);
+            let step = ((line_h + gap).min(((lane.h - 2) / n_rows).max(line_h))).max(line_h);
+            ui.c.push_clip(Rect::new(lanes.x, lane.y, lanes.w, lane.h));
+            for i in 0..ed.captions.len() {
+                let c = &ed.captions[i];
+                let (xa, xb) = (t2x(c.start), t2x(c.end));
+                if xb < lanes.x || xa > lanes.right() {
+                    continue;
+                }
+                let row = super::captions::caption_row_of(&ed.captions, i, &speaker_rows) as i32;
+                let y = (lane.y + 1 + row * step).min(lane.bottom() - line_h);
+                let a = xa.max(lanes.x);
+                let w = (xb.min(lanes.right()) - a).max(2);
+                let now = ed.program.position >= c.start && ed.program.position < c.end;
+                let col = if now { th.caption_now } else { th.caption_clip };
+                ui.c.fill_rect(Rect::new(a, y, w, line_h), with_alpha(col, 235));
+            }
+            ui.c.pop_clip();
+        } // cap_bar_exp: caption blocks / minimized lines
     }
 
     // ---- lane interaction

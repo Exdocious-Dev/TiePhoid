@@ -390,15 +390,13 @@ impl ExportJob {
                 }
                 super::titles::burn_i420(work, cw, ch, ti, t);
             }
-            if self.burn {
-                if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
-                    if !drawn {
-                        black(work, cw, ch);
-                        drawn = true;
-                    }
-                    let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
-                    super::captions::burn_styled(work, cw, ch, c, t, &self.cap_style, top);
+            if self.burn && !super::captions::active_caption_indices(&self.captions, t).is_empty() {
+                if !drawn {
+                    black(work, cw, ch);
+                    drawn = true;
                 }
+                let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
+                super::captions::burn_active_stack(work, cw, ch, &self.captions, t, &self.cap_style, top);
             }
             if !drawn {
                 black(work, cw, ch);
@@ -869,11 +867,9 @@ impl ExportJob {
                                 }
                             }
                             if self.burn {
-                                if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
-                                    let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
-                                    for pt in super::captions::caption_patches(cw, ch, c, t, &self.cap_style, top) {
-                                        g.patch(Slot::Out, &pt);
-                                    }
+                                let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
+                                for pt in super::captions::active_caption_patches(cw, ch, &self.captions, t, &self.cap_style, top) {
+                                    g.patch(Slot::Out, &pt);
                                 }
                             }
                             g.read(Slot::Out, work);
@@ -966,16 +962,14 @@ impl ExportJob {
                                 }
                                 super::titles::burn_i420(work, cw, ch, ti, t);
                             }
-                            if self.burn {
-                                if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
-                                    if !drawn {
-                                        black(work, cw, ch);
-                                        drawn = true;
-                                    }
-                                    // Out of the way of a title at the bottom.
-                                    let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
-                                    super::captions::burn_styled(work, cw, ch, c, t, &self.cap_style, top);
+                            if self.burn && !super::captions::active_caption_indices(&self.captions, t).is_empty() {
+                                if !drawn {
+                                    black(work, cw, ch);
+                                    drawn = true;
                                 }
+                                // Out of the way of a title at the bottom; overlapping speakers stack.
+                                let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
+                                super::captions::burn_active_stack(work, cw, ch, &self.captions, t, &self.cap_style, top);
                             }
                         }
                         if !drawn {

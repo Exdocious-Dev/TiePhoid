@@ -202,28 +202,54 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
     // frame rate, "decoding..." and notes go in a line under it, and captions
     // read as text under that.
     let (info_strip, view_area) = if full { (Rect::default(), view_area) } else { view_area.take_bottom(ui.m.text_h() + 6 * s) };
-    let cap_lines = if program && ed.cap_show && !ed.captions.is_empty() && !full { 2 } else { 0 };
+    let position = if program { ed.program.position } else { ed.source.position };
+    // Under-picture strip: stack every active speaker (most recent = primary); else next line faint.
+    let active_caps = if program && ed.cap_show && !ed.captions.is_empty() && !full {
+        super::captions::active_caption_indices(&ed.captions, position)
+    } else {
+        Vec::new()
+    };
+    let next_cap = if program && ed.cap_show && !ed.captions.is_empty() && !full && active_caps.is_empty() {
+        ed.captions.iter().position(|c| c.start > position)
+    } else {
+        None
+    };
+    let cap_lines = if !active_caps.is_empty() {
+        active_caps.len().min(4) as i32
+    } else if next_cap.is_some() {
+        1
+    } else if program && ed.cap_show && !ed.captions.is_empty() && !full {
+        1
+    } else {
+        0
+    };
     let (cap_strip, view_area) = view_area.take_bottom(cap_lines * (ui.m.text_h() + 4 * s) + if cap_lines > 0 { 6 * s } else { 0 });
     ui.c.fill_rect(view_area, if full { 0xFF00_0000 } else { th.panel });
     let area = if full { view_area } else { view_area.shrink(pad) };
-    let position = if program { ed.program.position } else { ed.source.position };
     if cap_lines > 0 {
         ui.c.fill_rect(cap_strip, th.panel);
-        let now = ed.captions.iter().position(|c| position >= c.start && position < c.end);
-        let next = ed.captions.iter().position(|c| c.start > position);
         let lh = ui.m.text_h() + 4 * s;
-        let r1 = Rect::new(cap_strip.x + pad, cap_strip.y + 3 * s, cap_strip.w - 2 * pad, lh);
-        let r2 = Rect::new(r1.x, r1.bottom(), r1.w, lh);
         ui.c.push_clip(cap_strip);
-        match now {
-            Some(i) => ui.text_center(r1, &ed.captions[i].text.replace('\n', " "), th.text),
-            None => ui.text_center(r1, "", th.text),
-        }
-        if let Some(j) = next {
-            ui.text_center(r2, &format!("next: {}", ed.captions[j].text.replace('\n', " ")), th.text_faint);
+        if !active_caps.is_empty() {
+            // Oldest at top (faint), most recent start at bottom (primary) — matches burn stack.
+            let show = &active_caps[active_caps.len().saturating_sub(cap_lines as usize)..];
+            for (k, &i) in show.iter().enumerate() {
+                let primary = k + 1 == show.len();
+                let c = &ed.captions[i];
+                let line = if !c.who.is_empty() && show.len() > 1 && !c.text.starts_with(&format!("{}:", c.who)) {
+                    format!("{}: {}", c.who, c.text.replace('\n', " "))
+                } else {
+                    c.text.replace('\n', " ")
+                };
+                let rr = Rect::new(cap_strip.x + pad, cap_strip.y + 3 * s + k as i32 * lh, cap_strip.w - 2 * pad, lh);
+                ui.text_center(rr, &line, if primary { th.text } else { th.text_faint });
+            }
+        } else if let Some(j) = next_cap {
+            let rr = Rect::new(cap_strip.x + pad, cap_strip.y + 3 * s, cap_strip.w - 2 * pad, lh);
+            ui.text_center(rr, &format!("next: {}", ed.captions[j].text.replace('\n', " ")), th.text_faint);
         }
         ui.c.pop_clip();
-        ui.tip(cap_strip, "Captions at the playhead (the next one faint). Burned into exports when Burn is on, in the caption style (Transcript > Style).");
+        ui.tip(cap_strip, "Captions at the playhead (overlapping speakers stack; the latest start is primary). Burned into exports when Burn is on, in the caption style (Transcript > Style).");
     }
     if area.w > 4 && area.h > 4 {
         let (mut w, mut h) = (area.w, area.w * vh.max(1) / vw.max(1));
