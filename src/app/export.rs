@@ -1774,7 +1774,8 @@ mod tests {
         // TIEPHOID_HW_ENCODE=0: Tiephoid's own encoder (what PCs without a hardware encoder get).
         crate::platform::set_hw_encode(std::env::var("TIEPHOID_HW_ENCODE").map_or(true, |v| v != "0"));
         let h264 = std::path::Path::new("../samples/Cinestudy Project 1 Shot 01.mp4");
-        let av1 = std::path::Path::new("C:/Users/Someone/Videos/recording.mkv");
+        // Second clip: AV1 sample next to the checkout (not a personal absolute path).
+        let av1 = std::path::Path::new("../samples/Sample_1.mkv");
         if !h264.exists() || !av1.exists() {
             return;
         }
