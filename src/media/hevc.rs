@@ -1702,11 +1702,21 @@ fn idct_fast(d: &mut [i32], n: usize, bd_shift: i32) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn idct_fast_avx2(d: &mut [i32], n: usize, bd_shift: i32) {
-    idct_fast_body(d, n, bd_shift)
+    idct_fast_run(d, n, bd_shift, |inp, s, nn, used, w, out| unsafe { idct_pass_avx2(inp, s, nn, used, w, out) })
 }
 
 #[inline(always)]
 fn idct_fast_body(d: &mut [i32], n: usize, bd_shift: i32) {
+    idct_fast_run(d, n, bd_shift, idct_pass)
+}
+
+#[inline(always)]
+fn idct_fast_run(
+    d: &mut [i32],
+    n: usize,
+    bd_shift: i32,
+    pass: impl Fn(&[i32], usize, usize, usize, usize, &mut [[i32; 32]; 32]),
+) {
     let (mut max_r, mut max_c) = (0usize, 0usize);
     let mut any = false;
     for r in 0..n {
@@ -1725,7 +1735,7 @@ fn idct_fast_body(d: &mut [i32], n: usize, bd_shift: i32) {
     // Stage 1 (columns, all coded columns at once): e[y][x].
     let cols = max_c + 1;
     let mut e = [[0i32; 32]; 32];
-    idct_pass(d, n, n, max_r + 1, cols, &mut e);
+    pass(d, n, n, max_r + 1, cols, &mut e);
     // Clipped to 16 bits and transposed for stage 2 (rows, all rows at once).
     let mut mid = [[0i32; 32]; 32];
     for (y, row) in e.iter().enumerate().take(n) {
@@ -1734,7 +1744,7 @@ fn idct_fast_body(d: &mut [i32], n: usize, bd_shift: i32) {
         }
     }
     let mut r = [[0i32; 32]; 32];
-    idct_pass(mid.as_flattened(), 32, n, cols, n, &mut r);
+    pass(mid.as_flattened(), 32, n, cols, n, &mut r);
     for y in 0..n {
         for x in 0..n {
             d[y * n + x] = (r[x][y] + (1 << (bd_shift - 1))) >> bd_shift;
@@ -1788,6 +1798,96 @@ fn idct_pass(inp: &[i32], s: usize, n: usize, used: usize, w: usize, out: &mut [
                     let (a, b) = (ek[x], o[k][x]);
                     ek[x] = a + b;
                     em[x] = a - b;
+                }
+            } else {
+                em[..w].copy_from_slice(&ek[..w]);
+            }
+        }
+        m *= 2;
+    }
+}
+
+/// Same arithmetic as `idct_pass`, with 8-wide AVX2 lane MACs and butterflies.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn idct_pass_avx2(inp: &[i32], s: usize, n: usize, used: usize, w: usize, out: &mut [[i32; 32]; 32]) {
+    use std::arch::x86_64::*;
+    let t = dct_table();
+    let mut x = 0;
+    while x + 8 <= w {
+        let v = _mm256_loadu_si256(inp.as_ptr().add(x) as *const __m256i);
+        _mm256_storeu_si256(out[0].as_mut_ptr().add(x) as *mut __m256i, _mm256_slli_epi32(v, 6));
+        x += 8;
+    }
+    while x < w {
+        out[0][x] = inp[x] * 64;
+        x += 1;
+    }
+    let mut o = [[0i32; 32]; 16];
+    let mut m = 2;
+    while m <= n {
+        let (h, stride) = (m / 2, n / m);
+        let mut odd = false;
+        for q in (1..m).step_by(2) {
+            let j = q * stride;
+            if j >= used {
+                break;
+            }
+            let row = &inp[j * s..j * s + w];
+            if row.iter().all(|&v| v == 0) {
+                continue;
+            }
+            if !odd {
+                for ok in o.iter_mut().take(h) {
+                    let mut i = 0;
+                    while i + 8 <= w {
+                        _mm256_storeu_si256(ok.as_mut_ptr().add(i) as *mut __m256i, _mm256_setzero_si256());
+                        i += 8;
+                    }
+                    while i < w {
+                        ok[i] = 0;
+                        i += 1;
+                    }
+                }
+                odd = true;
+            }
+            let tq = &t[q * 32 / m];
+            for (k, ok) in o.iter_mut().enumerate().take(h) {
+                let c = _mm256_set1_epi32(tq[k]);
+                let mut i = 0;
+                while i + 8 <= w {
+                    let a = _mm256_loadu_si256(row.as_ptr().add(i) as *const __m256i);
+                    let v = _mm256_loadu_si256(ok.as_ptr().add(i) as *const __m256i);
+                    // Same wrapping i32 mul/add as the scalar pass.
+                    _mm256_storeu_si256(
+                        ok.as_mut_ptr().add(i) as *mut __m256i,
+                        _mm256_add_epi32(v, _mm256_mullo_epi32(a, c)),
+                    );
+                    i += 8;
+                }
+                while i < w {
+                    ok[i] += row[i] * tq[k];
+                    i += 1;
+                }
+            }
+        }
+        for k in 0..h {
+            let (lo, hi) = out.split_at_mut(m - 1 - k);
+            let (ek, em) = (&mut lo[k], &mut hi[0]);
+            if odd {
+                let mut i = 0;
+                while i + 8 <= w {
+                    let a = _mm256_loadu_si256(ek.as_ptr().add(i) as *const __m256i);
+                    let b = _mm256_loadu_si256(o[k].as_ptr().add(i) as *const __m256i);
+                    _mm256_storeu_si256(ek.as_mut_ptr().add(i) as *mut __m256i, _mm256_add_epi32(a, b));
+                    _mm256_storeu_si256(em.as_mut_ptr().add(i) as *mut __m256i, _mm256_sub_epi32(a, b));
+                    i += 8;
+                }
+                while i < w {
+                    let (a, b) = (ek[i], o[k][i]);
+                    ek[i] = a + b;
+                    em[i] = a - b;
+                    i += 1;
                 }
             } else {
                 em[..w].copy_from_slice(&ek[..w]);
@@ -1921,6 +2021,36 @@ impl ParamSets {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn idct_avx2_matches_scalar_pass() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 7u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as i32
+        };
+        for log2 in 2..=5u32 {
+            let n = 1usize << log2;
+            for _ in 0..80 {
+                let mut d = vec![0i32; n * n];
+                for y in 0..(1 + rnd() as usize % n) {
+                    for x in 0..(1 + rnd() as usize % n) {
+                        d[y * n + x] = rnd() % 1024 - 512;
+                    }
+                }
+                let mut a = d.clone();
+                let mut b = d.clone();
+                super::idct_fast_body(&mut a, n, 12);
+                // SAFETY: AVX2 checked above.
+                unsafe { super::idct_fast_avx2(&mut b, n, 12) };
+                assert_eq!(a, b, "{n}x{n}");
+            }
+        }
+    }
+
     #[test]
     fn butterfly_idct_matches_the_matrix_form() {
         let mut seed = 12345u64;
