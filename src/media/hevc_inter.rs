@@ -338,10 +338,39 @@ pub fn interpolate(pic: &Picture, c: usize, x: i32, y: i32, mv: [i32; 2], w: usi
     interpolate_body(pic, c, x, y, mv, w, h, out)
 }
 
-/// The same, built for AVX2 (8 lanes of 32-bit multiplies).
+/// AVX2: whole-sample copies at least; fractional filters still use the body.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn interpolate_avx2(pic: &Picture, c: usize, x: i32, y: i32, mv: [i32; 2], w: usize, h: usize, out: &mut [i32]) {
+    use std::arch::x86_64::*;
+    let (pw, ph) = if c == 0 { (pic.w as i32, pic.h as i32) } else { (pic.cw as i32, pic.ch as i32) };
+    let plane = &pic.planes[c];
+    let bd = if c == 0 { pic.bit_depth } else { pic.bit_depth_c } as i32;
+    let shift3 = (14 - bd).max(2);
+    let (fb, _ntaps) = if c == 0 { (2, 8usize) } else { (3, 4usize) };
+    let mask = (1 << fb) - 1;
+    let (fx, fy) = ((mv[0] & mask) as usize, (mv[1] & mask) as usize);
+    let (ix, iy) = (x + (mv[0] >> fb), y + (mv[1] >> fb));
+    // Whole-sample motion inside the picture: widen u16 → i32 << shift3.
+    if fx == 0 && fy == 0 && ix >= 0 && iy >= 0 && ix + w as i32 <= pw && iy + h as i32 <= ph {
+        let sh = _mm256_set1_epi32(shift3);
+        for j in 0..h {
+            let src = &plane[(iy as usize + j) * pw as usize + ix as usize..(iy as usize + j) * pw as usize + ix as usize + w];
+            let dst = &mut out[j * w..(j + 1) * w];
+            let mut i = 0;
+            while i + 8 <= w {
+                let v = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                let wide = _mm256_cvtepu16_epi32(v);
+                _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, _mm256_sllv_epi32(wide, sh));
+                i += 8;
+            }
+            while i < w {
+                dst[i] = (src[i] as i32) << shift3;
+                i += 1;
+            }
+        }
+        return;
+    }
     interpolate_body(pic, c, x, y, mv, w, h, out)
 }
 
@@ -603,6 +632,28 @@ mod tests {
         assert_eq!(scale_mv([16, -8], 2, 2), [16, -8]);
         assert_eq!(scale_mv([16, -8], 1, 2), [32, -16]);
         assert_eq!(scale_mv([16, -8], 2, -2), [-16, 8]);
+    }
+
+    #[test]
+    fn integer_mc_copy_matches_scalar() {
+        let pic = Picture {
+            w: 32,
+            h: 32,
+            cw: 16,
+            ch: 16,
+            planes: [vec![100; 1024], vec![60; 256], vec![60; 256]],
+            bit_depth: 8,
+            bit_depth_c: 8,
+            crop: [0; 4],
+            fmt: 1,
+        };
+        for (x, y, mv) in [(0i32, 0, [0, 0]), (4, 8, [16, -8]), (2, 2, [4, 0])] {
+            let mut got = vec![0i32; 64];
+            let mut want = vec![0i32; 64];
+            interpolate(&pic, 0, x, y, mv, 8, 8, &mut got);
+            interpolate_body(&pic, 0, x, y, mv, 8, 8, &mut want);
+            assert_eq!(got, want, "x={x} y={y} mv={mv:?}");
+        }
     }
 
     #[test]
