@@ -4,7 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Changed:** VP9 unscaled inter horizontal (and HV first pass) plus HV vertical rows use AVX2 8-wide filters.
+- **Changed:** VP9 unscaled inter filters use AVX2 8-wide paths (horizontal, vertical-only, and both).
 - **Changed:** AV1 scaled inter horizontal filters use a contiguous 8-tap SSE MAC when taps sit inside the plane (vertical AVX2 already landed).
 - **Changed:** hardware-decode NV12→planar widen uses AVX2 for Y rows and UV deinterleave (CPU path until DXGI→GL lands).
 - **Added:** GPU path foundation — probe WGL_NV_DX_interop entry points at GL init, keep the shared D3D11 device for Media Foundation, open it with `wglDXOpenDeviceNV` when the driver allows (status bar notes DX interop), and a headless smoke that registers / locks a shared R8 texture (passes on this Arc). MF NV12 → GL still to wire.
