@@ -58,6 +58,8 @@ pub enum Action {
     /// Import a file, then clip (id) plays it instead (Replace media > Choose a file).
     ReplaceFromFile(u64),
     Export,
+    /// One frame of the program at the playhead as PNG or JPEG.
+    ExportStill,
     Exit,
     Undo,
     Redo,
@@ -219,6 +221,7 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             Entry::Separator,
             item("Import Media...", k(Cmd::Import), Action::ImportMedia),
             item("Export...", k(Cmd::Export), Action::Export),
+            item("Export Still...", "", Action::ExportStill),
             Entry::Separator,
             item("Exit", k(Cmd::Quit), Action::Exit),
             ]);

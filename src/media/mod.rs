@@ -36,6 +36,7 @@ pub mod mkv;
 pub mod fuzz;
 pub mod mp3;
 pub mod png;
+pub mod png_enc;
 pub mod pool;
 pub mod vorbis;
 pub mod jpeg;

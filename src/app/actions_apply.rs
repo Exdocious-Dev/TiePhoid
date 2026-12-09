@@ -203,6 +203,17 @@ impl Tiephoid {
                     self.export_dialog = Some(d);
                 }
             }
+            Action::ExportStill => {
+                self.menu.close();
+                if self.editor.clips.is_empty() {
+                    self.status = "Nothing to export: the timeline is empty".into();
+                } else {
+                    let dir = if self.prefs.export_dir.is_dir() { self.prefs.export_dir.clone() } else { self.last_dir.clone() };
+                    let name = self.project_path.as_ref().and_then(|p| p.file_stem()).map(|s| format!("{} still", s.to_string_lossy())).unwrap_or_else(|| "Still".into());
+                    let path = dir.join(format!("{name}.png"));
+                    self.browser = Some(FileBrowser::save_with_ext(&path, "png"));
+                }
+            }
             Action::Exit => self.guard(Then::Quit),
             Action::Undo => {
                 self.status = match self.editor.undo() {

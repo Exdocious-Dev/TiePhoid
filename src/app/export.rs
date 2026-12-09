@@ -210,6 +210,64 @@ impl ExportJob {
         })
     }
 
+    /// Snapshot for a still at timeline time `t` (no audio; never waits on sound loading).
+    pub fn from_editor_still(ed: &Editor, path: PathBuf, t: f64) -> Result<ExportJob, String> {
+        let half = 0.5 / ed.fps.max(1.0);
+        let end = (t + 1.0 / ed.fps.max(1.0)).max(t + half);
+        let clips = ed.played_clips();
+        let range = (ed.to_play(t), ed.to_play(end));
+        let mut media = HashMap::new();
+        let mut alpha_media = std::collections::HashSet::new();
+        for m in &ed.media {
+            if let Some(v) = m.info.video() {
+                media.insert(m.id, (m.info.path.clone(), v.index, v.codec));
+                if v.alpha {
+                    alpha_media.insert(m.id);
+                }
+            }
+        }
+        let (fps_num, fps_den) = fps_fraction(ed.fps);
+        let (w, h) = (ed.width as usize & !1, ed.height as usize & !1);
+        Ok(ExportJob {
+            path,
+            loudness: None,
+            settings: EncodeSettings {
+                width: w,
+                height: h,
+                fps_num,
+                fps_den,
+                video_bitrate: 1_000_000,
+                audio_bitrate: 0,
+                audio: false,
+                codec: Default::default(),
+                own_encoder: false,
+                sound_names: Vec::new(),
+            },
+            range,
+            lanes: lanes_of(&clips),
+            sources: ed.media.iter().map(|m| m.info.path.clone()).collect(),
+            mixes: Vec::new(),
+            sound_sets: Vec::new(),
+            captions: ed.played_captions(),
+            burn: ed.cap_burn,
+            fill: false,
+            social: false,
+            compose: None,
+            cap_style: ed.cap_style.clone(),
+            titles: ed.played_titles(),
+            markers: Vec::new(),
+            clips,
+            tracks: ed.tracks.iter().cloned().zip(ed.played_regions()).map(|(mut tr, fx)| {
+                tr.fx = fx;
+                tr
+            }).collect(),
+            media,
+            alpha_media,
+            audio: Vec::new(),
+            fps: ed.fps,
+            gpu: false,
+        })
+    }
     /// The export would write over one of the project's own media files.
     pub fn overwrites_source(&self) -> bool {
         let same = |a: &std::path::Path, b: &std::path::Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -219,6 +277,180 @@ impl ExportJob {
         self.media.values().map(|(m, _, _)| m).chain(self.sources.iter()).any(|m| same(m, &self.path))
     }
 
+
+    /// One program frame as packed I420 at timeline time `t` (CPU path; same
+    /// layering / titles / burned captions as a video export). Size is the
+    /// job's output size (`settings`, after an optional compose→fill step).
+    pub fn compose_i420_at(&self, t: f64) -> Result<Vec<u8>, String> {
+        let (w, h) = (self.settings.width & !1, self.settings.height & !1);
+        let (cw, ch) = self.compose.map(|(a, b)| (a & !1, b & !1)).unwrap_or((w, h));
+        let scale_out = (cw, ch) != (w, h);
+        let layer_fill = self.fill && !scale_out;
+        let mut readers: HashMap<(u64, usize), Reader> = HashMap::new();
+        let mut incoming = vec![0u8; cw * ch * 3 / 2];
+        let mut layer = vec![0u8; cw * ch * 3 / 2];
+        let mut composed = vec![0u8; cw * ch * 3 / 2];
+        let mut out = vec![0u8; w * h * 3 / 2];
+        let alpha_buf = std::cell::RefCell::new(vec![255u8; cw * ch]);
+        let has_alpha = std::cell::Cell::new(false);
+        super::compose::set_social_compose(self.social);
+        let layers = super::compose::layers_at(&self.clips, |c| self.tracks.get(c.track).is_some_and(|tr| tr.enabled), |c| !self.alpha_media.contains(&c.media), t, self.fps);
+        use super::transitions::{blend_i420, fade_i420, Shot};
+        let fx_of = |c: &Clip| {
+            let base = super::compose::keyed_fx(c, t);
+            match self.tracks.get(c.track) {
+                Some(tr) => super::fxregion::grade_at(&base, &tr.fx, t).into_owned(),
+                None => base,
+            }
+        };
+        let adj = super::fxregion::adjustment_grades(&self.tracks, t);
+        let work = &mut composed;
+        let mut drawn = false;
+        let mut err = None;
+        {
+            let mut draw = |c: &Clip, st: f64, buf: &mut [u8]| -> bool {
+                match self.frame_of(&mut readers, c, st) {
+                    Ok(Some(f)) => {
+                        draw_fit(f, buf, cw, ch, layer_fill);
+                        if f.planes.len() > 3 {
+                            draw_fit_alpha(f, &mut alpha_buf.borrow_mut(), cw, ch, layer_fill);
+                            has_alpha.set(true);
+                        }
+                        super::videofx::apply_i420(&fx_of(c), buf, cw, ch);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(e) => {
+                        err = Some(e);
+                        false
+                    }
+                }
+            };
+            let mut render = |shot: &Shot, buf: &mut [u8], incoming: &mut [u8]| -> bool {
+                match *shot {
+                    Shot::None => false,
+                    Shot::One(c, st) => draw(c, st, buf),
+                    Shot::Fade { clip: (c, st), black: k } => {
+                        let d = draw(c, st, buf);
+                        if d {
+                            fade_i420(buf, cw, ch, k);
+                        }
+                        d
+                    }
+                    Shot::Mix { a, b, kind, p } => {
+                        if !draw(a.0, a.1, buf) {
+                            black(buf, cw, ch);
+                        }
+                        if !draw(b.0, b.1, incoming) {
+                            black(incoming, cw, ch);
+                        }
+                        blend_i420(kind, p, buf, incoming, cw, ch);
+                        has_alpha.set(false);
+                        true
+                    }
+                }
+            };
+            let mut pending = adj.clone();
+            for (i, (shot, xf)) in layers.iter().enumerate() {
+                has_alpha.set(false);
+                let ti = super::fxregion::shot_track(shot).unwrap_or(usize::MAX);
+                while pending.first().is_some_and(|(j, _)| *j > ti) {
+                    let (_, gfx) = pending.remove(0);
+                    if drawn {
+                        super::videofx::apply_i420(&gfx, work, cw, ch);
+                    }
+                }
+                if i == 0 && xf.is_identity() {
+                    drawn = render(shot, work, &mut incoming);
+                    if drawn && has_alpha.get() {
+                        layer.copy_from_slice(work);
+                        black(work, cw, ch);
+                        super::compose::composite_i420_alpha(work, &layer, Some(&alpha_buf.borrow()), xf, cw, ch);
+                    }
+                    continue;
+                }
+                if !drawn {
+                    black(work, cw, ch);
+                    drawn = true;
+                }
+                if render(shot, &mut layer, &mut incoming) {
+                    let a = has_alpha.get().then(|| alpha_buf.borrow());
+                    super::compose::composite_i420_alpha(work, &layer, a.as_deref().map(|v| v.as_slice()), xf, cw, ch);
+                }
+            }
+            if drawn {
+                for (_, gfx) in &pending {
+                    super::videofx::apply_i420(gfx, work, cw, ch);
+                }
+            }
+            for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
+                if !drawn {
+                    black(work, cw, ch);
+                    drawn = true;
+                }
+                super::titles::burn_i420(work, cw, ch, ti, t);
+            }
+            if self.burn {
+                if let Some(c) = self.captions.iter().find(|c| t >= c.start && t < c.end) {
+                    if !drawn {
+                        black(work, cw, ch);
+                        drawn = true;
+                    }
+                    let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
+                    super::captions::burn_styled(work, cw, ch, c, t, &self.cap_style, top);
+                }
+            }
+            if !drawn {
+                black(work, cw, ch);
+            }
+        }
+        if let Some(e) = err {
+            return Err(e);
+        }
+        if scale_out {
+            let f = i420_as_frame(&composed, cw, ch);
+            draw_fit(&f, &mut out, w, h, true);
+            Ok(out)
+        } else {
+            Ok(composed)
+        }
+    }
+
+    /// Write one still of the program at `range.0` as JPEG or PNG (by path
+    /// extension). Safe-zone guide is never drawn. Sync (no background thread).
+    pub fn write_still(&self) -> Result<(), String> {
+        if self.overwrites_source() {
+            return Err(format!("{} is one of this project's own media files: export under another name", self.path.display()));
+        }
+        let ext = self.path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let png = ext == "png";
+        let jpg = ext == "jpg" || ext == "jpeg";
+        if !png && !jpg {
+            return Err("still export needs a .png, .jpg, or .jpeg path".into());
+        }
+        let (w, h) = (self.settings.width & !1, self.settings.height & !1);
+        let i420 = self.compose_i420_at(self.range.0)?;
+        let bytes = if jpg {
+            let y = w * h;
+            let c = (w / 2) * (h / 2);
+            if i420.len() < y + 2 * c {
+                return Err("composed frame was too short".into());
+            }
+            crate::media::jpeg_enc::encode_i420(&i420[..y], &i420[y..y + c], &i420[y + c..y + 2 * c], w, h, 92)
+        } else {
+            let f = i420_as_frame(&i420, w, h);
+            // Export picture is limited-range BT.709 (same as black bars = luma 16).
+            let cp = crate::media::video::ColorParams::from_parts(1, false, 8);
+            let img = crate::media::video::to_rgb(&f, &cp);
+            crate::media::png_enc::encode_rgba(&img.px, img.w, img.h)
+        };
+        if let Some(parent) = self.path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        crate::app::safe_write::write_atomic(&self.path, &bytes).map_err(|e| e.to_string())
+    }
     /// Start exporting on a background thread. The video is written into a
     /// temporary file beside the target (".part" before its extension) and
     /// only replaces the target once it is complete: a failed or cancelled
@@ -1288,6 +1520,30 @@ mod tests {
         job.fill = true;
         job.compose = Some((1280, 720));
         assert_eq!(job.compose, Some((1280, 720)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Empty timeline still: black PNG and JPEG at the sequence size.
+    #[test]
+    fn still_export_writes_png_and_jpeg() {
+        let mut ed = Editor::default();
+        ed.width = 64;
+        ed.height = 48;
+        let dir = std::env::temp_dir().join(format!("tie-still-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png_path = dir.join("frame.png");
+        let jpg_path = dir.join("frame.jpg");
+        ExportJob::from_editor_still(&ed, png_path.clone(), 0.0).unwrap().write_still().unwrap();
+        ExportJob::from_editor_still(&ed, jpg_path.clone(), 0.0).unwrap().write_still().unwrap();
+        let png = std::fs::read(&png_path).unwrap();
+        let jpg = std::fs::read(&jpg_path).unwrap();
+        assert_eq!(&png[1..4], b"PNG");
+        assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
+        let d = crate::media::png::decode(&png).unwrap();
+        assert_eq!((d.w, d.h), (64, 48));
+        // Limited-range black → near-zero RGB after BT.709 convert.
+        let mean = d.px.iter().map(|p| ((p >> 16) & 255) as u64 + ((p >> 8) & 255) as u64 + (p & 255) as u64).sum::<u64>() / (d.px.len() as u64 * 3);
+        assert!(mean < 8, "near-black still, mean {mean}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

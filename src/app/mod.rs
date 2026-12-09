@@ -1892,6 +1892,21 @@ impl Tiephoid {
                         Err(e) => format!("Could not write the captions: {e}"),
                     };
                 }
+                BrowserResult::Save(p) if for_png => {
+                    // File > Export Still… (PNG / JPEG of the program at the playhead).
+                    self.browser = None;
+                    if let Some(parent) = p.parent() {
+                        self.last_dir = parent.to_path_buf();
+                    }
+                    let t = self.editor.program.position;
+                    self.status = match export::ExportJob::from_editor_still(&self.editor, p.clone(), t) {
+                        Ok(job) => match job.write_still() {
+                            Ok(()) => format!("Still written to {}", p.display()),
+                            Err(e) => format!("Could not write the still: {e}"),
+                        },
+                        Err(e) => format!("Could not make the still: {e}"),
+                    };
+                }
                 BrowserResult::Open(p) if for_srt => {
                     self.browser = None;
                     let vtt = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtt"));

@@ -431,6 +431,7 @@ impl FileBrowser {
             BrowseMode::Open if self.save_ext == "cube" => "Open a Colour Table",
             BrowseMode::Open => "Open Project",
             BrowseMode::Save if self.save_ext == "srt" => "Export Captions",
+            BrowseMode::Save if self.save_ext == "png" => "Export Still",
             BrowseMode::Save if self.is_export() => "Export To",
             BrowseMode::Save => "Save Project As",
         };
