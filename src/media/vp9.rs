@@ -3236,6 +3236,44 @@ unsafe fn vp9_vfilter_row_avx2(inter: &[u16], w: usize, r: usize, f: &[i32; 8], 
     c
 }
 
+/// Vertical-only filter from a strided plane window (`base` points at the
+/// first tap row's first output column).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vp9_vfilter_from_plane_avx2(
+    s: &[u16],
+    ss: usize,
+    base: usize,
+    r: usize,
+    f: &[i32; 8],
+    maxv: i32,
+    out: &mut [u16],
+) -> usize {
+    use std::arch::x86_64::*;
+    let n = out.len() & !7;
+    let fv: [__m256i; 8] = std::array::from_fn(|t| _mm256_set1_epi32(f[t]));
+    let rnd = _mm256_set1_epi32(64);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(maxv);
+    let mut c = 0;
+    while c < n {
+        let mut acc = rnd;
+        for t in 0..8 {
+            let v = _mm_loadu_si128(s.as_ptr().add(base + (r + t) * ss + c) as *const __m128i);
+            let wide = _mm256_cvtepu16_epi32(v);
+            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(wide, fv[t]));
+        }
+        let shifted = _mm256_srai_epi32(acc, 7);
+        let clipped = _mm256_min_epi32(_mm256_max_epi32(shifted, zero), vmax);
+        let lo32 = _mm256_castsi256_si128(clipped);
+        let hi32 = _mm256_extracti128_si256(clipped, 1);
+        let p16 = _mm_packs_epi32(lo32, hi32);
+        _mm_storeu_si128(out.as_mut_ptr().add(c) as *mut __m128i, p16);
+        c += 8;
+    }
+    c
+}
+
 fn block_inter(rp: &Pic, plane: usize, x: i64, y: i64, xs: i64, ys: i64, w: usize, h: usize, filt: &[[i32; 8]; 16], bd: u32, out: &mut [u16]) {
     let (psx, psy) = if plane == 0 { (0, 0) } else { (rp.ssx, rp.ssy) };
     let last_x = (((rp.width as i64) + psx as i64) >> psx) - 1;
@@ -3275,13 +3313,26 @@ fn block_inter(rp: &Pic, plane: usize, x: i64, y: i64, xs: i64, ys: i64, w: usiz
             }
         } else if fx == 0 {
             let f = &filt[fy];
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = w >= 8 && std::arch::is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2 = false;
             for r in 0..h {
-                for c in 0..w {
+                let mut c = 0;
+                if use_avx2 {
+                    #[cfg(target_arch = "x86_64")]
+                    // SAFETY: AVX2 checked; vertical taps stay inside the padded window.
+                    unsafe {
+                        c = vp9_vfilter_from_plane_avx2(s, ss, off + 3, r, f, maxv, &mut out[r * w..r * w + w]);
+                    }
+                }
+                while c < w {
                     let mut sum = 0;
                     for t in 0..8 {
                         sum += f[t] * s[off + (r + t) * ss + c + 3] as i32;
                     }
                     out[r * w + c] = clip(sum);
+                    c += 1;
                 }
             }
         } else {
