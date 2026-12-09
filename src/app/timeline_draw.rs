@@ -1220,7 +1220,7 @@ Put the file back, or use Replace media."));
         let lane = geo.cc;
         ui.c.fill_rect(Rect::new(headers.x, lane.y, lanes.right() - headers.x, lane.h), th.lane_alt);
         ui.c.hline(headers.x, lanes.right(), lane.bottom() - 1, 1, th.border);
-        // After chrome fill so Minus / Plus stays visible (hit claimed earlier).
+        // After chrome fill so Bar height chevrons stay visible (hit claimed earlier).
         draw_lane_height(ui, headers, lane, "tl-cc-pop", ed.cap_bar_exp);
         let cc_label_x = headers.x + 22 * s;
         let cc_label = Rect::new(cc_label_x, lane.y, (headers.right() - cc_label_x).max(0), lane.h);
@@ -2536,7 +2536,8 @@ fn lane_popout(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, tip: &str, _ex
 }
 
 /// Draw Bar height chrome after lane fills so the control stays visible.
-/// Expanded → Minus (shrink); minimized → Plus (grow).
+/// Expanded → ChevronDown (shrink); minimized → ChevronRight (grow).
+/// Both states use the same icon box so size stays consistent.
 fn draw_lane_height(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, expanded: bool) {
     let Some(btn) = lane_height_btn(headers, lane, ui.s()) else {
         return;
@@ -2548,13 +2549,8 @@ fn draw_lane_height(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, expanded:
     // Same face + green→orange outline as other buttons (reads on lane_alt).
     ui.button_face(btn, rad, &b, true);
     let ink = th.text;
-    if expanded {
-        let cy = btn.cy();
-        let bar_h = (2 * s).max(2);
-        ui.c.fill_rect(Rect::new(btn.x + 3 * s, cy - bar_h / 2, btn.w - 6 * s, bar_h), ink);
-    } else {
-        ui.icon(btn.shrink(2 * s), Icon::Plus, ink);
-    }
+    let icon = if expanded { Icon::ChevronDown } else { Icon::ChevronRight };
+    ui.icon(btn.shrink(2 * s), icon, ink);
 }
 
 /// Trash-can glyph for timeline remove (Areas / Socials / Highlights).
@@ -3431,8 +3427,8 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, t2x: &dyn Fn(f64) ->
 /// Colour of an area: by kind when closed (reviewer's cuts always), green when kept.
 fn area_col(q: &super::editor::areas::Area) -> u32 {
     use super::editor::areas::MarkKind;
-    // Orange: found automatically (quiet times). Blue: a recommendation (open);
-    // purple: an area that will be cut (closed). Highlights are yellow (their own strip).
+    // Orange: found automatically (quiet times). Pink: a recommendation (open);
+    // red: a confirmed cut (closed). Socials stay light blue; highlights yellow.
     match (q.kind, q.remove) {
         (MarkKind::Quiet, _) => crate::ui::theme::current().mark_quiet,
         (_, true) => crate::ui::theme::current().mark_should_cut,
@@ -3464,7 +3460,7 @@ fn draw_areas_bar(
     // Continuous bar chrome (pop-out control already claimed hits earlier).
     ui.c.fill_rect(Rect::new(headers.x, bar.y, lanes.right() - headers.x, bar.h), th.lane_alt);
     ui.c.hline(headers.x, lanes.right(), bar.bottom() - 1, 1, th.border);
-    // After chrome fill so Minus / Plus stays visible (hit claimed earlier).
+    // After chrome fill so Bar height chevrons stay visible (hit claimed earlier).
     draw_lane_height(ui, headers, bar, "tl-bar-pop", ed.areas_bar_exp);
     let label_x = headers.x + 22 * s;
     let n = ed.areas.len() + ed.highlights.len() + ed.shots.len();

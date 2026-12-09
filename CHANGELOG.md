@@ -4,6 +4,9 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** Areas / Captions Bar height uses expand / collapse chevrons (same icon size in both states) instead of Plus / Minus.
+- **Changed:** Tools panel drops the bottom help strip; each tool shows its help as a hover tip.
+- **Changed:** Areas markers: confirmed cut is red, recommended cut is pink (Socials stay light blue).
 - **Changed:** VP9 unscaled inter filters use AVX2 8-wide paths (horizontal, vertical-only, and both).
 - **Changed:** AV1 scaled inter horizontal filters use a contiguous 8-tap SSE MAC when taps sit inside the plane (vertical AVX2 already landed).
 - **Changed:** hardware-decode NV12→planar widen uses AVX2 for Y rows and UV deinterleave (CPU path until DXGI→GL lands).

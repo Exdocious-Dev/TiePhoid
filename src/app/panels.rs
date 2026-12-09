@@ -1531,7 +1531,6 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     // a group's | sits inside the gap after its last tile.
     let gap = 7 * s;
     let inner = r.shrink(pad);
-    let mut info: Option<(String, String)> = None;
     // Layout switch: groups on their own rows, or one flow that wraps.
     let sw_label = if ed.tools_flow { "Flow" } else { "Rows" };
     let sw_w = ui.measure("Rows") + 18 * s;
@@ -1577,11 +1576,8 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
     }
     let y = body.y + row * (bs + gap);
-    let right = body.right() - 6 * s;
-    let content_h = y + bs - body.y + 8 * s;
-    let help_h = 70 * s;
-    let total = content_h + help_h;
-    // (The bar sits at the right edge; the buttons are laid out before it is known.)
+    // Tiles only — help is on each tile's hover tip (no bottom information strip).
+    let total = y + bs - body.y + 8 * s;
     let mut ts = ed.tools_scroll;
     ui.vscroll(id("tools-bar"), body, &mut ts, total, bs + gap);
     ed.tools_scroll = ts;
@@ -1597,20 +1593,17 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
         let tool = t;
         let key = ed.tool_key(tool);
-        let (clicked, hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), tool.short(), &key, ed.tool == tool, accent);
+        let (clicked, _hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), tool.short(), &key, ed.tool == tool, accent);
         if clicked {
             ed.tool = tool;
         }
-        if hovered {
-            info = Some((format!("{} ({key})", tool.name()), tool.help().to_string()));
-        }
+        let tip = if key.is_empty() {
+            format!("{} — {}", tool.name(), tool.help())
+        } else {
+            format!("{} ({key}) — {}", tool.name(), tool.help())
+        };
+        ui.tip(br, &tip);
     }
-    // What the hovered (or current) tool does, under the tiles.
-    let (title, help) = info.unwrap_or_else(|| (if ed.tool_key(ed.tool).is_empty() { ed.tool.name().to_string() } else { format!("{} ({})", ed.tool.name(), ed.tool_key(ed.tool)) }, ed.tool.help().to_string()));
-    let hy = body.y + content_h + dy;
-    ui.c.hline(body.x, right, hy - 3 * s, 1, th.border);
-    ui.text_left(Rect::new(body.x, hy, body.w, ui.m.row_h), &title, th.text);
-    ui.text_wrap(Rect::new(body.x, hy + ui.m.row_h, right - body.x, help_h), &help, th.text_dim);
     ui.c.pop_clip();
     if total > body.h {
         let bar = (body.h * body.h / total).max(16 * s);

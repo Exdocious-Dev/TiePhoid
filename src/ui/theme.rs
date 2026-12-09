@@ -87,9 +87,9 @@ pub struct Theme {
     pub mark_highlight_edge: u32,
     /// Ducking.
     pub mark_duck: u32,
-    /// Recommendations.
+    /// Recommended cut (pink; open / not yet confirmed).
     pub mark_suggest: u32,
-    /// Recommendations marked to cut.
+    /// Confirmed cut (red).
     pub mark_should_cut: u32,
     /// Quiet times.
     pub mark_quiet: u32,
@@ -172,8 +172,10 @@ pub static NEON_DARK: Theme = Theme {
     mark_highlight: rgb(250, 210, 60),
     mark_highlight_edge: rgb(120, 90, 0),
     mark_duck: rgb(255, 200, 70),
-    mark_suggest: rgb(80, 150, 240),
-    mark_should_cut: rgb(160, 90, 235),
+    // Pink recommended cut — distinct from socials light blue.
+    mark_suggest: rgb(255, 120, 180),
+    // Red confirmed cut — distinct from quiet orange and socials blue.
+    mark_should_cut: rgb(230, 55, 55),
     mark_quiet: rgb(245, 140, 50),
     title_clip: rgb(150, 110, 230),
     caption_clip: rgb(235, 235, 245),
@@ -246,8 +248,10 @@ pub static NEON_LIGHT: Theme = Theme {
     mark_highlight: rgb(250, 210, 60),
     mark_highlight_edge: rgb(120, 90, 0),
     mark_duck: rgb(255, 200, 70),
-    mark_suggest: rgb(80, 150, 240),
-    mark_should_cut: rgb(160, 90, 235),
+    // Pink recommended cut — distinct from socials light blue.
+    mark_suggest: rgb(220, 70, 140),
+    // Red confirmed cut — distinct from quiet orange and socials blue.
+    mark_should_cut: rgb(200, 36, 36),
     mark_quiet: rgb(245, 140, 50),
     title_clip: rgb(150, 110, 230),
     caption_clip: rgb(235, 235, 245),
