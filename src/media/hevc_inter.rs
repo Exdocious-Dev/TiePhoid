@@ -635,6 +635,81 @@ unsafe fn weighted_avx2(p0: Option<&[i32]>, p1: Option<&[i32]>, wt: [Option<Weig
             }
             return;
         }
+        // Explicit uni-prediction.
+        if let Some(w) = w {
+            let log2wd = w.log2_denom[c] as i32 + shift1;
+            let o = w.o[c];
+            let ww = w.w[c];
+            let n = out.len();
+            let max_v = _mm256_set1_epi32(max);
+            let zero = _mm256_setzero_si256();
+            let ov = _mm256_set1_epi32(o);
+            let wv = _mm256_set1_epi32(ww);
+            if log2wd >= 1 {
+                let rnd = _mm256_set1_epi32(1 << (log2wd - 1));
+                let sh = _mm256_set1_epi32(log2wd);
+                let mut i = 0;
+                while i + 8 <= n {
+                    let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+                    let v = _mm256_add_epi32(_mm256_srav_epi32(_mm256_add_epi32(_mm256_mullo_epi32(va, wv), rnd), sh), ov);
+                    let clipped = _mm256_min_epi32(_mm256_max_epi32(v, zero), max_v);
+                    let packed = _mm_packus_epi32(_mm256_castsi256_si128(clipped), _mm256_extracti128_si256::<1>(clipped));
+                    _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, packed);
+                    i += 8;
+                }
+                while i < n {
+                    out[i] = (((a[i] * ww + (1 << (log2wd - 1))) >> log2wd) + o).clamp(0, max) as u16;
+                    i += 1;
+                }
+            } else {
+                let mut i = 0;
+                while i + 8 <= n {
+                    let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+                    let v = _mm256_add_epi32(_mm256_mullo_epi32(va, wv), ov);
+                    let clipped = _mm256_min_epi32(_mm256_max_epi32(v, zero), max_v);
+                    let packed = _mm_packus_epi32(_mm256_castsi256_si128(clipped), _mm256_extracti128_si256::<1>(clipped));
+                    _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, packed);
+                    i += 8;
+                }
+                while i < n {
+                    out[i] = (a[i] * ww + o).clamp(0, max) as u16;
+                    i += 1;
+                }
+            }
+            return;
+        }
+    }
+    // Explicit bi-prediction.
+    if let (Some(a), Some(b), Some(w0), Some(w1)) = (p0, p1, wt[0], wt[1]) {
+        let log2wd = w0.log2_denom[c] as i32 + shift1;
+        let (o0, o1) = (w0.o[c], w1.o[c]);
+        let (ww0, ww1) = (w0.w[c], w1.w[c]);
+        let n = out.len();
+        let max_v = _mm256_set1_epi32(max);
+        let zero = _mm256_setzero_si256();
+        let off = _mm256_set1_epi32((o0 + o1 + 1) << log2wd);
+        let sh = _mm256_set1_epi32(log2wd + 1);
+        let v0 = _mm256_set1_epi32(ww0);
+        let v1 = _mm256_set1_epi32(ww1);
+        let mut i = 0;
+        while i + 8 <= n {
+            let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+            let vb = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
+            let v = _mm256_srav_epi32(
+                _mm256_add_epi32(_mm256_add_epi32(_mm256_mullo_epi32(va, v0), _mm256_mullo_epi32(vb, v1)), off),
+                sh,
+            );
+            let clipped = _mm256_min_epi32(_mm256_max_epi32(v, zero), max_v);
+            let packed = _mm_packus_epi32(_mm256_castsi256_si128(clipped), _mm256_extracti128_si256::<1>(clipped));
+            _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, packed);
+            i += 8;
+        }
+        while i < n {
+            let v = (a[i] * ww0 + b[i] * ww1 + ((o0 + o1 + 1) << log2wd)) >> (log2wd + 1);
+            out[i] = v.clamp(0, max) as u16;
+            i += 1;
+        }
+        return;
     }
     weighted_body(p0, p1, wt, c, bd, out)
 }
@@ -766,6 +841,24 @@ mod tests {
         weighted(Some(&a), None, [None, None], 0, 10, &mut got);
         weighted_body(Some(&a), None, [None, None], 0, 10, &mut want);
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn explicit_weighted_pred_matches_scalar() {
+        let a: Vec<i32> = (0..64).map(|i| 100 + i as i32 * 2).collect();
+        let b: Vec<i32> = (0..64).map(|i| 50 + i as i32).collect();
+        let w0 = Weights { w: [3, 3, 3], o: [1, 1, 1], log2_denom: [1, 1, 1] };
+        let w1 = Weights { w: [5, 5, 5], o: [-1, -1, -1], log2_denom: [1, 1, 1] };
+        let mut got = vec![0u16; 64];
+        let mut want = vec![0u16; 64];
+        weighted(Some(&a), Some(&b), [Some(w0), Some(w1)], 0, 8, &mut got);
+        weighted_body(Some(&a), Some(&b), [Some(w0), Some(w1)], 0, 8, &mut want);
+        assert_eq!(got, want, "bi");
+        let mut got = vec![0u16; 64];
+        let mut want = vec![0u16; 64];
+        weighted(Some(&a), None, [Some(w0), None], 0, 8, &mut got);
+        weighted_body(Some(&a), None, [Some(w0), None], 0, 8, &mut want);
+        assert_eq!(got, want, "uni");
     }
 
     #[test]
