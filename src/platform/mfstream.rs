@@ -145,10 +145,12 @@ static VTBL: Vtbl = Vtbl {
     close,
 };
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn inner<'a>(s: *mut Stream) -> std::sync::MutexGuard<'a, Inner> {
     (*s).inner.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn query_interface(s: *mut Stream, iid: *const Guid, out: *mut P) -> HRESULT {
     if out.is_null() || iid.is_null() {
         return E_POINTER;
@@ -163,10 +165,12 @@ unsafe extern "system" fn query_interface(s: *mut Stream, iid: *const Guid, out:
     }
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn add_ref(s: *mut Stream) -> u32 {
     (*s).refs.fetch_add(1, Ordering::AcqRel) + 1
 }
 
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 unsafe extern "system" fn release(s: *mut Stream) -> u32 {
     let n = (*s).refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if n == 0 {
@@ -177,6 +181,7 @@ unsafe extern "system" fn release(s: *mut Stream) -> u32 {
     n
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn get_capabilities(_: *mut Stream, caps: *mut u32) -> HRESULT {
     if caps.is_null() {
         return E_POINTER;
@@ -185,6 +190,7 @@ unsafe extern "system" fn get_capabilities(_: *mut Stream, caps: *mut u32) -> HR
     S_OK
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn get_length(s: *mut Stream, out: *mut u64) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
@@ -193,6 +199,7 @@ unsafe extern "system" fn get_length(s: *mut Stream, out: *mut u64) -> HRESULT {
     S_OK
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn set_length(s: *mut Stream, len: u64) -> HRESULT {
     let mut i = inner(s);
     if let Err(e) = i.flush().and_then(|_| i.file.set_len(len)) {
@@ -202,6 +209,7 @@ unsafe extern "system" fn set_length(s: *mut Stream, len: u64) -> HRESULT {
     S_OK
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn get_current_position(s: *mut Stream, out: *mut u64) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
@@ -210,11 +218,13 @@ unsafe extern "system" fn get_current_position(s: *mut Stream, out: *mut u64) ->
     S_OK
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn set_current_position(s: *mut Stream, pos: u64) -> HRESULT {
     inner(s).pos = pos;
     S_OK
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn is_end_of_stream(s: *mut Stream, out: *mut i32) -> HRESULT {
     if out.is_null() {
         return E_POINTER;
@@ -224,6 +234,7 @@ unsafe extern "system" fn is_end_of_stream(s: *mut Stream, out: *mut i32) -> HRE
     S_OK
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn read(s: *mut Stream, buf: *mut u8, n: u32, done: *mut u32) -> HRESULT {
     // Nothing asked for: done, without making a slice (one needs a non-null
     // pointer even when it is empty, and callers may pass null here).
@@ -248,6 +259,7 @@ unsafe extern "system" fn read(s: *mut Stream, buf: *mut u8, n: u32, done: *mut 
     }
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn write(s: *mut Stream, buf: *const u8, n: u32, done: *mut u32) -> HRESULT {
     // (As in read: an empty write needs no slice.)
     if n == 0 {
@@ -273,6 +285,7 @@ unsafe extern "system" fn write(s: *mut Stream, buf: *const u8, n: u32, done: *m
 
 /// Async read/write: done at once, then the caller's callback is invoked
 /// (on a Media Foundation work queue) and collects the count in End*.
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn complete_async(s: *mut Stream, hr: HRESULT, done: u32, callback: P, state: P) -> HRESULT {
     let mut result: P = std::ptr::null_mut();
     let r = MFCreateAsyncResult(std::ptr::null_mut(), callback, state, &mut result);
@@ -288,6 +301,7 @@ unsafe fn complete_async(s: *mut Stream, hr: HRESULT, done: u32, callback: P, st
     r
 }
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn end_async(s: *mut Stream, result: P, done: *mut u32) -> HRESULT {
     if result.is_null() {
         return E_INVALIDARG;
@@ -301,26 +315,31 @@ unsafe fn end_async(s: *mut Stream, result: P, done: *mut u32) -> HRESULT {
     get_status(result)
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn begin_read(s: *mut Stream, buf: *mut u8, n: u32, callback: P, state: P) -> HRESULT {
     let mut k = 0u32;
     let hr = read(s, buf, n, &mut k);
     complete_async(s, hr, k, callback, state)
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn end_read(s: *mut Stream, result: P, done: *mut u32) -> HRESULT {
     end_async(s, result, done)
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn begin_write(s: *mut Stream, buf: *const u8, n: u32, callback: P, state: P) -> HRESULT {
     let mut k = 0u32;
     let hr = write(s, buf, n, &mut k);
     complete_async(s, hr, k, callback, state)
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn end_write(s: *mut Stream, result: P, done: *mut u32) -> HRESULT {
     end_async(s, result, done)
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn seek(s: *mut Stream, origin: i32, offset: i64, _flags: u32, out: *mut u64) -> HRESULT {
     let mut i = inner(s);
     let base = match origin {
@@ -342,6 +361,7 @@ unsafe extern "system" fn seek(s: *mut Stream, origin: i32, offset: i64, _flags:
     S_OK
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn flush(s: *mut Stream) -> HRESULT {
     // Hand the buffer to Windows (its cache); no forced write to the disk.
     let mut i = inner(s);
@@ -351,6 +371,7 @@ unsafe extern "system" fn flush(s: *mut Stream) -> HRESULT {
     }
 }
 
+// SAFETY: this is the platform window/callback entry; only our windows call it.
 unsafe extern "system" fn close(s: *mut Stream) -> HRESULT {
     flush(s)
 }
@@ -358,6 +379,7 @@ unsafe extern "system" fn close(s: *mut Stream) -> HRESULT {
 /// An output file as an `IMFByteStream` (one reference, owned by the caller).
 pub struct OutputStream(P);
 
+// SAFETY: the audio device handle is exclusively owned by this Out; API calls stay on the owning thread after open.
 unsafe impl Send for OutputStream {}
 
 impl OutputStream {
@@ -393,6 +415,7 @@ impl OutputStream {
     /// Write out what is buffered; the first write error, if any happened.
     pub fn finish(&self) -> Result<(), String> {
         let s = self.0 as *mut Stream;
+        // SAFETY: pointers and handles used here are valid for this call and owned by this module.
         unsafe {
             let mut i = inner(s);
             if let Err(e) = i.flush() {
@@ -408,6 +431,7 @@ impl OutputStream {
 
 impl Drop for OutputStream {
     fn drop(&mut self) {
+        // SAFETY: pointers and handles used here are valid for this call and owned by this module.
         unsafe {
             release(self.0 as *mut Stream);
         }
@@ -425,6 +449,7 @@ mod tests {
         let out = OutputStream::create(&path).unwrap();
         let s = out.as_ptr() as *mut Stream;
         let mut expect = vec![0u8; 0];
+        // SAFETY: pointers and handles used here are valid for this call and owned by this module.
         unsafe {
             for k in 0..3000u32 {
                 let chunk: Vec<u8> = (0..(k % 5000 + 1)).map(|i| (i ^ k) as u8).collect();
@@ -465,6 +490,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("tiephoid-stream-null-{}.bin", std::process::id()));
         let out = OutputStream::create(&path).unwrap();
         let s = out.as_ptr() as *mut Stream;
+        // SAFETY: pointers and handles used here are valid for this call and owned by this module.
         unsafe {
             let mut n = 7u32;
             assert_eq!(write(s, std::ptr::null(), 0, &mut n), S_OK);

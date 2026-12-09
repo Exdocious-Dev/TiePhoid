@@ -243,6 +243,7 @@ struct Gpu {
 }
 
 /// Create an OpenGL context on the window and the compositor on top of it.
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn init_gpu(hwnd: HWND) -> Result<Gpu, String> {
     if std::env::var_os("TIEPHOID_NO_GPU").is_some() {
         return Err("disabled by TIEPHOID_NO_GPU".into());
@@ -391,6 +392,7 @@ fn hi_word_i(l: LPARAM) -> i32 {
 }
 
 fn mods() -> Mods {
+    // SAFETY: pointers and handles used here are valid for this call and owned by this module.
     unsafe {
         Mods {
             ctrl: GetKeyState(0x11) < 0,
@@ -435,6 +437,7 @@ fn map_vk(vk: usize) -> Option<Key> {
 
 /// Create the main window and run the message loop until the app quits.
 pub fn run(title: &str, width: i32, height: i32, app: Box<dyn App>) {
+    // SAFETY: pointers and handles used here are valid for this call and owned by this module.
     unsafe {
         SetProcessDPIAware();
         let inst = GetModuleHandleW(null());
@@ -587,6 +590,7 @@ pub fn run(title: &str, width: i32, height: i32, app: Box<dyn App>) {
     }
 }
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn send(st: &mut State, ev: Event) {
     if st.busy {
         return;
@@ -603,6 +607,7 @@ unsafe fn send(st: &mut State, ev: Event) {
     }
 }
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn paint(st: &mut State, hwnd: HWND) {
     let mut ps: PAINTSTRUCT = std::mem::zeroed();
     let dc = BeginPaint(hwnd, &mut ps);
@@ -669,6 +674,7 @@ unsafe fn paint(st: &mut State, hwnd: HWND) {
 /// behind the main window), resized ones resized, pinned ones kept in front
 /// of everything, ones opened again brought to the front, missing ones closed;
 /// all are redrawn (they show the app's state).
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn sync_popups(st: &mut State, want: &[super::PopupSpec]) {
     let mut k = 0;
     while k < st.popups.len() {
@@ -729,11 +735,13 @@ unsafe fn sync_popups(st: &mut State, want: &[super::PopupSpec]) {
 }
 
 /// Keeps a popup in front of every window (pinned on top), or lets it go behind.
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn set_topmost(h: HWND, on: bool) {
     let after = if on { -1isize } else { -2isize } as HWND; // HWND_TOPMOST / HWND_NOTOPMOST
     SetWindowPos(h, after, 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 /* NOSIZE|NOMOVE|NOACTIVATE */);
 }
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn after_present(st: &mut State, hwnd: HWND, out: &super::FrameOutput) {
     sync_popups(st, &out.popups);
     if out.cursor != st.cursor {
@@ -847,6 +855,7 @@ fn cursor_index(c: Cursor) -> usize {
     }
 }
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn mouse_button(st: &mut State, hwnd: HWND, b: MouseButton, down: bool, l: LPARAM) {
     let (x, y) = (lo_word_i(l), hi_word_i(l));
     if down {
@@ -865,6 +874,7 @@ unsafe fn mouse_button(st: &mut State, hwnd: HWND, b: MouseButton, down: bool, l
 }
 
 /// Input from a popup window goes to the app for that popup; both windows redraw.
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn send_popup(st: &mut State, idx: usize, ev: Event) {
     if st.busy {
         return;
@@ -879,6 +889,7 @@ unsafe fn send_popup(st: &mut State, idx: usize, ev: Event) {
     InvalidateRect(st.hwnd, null(), 0);
 }
 
+// SAFETY: hwnd belongs to our window class; State lifetime outlives the window.
 unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = STATE.with(|s| s.get());
     if ptr.is_null() || (*ptr).busy {
@@ -1024,6 +1035,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
     }
 }
 
+// SAFETY: hwnd belongs to our window class; State lifetime outlives the window.
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let ptr = STATE.with(|s| s.get());
     if ptr.is_null() || (*ptr).busy {

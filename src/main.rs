@@ -275,8 +275,10 @@ fn show_message(msg: &str, ok: bool) {
             fn MessageBoxW(h: *mut std::ffi::c_void, text: *const u16, caption: *const u16, flags: u32) -> i32;
         }
         let w = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
+        let (text, caption) = (w(msg), w("Tiephoid"));
+        // SAFETY: both UTF-16 buffers stay alive for the MessageBoxW call; hwnd is null (no owner).
         unsafe {
-            MessageBoxW(std::ptr::null_mut(), w(msg).as_ptr(), w("Tiephoid").as_ptr(), if ok { 0x40 } else { 0x10 });
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), caption.as_ptr(), if ok { 0x40 } else { 0x10 });
         }
     }
     #[cfg(not(windows))]
@@ -295,6 +297,7 @@ fn attach_console() {
         extern "system" {
             fn AttachConsole(pid: u32) -> i32;
         }
+        // SAFETY: AttachConsole only takes a process id; failure is ignored (no console to attach).
         unsafe {
             AttachConsole(0xFFFF_FFFF); // ATTACH_PARENT_PROCESS
         }

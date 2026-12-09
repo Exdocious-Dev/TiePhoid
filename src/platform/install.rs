@@ -522,6 +522,7 @@ mod win {
     /// Run this program again with administrator rights (the Windows prompt).
     pub fn run_elevated(arg: &str) -> Result<(), String> {
         let me = std::env::current_exe().map_err(|e| e.to_string())?;
+        // SAFETY: Win32 path/registry buffers are sized for the call and stay alive through it.
         let r = unsafe { ShellExecuteW(null_mut(), w("runas").as_ptr(), wp(&me).as_ptr(), w(arg).as_ptr(), null_mut(), 1) };
         if r <= 32 {
             return Err("Windows did not start the installer (permission refused?)".into());
@@ -530,6 +531,7 @@ mod win {
     }
 
     fn set(root: HKEY, key: &str, name: Option<&str>, value: &str) -> Result<(), String> {
+        // SAFETY: Win32 path/registry buffers are sized for the call and stay alive through it.
         unsafe {
             let mut k: HKEY = null_mut();
             let r = RegCreateKeyExW(root, w(key).as_ptr(), 0, null_mut(), 0, KEY_WRITE, null_mut(), &mut k, null_mut());
@@ -586,12 +588,14 @@ mod win {
         if let Some(d) = desk.filter(|_| plan.desktop) {
             let _ = shortcut(exe, &d.join("Tiephoid.lnk"));
         }
+        // SAFETY: Win32 path/registry buffers are sized for the call and stay alive through it.
         unsafe { SHChangeNotify(0x0800_0000 /* SHCNE_ASSOCCHANGED */, 0, std::ptr::null(), std::ptr::null()) };
         Ok(())
     }
 
     pub fn unregister(plan: &super::Plan) -> Result<(), String> {
         let root = if plan.everyone { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+        // SAFETY: Win32 path/registry buffers are sized for the call and stay alive through it.
         unsafe {
             for k in [r"Software\Classes\.tieproj", r"Software\Classes\Tiephoid.Project", r"Software\Classes\Applications\tiephoid.exe", r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tiephoid"] {
                 RegDeleteTreeW(root, w(k).as_ptr());
@@ -630,6 +634,7 @@ mod win {
     }
 
     pub fn delete_on_reboot(p: &Path) {
+        // SAFETY: Win32 path/registry buffers are sized for the call and stay alive through it.
         unsafe {
             MoveFileExW(wp(p).as_ptr(), null_mut(), 4 /* MOVEFILE_DELAY_UNTIL_REBOOT */);
         }
@@ -640,6 +645,7 @@ mod win {
         const CLSID_SHELL_LINK: Guid = Guid(0x0002_1401, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
         const IID_ISHELL_LINK_W: Guid = Guid(0x0002_14F9, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
         const IID_IPERSIST_FILE: Guid = Guid(0x0000_010B, 0, 0, [0xC0, 0, 0, 0, 0, 0, 0, 0x46]);
+        // SAFETY: Win32 path/registry buffers are sized for the call and stay alive through it.
         unsafe {
             CoInitializeEx(null_mut(), 2 /* COINIT_APARTMENTTHREADED */);
             let mut link: *mut c_void = null_mut();

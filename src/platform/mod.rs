@@ -358,6 +358,7 @@ pub fn user_folders() -> Vec<(&'static str, std::path::PathBuf)> {
             ("Videos", Guid(0x18989B1D, 0x99B5, 0x455B, [0x84, 0x1C, 0xAB, 0x7C, 0x74, 0xE4, 0xDD, 0xFC])),
         ];
         for (label, id) in &ids {
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 let mut p: *mut u16 = std::ptr::null_mut();
                 if SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut p) >= 0 && !p.is_null() {

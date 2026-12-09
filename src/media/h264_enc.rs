@@ -1399,7 +1399,9 @@ thread_local! {
 
 /// The encoder shared by the slice threads (see `slices`).
 struct SharedEnc(*mut Encoder);
+// SAFETY: the shared object outlives every worker (joined before drop); each worker writes only its own region.
 unsafe impl Send for SharedEnc {}
+// SAFETY: the shared object outlives every worker (joined before drop); each worker writes only its own region.
 unsafe impl Sync for SharedEnc {}
 
 impl SharedEnc {

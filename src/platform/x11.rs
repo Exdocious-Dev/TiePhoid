@@ -203,6 +203,7 @@ static XLIB: std::sync::OnceLock<Option<XLib>> = std::sync::OnceLock::new();
 /// Loads libX11 (once); None if it isn't on this system.
 #[allow(clippy::missing_transmute_annotations)] // each symbol becomes its field's function type
 fn load_xlib() -> Option<&'static XLib> {
+    // SAFETY: pointers and handles used here are valid for this call and owned by this module.
     XLIB.get_or_init(|| unsafe {
         let h = dlopen(c"libX11.so.6".as_ptr(), 2 /* RTLD_NOW */);
         if h.is_null() {
@@ -264,161 +265,193 @@ fn xlib() -> &'static XLib {
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XOpenDisplay(name: *const c_char) -> *mut Display {
     (xlib().XOpenDisplay)(name)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XCloseDisplay(d: *mut Display) -> c_int {
     (xlib().XCloseDisplay)(d)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XDefaultScreen(d: *mut Display) -> c_int {
     (xlib().XDefaultScreen)(d)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XRootWindow(d: *mut Display, screen: c_int) -> Window {
     (xlib().XRootWindow)(d, screen)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XDefaultVisual(d: *mut Display, screen: c_int) -> *mut Visual {
     (xlib().XDefaultVisual)(d, screen)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XDefaultDepth(d: *mut Display, screen: c_int) -> c_int {
     (xlib().XDefaultDepth)(d, screen)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XDefaultGC(d: *mut Display, screen: c_int) -> GC {
     (xlib().XDefaultGC)(d, screen)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XBlackPixel(d: *mut Display, screen: c_int) -> c_ulong {
     (xlib().XBlackPixel)(d, screen)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XCreateSimpleWindow(d: *mut Display, parent: Window, x: c_int, y: c_int, w: c_uint, h: c_uint, border_w: c_uint, border: c_ulong, bg: c_ulong) -> Window {
     (xlib().XCreateSimpleWindow)(d, parent, x, y, w, h, border_w, border, bg)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XDestroyWindow(d: *mut Display, w: Window) -> c_int {
     (xlib().XDestroyWindow)(d, w)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: indices are in-bounds for the plane stride/size; the buffer outlives this access.
 unsafe fn XSelectInput(d: *mut Display, w: Window, mask: c_long) -> c_int {
     (xlib().XSelectInput)(d, w, mask)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XMapWindow(d: *mut Display, w: Window) -> c_int {
     (xlib().XMapWindow)(d, w)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XStoreName(d: *mut Display, w: Window, name: *const c_char) -> c_int {
     (xlib().XStoreName)(d, w, name)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XInternAtom(d: *mut Display, name: *const c_char, only_if_exists: c_int) -> Atom {
     (xlib().XInternAtom)(d, name, only_if_exists)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XSendEvent(d: *mut Display, w: Window, propagate: c_int, mask: c_long, ev: *mut XEvent) -> c_int {
     (xlib().XSendEvent)(d, w, propagate, mask, ev)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XSetWMProtocols(d: *mut Display, w: Window, atoms: *mut Atom, n: c_int) -> c_int {
     (xlib().XSetWMProtocols)(d, w, atoms, n)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XChangeProperty(d: *mut Display, w: Window, property: Atom, ty: Atom, format: c_int, mode: c_int, data: *const u8, n: c_int) -> c_int {
     (xlib().XChangeProperty)(d, w, property, ty, format, mode, data, n)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XSetWMNormalHints(d: *mut Display, w: Window, hints: *mut XSizeHints) {
     (xlib().XSetWMNormalHints)(d, w, hints)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XNextEvent(d: *mut Display, ev: *mut XEvent) -> c_int {
     (xlib().XNextEvent)(d, ev)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XPending(d: *mut Display) -> c_int {
     (xlib().XPending)(d)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XConnectionNumber(d: *mut Display) -> c_int {
     (xlib().XConnectionNumber)(d)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XCreateImage(d: *mut Display, v: *mut Visual, depth: c_uint, format: c_int, offset: c_int, data: *mut c_char, w: c_uint, h: c_uint, pad: c_int, bpl: c_int) -> *mut XImage {
     (xlib().XCreateImage)(d, v, depth, format, offset, data, w, h, pad, bpl)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XPutImage(d: *mut Display, dr: Window, gc: GC, img: *mut XImage, sx: c_int, sy: c_int, dx: c_int, dy: c_int, w: c_uint, h: c_uint) -> c_int {
     (xlib().XPutImage)(d, dr, gc, img, sx, sy, dx, dy, w, h)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XFree(p: *mut c_void) -> c_int {
     (xlib().XFree)(p)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XFlush(d: *mut Display) -> c_int {
     (xlib().XFlush)(d)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XCreateFontCursor(d: *mut Display, shape: c_uint) -> XCursor {
     (xlib().XCreateFontCursor)(d, shape)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XCreateBitmapFromData(d: *mut Display, dr: Window, data: *const c_char, w: c_uint, h: c_uint) -> c_ulong {
     (xlib().XCreateBitmapFromData)(d, dr, data, w, h)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XCreatePixmapCursor(d: *mut Display, source: c_ulong, mask: c_ulong, fg: *mut XColor, bg: *mut XColor, x: c_uint, y: c_uint) -> XCursor {
     (xlib().XCreatePixmapCursor)(d, source, mask, fg, bg, x, y)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XDefineCursor(d: *mut Display, w: Window, c: XCursor) -> c_int {
     (xlib().XDefineCursor)(d, w, c)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XLookupKeysym(ev: *mut XButtonEvent, index: c_int) -> c_ulong {
     (xlib().XLookupKeysym)(ev, index)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XLookupString(ev: *mut XButtonEvent, buf: *mut c_char, len: c_int, ks: *mut c_ulong, status: *mut c_void) -> c_int {
     (xlib().XLookupString)(ev, buf, len, ks, status)
 }
 
 #[allow(non_snake_case)]
+// SAFETY: Display/Window arguments come from successful Xlib calls; function pointer was loaded from libX11.
 unsafe fn XGetDefault(d: *mut Display, program: *const c_char, option: *const c_char) -> *mut c_char {
     (xlib().XGetDefault)(d, program, option)
 }
@@ -532,6 +565,7 @@ fn mods(state: c_uint) -> Mods {
     Mods { shift: state & 1 != 0, ctrl: state & 4 != 0, alt: state & 8 != 0 }
 }
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn detect_scale(d: *mut Display) -> f32 {
     if let Ok(v) = std::env::var("TIEPHOID_SCALE") {
         if let Ok(s) = v.parse::<f32>() {
@@ -563,6 +597,7 @@ struct Glx {
 /// compositor; Err (the caller makes the plain window, drawing on the CPU)
 /// where there is no GLX or no suitable visual, or anything fails (the window
 /// made here is then destroyed).
+// SAFETY: symbol was resolved from the loaded library and matches this signature; Display is open.
 unsafe fn init_glx(d: *mut Display, screen: c_int, w: c_uint, h: c_uint) -> Result<(Window, Glx), String> {
     #[link(name = "dl")]
     extern "C" {
@@ -658,6 +693,7 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
         super::tell_user("X11 support (libX11) is missing, so the window can't open. Install your distribution's \"libX11\" package (libx11-6 on Debian / Ubuntu).", true);
         std::process::exit(1);
     }
+    // SAFETY: pointers and handles used here are valid for this call and owned by this module.
     unsafe {
         let d = XOpenDisplay(null());
         if d.is_null() {

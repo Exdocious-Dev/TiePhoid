@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** every remaining `unsafe` block, function, and Send/Sync impl now has a SAFETY note (code health C4; comments only).
 - **Fixed:** titles follow the V1 channel while and after clips are moved; partial placed effects (e.g. a blur on only part of a clip) move with their clip instead of staying behind.
 - **Changed:** Subject / tracking controls sit in a content-hugging left | middle | right box (Source/Drives/Follow | Smoothness settings | Framing/Start/End) instead of a tall left stack with a void on the right.
 - **Fixed:** Areas and Captions Bar height Minus / Plus stay visible (chrome fill no longer paints over them).

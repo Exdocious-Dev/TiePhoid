@@ -52,12 +52,15 @@ struct Mf {
     sink_writer: unsafe extern "system" fn(*const u16, P, P, *mut P) -> HRESULT,
 }
 
+// SAFETY: the raw handle/pointer is exclusively owned by this type for its lifetime.
 unsafe impl Send for Mf {}
+// SAFETY: the raw handle/pointer is exclusively owned by this type for its lifetime.
 unsafe impl Sync for Mf {}
 
 #[allow(clippy::missing_transmute_annotations)] // each pointer becomes its field's function type
 fn mf() -> Option<&'static Mf> {
     static MF: std::sync::OnceLock<Option<Mf>> = std::sync::OnceLock::new();
+    // SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
     MF.get_or_init(|| unsafe {
         let load = |n: &str| {
             let w: Vec<u16> = n.encode_utf16().chain(Some(0)).collect();
@@ -114,6 +117,7 @@ pub fn hardware_codecs() -> Vec<(String, String)> {
     }
     type EnumEx = unsafe extern "system" fn(GUID, u32, *const TypeInfo, *const TypeInfo, *mut *mut P, *mut u32) -> HRESULT;
     let mut out = Vec::new();
+    // SAFETY: pointers and handles used here are valid for this call and owned by this module.
     unsafe {
         let w: Vec<u16> = "mfplat.dll".encode_utf16().chain(Some(0)).collect();
         let plat = LoadLibraryW(w.as_ptr());
@@ -161,40 +165,51 @@ pub fn available() -> bool {
     mf().is_some()
 }
 
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn MFStartup(version: u32, flags: u32) -> HRESULT {
     mf().map_or(MF_MISSING, |m| (m.startup)(version, flags))
 }
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn MFCreateAttributes(attrs: *mut P, size: u32) -> HRESULT {
     mf().map_or(MF_MISSING, |m| (m.create_attributes)(attrs, size))
 }
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn MFCreateMediaType(t: *mut P) -> HRESULT {
     mf().map_or(MF_MISSING, |m| (m.create_media_type)(t))
 }
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn MFCreateSample(s: *mut P) -> HRESULT {
     mf().map_or(MF_MISSING, |m| (m.create_sample)(s))
 }
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn MFCreateMemoryBuffer(len: u32, b: *mut P) -> HRESULT {
     mf().map_or(MF_MISSING, |m| (m.create_memory_buffer)(len, b))
 }
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn MFCreateAsyncResult(object: P, callback: P, state: P, result: *mut P) -> HRESULT {
     mf().map_or(MF_MISSING, |m| (m.create_async_result)(object, callback, state, result))
 }
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn MFInvokeCallback(result: P) -> HRESULT {
     mf().map_or(MF_MISSING, |m| (m.invoke_callback)(result))
 }
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn MFCreateSourceReaderFromURL(url: *const u16, attrs: P, reader: *mut P) -> HRESULT {
     mf().map_or(MF_MISSING, |m| (m.source_reader)(url, attrs, reader))
 }
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn MFCreateSinkWriterFromURL(url: *const u16, stream: P, attrs: P, w: *mut P) -> HRESULT {
     mf().map_or(MF_MISSING, |m| (m.sink_writer)(url, stream, attrs, w))
 }
 
 /// Method `idx` of a COM object's vtable.
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 pub unsafe fn method<F: Copy>(obj: P, idx: usize) -> F {
     let vtbl = *(obj as *const *const usize);
     let f = *vtbl.add(idx);
     std::mem::transmute_copy::<usize, F>(&f)
 }
+// SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
 pub unsafe fn release(obj: P) {
     if !obj.is_null() {
         let f: unsafe extern "system" fn(P) -> u32 = method(obj, 2);
@@ -215,19 +230,23 @@ pub const GET_UINT64: usize = 8;
 pub const SET_UINT32: usize = 21;
 pub const SET_GUID: usize = 24;
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 pub unsafe fn set_u32(a: P, key: &GUID, v: u32) -> HRESULT {
     let f: unsafe extern "system" fn(P, *const GUID, u32) -> HRESULT = method(a, SET_UINT32);
     f(a, key, v)
 }
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 pub unsafe fn set_guid(a: P, key: &GUID, v: &GUID) -> HRESULT {
     let f: unsafe extern "system" fn(P, *const GUID, *const GUID) -> HRESULT = method(a, SET_GUID);
     f(a, key, v)
 }
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 pub unsafe fn get_u32(a: P, key: &GUID) -> Option<u32> {
     let f: unsafe extern "system" fn(P, *const GUID, *mut u32) -> HRESULT = method(a, GET_UINT32);
     let mut v = 0;
     (f(a, key, &mut v) >= 0).then_some(v)
 }
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 pub unsafe fn get_u64(a: P, key: &GUID) -> Option<u64> {
     let f: unsafe extern "system" fn(P, *const GUID, *mut u64) -> HRESULT = method(a, GET_UINT64);
     let mut v = 0;
@@ -236,6 +255,7 @@ pub unsafe fn get_u64(a: P, key: &GUID) -> Option<u64> {
 
 pub const SET_UNKNOWN: usize = 27;
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 pub unsafe fn set_unknown(a: P, key: &GUID, v: P) -> HRESULT {
     let f: unsafe extern "system" fn(P, *const GUID, P) -> HRESULT = method(a, SET_UNKNOWN);
     f(a, key, v)
@@ -248,9 +268,11 @@ pub unsafe fn set_unknown(a: P, key: &GUID, v: P) -> HRESULT {
 /// there is no such device (or TIEPHOID_NO_D3D is set): callers go on without.
 pub fn dxgi_manager() -> Option<P> {
     static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    // SAFETY: pointers and handles used here are valid for this call and owned by this module.
     M.get_or_init(|| unsafe { make_dxgi_manager() }).map(|p| p as P)
 }
 
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn make_dxgi_manager() -> Option<usize> {
     if std::env::var_os("TIEPHOID_NO_D3D").is_some() {
         return None;

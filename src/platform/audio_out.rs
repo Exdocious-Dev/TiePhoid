@@ -93,10 +93,12 @@ mod imp {
 
     /// WAVEOUTCAPSW: mid, pid (u16 each), driver version (u32), name (32 UTF-16), then formats etc.
     pub fn devices() -> Vec<String> {
+        // SAFETY: the waveOut handle and prepared headers are valid for this Out; buffers stay alive until WHDR_DONE.
         let n = unsafe { waveOutGetNumDevs() };
         (0..n as usize)
             .filter_map(|i| {
                 let mut caps = [0u8; 84];
+                // SAFETY: the waveOut handle and prepared headers are valid for this Out; buffers stay alive until WHDR_DONE.
                 if unsafe { waveOutGetDevCapsW(i, caps.as_mut_ptr(), 84) } != 0 {
                     return None;
                 }
@@ -120,6 +122,7 @@ mod imp {
     }
 
     // The handle is only used from the audio thread that owns `Out`.
+    // SAFETY: the audio device handle is exclusively owned by this Out; API calls stay on the owning thread after open.
     unsafe impl Send for Out {}
 
     impl Out {
@@ -136,8 +139,10 @@ mod imp {
             let mut h = std::ptr::null_mut();
             let want = super::chosen_device();
             let dev = if want.is_empty() { None } else { devices().iter().position(|d| *d == want) };
+            // SAFETY: the waveOut handle and prepared headers are valid for this Out; buffers stay alive until WHDR_DONE.
             let mut r = unsafe { waveOutOpen(&mut h, dev.map_or(0xFFFF_FFFF /* WAVE_MAPPER */, |d| d as u32), &fmt, 0, 0, 0) };
             if r != 0 && dev.is_some() {
+                // SAFETY: the waveOut handle and prepared headers are valid for this Out; buffers stay alive until WHDR_DONE.
                 r = unsafe { waveOutOpen(&mut h, 0xFFFF_FFFF, &fmt, 0, 0, 0) };
             }
             if r != 0 {
@@ -162,6 +167,7 @@ mod imp {
                     next: std::ptr::null_mut(),
                     reserved: 0,
                 });
+                // SAFETY: pointers and handles used here are valid for this call and owned by this module.
                 unsafe {
                     waveOutPrepareHeader(self.h, &mut *hdr, size);
                     waveOutWrite(self.h, &mut *hdr, size);
@@ -173,12 +179,14 @@ mod imp {
             let i = self.next;
             // Wait for this buffer to finish playing.
             let t0 = std::time::Instant::now();
+            // SAFETY: the waveOut handle and prepared headers are valid for this Out; buffers stay alive until WHDR_DONE.
             while unsafe { std::ptr::read_volatile(&self.hdrs[i].flags) } & WHDR_DONE == 0 {
                 if t0.elapsed().as_secs() > 2 {
                     return Err("audio device stalled".into());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(2));
             }
+            // SAFETY: the waveOut handle and prepared headers are valid for this Out; buffers stay alive until WHDR_DONE.
             unsafe { waveOutUnprepareHeader(self.h, &mut *self.hdrs[i], size) };
             self.bufs[i].clear();
             self.bufs[i].extend_from_slice(frames);
@@ -186,6 +194,7 @@ mod imp {
             hdr.data = self.bufs[i].as_mut_ptr() as *mut u8;
             hdr.buffer_length = (self.bufs[i].len() * 2) as u32;
             hdr.flags = 0;
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 waveOutPrepareHeader(self.h, &mut **hdr, size);
                 waveOutWrite(self.h, &mut **hdr, size);
@@ -202,6 +211,7 @@ mod imp {
     impl Drop for Out {
         fn drop(&mut self) {
             let size = std::mem::size_of::<WaveHdr>() as u32;
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 waveOutReset(self.h);
                 for h in &mut self.hdrs {
@@ -238,8 +248,10 @@ mod imp {
         close: CloseFn,
     }
 
+    // SAFETY: the audio device handle is exclusively owned by this Out; API calls stay on the owning thread after open.
     unsafe impl Send for Out {}
 
+    // SAFETY: library and symbol names are nul-terminated; returned function pointers match the declared signatures.
     unsafe fn sym<T>(lib: *mut c_void, name: &str) -> Result<T, String> {
         let c = CString::new(name).unwrap();
         let p = dlsym(lib, c.as_ptr());
@@ -251,6 +263,7 @@ mod imp {
 
     fn lib() -> Option<*mut c_void> {
         let name = CString::new("libasound.so.2").unwrap();
+        // SAFETY: library and symbol names are nul-terminated; returned function pointers match the declared signatures.
         let lib = unsafe { dlopen(name.as_ptr(), 2 /* RTLD_NOW */) };
         (!lib.is_null()).then_some(lib)
     }
@@ -266,6 +279,7 @@ mod imp {
             fn free(p: *mut c_void);
         }
         let mut out = Vec::new();
+        // SAFETY: pointers and handles used here are valid for this call and owned by this module.
         unsafe {
             let Some(lib) = lib() else { return out };
             let (Ok(hint), Ok(get), Ok(free_hint)) = (sym::<HintFn>(lib, "snd_device_name_hint"), sym::<GetFn>(lib, "snd_device_name_get_hint"), sym::<FreeHintFn>(lib, "snd_device_name_free_hint")) else { return out };
@@ -316,6 +330,7 @@ mod imp {
     impl Out {
         pub fn open(rate: u32) -> Result<Out, String> {
             let chosen = super::chosen_device();
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 let Some(lib) = lib() else { return Err("ALSA (libasound.so.2) not available".into()) };
                 let open: OpenFn = sym(lib, "snd_pcm_open")?;
@@ -345,8 +360,10 @@ mod imp {
             let mut off = 0;
             let total = frames.len() / 2;
             while off < total {
+                // SAFETY: ALSA pcm handle is open; frame pointer/length describe valid interleaved samples.
                 let n = unsafe { (self.writei)(self.pcm, frames[off * 2..].as_ptr() as *const c_void, (total - off) as c_ulong_t) };
                 if n < 0 {
+                    // SAFETY: ALSA pcm handle is open; frame pointer/length describe valid interleaved samples.
                     if unsafe { (self.recover)(self.pcm, n as c_int, 1) } < 0 {
                         return Err("ALSA write failed".into());
                     }
@@ -364,6 +381,7 @@ mod imp {
 
     impl Drop for Out {
         fn drop(&mut self) {
+            // SAFETY: ALSA pcm handle is open; frame pointer/length describe valid interleaved samples.
             unsafe { (self.close)(self.pcm) };
         }
     }

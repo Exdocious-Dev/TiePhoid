@@ -652,7 +652,9 @@ pub fn decode_slice_segment(sps: &Sps, pps: &Pps, sh: &SliceHeader, data: &[u8],
 /// parts of its own CTBs (and its own residual buffer), and reads the rows above
 /// only where they are already done.
 struct SharedState(*mut PicState);
+// SAFETY: the shared object outlives every worker (joined before drop); each worker writes only its own region.
 unsafe impl Send for SharedState {}
+// SAFETY: the shared object outlives every worker (joined before drop); each worker writes only its own region.
 unsafe impl Sync for SharedState {}
 
 impl SharedState {
@@ -1297,13 +1299,16 @@ struct Planes {
     w: [usize; 3],
     h: [usize; 3],
 }
+// SAFETY: pointers into picture planes that outlive the worker threads; writers touch only disjoint samples ordered by progress.
 unsafe impl Send for Planes {}
+// SAFETY: pointers into picture planes that outlive the worker threads; writers touch only disjoint samples ordered by progress.
 unsafe impl Sync for Planes {}
 
 impl Planes {
     #[inline]
     fn get(&self, c: usize, x: usize, y: usize) -> u16 {
         debug_assert!(x < self.w[c] && y < self.h[c]);
+        // SAFETY: indices are in-bounds for the plane stride/size; the buffer outlives this access.
         unsafe { *self.p[c].add(y * self.w[c] + x) }
     }
     /// A row to write: threads only ever write rows of their own blocks (the
@@ -1312,6 +1317,7 @@ impl Planes {
     #[allow(clippy::mut_from_ref)]
     fn row_mut(&self, c: usize, x: usize, y: usize, n: usize) -> &mut [u16] {
         debug_assert!(x + n <= self.w[c] && y < self.h[c]);
+        // SAFETY: indices are in-bounds for the plane stride/size; the buffer outlives this access.
         unsafe { std::slice::from_raw_parts_mut(self.p[c].add(y * self.w[c] + x), n) }
     }
 }

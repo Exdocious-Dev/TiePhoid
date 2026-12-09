@@ -290,6 +290,7 @@ mod win {
     const BUF_UNLOCK: usize = 4;
     const BUF_SET_CURRENT_LENGTH: usize = 6;
 
+    // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
     unsafe fn set_u64(a: P, key: &GUID, v: u64) -> HRESULT {
         let f: unsafe extern "system" fn(P, *const GUID, u64) -> HRESULT = method(a, SET_UINT64);
         f(a, key, v)
@@ -308,14 +309,17 @@ mod win {
         nv12: Vec<u8>,
     }
 
+    // SAFETY: the raw handle/pointer is exclusively owned by this type for its lifetime.
     unsafe impl Send for Writer {}
 
     impl Drop for Writer {
         fn drop(&mut self) {
+            // SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
             unsafe { release(self.w) };
         }
     }
 
+    // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
     unsafe fn media_type() -> Result<P, String> {
         let mut t: P = null_mut();
         check(MFCreateMediaType(&mut t), "MFCreateMediaType")?;
@@ -328,6 +332,7 @@ mod win {
             if !s.width.is_multiple_of(2) || !s.height.is_multiple_of(2) || s.width == 0 || s.height == 0 {
                 return Err("the export size must be even".into());
             }
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 CoInitializeEx(null_mut(), 0);
                 check(MFStartup(0x0002_0070, 0), "MFStartup")?;
@@ -402,6 +407,7 @@ mod win {
         }
 
         /// A sample holding `bytes`, at time `t` for `d` (100 ns units).
+        // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
         unsafe fn write(&mut self, stream: u32, bytes: &[u8], t: i64, d: i64) -> Result<(), String> {
             let mut buf: P = null_mut();
             check(MFCreateMemoryBuffer(bytes.len() as u32, &mut buf), "MFCreateMemoryBuffer")?;
@@ -456,12 +462,14 @@ mod win {
             }
             let (t, t1) = (self.frame_time(n), self.frame_time(n + 1));
             let data = std::mem::take(&mut self.nv12);
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             let r = unsafe { self.write(self.video, &data, t, t1 - t) };
             self.nv12 = data;
             r
         }
 
         pub fn finish(self) -> Result<(), String> {
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 let fin: unsafe extern "system" fn(P) -> HRESULT = method(self.w, SW_FINALIZE);
                 check(fin(self.w), "finishing the file")?;

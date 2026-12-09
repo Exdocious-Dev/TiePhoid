@@ -95,6 +95,7 @@ mod win {
     }
 
     /// The source reader's index of the `n`th audio stream.
+    // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
     unsafe fn nth_audio(r: P, n: usize) -> Option<u32> {
         let native: unsafe extern "system" fn(P, u32, u32, *mut P) -> HRESULT = method(r, SR_GET_NATIVE_MEDIA_TYPE);
         let mut seen = 0;
@@ -119,14 +120,17 @@ mod win {
 
     impl Drop for Reader {
         fn drop(&mut self) {
+            // SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
             unsafe { release(self.r) };
         }
     }
 
+    // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
     unsafe fn open(path: &Path) -> Result<Reader, String> {
         open_nth(path, None)
     }
 
+    // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
     unsafe fn open_nth(path: &Path, nth: Option<usize>) -> Result<Reader, String> {
         use std::os::windows::ffi::OsStrExt;
         CoInitializeEx(null_mut(), 0);
@@ -181,6 +185,7 @@ mod win {
         Ok(reader)
     }
 
+    // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
     unsafe fn duration(r: &Reader) -> f64 {
         let f: unsafe extern "system" fn(P, u32, *const GUID, *mut PropVariant) -> HRESULT = method(r.r, SR_GET_PRESENTATION_ATTRIBUTE);
         let mut pv = PropVariant { vt: 0, r: [0; 3], val: 0, pad: 0 };
@@ -192,6 +197,7 @@ mod win {
     }
 
     pub fn probe(path: &Path) -> Result<(f64, u32, u16), String> {
+        // SAFETY: pointers and handles used here are valid for this call and owned by this module.
         unsafe {
             let r = open(path)?;
             Ok((duration(&r), r.rate, r.channels))
@@ -203,6 +209,7 @@ mod win {
     }
 
     pub fn decode_with(path: &Path, nth: Option<usize>, progress: &dyn Fn(f64)) -> Result<(u32, u16, Vec<i16>), String> {
+        // SAFETY: pointers and handles used here are valid for this call and owned by this module.
         unsafe {
             let r = open_nth(path, nth)?;
             let dur = duration(&r).max(0.001);

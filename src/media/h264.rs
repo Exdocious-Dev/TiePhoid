@@ -613,6 +613,8 @@ struct Buf<T> {
     p: *mut T,
     n: usize,
 }
+// SAFETY: the heap buffer is exclusively owned by this Buf; T: Send so moving the
+// pointer between threads is sound; Sync needs T: Sync for shared reads of finished rows.
 unsafe impl<T: Send> Send for Buf<T> {}
 unsafe impl<T: Send + Sync> Sync for Buf<T> {}
 
@@ -628,7 +630,12 @@ impl<T> Buf<T> {
     }
     /// The writing side, for the picture's own `Pic` (which keeps the
     /// RefPic, and so the buffer, alive as long as the slice is used).
+    ///
+    /// # Safety
+    /// Caller must not use the returned slice after `self` (or its owning Pic) is
+    /// dropped, and must not alias it with another mutable view of the same Buf.
     unsafe fn slice_mut(&self) -> &'static mut [T] {
+        // SAFETY: see method # Safety; buffer length is `n` from `new`.
         unsafe { std::slice::from_raw_parts_mut(self.p, self.n) }
     }
 }
@@ -1762,11 +1769,14 @@ fn decode_picture(mut pic: Pic, jobs: Vec<SliceJob>, sps: &Sps, light: bool) -> 
 
 /// The picture written by its slices side by side (see decode_picture).
 struct PicMut(*mut Pic);
+// SAFETY: the Pic outlives every slice thread (joined before drop); each slice
+// only writes its own macroblocks / publishes progress before others read them.
 unsafe impl Send for PicMut {}
 unsafe impl Sync for PicMut {}
 
 /// The picture shared with its deblocking thread (see decode_picture).
 struct PicPtr(*const Pic);
+// SAFETY: the Pic outlives the deblock thread; readers only see rows published finished.
 unsafe impl Send for PicPtr {}
 unsafe impl Sync for PicPtr {}
 
@@ -5390,6 +5400,8 @@ fn boundary_strength(pic: &Pic, pm: usize, qm: usize, gp: usize, gq: usize, mb_e
 struct DeblockPlanes {
     p: [(*mut Px, usize); 3],
 }
+// SAFETY: pointers into the picture's plane buffers that outlive deblocking;
+// wavefront order keeps concurrent writers on disjoint samples (see get()).
 unsafe impl Send for DeblockPlanes {}
 unsafe impl Sync for DeblockPlanes {}
 

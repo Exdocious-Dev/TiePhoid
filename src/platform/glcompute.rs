@@ -27,6 +27,7 @@ macro_rules! gl_fns {
     ($($(#[$m:meta])* $name:ident : fn($($arg:ty),*) $(-> $ret:ty)?;)*) => {
         pub struct Fns { $($(#[$m])* pub $name: unsafe extern "system" fn($($arg),*) $(-> $ret)?,)* }
         impl Fns {
+            // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
             unsafe fn load(load: &dyn Fn(&str) -> *const c_void) -> Result<Fns, String> {
                 Ok(Fns { $($(#[$m])* $name: {
                     let p = load(stringify!($name));
@@ -102,17 +103,20 @@ fn copy_from_mapped(src: *const u8, out: &mut [u8]) {
             let base = src as usize;
             std::thread::scope(|sc| {
                 for (k, part) in out.chunks_mut(chunk.max(64)).enumerate() {
+                    // SAFETY: source and destination lengths match; regions do not overlap; mapping/buffers stay alive for the copy.
                     sc.spawn(move || unsafe { stream_copy((base + k * chunk) as *const u8, part) });
                 }
             });
             return;
         }
     }
+    // SAFETY: source and destination lengths match; regions do not overlap; mapping/buffers stay alive for the copy.
     unsafe { std::ptr::copy_nonoverlapping(src, out.as_mut_ptr(), out.len()) };
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse4.1")]
+// SAFETY: source and destination lengths match; regions do not overlap; mapping/buffers stay alive for the copy.
 unsafe fn stream_copy(src: *const u8, out: &mut [u8]) {
     use std::arch::x86_64::{__m128i, _mm_storeu_si128, _mm_stream_load_si128};
     let n = out.len();
@@ -157,6 +161,7 @@ pub struct Gl {
 #[cfg(windows)]
 impl Drop for Gl {
     fn drop(&mut self) {
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             let (hwnd, dc, ctx) = self.ctx;
             win::wglMakeCurrent(std::ptr::null_mut(), std::ptr::null_mut());
@@ -202,6 +207,7 @@ impl Gl {
     /// An OpenGL context current on this thread (all calls must stay on it).
     pub fn new() -> Result<Gl, String> {
         #[cfg(windows)]
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             use win::*;
             let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
@@ -259,6 +265,7 @@ impl Gl {
     }
 
     pub fn program(&self, src: &str, uniforms: &[&str]) -> Result<Prog, String> {
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             let f = &self.f;
             let sh = (f.glCreateShader)(GL_COMPUTE_SHADER);
@@ -295,6 +302,7 @@ impl Gl {
     }
 
     pub fn buffer(&self, len: usize) -> Buf {
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             let mut id = 0;
             (self.f.glGenBuffers)(1, &mut id);
@@ -307,6 +315,7 @@ impl Gl {
     /// Make sure `b` holds at least `len` values (contents are lost when it grows).
     pub fn ensure(&self, b: &mut Buf, len: usize) {
         if b.len < len {
+            // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
             unsafe { (self.f.glDeleteBuffers)(1, &b.id) };
             *b = self.buffer(len + len / 4);
         }
@@ -316,6 +325,7 @@ impl Gl {
     /// driver has it; plain buffers can end up in system memory).
     pub fn buffer_local(&self, len: usize) -> Buf {
         let Some(st) = &self.st else { return self.buffer(len) };
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             let mut id = 0;
             (self.f.glGenBuffers)(1, &mut id);
@@ -328,6 +338,7 @@ impl Gl {
     /// A buffer the CPU writes directly (mapped once); None without GL 4.4.
     pub fn write_buffer(&self, len: usize) -> Option<WriteBuf> {
         let st = self.st.as_ref()?;
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             let mut id = 0;
             (self.f.glGenBuffers)(1, &mut id);
@@ -346,6 +357,7 @@ impl Gl {
     /// A buffer the CPU reads directly (mapped once); None without GL 4.4.
     pub fn read_buffer(&self, len: usize) -> Option<ReadBuf> {
         let st = self.st.as_ref()?;
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             let mut id = 0;
             (self.f.glGenBuffers)(1, &mut id);
@@ -364,6 +376,7 @@ impl Gl {
     /// Waits for the card and reads `out.len()` bytes that shaders wrote into `rb`.
     pub fn read_mapped(&self, rb: &ReadBuf, out: &mut [u8]) {
         let n = out.len().min(rb.buf.len * 4);
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             (self.f.glMemoryBarrier)(GL_ALL_BARRIER_BITS);
             (self.f.glFinish)();
@@ -372,6 +385,7 @@ impl Gl {
     }
 
     pub fn upload<T: Copy>(&self, b: &Buf, at: usize, data: &[T]) {
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             (self.f.glBindBuffer)(GL_SHADER_STORAGE_BUFFER, b.id);
             (self.f.glBufferSubData)(GL_SHADER_STORAGE_BUFFER, (at * 4) as isize, std::mem::size_of_val(data) as isize, data.as_ptr() as *const c_void);
@@ -379,6 +393,7 @@ impl Gl {
     }
 
     pub fn download(&self, b: &Buf, at: usize, out: &mut [f32]) {
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             (self.f.glMemoryBarrier)(GL_ALL_BARRIER_BITS);
             (self.f.glBindBuffer)(GL_SHADER_STORAGE_BUFFER, b.id);
@@ -388,6 +403,7 @@ impl Gl {
 
     /// Run `p` over `groups` work groups with buffers bound to 0.. in order.
     pub fn run(&self, p: &Prog, bufs: &[&Buf], ints: &[(&str, i32)], floats: &[(&str, f32)], groups: (u32, u32, u32)) {
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             let f = &self.f;
             (f.glUseProgram)(p.id);
@@ -410,12 +426,14 @@ impl Gl {
     }
 
     pub fn finish(&self) {
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe { (self.f.glFinish)() };
     }
 
     /// Frees a buffer.
     pub fn free(&self, b: &mut Buf) {
         if b.id != 0 {
+            // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
             unsafe { (self.f.glDeleteBuffers)(1, &b.id) };
             b.id = 0;
             b.len = 0;
@@ -424,6 +442,7 @@ impl Gl {
 
     /// Reads `out.len()` bytes from the start of `b`.
     pub fn download_bytes(&self, b: &Buf, out: &mut [u8]) {
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe {
             (self.f.glMemoryBarrier)(GL_ALL_BARRIER_BITS);
             (self.f.glBindBuffer)(GL_SHADER_STORAGE_BUFFER, b.id);

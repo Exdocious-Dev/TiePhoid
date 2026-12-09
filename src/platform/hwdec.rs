@@ -413,6 +413,7 @@ mod win {
     }
 
     // The reader is created and used on one worker thread at a time.
+    // SAFETY: the COM reader pointer is exclusively owned here and released on Drop.
     unsafe impl Send for Reader {}
 
     impl Drop for Reader {
@@ -430,6 +431,7 @@ mod win {
             }
             if super::sync_close() {
                 let _gate = super::HW_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
                 unsafe { release(p as P) };
                 return;
             }
@@ -438,9 +440,11 @@ mod win {
                 let (tx, rx) = channel::<usize>();
                 std::thread::spawn(move || {
                     // The same (multithreaded) COM apartment the readers were made in.
+                    // SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
                     unsafe { CoInitializeEx(null_mut(), 0) };
                     for p in rx {
                         let _gate = super::HW_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                        // SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
                         unsafe { release(p as P) };
                     }
                 });
@@ -449,6 +453,7 @@ mod win {
             let sent = tx.lock().map(|t| t.send(p).is_ok()).unwrap_or(false);
             if !sent {
                 let _gate = super::HW_GATE.lock().unwrap_or_else(|e| e.into_inner());
+                // SAFETY: COM pointers follow Media Foundation ownership rules; released exactly once on Drop or after the call returns.
                 unsafe { release(p as P) };
             }
         }
@@ -469,6 +474,7 @@ mod win {
 
         fn open_with(path: &Path, d3d: Option<P>) -> Result<Reader, String> {
             use std::os::windows::ffi::OsStrExt;
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 // COM on this thread (S_FALSE / RPC_E_CHANGED_MODE are fine).
                 CoInitializeEx(null_mut(), 0);
@@ -509,6 +515,7 @@ mod win {
             }
         }
 
+        // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
         unsafe fn refresh_type(&mut self) -> Result<(), String> {
             let get: unsafe extern "system" fn(P, u32, *mut P) -> HRESULT = method(self.reader, SR_GET_CURRENT_MEDIA_TYPE);
             let mut mt: P = null_mut();
@@ -521,6 +528,7 @@ mod win {
         }
 
         pub fn seek(&mut self, t: f64) -> Result<(), String> {
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 let pv = PropVariant { vt: 20 /* VT_I8 */, r: [0; 3], val: (t.max(0.0) * 1e7) as i64, pad: 0 };
                 let f: unsafe extern "system" fn(P, *const GUID, *const PropVariant) -> HRESULT = method(self.reader, SR_SET_CURRENT_POSITION);
@@ -529,6 +537,7 @@ mod win {
         }
 
         pub fn next(&mut self, w: usize, h: usize) -> Result<Option<(f64, super::Frame)>, String> {
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 loop {
                     let read: unsafe extern "system" fn(P, u32, u32, *mut u32, *mut u32, *mut i64, *mut P) -> HRESULT =
@@ -555,6 +564,7 @@ mod win {
             }
         }
 
+        // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
         unsafe fn sample_to_frame(&self, sample: P, w: usize, h: usize) -> Result<super::Frame, String> {
             let conv: unsafe extern "system" fn(P, *mut P) -> HRESULT = method(sample, SAMPLE_CONVERT_TO_CONTIGUOUS);
             let mut buf: P = null_mut();

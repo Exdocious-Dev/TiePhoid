@@ -54,6 +54,7 @@ macro_rules! gl_fns {
         #[allow(non_snake_case)]
         struct Fns { $($name: unsafe extern "system" fn($($arg),*) $(-> $ret)?,)* }
         impl Fns {
+            // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
             unsafe fn load(load: &dyn Fn(&str) -> *const c_void) -> Result<Fns, String> {
                 Ok(Fns { $($name: {
                     let p = load(stringify!($name));
@@ -149,6 +150,7 @@ pub struct GlRenderer {
     pub name: String,
 }
 
+// SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
 unsafe fn cstr(p: *const u8) -> String {
     if p.is_null() {
         String::new()
@@ -159,6 +161,7 @@ unsafe fn cstr(p: *const u8) -> String {
 
 impl GlRenderer {
     /// Create the renderer on the current context.
+    // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
     pub unsafe fn new(load: &dyn Fn(&str) -> *const c_void) -> Result<GlRenderer, String> {
         let f = Fns::load(load)?;
         let vendor = cstr((f.glGetString)(GL_VENDOR));
@@ -192,6 +195,7 @@ impl GlRenderer {
         Ok(r)
     }
 
+    // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
     unsafe fn tex_params(&self, filter: GLint) {
         let f = &self.f;
         (f.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
@@ -200,6 +204,7 @@ impl GlRenderer {
         (f.glTexParameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
 
+    // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
     unsafe fn upload_video(&mut self, o: &VideoOverlay) {
         let id = o.frame.id;
         if let Some(v) = self.videos.get_mut(&id) {
@@ -233,6 +238,7 @@ impl GlRenderer {
     }
 
     /// Composite one frame: video quads first, then the UI with alpha.
+    // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
     pub unsafe fn render(&mut self, canvas: &Canvas, video: &[VideoOverlay]) {
         let (w, h) = (canvas.width(), canvas.height());
         let f = &self.f;
@@ -315,6 +321,7 @@ impl GlRenderer {
     }
 }
 
+// SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
 unsafe fn compile(f: &Fns, kind: GLenum, src: &str) -> Result<GLuint, String> {
     let s = (f.glCreateShader)(kind);
     let c = CString::new(src).unwrap();
@@ -332,6 +339,7 @@ unsafe fn compile(f: &Fns, kind: GLenum, src: &str) -> Result<GLuint, String> {
     Ok(s)
 }
 
+// SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
 unsafe fn link(f: &Fns, vs: &str, fs: &str) -> Result<GLuint, String> {
     let p = (f.glCreateProgram)();
     (f.glAttachShader)(p, compile(f, GL_VERTEX_SHADER, vs)?);

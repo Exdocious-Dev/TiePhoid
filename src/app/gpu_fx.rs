@@ -940,6 +940,7 @@ impl GpuFx {
                     let step = d.len().div_ceil(parts).max(1);
                     for (k, part) in d.chunks(step).enumerate() {
                         let dst = base + (o + k * step) * 2;
+                        // SAFETY: source and destination lengths match; regions do not overlap; mapping/buffers stay alive for the copy.
                         sc.spawn(move || unsafe { std::ptr::copy_nonoverlapping(part.as_ptr(), dst as *mut u16, part.len()) });
                     }
                 }

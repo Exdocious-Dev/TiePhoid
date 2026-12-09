@@ -2514,6 +2514,7 @@ fn hfilter_row(src: &[u16], hf: &[i16; 8], r0: i32, round0: u32, out: &mut [i32]
 /// outputs it wrote (a multiple of 8).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
+// SAFETY: only called when the CPU has AVX2; reads/writes stay inside the checked buffers.
 unsafe fn hfilter_row_avx2(src: &[u16], hf: &[i16; 8], r0: i32, round0: u32, out: &mut [i32]) -> usize {
     use std::arch::x86_64::*;
     let w = out.len() & !7;

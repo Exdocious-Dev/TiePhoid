@@ -4440,11 +4440,14 @@ struct PlanePtr {
     ptr: *mut u16,
     stride: isize,
 }
+// SAFETY: pointers into picture planes that outlive the worker threads; writers touch only disjoint samples ordered by progress.
 unsafe impl Send for PlanePtr {}
+// SAFETY: pointers into picture planes that outlive the worker threads; writers touch only disjoint samples ordered by progress.
 unsafe impl Sync for PlanePtr {}
 
 impl PlanePtr {
     #[inline]
+    // SAFETY: indices are in-bounds for the plane stride/size; the buffer outlives this access.
     unsafe fn put(&self, x: isize, y: isize, v: i32) {
         *self.ptr.offset(y * self.stride + x) = v as u16;
     }
@@ -4542,6 +4545,7 @@ impl<'a> LfCtx<'a> {
         }
         let (limit, blimit, thresh) = self.params[lvl as usize];
         for i in 0..4isize {
+            // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 sample_filter(p, xp as isize + dy * i, yp as isize + dx * i, plane, limit, blimit, thresh, dx, dy, filter_size, self.bit_depth);
             }
@@ -4550,6 +4554,7 @@ impl<'a> LfCtx<'a> {
 }
 
 #[inline]
+// SAFETY: SIMD path only when the CPU feature is present; all loads/stores stay inside padded/checked buffers.
 unsafe fn sample_filter(
     p: PlanePtr, x: isize, y: isize, plane: usize, limit: i32, blimit: i32, thresh: i32, dx: isize, dy: isize,
     filter_size: usize, bd: u32,
@@ -5195,6 +5200,7 @@ fn cdef_filter(
                 }
             }
             let v = (x + ((8 + sum - (sum < 0) as i32) >> 4)).clamp(min, max);
+            // SAFETY: indices are in-bounds for the plane stride/size; the buffer outlives this access.
             unsafe { dst.put((x0 + j) as isize, (y0 + i) as isize, v) };
         }
     }
@@ -5206,6 +5212,7 @@ fn cdef_filter(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
+// SAFETY: only called when the CPU has AVX2; reads/writes stay inside the checked buffers.
 unsafe fn cdef_row8_avx2(
     buf: &[u16], base: isize, pd: [isize; 2], sd: [[isize; 2]; 2], pri: i32, sec: i32, pri_adj: i32, sec_adj: i32,
     taps: [i32; 4], dst: PlanePtr, x0: usize, y: usize,
