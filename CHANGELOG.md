@@ -5,6 +5,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 ## [Unreleased]
 
 - **Changed:** undo snapshots share the recogniser word list through an `Arc` until an edit changes it (C7), so long talking edits stop copying tens of megabytes on every step.
+- **Changed:** Clippy large-enum leftovers (C1): proxy writer `Out::Mp4` boxes the MP4 writer; the encoder’s local Pick enum keeps `Copy` with an allow note.
 - **Changed:** the opt-in multi-clip export smoke test uses `../samples/Sample_1.mkv` instead of a hard-coded personal Videos path.
 - **Changed:** VP9 tile columns decode on their own threads when a frame has more than one column (shared planes / mode-info; bit-exact vs ffmpeg on a 4-column 720p stream).
 - **Changed:** theme leftovers (A9): highlight strip edges and resting trash, video/audio “fx” tags, and white ink on red window-close all come from `ui::theme` (both Neon themes).
@@ -12,9 +13,6 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Changed:** every remaining `unsafe` block, function, and Send/Sync impl now has a SAFETY note (code health C4; comments only).
 - **Fixed:** titles follow the V1 channel while and after clips are moved; partial placed effects (e.g. a blur on only part of a clip) move with their clip instead of staying behind.
 - **Changed:** Subject / tracking controls sit in a content-hugging left | middle | right box (Source/Drives/Follow | Smoothness settings | Framing/Start/End) instead of a tall left stack with a void on the right.
-- **Fixed:** Areas and Captions Bar height Minus / Plus stay visible (chrome fill no longer paints over them).
-- **Changed:** Areas bar Socials / Highlights use the same trash-can remove control as cut / quiet / review (no X).
-- **Changed:** Areas size handles show and resize by default again (no Ctrl hold); Ctrl+drag still moves the whole banner.
 - **Fixed:** Areas and Captions Bar height Minus / Plus stay visible (chrome fill no longer paints over them).
 - **Changed:** Areas bar Socials / Highlights use the same trash-can remove control as cut / quiet / review (no X).
 - **Changed:** Areas size handles show and resize by default again (no Ctrl hold); Ctrl+drag still moves the whole banner.

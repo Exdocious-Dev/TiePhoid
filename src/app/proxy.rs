@@ -288,7 +288,7 @@ pub fn start_at(media: u64, path: PathBuf, stream: usize, codec: crate::media::C
 
 /// Where a frame of the proxy goes.
 enum Out {
-    Mp4(crate::platform::hwenc::Mp4Writer),
+    Mp4(Box<crate::platform::hwenc::Mp4Writer>),
     Jpeg(crate::media::tiepx::Writer),
 }
 
@@ -325,7 +325,7 @@ fn open_out(d: &Path, s: &str, pw: usize, ph: usize, fps: f64, hw: bool) -> Resu
             Ok(w) => {
                 let kind = if w.using_hardware() { "hardware H.264 MP4" } else { "own H.264 MP4" };
                 eprintln!("proxy: writing {kind}");
-                return Ok((Out::Mp4(w), part, fin));
+                return Ok((Out::Mp4(Box::new(w)), part, fin));
             }
             Err(e) => {
                 let _ = std::fs::remove_file(&part);

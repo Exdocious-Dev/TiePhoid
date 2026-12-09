@@ -3947,6 +3947,8 @@ impl Encoder {
         // where its prediction is anywhere near.
         let lambda = 0.85 * 2f64.powf((qp - 12) as f64 / 3.0);
         let (_, isad) = self.best_intra(mbx, mby);
+        // Kept `Copy` so candidates stay cheap to score; Inter holds a large PMot.
+        #[allow(clippy::large_enum_variant)]
         #[derive(Clone, Copy, PartialEq)]
         enum Pick {
             Inter(PMot),
