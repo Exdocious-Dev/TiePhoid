@@ -240,6 +240,23 @@ extern "system" {
 struct Gpu {
     dc: HDC,
     renderer: super::gl::GlRenderer,
+    /// HANDLE from `wglDXOpenDeviceNV` when DX↔GL interop opened; else null.
+    dx_device: *mut c_void,
+    close_dx: Option<unsafe extern "system" fn(*mut c_void) -> i32>,
+}
+
+impl Drop for Gpu {
+    fn drop(&mut self) {
+        if !self.dx_device.is_null() {
+            if let Some(close) = self.close_dx {
+                // SAFETY: device was opened with wglDXOpenDeviceNV on this context.
+                unsafe {
+                    close(self.dx_device);
+                }
+            }
+            self.dx_device = null_mut();
+        }
+    }
 }
 
 /// Create an OpenGL context on the window and the compositor on top of it.
@@ -278,14 +295,20 @@ unsafe fn init_gpu(hwnd: HWND) -> Result<Gpu, String> {
         }
     };
     match super::gl::GlRenderer::new(&load) {
-        Ok(renderer) => {
+        Ok(mut renderer) => {
             // Vsync for smooth playback.
             let swap = load("wglSwapIntervalEXT");
             if !swap.is_null() {
                 let f: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(swap);
                 f(1);
             }
-            Ok(Gpu { dc, renderer })
+            let (dx_device, close_dx) = open_dx_interop(&load, &mut renderer);
+            Ok(Gpu {
+                dc,
+                renderer,
+                dx_device,
+                close_dx,
+            })
         }
         Err(e) => {
             wglMakeCurrent(null_mut(), null_mut());
@@ -293,6 +316,42 @@ unsafe fn init_gpu(hwnd: HWND) -> Result<Gpu, String> {
             Err(e)
         }
     }
+}
+
+/// Open the shared D3D11 device into WGL when the driver exposes DX interop.
+/// Updates `renderer.name` / `dx_interop` to say whether the device opened.
+// SAFETY: an OpenGL context is current; `load` resolves WGL entry points.
+unsafe fn open_dx_interop(
+    load: &dyn Fn(&str) -> *const c_void,
+    renderer: &mut super::gl::GlRenderer,
+) -> (*mut c_void, Option<unsafe extern "system" fn(*mut c_void) -> i32>) {
+    if !renderer.dx_interop {
+        return (null_mut(), None);
+    }
+    let open = load("wglDXOpenDeviceNV");
+    let close = load("wglDXCloseDeviceNV");
+    let ov = open as isize;
+    let cv = close as isize;
+    if !((ov > 3 || ov < -1) && (cv > 3 || cv < -1)) {
+        renderer.dx_interop = false;
+        renderer.name = renderer.name.replace("DX interop", "no DX interop");
+        return (null_mut(), None);
+    }
+    let open: unsafe extern "system" fn(*mut c_void) -> *mut c_void = std::mem::transmute(open);
+    let close: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(close);
+    let Some(d3d) = super::mfcom::d3d11_device() else {
+        renderer.dx_interop = false;
+        renderer.name = renderer.name.replace("DX interop", "DX interop (no D3D)");
+        return (null_mut(), None);
+    };
+    let handle = open(d3d);
+    if handle.is_null() {
+        renderer.dx_interop = false;
+        renderer.name = renderer.name.replace("DX interop", "DX interop open failed");
+        return (null_mut(), None);
+    }
+    renderer.name = renderer.name.replace("DX interop", "DX interop open");
+    (handle, Some(close))
 }
 
 const WM_DESTROY: u32 = 0x0002;

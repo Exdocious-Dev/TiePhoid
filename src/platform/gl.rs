@@ -148,6 +148,30 @@ pub struct GlRenderer {
     u_m: GLint,
     videos: HashMap<u64, VideoTex>,
     pub name: String,
+    /// WGL_NV_DX_interop / interop2 entry points resolved (Windows GPU path to
+    /// share Media Foundation D3D textures into OpenGL without a CPU copy).
+    pub dx_interop: bool,
+}
+
+/// True when every WGL DX-interop entry point we need resolves through `load`.
+///
+/// Used at GL init and in unit tests (no live context required for the name check).
+pub fn dx_interop_entry_points(load: &dyn Fn(&str) -> *const c_void) -> bool {
+    const NEED: &[&str] = &[
+        "wglDXOpenDeviceNV",
+        "wglDXCloseDeviceNV",
+        "wglDXRegisterObjectNV",
+        "wglDXUnregisterObjectNV",
+        "wglDXLockObjectsNV",
+        "wglDXUnlockObjectsNV",
+    ];
+    NEED.iter().all(|n| {
+        let p = load(n);
+        // Same validity window as win32::init_gpu: wglGetProcAddress returns
+        // 0/1/2/3/-1 for missing or core-1.1 stubs.
+        let v = p as isize;
+        v > 3 || v < -1
+    })
 }
 
 // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
@@ -167,6 +191,7 @@ impl GlRenderer {
         let vendor = cstr((f.glGetString)(GL_VENDOR));
         let renderer = cstr((f.glGetString)(GL_RENDERER));
         let version = cstr((f.glGetString)(GL_VERSION));
+        let dx_interop = dx_interop_entry_points(load);
         let prog_ui = link(&f, VS, FS_UI)?;
         let prog_yuv = link(&f, VS, FS_YUV)?;
         let u = |p: GLuint, n: &str| {
@@ -177,6 +202,11 @@ impl GlRenderer {
             (u(prog_ui, "tex"), u(prog_yuv, "ty"), u(prog_yuv, "tu"), u(prog_yuv, "tv"), u(prog_yuv, "p"), u(prog_yuv, "m"));
         let mut ui_tex = 0;
         (f.glGenTextures)(1, &mut ui_tex);
+        let interop = if dx_interop {
+            "DX interop"
+        } else {
+            "no DX interop"
+        };
         let r = GlRenderer {
             f,
             ui_tex,
@@ -190,7 +220,8 @@ impl GlRenderer {
             u_p,
             u_m,
             videos: HashMap::new(),
-            name: format!("{renderer} ({vendor}, OpenGL {version})"),
+            name: format!("{renderer} ({vendor}, OpenGL {version}, {interop})"),
+            dx_interop,
         };
         Ok(r)
     }
@@ -354,4 +385,44 @@ unsafe fn link(f: &Fns, vs: &str, fs: &str) -> Result<GLuint, String> {
         return Err(format!("shader link failed: {}", CStr::from_ptr(buf.as_ptr()).to_string_lossy()));
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dx_interop_needs_every_entry_point() {
+        let none = |_: &str| -> *const c_void { std::ptr::null() };
+        assert!(!dx_interop_entry_points(&none));
+
+        let partial = |n: &str| -> *const c_void {
+            if n == "wglDXOpenDeviceNV" {
+                0x1000 as *const c_void
+            } else {
+                std::ptr::null()
+            }
+        };
+        assert!(!dx_interop_entry_points(&partial));
+
+        let all = |n: &str| -> *const c_void {
+            match n {
+                "wglDXOpenDeviceNV"
+                | "wglDXCloseDeviceNV"
+                | "wglDXRegisterObjectNV"
+                | "wglDXUnregisterObjectNV"
+                | "wglDXLockObjectsNV"
+                | "wglDXUnlockObjectsNV" => 0x1000 as *const c_void,
+                _ => std::ptr::null(),
+            }
+        };
+        assert!(dx_interop_entry_points(&all));
+    }
+
+    #[test]
+    fn dx_interop_rejects_wgl_stub_pointers() {
+        // 0/1/2/3/-1 are the documented "missing" window for wglGetProcAddress.
+        let stubs = |_: &str| -> *const c_void { 1 as *const c_void };
+        assert!(!dx_interop_entry_points(&stubs));
+    }
 }

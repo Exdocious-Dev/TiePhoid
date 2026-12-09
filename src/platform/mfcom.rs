@@ -261,19 +261,38 @@ pub unsafe fn set_unknown(a: P, key: &GUID, v: P) -> HRESULT {
     f(a, key, v)
 }
 
+/// Shared D3D11 device + DXGI manager, made once.
+struct DxShared {
+    mgr: usize,
+    /// Extra reference kept so WGL_NV_DX_interop can open the same device.
+    device: usize,
+}
+
+static DX: std::sync::OnceLock<Option<DxShared>> = std::sync::OnceLock::new();
+
+fn dx_shared() -> Option<&'static DxShared> {
+    // SAFETY: pointers and handles used here are valid for this call and owned by this module.
+    DX.get_or_init(|| unsafe { make_dx_shared() }).as_ref()
+}
+
 /// The graphics card for Media Foundation: a Direct3D 11 device (video
 /// support, safe from several threads) in a DXGI device manager, made once and
 /// shared by every reader / writer. Given to a source reader, its decoder runs
 /// on the graphics card (without one, Windows decodes in software). None if
 /// there is no such device (or TIEPHOID_NO_D3D is set): callers go on without.
 pub fn dxgi_manager() -> Option<P> {
-    static M: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    // SAFETY: pointers and handles used here are valid for this call and owned by this module.
-    M.get_or_init(|| unsafe { make_dxgi_manager() }).map(|p| p as P)
+    dx_shared().map(|d| d.mgr as P)
+}
+
+/// The same ID3D11Device the DXGI manager owns (AddRef'd once at create).
+/// For WGL_NV_DX_interop `wglDXOpenDeviceNV` so decoded textures can stay on
+/// the GPU. None when there is no D3D device.
+pub fn d3d11_device() -> Option<P> {
+    dx_shared().map(|d| d.device as P)
 }
 
 // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
-unsafe fn make_dxgi_manager() -> Option<usize> {
+unsafe fn make_dx_shared() -> Option<DxShared> {
     if std::env::var_os("TIEPHOID_NO_D3D").is_some() {
         return None;
     }
@@ -320,10 +339,14 @@ unsafe fn make_dxgi_manager() -> Option<usize> {
     // IMFDXGIDeviceManager::ResetDevice
     let reset: unsafe extern "system" fn(P, P, u32) -> HRESULT = method(mgr, 7);
     let ok = reset(mgr, dev, token) >= 0;
-    release(dev); // (the manager holds it)
     if !ok {
+        release(dev);
         release(mgr);
         return None;
     }
-    Some(mgr as usize)
+    // Keep `dev` alive for DX↔GL interop (manager also holds a reference).
+    Some(DxShared {
+        mgr: mgr as usize,
+        device: dev as usize,
+    })
 }
