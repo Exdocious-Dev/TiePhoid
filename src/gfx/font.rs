@@ -223,9 +223,15 @@ fn glyph(f: &Font, c: char, scale: i32) -> Arc<Bitmap> {
 fn layout(f: &Font, s: &str, scale: i32) -> (Vec<i32>, i32) {
     let mut pen = 0f32;
     let mut xs = Vec::with_capacity(s.len());
+    let px = cap_px(scale) * f.em() / f.cap.max(1.0);
+    let mut prev: Option<char> = None;
     for ch in s.chars() {
+        if let Some(p) = prev {
+            pen += f.kern_px(p, ch, px);
+        }
         xs.push(pen.round() as i32);
         pen += glyph(f, ch, scale).adv;
+        prev = Some(ch);
     }
     (xs, pen.ceil() as i32)
 }

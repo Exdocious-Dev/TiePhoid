@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** TrueType `kern` format 0 pair kerning (UI text and title designs) when the font ships a legacy kern table.
 - **Added:** File → Export Still… writes one program frame at the playhead as PNG or JPEG (same layering / titles / burned captions as a video export; safe-zone guide never included).
 - **Added:** Sequence inspector size presets (1920×1080, 1280×720, 1080×1920, 1080×1080) and a Shorts / Reels safe-zone guide on the program preview (never exported); saved as `safe=` on the sequence.
 - **Changed:** QuickTime / MP4 ProRes sample entries (`ap4h`, `ap4x`, `apch`, …) are recognised as ProRes (4444 marked as having alpha); the frame decoder is still to build.

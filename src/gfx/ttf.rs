@@ -1,9 +1,10 @@
 //! Tiephoid's own TrueType reader and anti-aliased rasteriser (no FreeType):
 //! enough of the format for the interface text - `head`, `maxp`, `hhea`,
 //! `hmtx`, `cmap` (formats 4 and 12), `loca`, `glyf` (simple and composite
-//! glyphs, quadratic curves). Glyphs are filled by signed-area accumulation,
-//! which gives exact coverage per pixel. No hinting: positions are kept on
-//! whole pixels instead (baseline, pen), which reads well at UI sizes.
+//! glyphs, quadratic curves), and `kern` format 0 pair kerning. Glyphs are
+//! filled by signed-area accumulation, which gives exact coverage per pixel.
+//! No hinting: positions are kept on whole pixels instead (baseline, pen),
+//! which reads well at UI sizes.
 
 use std::collections::HashMap;
 
@@ -17,6 +18,8 @@ pub struct Font {
     hmtx: usize,
     n_hmetrics: u16,
     cmap: Cmap,
+    /// Horizontal kern pairs from the `kern` table (format 0), font units.
+    kern: HashMap<(u16, u16), i16>,
     pub ascender: f32,
     pub descender: f32,
     /// Cap height in font units (from 'H').
@@ -38,6 +41,51 @@ fn i16_at(d: &[u8], o: usize) -> i16 {
 }
 fn u32_at(d: &[u8], o: usize) -> u32 {
     d.get(o..o + 4).map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
+
+/// Horizontal format-0 pairs from a `kern` table (Apple Fixed or Windows USHORT header).
+fn parse_kern(d: &[u8], o: usize) -> HashMap<(u16, u16), i16> {
+    let mut out = HashMap::new();
+    if d.len() < o + 4 {
+        return out;
+    }
+    // Windows: USHORT version (0) + nTables. Apple: Fixed 0x00010000 + nTables.
+    let (n_tables, mut p) = if u32_at(d, o) == 0x0001_0000 {
+        (u16_at(d, o + 4) as usize, o + 6)
+    } else {
+        (u16_at(d, o + 2) as usize, o + 4)
+    };
+    for _ in 0..n_tables.min(32) {
+        if p + 6 > d.len() {
+            break;
+        }
+        let length = u16_at(d, p + 2) as usize;
+        let coverage = u16_at(d, p + 4);
+        let format = coverage >> 8;
+        // Horizontal (bit 0), not cross-stream (bit 2), format 0.
+        let horizontal = coverage & 1 != 0;
+        let cross = coverage & 4 != 0;
+        let body = p + 6;
+        if format == 0 && horizontal && !cross && body + 8 <= d.len() {
+            let n_pairs = u16_at(d, body) as usize;
+            let mut q = body + 8;
+            for _ in 0..n_pairs {
+                if q + 6 > d.len() {
+                    break;
+                }
+                let left = u16_at(d, q);
+                let right = u16_at(d, q + 2);
+                let value = i16_at(d, q + 4);
+                out.insert((left, right), value);
+                q += 6;
+            }
+        }
+        if length < 6 {
+            break;
+        }
+        p += length;
+    }
+    out
 }
 
 /// A rendered glyph: coverage (0..255) in a w x h box placed at (ox, oy)
@@ -90,6 +138,7 @@ impl Font {
                 best = Some((rank, if fmt == 12 { Cmap::F12(off) } else { Cmap::F4(off) }));
             }
         }
+        let kern = t(b"kern").map(|o| parse_kern(d, o)).unwrap_or_default();
         let mut f = Font {
             upem,
             num_glyphs: u16_at(d, maxp + 4),
@@ -99,6 +148,7 @@ impl Font {
             hmtx: t(b"hmtx")?,
             n_hmetrics: u16_at(d, hhea + 34),
             cmap: best?.1,
+            kern,
             ascender: i16_at(d, hhea + 4) as f32,
             descender: i16_at(d, hhea + 6) as f32,
             cap: 0.0,
@@ -168,6 +218,17 @@ impl Font {
     fn advance(&self, g: u16) -> f32 {
         let i = g.min(self.n_hmetrics.saturating_sub(1)) as usize;
         u16_at(&self.data, self.hmtx + i * 4) as f32
+    }
+
+    /// Kerning between two characters in font units (0 when the pair is absent).
+    pub fn kern_units(&self, left: char, right: char) -> f32 {
+        let (a, b) = (self.glyph_index(left), self.glyph_index(right));
+        self.kern.get(&(a, b)).copied().unwrap_or(0) as f32
+    }
+
+    /// Kerning in pixels at `px` pixels per em.
+    pub fn kern_px(&self, left: char, right: char, px: f32) -> f32 {
+        self.kern_units(left, right) * px / self.upem
     }
 
     /// Byte range of glyph g in `glyf` (None = empty glyph).
@@ -575,5 +636,16 @@ mod tests {
         let Some(f) = system_font() else { return };
         let g = f.render('\'', 8.0 * f.em() / f.cap, 0.0);
         assert!(g.a.iter().any(|v| *v > 200), "apostrophe has solid ink");
+    }
+
+    /// System fonts that ship a legacy `kern` table expose a common pair.
+    #[test]
+    fn kern_table_loads_when_present() {
+        let Some(f) = system_font() else { return };
+        // Arial / Tahoma / Segoe typically kern "AV" or "To"; GPOS-only fonts skip.
+        let pairs = [('A', 'V'), ('T', 'o'), ('W', 'A'), ('L', 'T')];
+        let hit = pairs.iter().copied().find(|&(a, b)| f.kern_units(a, b) != 0.0);
+        let Some((a, b)) = hit else { return };
+        assert_eq!(f.kern_px(a, b, f.em()), f.kern_units(a, b));
     }
 }

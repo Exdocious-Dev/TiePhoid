@@ -573,12 +573,19 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32) -> Option<Patch> {
             let rows: Vec<Vec<(char, f32, Option<Span>)>> = lines
                 .iter()
                 .map(|ln| {
-                    let row = ln
-                        .chars()
+                    let chars: Vec<char> = ln.chars().collect();
+                    let row = chars
+                        .iter()
                         .enumerate()
-                        .map(|(k, c)| (c, glyph(fp, &f, c, em, *bold).adv, spans.iter().find(|sp| at + k >= sp.a && at + k < sp.b).copied()))
+                        .map(|(k, &c)| {
+                            let mut adv = glyph(fp, &f, c, em, *bold).adv;
+                            if k > 0 {
+                                adv += f.kern_px(chars[k - 1], c, em);
+                            }
+                            (c, adv, spans.iter().find(|sp| at + k >= sp.a && at + k < sp.b).copied())
+                        })
                         .collect();
-                    at += ln.chars().count() + 1;
+                    at += chars.len() + 1;
                     row
                 })
                 .collect();
@@ -662,9 +669,14 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32) -> Option<Patch> {
                 // Words placed on their own: at the block's edge or centre on this line.
                 for (sp, w, chars) in &runs[li] {
                     let mut pen = x0 + place(sp.align, *w) + sp.shift * em;
+                    let mut prev: Option<char> = None;
                     for c in chars {
+                        if let Some(p) = prev {
+                            pen += f.kern_px(p, *c, em);
+                        }
                         put(*c, pen, base);
                         pen += glyph(fp, &f, *c, em, *bold).adv;
+                        prev = Some(*c);
                     }
                 }
             }
