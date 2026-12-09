@@ -312,6 +312,60 @@ impl Drop for HwReader {
     }
 }
 
+/// Widen a Y row (u8 → u16). AVX2 does 16 samples per step when available.
+#[inline(always)]
+fn widen_y_row(dst: &mut [u16], src: &[u8]) {
+    debug_assert_eq!(dst.len(), src.len());
+    let mut i = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked; loads/stores stay inside `src` / `dst`.
+        unsafe {
+            use std::arch::x86_64::*;
+            while i + 16 <= src.len() {
+                let v = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                let wide = _mm256_cvtepu8_epi16(v);
+                _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, wide);
+                i += 16;
+            }
+        }
+    }
+    while i < src.len() {
+        dst[i] = src[i] as u16;
+        i += 1;
+    }
+}
+
+/// Split an NV12 UV row (U V U V …) into planar U and V as u16.
+#[inline(always)]
+fn split_uv_row(u: &mut [u16], v: &mut [u16], src: &[u8]) {
+    debug_assert_eq!(u.len(), v.len());
+    debug_assert!(src.len() >= 2 * u.len());
+    let mut c = 0;
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked; each step reads 32 bytes (16 UV pairs) and
+        // writes 16 U + 16 V samples.
+        unsafe {
+            use std::arch::x86_64::*;
+            while c + 16 <= u.len() {
+                let uv = _mm256_loadu_si256(src.as_ptr().add(2 * c) as *const __m256i);
+                let even = _mm256_and_si256(uv, _mm256_set1_epi16(0x00ff));
+                let odd = _mm256_srli_epi16(uv, 8);
+                // even/odd are already u16 lanes in [0,255].
+                _mm256_storeu_si256(u.as_mut_ptr().add(c) as *mut __m256i, even);
+                _mm256_storeu_si256(v.as_mut_ptr().add(c) as *mut __m256i, odd);
+                c += 16;
+            }
+        }
+    }
+    while c < u.len() {
+        u[c] = src[2 * c] as u16;
+        v[c] = src[2 * c + 1] as u16;
+        c += 1;
+    }
+}
+
 /// NV12 (Y plane, then interleaved UV) to Tiephoid's 3-plane frame, cropped to w x h.
 fn nv12_to_frame(src: &[u8], pitch: usize, rows: usize, w: usize, h: usize) -> Frame {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
@@ -332,16 +386,11 @@ fn nv12_to_frame(src: &[u8], pitch: usize, rows: usize, w: usize, h: usize) -> F
         let (r0, yy, uu, vv) = &mut *g;
         for (i, d) in yy.chunks_mut(w).enumerate() {
             let r = 2 * *r0 + i;
-            for (d, s) in d.iter_mut().zip(&src[r * pitch..r * pitch + w]) {
-                *d = *s as u16;
-            }
+            widen_y_row(d, &src[r * pitch..r * pitch + w]);
         }
         for (i, (du, dv)) in uu.chunks_mut(cw).zip(vv.chunks_mut(cw)).enumerate() {
             let s = &src[uv0 + (*r0 + i) * pitch..uv0 + (*r0 + i) * pitch + 2 * cw];
-            for (c, (a, b)) in du.iter_mut().zip(dv.iter_mut()).enumerate() {
-                *a = s[2 * c] as u16;
-                *b = s[2 * c + 1] as u16;
-            }
+            split_uv_row(du, dv, s);
         }
     });
     drop(jobs);
@@ -662,5 +711,33 @@ mod tests {
         let hi422 = hex("017a0028ffe10051677a0028b6d9464763b8ac4444a323b1dc5622225191d8ee2b11114222b373669a844566e6cd35088acdcd9a69444cd1b9bc57c9f93f9bf27c9e4e4cd251a4689c9ebe4fd7f27ebe4f5c9a9390078044c801004c68f98c38e5191d8ee2b111128c8ec771588889464763b8ac4445088acdcd9a6a11159b9b34d4222b373669a5113346e6f15f27e4fe6fc9f2793933494691a2727af93f5fc9faf93d726a4c00fefafa00");
         assert!(super::h264_hw_supported(&h10).unwrap_err().contains("10-bit"));
         assert!(super::h264_hw_supported(&hi422).unwrap_err().contains("4:2:0"));
+    }
+
+    #[test]
+    fn nv12_widen_matches_scalar() {
+        let (w, h) = (33usize, 17usize);
+        let pitch = 48;
+        let rows = h;
+        let mut src = vec![0u8; pitch * rows + pitch * h.div_ceil(2)];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = (i * 17 + 3) as u8;
+        }
+        let f = super::nv12_to_frame(&src, pitch, rows, w, h);
+        assert_eq!(f.width, w);
+        assert_eq!(f.height, h);
+        assert_eq!(f.planes[0].data.len(), w * h);
+        for y in 0..h {
+            for x in 0..w {
+                assert_eq!(f.planes[0].data[y * w + x], src[y * pitch + x] as u16);
+            }
+        }
+        let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+        let uv0 = pitch * rows;
+        for r in 0..ch {
+            for c in 0..cw {
+                assert_eq!(f.planes[1].data[r * cw + c], src[uv0 + r * pitch + 2 * c] as u16);
+                assert_eq!(f.planes[2].data[r * cw + c], src[uv0 + r * pitch + 2 * c + 1] as u16);
+            }
+        }
     }
 }

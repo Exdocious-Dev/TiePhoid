@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** hardware-decode NV12→planar widen uses AVX2 for Y rows and UV deinterleave (CPU path until DXGI→GL lands).
 - **Added:** GPU path foundation — probe WGL_NV_DX_interop entry points at GL init, keep the shared D3D11 device for Media Foundation, open it with `wglDXOpenDeviceNV` when the driver allows (status bar notes DX interop), and a headless smoke that registers / locks a shared R8 texture (passes on this Arc). MF NV12 → GL still to wire.
 - **Changed:** AV1 binary and ternary symbol decode use unrolled CDF compares (bit-exact vs ffmpeg on Sample_1).
 - **Changed:** AV1 scaled inter prediction vertical filters use AVX2 (horizontal gather stays scalar).
