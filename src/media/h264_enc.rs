@@ -3179,6 +3179,27 @@ impl Encoder {
     fn sad_part(&self, rs: &RefSet, x0: usize, y0: usize, w: usize, h: usize, mv: (i32, i32), best: u32) -> u32 {
         let c = &self.cur[0];
         let mut row = [0u8; 16];
+        #[cfg(target_arch = "x86_64")]
+        if w == 16 && std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 present; 16-byte loads inside cur / row.
+            return unsafe {
+                use std::arch::x86_64::{__m128i, _mm_add_epi64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128};
+                let mut sum = _mm_setzero_si128();
+                for y in 0..h {
+                    self.pred_row(rs, x0, y0, mv, y, &mut row);
+                    let a = _mm_loadu_si128(c.d.as_ptr().add((y0 + y) * c.w + x0) as *const __m128i);
+                    let b = _mm_loadu_si128(row.as_ptr() as *const __m128i);
+                    sum = _mm_add_epi64(sum, _mm_sad_epu8(a, b));
+                    if (y & 3) == 3 {
+                        let s = sad_fold_m128(sum);
+                        if s >= best {
+                            return s;
+                        }
+                    }
+                }
+                sad_fold_m128(sum)
+            };
+        }
         let mut s = 0u32;
         for y in 0..h {
             self.pred_row(rs, x0, y0, mv, y, &mut row);
@@ -3912,6 +3933,11 @@ impl Encoder {
         let c = &self.cur[0];
         let (x0, y0) = (mbx * 16, mby * 16);
         let mut row = [0u8; 16];
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 present; each load is 16 bytes inside cur / row.
+            return unsafe { self.sad_q_sse2(rs, x0, y0, mv, best, &mut row) };
+        }
         let mut s = 0u32;
         for y in 0..16 {
             self.pred_row(rs, x0, y0, mv, y, &mut row);
@@ -3924,6 +3950,27 @@ impl Encoder {
             }
         }
         s
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "sse2")]
+    unsafe fn sad_q_sse2(&self, rs: &RefSet, x0: usize, y0: usize, mv: (i32, i32), best: u32, row: &mut [u8; 16]) -> u32 {
+        use std::arch::x86_64::{__m128i, _mm_add_epi64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128};
+        let c = &self.cur[0];
+        let mut sum = _mm_setzero_si128();
+        for y in 0..16 {
+            self.pred_row(rs, x0, y0, mv, y, row);
+            let a = _mm_loadu_si128(c.d.as_ptr().add((y0 + y) * c.w + x0) as *const __m128i);
+            let b = _mm_loadu_si128(row.as_ptr() as *const __m128i);
+            sum = _mm_add_epi64(sum, _mm_sad_epu8(a, b));
+            if (y & 3) == 3 {
+                let s = sad_fold_m128(sum);
+                if s >= best {
+                    return s;
+                }
+            }
+        }
+        sad_fold_m128(sum)
     }
 
     fn sad_ref(&self, rs: &RefSet, mbx: usize, mby: usize, dx: i32, dy: i32, best: u32) -> u32 {
