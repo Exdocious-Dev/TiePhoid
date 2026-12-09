@@ -2348,7 +2348,145 @@ unsafe fn block_inter_prediction_avx2(
     refp: &Plane, last_x: i64, last_y: i64, x: i64, y: i64, x_step: i64, y_step: i64, w: usize, h: usize, filt: [u8; 2],
     round0: u32, round1: u32, tmp: &mut Vec<i32>, pred: &mut Vec<i32>,
 ) {
-    block_inter_prediction_body(refp, last_x, last_y, x, y, x_step, y_step, w, h, filt, round0, round1, tmp, pred);
+    use std::arch::x86_64::*;
+    // Scaled refs stay on the scalar body.
+    if x_step != 1024 || y_step != 1024 || w < 8 {
+        return block_inter_prediction_body(refp, last_x, last_y, x, y, x_step, y_step, w, h, filt, round0, round1, tmp, pred);
+    }
+    let inter_h = ((((h as i64 - 1) * y_step + (1 << 10) - 1) >> 10) + 8) as usize;
+    let small = |f: u8| -> usize {
+        match f as i32 {
+            EIGHTTAP | EIGHTTAP_SHARP => 4,
+            EIGHTTAP_SMOOTH => 5,
+            v => v as usize,
+        }
+    };
+    let fx_idx = if w <= 4 { small(filt[1]) } else { filt[1] as usize };
+    let fy_idx = if h <= 4 { small(filt[0]) } else { filt[0] as usize };
+    tmp.clear();
+    tmp.resize(inter_h * w, 0);
+    pred.clear();
+    pred.resize(w * h, 0);
+    let r0 = 1i32 << (round0 - 1);
+    let r1 = 1i32 << (round1 - 1);
+    let stride = refp.stride;
+    let data = &refp.data;
+    let y0 = (y >> 10) - 3;
+    let fx = ((x >> 6) & 15) as usize;
+    let fy = ((y >> 6) & 15) as usize;
+    let x0 = (x >> 10) - 3;
+    let inside = x0 >= 0 && x0 + w as i64 + 7 <= last_x + 1 && y0 >= 0 && y0 + h as i64 + 7 <= last_y + 1;
+    if fx == 0 && fy == 0 {
+        let sh = 14 - round0 - round1;
+        let shv = _mm256_set1_epi32(sh as i32);
+        for r in 0..h {
+            let ry = (y0 + 3 + r as i64).clamp(0, last_y) as usize;
+            let row = &data[ry * stride..];
+            let out = &mut pred[r * w..r * w + w];
+            if inside {
+                let src = &row[(x0 + 3) as usize..(x0 + 3) as usize + w];
+                let mut i = 0;
+                while i + 8 <= w {
+                    let v = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+                    let wide = _mm256_cvtepu16_epi32(v);
+                    _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, _mm256_sllv_epi32(wide, shv));
+                    i += 8;
+                }
+                while i < w {
+                    out[i] = (src[i] as i32) << sh;
+                    i += 1;
+                }
+            } else {
+                for (c, o) in out.iter_mut().enumerate() {
+                    *o = (row[(x0 + 3 + c as i64).clamp(0, last_x) as usize] as i32) << sh;
+                }
+            }
+        }
+        return;
+    }
+    let hf = &SUBPEL_FILTERS[fx_idx][fx];
+    let rows_needed = if fy == 0 { 3..3 + h } else { 0..inter_h };
+    let mut line = [0u16; 136];
+    for r in rows_needed {
+        let ry = (y0 + r as i64).clamp(0, last_y) as usize;
+        let row = &data[ry * stride..];
+        let src: &[u16] = if inside {
+            &row[x0 as usize..x0 as usize + w + 7]
+        } else {
+            for (k, v) in line.iter_mut().enumerate().take(w + 7) {
+                *v = row[(x0 + k as i64).clamp(0, last_x) as usize];
+            }
+            &line[..w + 7]
+        };
+        let out = &mut tmp[r * w..r * w + w];
+        if fx == 0 {
+            let sh = 7 - round0;
+            let shv = _mm256_set1_epi32(sh as i32);
+            let mut i = 0;
+            while i + 8 <= w {
+                let v = _mm_loadu_si128(src.as_ptr().add(i + 3) as *const __m128i);
+                let wide = _mm256_cvtepu16_epi32(v);
+                _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, _mm256_sllv_epi32(wide, shv));
+                i += 8;
+            }
+            while i < w {
+                out[i] = (src[i + 3] as i32) << sh;
+                i += 1;
+            }
+        } else {
+            hfilter_row(src, hf, r0, round0, out);
+        }
+    }
+    let vf = &SUBPEL_FILTERS[fy_idx][fy];
+    let r1v = _mm256_set1_epi32(r1);
+    let r1sh = _mm256_set1_epi32(round1 as i32);
+    for r in 0..h {
+        let out = &mut pred[r * w..r * w + w];
+        if fy == 0 {
+            let sh = 7i32 - round1 as i32;
+            let src = &tmp[(r + 3) * w..(r + 3) * w + w];
+            if sh >= 0 {
+                let shv = _mm256_set1_epi32(sh);
+                let mut i = 0;
+                while i + 8 <= w {
+                    let v = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+                    _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, _mm256_sllv_epi32(v, shv));
+                    i += 8;
+                }
+                while i < w {
+                    out[i] = src[i] << sh;
+                    i += 1;
+                }
+            } else {
+                for (o, v) in out.iter_mut().zip(src) {
+                    *o = (*v * 128 + r1) >> round1;
+                }
+            }
+            continue;
+        }
+        let mut i = 0;
+        while i + 8 <= w {
+            let mut acc = r1v;
+            for t in 0..8 {
+                let f = vf[t] as i32;
+                if f == 0 {
+                    continue;
+                }
+                let src = _mm256_loadu_si256(tmp.as_ptr().add((r + t) * w + i) as *const __m256i);
+                acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(src, _mm256_set1_epi32(f)));
+            }
+            _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, _mm256_srav_epi32(acc, r1sh));
+            i += 8;
+        }
+        while i < w {
+            let mut s = r1;
+            for t in 0..8 {
+                s += vf[t] as i32 * tmp[(r + t) * w + i];
+            }
+            out[i] = s >> round1;
+            i += 1;
+        }
+    }
 }
 
 #[inline(always)]
