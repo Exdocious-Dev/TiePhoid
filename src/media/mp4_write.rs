@@ -460,6 +460,14 @@ impl Mp4Mux {
                 let c = open(v, cfg);
                 v.extend_from_slice(config);
                 close(v, c);
+                // Limited-range BT.709 (same as the H.264 SPS VUI colour tags).
+                let colr = open(v, b"colr");
+                v.extend_from_slice(b"nclx");
+                put16(v, 1); // colour_primaries = BT.709
+                put16(v, 1); // transfer_characteristics = BT.709
+                put16(v, 1); // matrix_coefficients = BT.709
+                v.push(0); // full_range_flag = 0 (limited), 7 reserved bits
+                close(v, colr);
                 close(v, e);
             }
             TrackSpec::Aac { rate, channels, asc, bitrate, .. } => {
@@ -673,6 +681,12 @@ mod tests {
         assert_eq!(audio.len(), 3);
         assert_eq!(audio[2].1, vec![0x21, 2, 2]);
         assert_eq!(audio[1].3, 21, "1024 samples at 48 kHz");
+        // Video sample entry carries a limited-range BT.709 `colr` / `nclx` box.
+        let bytes = std::fs::read(&p).unwrap();
+        let colr = bytes.windows(4).position(|w| w == b"colr").expect("colr box");
+        assert_eq!(&bytes[colr + 4..colr + 8], b"nclx");
+        assert_eq!(&bytes[colr + 8..colr + 14], &[0, 1, 0, 1, 0, 1], "BT.709 primaries/transfer/matrix");
+        assert_eq!(bytes[colr + 14] & 0x80, 0, "limited range");
         let _ = std::fs::remove_dir_all(&dir); // temporary folder
     }
 
