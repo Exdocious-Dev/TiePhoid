@@ -151,6 +151,8 @@ impl Shadow {
     /// The drop shadow as it always was (down-right, 60%, a hard edge).
     pub const DROP: Shadow = Shadow { on: false, color: 0x9900_0000, angle: 45.0, distance: 0.085, size: 0.0, fade: 0.0, dx: 0.0, dy: 0.0 };
     pub const INNER: Shadow = Shadow { on: false, color: 0xA000_0000, angle: 45.0, distance: 0.04, size: 0.0, fade: 0.04, dx: 0.0, dy: 0.0 };
+    /// Soft centred halo (art-pack glow): no offset, grown + faded, ~70% white.
+    pub const GLOW: Shadow = Shadow { on: true, color: 0xB3FF_FFFF, angle: 0.0, distance: 0.0, size: 0.06, fade: 0.12, dx: 0.0, dy: 0.0 };
 
     /// Where it falls, in pixels for letters `em` pixels big.
     pub fn offset(&self, em: f32) -> (f32, f32) {
@@ -1210,6 +1212,25 @@ mod tests {
         assert_eq!((q.w, q.h), (80, 10));
         assert_eq!((q.x + q.w / 2, q.y + q.h / 2), (120, 60));
         assert!(q.px.iter().all(|c| *c == 0xFFFF_FFFF));
+    }
+
+    #[test]
+    fn glow_shadow_is_a_soft_centred_halo() {
+        use super::{render_layer, Content, Layer, Shadow};
+        let mut l = Layer::text("a", "I", 0.5, 0xFFFF_FFFF);
+        if let Content::Text { shadow, .. } = &mut l.content {
+            *shadow = Shadow::GLOW;
+        }
+        let p = render_layer(&l, 0.0, 400, 400).unwrap();
+        // Soft white around the letter: many partial-alpha light pixels.
+        let soft = p.px.iter().filter(|c| {
+            let a = **c >> 24;
+            let (r, g, b) = ((**c >> 16) & 255, (**c >> 8) & 255, **c & 255);
+            a > 20 && a < 230 && r > 200 && g > 200 && b > 200
+        }).count();
+        assert!(soft > 80, "glow halo: {soft}");
+        assert_eq!(Shadow::GLOW.distance, 0.0);
+        assert!(Shadow::GLOW.fade > 0.0 && Shadow::GLOW.on);
     }
 
     /// Drop and inner shadows: each lands where its direction and distance put

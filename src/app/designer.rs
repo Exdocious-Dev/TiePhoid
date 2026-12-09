@@ -1891,6 +1891,20 @@ pub fn shadow_controls(ui: &mut Ui, r: Rect, mut y: i32, k: usize, title: &str, 
     if chip(ui, id_n("ds-sh-on", k), cr, title, sh.on) {
         sh.on = !sh.on;
     }
+    // Drop shadow row: a one-click Glow halo (soft, centred, light).
+    if k == 0 {
+        let gw = chip_w(ui, "Glow");
+        let gr = Rect::new(cr.right() + 4 * s, y, gw, rh);
+        ui.tip(gr, "Soft light around the letters (no offset)");
+        let glowing = *sh == design::Shadow::GLOW;
+        if chip(ui, id_n("ds-sh-glow", k), gr, "Glow", glowing) {
+            *sh = if glowing {
+                design::Shadow { on: false, ..design::Shadow::DROP }
+            } else {
+                design::Shadow::GLOW
+            };
+        }
+    }
     y += rh + 2 * s;
     if !sh.on {
         return y + 2 * s;
