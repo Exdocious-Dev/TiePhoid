@@ -433,21 +433,73 @@ fn interpolate_body(pic: &Picture, c: usize, x: i32, y: i32, mv: [i32; 2], w: us
     });
 }
 
+/// Accumulate `tap * src[0..w]` into `dst` (wrapping i32, same as scalar).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn mac_row_avx2(dst: &mut [i32], src: &[i32], tap: i32, w: usize) {
+    use std::arch::x86_64::*;
+    let t = _mm256_set1_epi32(tap);
+    let mut i = 0;
+    while i + 8 <= w {
+        let d = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
+        let v = _mm256_loadu_si256(src.as_ptr().add(i) as *const __m256i);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, _mm256_add_epi32(d, _mm256_mullo_epi32(v, t)));
+        i += 8;
+    }
+    while i < w {
+        dst[i] += tap * src[i];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn shift_row_avx2(dst: &mut [i32], shift: i32, w: usize) {
+    use std::arch::x86_64::*;
+    let sh = _mm256_set1_epi32(shift);
+    let mut i = 0;
+    while i + 8 <= w {
+        let d = _mm256_loadu_si256(dst.as_ptr().add(i) as *const __m256i);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(i) as *mut __m256i, _mm256_srav_epi32(d, sh));
+        i += 8;
+    }
+    while i < w {
+        dst[i] >>= shift;
+        i += 1;
+    }
+}
+
 /// The separable filter over the window, with the tap count known at compile time.
-/// Each tap is applied across a whole row at once (contiguous, so it vectorises).
+/// Each tap is applied across a whole row at once (contiguous; AVX2 when present).
 #[inline(always)]
 fn filter_block<const N: usize>(win: &[i32], tmp: &mut Vec<i32>, ww: usize, w: usize, h: usize, o: usize, fx: usize, fy: usize, tx: &[i32; N], ty: &[i32; N], shift1: i32, shift3: i32, out: &mut [i32]) {
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2 = w >= 8 && std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2 = false;
+
     // Horizontal pass of one window row into `dst` (w samples).
     let hpass = |row: &[i32], dst: &mut [i32]| {
-        dst.iter_mut().for_each(|d| *d = 0);
-        for k in 0..N {
-            let t = tx[k];
-            for (d, &v) in dst.iter_mut().zip(&row[k..k + w]) {
-                *d += t * v;
+        dst[..w].fill(0);
+        if use_avx2 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: AVX2 checked above.
+            unsafe {
+                for k in 0..N {
+                    mac_row_avx2(dst, &row[k..k + w], tx[k], w);
+                }
+                shift_row_avx2(dst, shift1, w);
             }
-        }
-        for d in dst.iter_mut() {
-            *d >>= shift1;
+        } else {
+            for k in 0..N {
+                let t = tx[k];
+                for (d, &v) in dst[..w].iter_mut().zip(&row[k..k + w]) {
+                    *d += t * v;
+                }
+            }
+            for d in dst[..w].iter_mut() {
+                *d >>= shift1;
+            }
         }
     };
     if fx == 0 && fy == 0 {
@@ -476,15 +528,26 @@ fn filter_block<const N: usize>(win: &[i32], tmp: &mut Vec<i32>, ww: usize, w: u
         let shift = if fx == 0 { shift1 } else { 6 };
         for j in 0..h {
             let dst = &mut out[j * w..(j + 1) * w];
-            dst.iter_mut().for_each(|d| *d = 0);
-            for k in 0..N {
-                let t = ty[k];
-                for (d, &v) in dst.iter_mut().zip(&tmp[(j + k) * w..(j + k + 1) * w]) {
-                    *d += t * v;
+            dst.fill(0);
+            if use_avx2 {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: AVX2 checked above.
+                unsafe {
+                    for k in 0..N {
+                        mac_row_avx2(dst, &tmp[(j + k) * w..(j + k + 1) * w], ty[k], w);
+                    }
+                    shift_row_avx2(dst, shift, w);
                 }
-            }
-            for d in dst.iter_mut() {
-                *d >>= shift;
+            } else {
+                for k in 0..N {
+                    let t = ty[k];
+                    for (d, &v) in dst.iter_mut().zip(&tmp[(j + k) * w..(j + k + 1) * w]) {
+                        *d += t * v;
+                    }
+                }
+                for d in dst.iter_mut() {
+                    *d >>= shift;
+                }
             }
         }
     }
@@ -653,6 +716,39 @@ mod tests {
             interpolate(&pic, 0, x, y, mv, 8, 8, &mut got);
             interpolate_body(&pic, 0, x, y, mv, 8, 8, &mut want);
             assert_eq!(got, want, "x={x} y={y} mv={mv:?}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn frac_mac_row_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 11u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as i32
+        };
+        for w in [8usize, 16, 24] {
+            let src: Vec<i32> = (0..w).map(|_| rnd() % 1024).collect();
+            let mut a = vec![0i32; w];
+            let mut b = vec![0i32; w];
+            for tap in [-1i32, 4, -10, 58] {
+                for i in 0..w {
+                    a[i] += tap * src[i];
+                }
+                // SAFETY: AVX2 checked above.
+                unsafe { mac_row_avx2(&mut b, &src, tap, w) };
+            }
+            assert_eq!(a, b, "w={w}");
+            let mut sa = a.clone();
+            let mut sb = b.clone();
+            for d in &mut sa {
+                *d >>= 2;
+            }
+            unsafe { shift_row_avx2(&mut sb, 2, w) };
+            assert_eq!(sa, sb, "shift w={w}");
         }
     }
 
