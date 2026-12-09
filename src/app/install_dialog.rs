@@ -10,7 +10,7 @@
 //! fixed start can't be changed, only the part after it. An installed copy
 //! always opens `.tieproj` projects; a portable one never registers anything.
 
-use crate::gfx::{font, rgb, with_alpha, Rect};
+use crate::gfx::{font, with_alpha, Rect};
 use crate::platform::install::{self, Asked, Installed, Place, Plan, LICENCE_VERSION};
 use crate::ui::textfield::TextField;
 use crate::ui::{id, id_n, Ui};
@@ -312,7 +312,7 @@ impl InstallDialog {
                     if bt.hovered {
                         ui.c.fill_rect(r, if k == 1 { th.danger } else { th.tab_hover });
                     }
-                    let col = if bt.hovered && k == 1 { rgb(255, 255, 255) } else { th.text_dim };
+                    let col = if bt.hovered && k == 1 { th.clip_ink } else { th.text_dim };
                     let (cx, cy, g) = (r.cx(), r.cy(), 5 * s);
                     if k == 0 {
                         ui.c.hline(cx - g, cx + g, cy, s.max(1), col);

@@ -409,7 +409,7 @@ pub fn bar(
                 ui.c.fill_rect(r, if k == 2 { th.danger } else { th.tab_hover });
             }
             let bg_now = if b.hovered { th.tab_hover } else { th.menu_bar };
-            let col = if b.hovered && k == 2 { crate::gfx::rgb(255, 255, 255) } else { th.text_dim };
+            let col = if b.hovered && k == 2 { th.clip_ink } else { th.text_dim };
             let (cx, cy) = (r.cx(), r.cy());
             let g = 5 * s;
             match k {

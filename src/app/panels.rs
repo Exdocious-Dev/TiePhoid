@@ -5934,10 +5934,11 @@ fn highlight_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: 
         let bb = ui.behave(id_n("hl-body", hid as usize), body);
         let hot = bb.hovered || ed.hl_edge.is_some_and(|e| e.0 == hid);
         ui.c.fill_round_rect(strip, 2 * s, with_alpha(col, if hot { 255 } else { 210 }));
-        ui.c.fill_rect(Rect::new(strip.x, strip.y, 2 * s, strip.h), rgb(120, 90, 0));
-        ui.c.fill_rect(Rect::new(strip.right() - 2 * s, strip.y, 2 * s, strip.h), rgb(120, 90, 0));
+        let edge = ui.th.mark_highlight_edge;
+        ui.c.fill_rect(Rect::new(strip.x, strip.y, 2 * s, strip.h), edge);
+        ui.c.fill_rect(Rect::new(strip.right() - 2 * s, strip.y, 2 * s, strip.h), edge);
         if has_bin {
-            ui.c.fill_round_rect(br, bin_s / 2, if bin_btn.hovered { ui.th.danger } else { rgb(90, 60, 10) });
+            ui.c.fill_round_rect(br, bin_s / 2, if bin_btn.hovered { ui.th.danger } else { edge });
             draw_trash_can(ui, br, ui.th.clip_ink);
             ui.tip(br, "Remove this highlight (its clips stay; Ctrl+Z brings it back)");
             if bin_btn.clicked {
@@ -6595,7 +6596,7 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, t2x: &dyn Fn(f64) ->
         let tw = ui.measure(tag) + 8 * s;
         if cr.w > tw + 10 * s {
             let tr = Rect::new(x1 - tw - 3 * s, cr.y + 2 * s, tw, ui.m.text_h() + 2 * s);
-            ui.c.fill_round_rect(tr, 2 * s, rgb(40, 150, 200));
+            ui.c.fill_round_rect(tr, 2 * s, ui.th.tag_fx_video);
             ui.text_center(tr, tag, ui.th.clip_ink);
             ui.tip(tr, &c.vfx.summary().into_iter().chain(c.xf.summary()).collect::<Vec<_>>().join(", "));
         }
@@ -6617,7 +6618,7 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, t2x: &dyn Fn(f64) ->
         let tw = ui.measure(tag) + 8 * s;
         if cr.w > tw + 10 * s {
             let tr = Rect::new(x1 - tw - 3 * s, cr.y + 2 * s, tw, ui.m.text_h() + 2 * s);
-            ui.c.fill_round_rect(tr, 2 * s, rgb(150, 90, 220));
+            ui.c.fill_round_rect(tr, 2 * s, ui.th.tag_fx_audio);
             ui.text_center(tr, tag, ui.th.clip_ink);
         }
     }

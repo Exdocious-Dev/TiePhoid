@@ -83,6 +83,8 @@ pub struct Theme {
     pub mark_area_hot: u32,
     /// Highlights.
     pub mark_highlight: u32,
+    /// Dark edge / resting trash face on a highlight strip (sits on the yellow).
+    pub mark_highlight_edge: u32,
     /// Ducking.
     pub mark_duck: u32,
     /// Recommendations.
@@ -105,6 +107,10 @@ pub struct Theme {
     pub tag_captions: u32,
     pub tag_linked: u32,
     pub tag_free: u32,
+    /// Corner "fx" tag on a video clip that has effects / transform / keys.
+    pub tag_fx_video: u32,
+    /// Corner "fx" tag on an audio clip that has audio effects.
+    pub tag_fx_audio: u32,
     /// Multicam / sync groups: sound and picture.
     pub group_audio: u32,
     pub group_video: u32,
@@ -164,6 +170,7 @@ pub static NEON_DARK: Theme = Theme {
     mark_area: rgb(230, 70, 80),
     mark_area_hot: rgb(255, 90, 90),
     mark_highlight: rgb(250, 210, 60),
+    mark_highlight_edge: rgb(120, 90, 0),
     mark_duck: rgb(255, 200, 70),
     mark_suggest: rgb(80, 150, 240),
     mark_should_cut: rgb(160, 90, 235),
@@ -177,6 +184,8 @@ pub static NEON_DARK: Theme = Theme {
     tag_captions: rgb(110, 160, 240),
     tag_linked: rgb(150, 150, 160),
     tag_free: rgb(230, 170, 60),
+    tag_fx_video: rgb(40, 150, 200),
+    tag_fx_audio: rgb(150, 90, 220),
     group_audio: rgb(255, 165, 60),
     group_video: rgb(200, 120, 255),
     marker_editor: rgb(240, 180, 40),
@@ -235,6 +244,7 @@ pub static NEON_LIGHT: Theme = Theme {
     mark_area: rgb(230, 70, 80),
     mark_area_hot: rgb(255, 90, 90),
     mark_highlight: rgb(250, 210, 60),
+    mark_highlight_edge: rgb(120, 90, 0),
     mark_duck: rgb(255, 200, 70),
     mark_suggest: rgb(80, 150, 240),
     mark_should_cut: rgb(160, 90, 235),
@@ -248,6 +258,8 @@ pub static NEON_LIGHT: Theme = Theme {
     tag_captions: rgb(42, 106, 208),
     tag_linked: rgb(112, 116, 128),
     tag_free: rgb(192, 122, 0),
+    tag_fx_video: rgb(40, 150, 200),
+    tag_fx_audio: rgb(150, 90, 220),
     group_audio: rgb(255, 165, 60),
     group_video: rgb(200, 120, 255),
     marker_editor: rgb(240, 180, 40),
