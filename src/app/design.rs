@@ -1005,6 +1005,9 @@ pub fn save_preset(d: &Design, name: &str) -> std::io::Result<PathBuf> {
     Ok(path)
 }
 
+/// Exdocious Base Black (`#0A120E`) as an ARGB fill / outline.
+pub const BASE_BLACK: u32 = 0xFF0A_120E;
+
 /// The built-in presets.
 pub fn builtin_presets() -> Vec<Design> {
     let key = |t: f64, x: f32, y: f32, scale: f32, opacity: f32, ease: Ease| Key { t, x, y, scale, opacity, rot: 0.0, ease, color: 0, sx: 1.0, sy: 1.0 };
@@ -1024,7 +1027,7 @@ pub fn builtin_presets() -> Vec<Design> {
             sounds: Vec::new(),
             name: "Fly in".into(),
             len: 4.0,
-            layers: vec![text("Your title", 0.12, 0xFFFF_FFFF, 0xFF10_1014, 0, vec![key(0.0, -0.4, 0.5, 1.0, 1.0, Ease::Out), key(0.7, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.4, 0.5, 0.5, 1.0, 1.0, Ease::In), key(4.0, 1.4, 0.5, 1.0, 1.0, Ease::Linear)])],
+            layers: vec![text("Your title", 0.12, 0xFFFF_FFFF, BASE_BLACK, 0, vec![key(0.0, -0.4, 0.5, 1.0, 1.0, Ease::Out), key(0.7, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.4, 0.5, 0.5, 1.0, 1.0, Ease::In), key(4.0, 1.4, 0.5, 1.0, 1.0, Ease::Linear)])],
         },
         Design {
             roll: 0.0,
@@ -1032,8 +1035,8 @@ pub fn builtin_presets() -> Vec<Design> {
             name: "Lower third".into(),
             len: 5.0,
             layers: vec![
-                text("Name", 0.06, 0xFFFF_FFFF, 0, 0xD010_1014, vec![key(0.0, -0.2, 0.8, 1.0, 1.0, Ease::Out), key(0.5, 0.22, 0.8, 1.0, 1.0, Ease::Linear), key(4.5, 0.22, 0.8, 1.0, 1.0, Ease::Linear), key(5.0, 0.22, 0.8, 1.0, 0.0, Ease::Linear)]),
-                text("What they do", 0.035, 0xFFFF_D23C, 0, 0xD010_1014, vec![key(0.15, -0.2, 0.88, 1.0, 1.0, Ease::Out), key(0.65, 0.2, 0.88, 1.0, 1.0, Ease::Linear), key(4.5, 0.2, 0.88, 1.0, 1.0, Ease::Linear), key(5.0, 0.2, 0.88, 1.0, 0.0, Ease::Linear)]),
+                text("Name", 0.06, 0xFFFF_FFFF, 0, 0xD00A_120E, vec![key(0.0, -0.2, 0.8, 1.0, 1.0, Ease::Out), key(0.5, 0.22, 0.8, 1.0, 1.0, Ease::Linear), key(4.5, 0.22, 0.8, 1.0, 1.0, Ease::Linear), key(5.0, 0.22, 0.8, 1.0, 0.0, Ease::Linear)]),
+                text("What they do", 0.035, 0xFFFF_D23C, 0, 0xD00A_120E, vec![key(0.15, -0.2, 0.88, 1.0, 1.0, Ease::Out), key(0.65, 0.2, 0.88, 1.0, 1.0, Ease::Linear), key(4.5, 0.2, 0.88, 1.0, 1.0, Ease::Linear), key(5.0, 0.2, 0.88, 1.0, 0.0, Ease::Linear)]),
             ],
         },
         Design {
@@ -1041,7 +1044,7 @@ pub fn builtin_presets() -> Vec<Design> {
             sounds: Vec::new(),
             name: "Pop".into(),
             len: 3.0,
-            layers: vec![text("WOW!", 0.18, 0xFFFF_D23C, 0xFF10_1014, 0, vec![key(0.0, 0.5, 0.5, 0.2, 0.0, Ease::Back), key(0.35, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(2.6, 0.5, 0.5, 1.0, 1.0, Ease::In), key(3.0, 0.5, 0.5, 0.3, 0.0, Ease::Linear)])],
+            layers: vec![text("WOW!", 0.18, 0xFFFF_D23C, BASE_BLACK, 0, vec![key(0.0, 0.5, 0.5, 0.2, 0.0, Ease::Back), key(0.35, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(2.6, 0.5, 0.5, 1.0, 1.0, Ease::In), key(3.0, 0.5, 0.5, 0.3, 0.0, Ease::Linear)])],
         },
         Design {
             roll: 0.0,
@@ -1055,7 +1058,14 @@ pub fn builtin_presets() -> Vec<Design> {
             sounds: Vec::new(),
             name: "Rise".into(),
             len: 4.0,
-            layers: vec![text("Rising up", 0.09, 0xFFFF_FFFF, 0xFF10_1014, 0, vec![key(0.0, 0.5, 0.65, 1.0, 0.0, Ease::Out), key(0.6, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.4, 0.5, 0.5, 1.0, 1.0, Ease::In), key(4.0, 0.5, 0.35, 1.0, 0.0, Ease::Linear)])],
+            layers: vec![text("Rising up", 0.09, 0xFFFF_FFFF, BASE_BLACK, 0, vec![key(0.0, 0.5, 0.65, 1.0, 0.0, Ease::Out), key(0.6, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.4, 0.5, 0.5, 1.0, 1.0, Ease::In), key(4.0, 0.5, 0.35, 1.0, 0.0, Ease::Linear)])],
+        },
+        Design {
+            roll: 0.0,
+            sounds: Vec::new(),
+            name: "Thumbnail".into(),
+            len: 1.0,
+            layers: vec![text("Your title", 0.14, 0xFFFF_FFFF, BASE_BLACK, 0, vec![key(0.0, 0.5, 0.5, 1.0, 1.0, Ease::Linear)])],
         },
         Design {
             roll: 0.0,
@@ -1069,7 +1079,7 @@ pub fn builtin_presets() -> Vec<Design> {
             sounds: Vec::new(),
             name: "Top banner".into(),
             len: 4.0,
-            layers: vec![text("Breaking news", 0.05, 0xFF10_1014, 0, 0xF0FF_D23C, vec![key(0.0, 0.5, -0.1, 1.0, 1.0, Ease::Out), key(0.5, 0.5, 0.1, 1.0, 1.0, Ease::Linear), key(3.5, 0.5, 0.1, 1.0, 1.0, Ease::In), key(4.0, 0.5, -0.1, 1.0, 1.0, Ease::Linear)])],
+            layers: vec![text("Breaking news", 0.05, BASE_BLACK, 0, 0xF0FF_D23C, vec![key(0.0, 0.5, -0.1, 1.0, 1.0, Ease::Out), key(0.5, 0.5, 0.1, 1.0, 1.0, Ease::Linear), key(3.5, 0.5, 0.1, 1.0, 1.0, Ease::In), key(4.0, 0.5, -0.1, 1.0, 1.0, Ease::Linear)])],
         },
         Design {
             roll: 0.0,
@@ -1370,6 +1380,14 @@ Right", 0.1, 0xFFFF_FFFF);
         let mid = &f[(h / 2 - 8) * w..(h / 2 + 8) * w];
         assert!(mid.iter().any(|v| *v > 180), "white letters drawn");
         assert_eq!(f[0], 60);
+    }
+
+    #[test]
+    fn thumbnail_preset_outlines_in_base_black() {
+        let thumb = builtin_presets().into_iter().find(|d| d.name == "Thumbnail").expect("Thumbnail preset");
+        let Content::Text { outline, .. } = &thumb.layers[0].content else { panic!("text") };
+        assert_eq!(*outline, BASE_BLACK);
+        assert_eq!(BASE_BLACK & 0x00FF_FFFF, 0x000A_120E);
     }
 }
 
