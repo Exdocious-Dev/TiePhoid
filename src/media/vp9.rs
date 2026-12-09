@@ -295,6 +295,7 @@ impl Probs {
 }
 
 #[derive(Clone, Default)]
+#[repr(C)]
 struct Counts {
     intra_mode: [[u32; 10]; 4],
     uv_mode: [[u32; 10]; 10],
@@ -318,6 +319,19 @@ struct Counts {
     mv_hp: [[u32; 2]; 2],
     token: [[[[[[u32; 3]; 6]; 6]; 2]; 2]; 4],
     more_coefs: [[[[[[u32; 2]; 6]; 6]; 2]; 2]; 4],
+}
+
+impl Counts {
+    /// Sum another tile's symbol counts into this one (probability adaptation).
+    fn add_from(&mut self, other: &Counts) {
+        let n = std::mem::size_of::<Counts>() / 4;
+        // SAFETY: Counts is #[repr(C)] of only u32 fields; both are fully initialised.
+        let d = unsafe { std::slice::from_raw_parts_mut(self as *mut Counts as *mut u32, n) };
+        let s = unsafe { std::slice::from_raw_parts(other as *const Counts as *const u32, n) };
+        for (a, b) in d.iter_mut().zip(s) {
+            *a = a.wrapping_add(*b);
+        }
+    }
 }
 
 /// merge_prob (8.4.1).
@@ -1345,12 +1359,17 @@ impl<'a> Fd<'a> {
         self.h.seg_enabled && self.h.seg_feat_en[self.b.segment_id][feature]
     }
 
-    /// decode_tiles (6.4).
+    /// decode_tiles (6.4). Tile columns in a row run on their own threads when
+    /// more than one column and the worker pool has room (disjoint plane / MI writes).
     fn decode_tiles(&mut self, data: &[u8]) -> Result<(), String> {
         let tile_cols = 1usize << self.h.tile_cols_log2;
         let tile_rows = 1usize << self.h.tile_rows_log2;
         let offset = |n: usize, mis: usize, log2: u32| (((n * mis.div_ceil(8)) >> log2) << 3).min(mis);
+        // Gather every tile's payload and MI bounds first.
         let mut pos = 0;
+        let mut tiles: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::with_capacity(tile_cols * tile_rows);
+        // (tr, tc, row_start, row_end, col_start, col_end) + byte range stored parallel
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(tile_cols * tile_rows);
         for tr in 0..tile_rows {
             for tc in 0..tile_cols {
                 let last = tr == tile_rows - 1 && tc == tile_cols - 1;
@@ -1369,19 +1388,168 @@ impl<'a> Fd<'a> {
                 }
                 let row_start = offset(tr, self.mi_rows, self.h.tile_rows_log2);
                 let row_end = offset(tr + 1, self.mi_rows, self.h.tile_rows_log2);
-                self.col_start = offset(tc, self.mi_cols, self.h.tile_cols_log2);
-                self.col_end = offset(tc + 1, self.mi_cols, self.h.tile_cols_log2);
-                let mut bd = BoolDec::new(&data[pos..pos + size])?;
-                for r in (row_start..row_end).step_by(8) {
-                    self.left_nz = [[0; 16]; 3];
-                    self.left_part = [0; 8];
-                    self.left_segp = [0; 8];
-                    for c in (self.col_start..self.col_end).step_by(8) {
-                        self.decode_partition(&mut bd, r, c, BLOCK_64X64)?;
-                    }
-                }
+                let col_start = offset(tc, self.mi_cols, self.h.tile_cols_log2);
+                let col_end = offset(tc + 1, self.mi_cols, self.h.tile_cols_log2);
+                tiles.push((tr, tc, row_start, row_end, col_start, col_end));
+                ranges.push((pos, size));
                 pos += size;
             }
+        }
+        let parallel = tile_cols > 1 && super::pool::threads() > 1;
+        for tr in 0..tile_rows {
+            let row: Vec<usize> = (0..tile_cols).map(|tc| tr * tile_cols + tc).collect();
+            if !parallel || row.len() == 1 {
+                for &i in &row {
+                    let (_, _, row_start, row_end, col_start, col_end) = tiles[i];
+                    let (p0, sz) = ranges[i];
+                    self.decode_one_tile(&data[p0..p0 + sz], row_start, row_end, col_start, col_end)?;
+                }
+                continue;
+            }
+            self.decode_tile_row_parallel(data, &tiles, &ranges, &row)?;
+        }
+        Ok(())
+    }
+
+    /// One tile: reset left contexts each superblock row, decode its partitions.
+    fn decode_one_tile(&mut self, data: &[u8], row_start: usize, row_end: usize, col_start: usize, col_end: usize) -> Result<(), String> {
+        self.col_start = col_start;
+        self.col_end = col_end;
+        let mut bd = BoolDec::new(data)?;
+        for r in (row_start..row_end).step_by(8) {
+            self.left_nz = [[0; 16]; 3];
+            self.left_part = [0; 8];
+            self.left_segp = [0; 8];
+            for c in (col_start..col_end).step_by(8) {
+                self.decode_partition(&mut bd, r, c, BLOCK_64X64)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Tile columns of one row on their own threads. Planes and MI/above buffers
+    /// are shared (disjoint column writes); only symbol counts are merged after.
+    fn decode_tile_row_parallel(&mut self, data: &[u8], tiles: &[(usize, usize, usize, usize, usize, usize)], ranges: &[(usize, usize)], row: &[usize]) -> Result<(), String> {
+        /// Raw views of the parent frame buffers (one writer per tile column).
+        struct Share {
+            planes: [(*mut u16, usize, usize); 3],
+            strides: [usize; 3],
+            mi_sizes: (*mut u8, usize),
+            skips: (*mut u8, usize),
+            tx_sizes: (*mut u8, usize),
+            y_modes: (*mut u8, usize),
+            seg_ids: (*mut u8, usize),
+            ref_frames: (*mut [i8; 2], usize),
+            interp_filters: (*mut u8, usize),
+            sub_mvs: (*mut [[Mv; 4]; 2], usize),
+            sub_modes: (*mut [u8; 4], usize),
+            above_nz: [(*mut u8, usize); 3],
+            above_part: (*mut u8, usize),
+            above_segp: (*mut u8, usize),
+        }
+        // SAFETY: each tile column writes only its own MI/x range; threads join before reuse.
+        unsafe impl Send for Share {}
+        unsafe impl Sync for Share {}
+        let share = Share {
+            planes: std::array::from_fn(|i| (self.pic.planes[i].as_mut_ptr(), self.pic.planes[i].len(), self.pic.planes[i].capacity())),
+            strides: self.pic.stride,
+            mi_sizes: (self.mi_sizes.as_mut_ptr(), self.mi_sizes.len()),
+            skips: (self.skips.as_mut_ptr(), self.skips.len()),
+            tx_sizes: (self.tx_sizes.as_mut_ptr(), self.tx_sizes.len()),
+            y_modes: (self.y_modes.as_mut_ptr(), self.y_modes.len()),
+            seg_ids: (self.seg_ids.as_mut_ptr(), self.seg_ids.len()),
+            ref_frames: (self.ref_frames.as_mut_ptr(), self.ref_frames.len()),
+            interp_filters: (self.interp_filters.as_mut_ptr(), self.interp_filters.len()),
+            sub_mvs: (self.sub_mvs.as_mut_ptr(), self.sub_mvs.len()),
+            sub_modes: (self.sub_modes.as_mut_ptr(), self.sub_modes.len()),
+            above_nz: std::array::from_fn(|i| (self.above_nz[i].as_mut_ptr(), self.above_nz[i].len())),
+            above_part: (self.above_part.as_mut_ptr(), self.above_part.len()),
+            above_segp: (self.above_segp.as_mut_ptr(), self.above_segp.len()),
+        };
+
+        let h = self.h;
+        let p = self.p;
+        let refs = self.refs;
+        let prev_mvs = self.prev_mvs;
+        let prev_refs = self.prev_refs;
+        let prev_seg = self.prev_seg;
+        let pic_w = self.pic.width;
+        let pic_h = self.pic.height;
+        let ssx = self.pic.ssx;
+        let ssy = self.pic.ssy;
+        let bit_depth = self.pic.bit_depth;
+
+        let mut outs: Vec<Result<Box<Counts>, String>> = Vec::with_capacity(row.len());
+        std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(row.len());
+            for &idx in row {
+                let (_, _, row_start, row_end, col_start, col_end) = tiles[idx];
+                let (p0, sz) = ranges[idx];
+                let tile_data = &data[p0..p0 + sz];
+                let share = &share;
+                handles.push(s.spawn(move || -> Result<Box<Counts>, String> {
+                    let mut w = Fd::new(h, p, refs, prev_mvs, prev_refs, prev_seg);
+                    // Point every shared buffer at the parent frame; forget the worker copies.
+                    for i in 0..3 {
+                        let (ptr, len, cap) = share.planes[i];
+                        let own = std::mem::replace(&mut w.pic.planes[i], unsafe { Vec::from_raw_parts(ptr, len, cap) });
+                        drop(own);
+                        w.pic.stride[i] = share.strides[i];
+                    }
+                    w.pic.width = pic_w;
+                    w.pic.height = pic_h;
+                    w.pic.ssx = ssx;
+                    w.pic.ssy = ssy;
+                    w.pic.bit_depth = bit_depth;
+                    macro_rules! adopt {
+                        ($field:ident) => {{
+                            let (ptr, len) = share.$field;
+                            let own = std::mem::replace(&mut w.$field, unsafe { Vec::from_raw_parts(ptr, len, len) });
+                            drop(own);
+                        }};
+                    }
+                    adopt!(mi_sizes);
+                    adopt!(skips);
+                    adopt!(tx_sizes);
+                    adopt!(y_modes);
+                    adopt!(seg_ids);
+                    adopt!(ref_frames);
+                    adopt!(interp_filters);
+                    adopt!(sub_mvs);
+                    adopt!(sub_modes);
+                    adopt!(above_part);
+                    adopt!(above_segp);
+                    for i in 0..3 {
+                        let (ptr, len) = share.above_nz[i];
+                        let own = std::mem::replace(&mut w.above_nz[i], unsafe { Vec::from_raw_parts(ptr, len, len) });
+                        drop(own);
+                    }
+                    w.decode_one_tile(tile_data, row_start, row_end, col_start, col_end)?;
+                    // Detach shared buffers so Drop does not free the parent frame.
+                    for i in 0..3 {
+                        std::mem::forget(std::mem::take(&mut w.pic.planes[i]));
+                        std::mem::forget(std::mem::take(&mut w.above_nz[i]));
+                    }
+                    std::mem::forget(std::mem::take(&mut w.mi_sizes));
+                    std::mem::forget(std::mem::take(&mut w.skips));
+                    std::mem::forget(std::mem::take(&mut w.tx_sizes));
+                    std::mem::forget(std::mem::take(&mut w.y_modes));
+                    std::mem::forget(std::mem::take(&mut w.seg_ids));
+                    std::mem::forget(std::mem::take(&mut w.ref_frames));
+                    std::mem::forget(std::mem::take(&mut w.interp_filters));
+                    std::mem::forget(std::mem::take(&mut w.sub_mvs));
+                    std::mem::forget(std::mem::take(&mut w.sub_modes));
+                    std::mem::forget(std::mem::take(&mut w.above_part));
+                    std::mem::forget(std::mem::take(&mut w.above_segp));
+                    Ok(w.c)
+                }));
+            }
+            for h in handles {
+                outs.push(h.join().unwrap_or_else(|_| Err("a VP9 tile thread failed".into())));
+            }
+        });
+        for out in outs {
+            self.c.add_from(&*out?);
         }
         Ok(())
     }
