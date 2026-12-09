@@ -42,7 +42,10 @@ pub fn detect(mono: &[f32], rate: u32) -> Vec<f64> {
     }
     // Tempo: the lag (60-180 bpm) with the strongest autocorrelation,
     // weighted gently towards 120 bpm (half / double tempo is common).
-    let (lo, hi) = ((60.0 / 180.0 / HOP) as usize, (60.0 / 60.0 / HOP) as usize);
+    // hi uses 60 bpm → 60.0/60.0 = 1 second of audio per lag step.
+    const MAX_BPM: f64 = 180.0;
+    const MIN_BPM: f64 = 60.0;
+    let (lo, hi) = ((60.0 / MAX_BPM / HOP) as usize, (60.0 / MIN_BPM / HOP) as usize);
     let ac = |lag: usize| -> f64 { (0..n - lag).map(|i| env[i] * env[i + lag]).sum::<f64>() / (n - lag) as f64 };
     let scores: Vec<(usize, f64)> = (lo..=hi.min(n / 2))
         .map(|lag| {

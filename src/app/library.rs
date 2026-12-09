@@ -1265,12 +1265,11 @@ fn shelf_view(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     ui.c.pop_clip();
     match action {
         Some((0, i)) => out.push(Action::UseFiles(vec![items[i].path(&dir)])),
-        Some((1, i)) => {
-            if libstore::remove(scope, &dir, &items[i].id, &user).is_ok() {
+        Some((1, i))
+            if libstore::remove(scope, &dir, &items[i].id, &user).is_ok() => {
                 ed.lib.shelf_cache = None;
                 out.push(Action::Notify(format!("{} taken out of the library (Put back, under Taken out, returns it)", items[i].name)));
             }
-        }
         _ => {}
     }
 }

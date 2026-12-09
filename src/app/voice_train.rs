@@ -88,11 +88,10 @@ fn split_long(src_a: f64, src_b: f64, word_src: &[(f64, f64)]) -> Vec<(f64, f64)
         for w in inside.windows(2) {
             let gap = w[1].0 - w[0].1;
             let cut = (w[0].1 + w[1].0) * 0.5;
-            if cut > a + MIN_SECS && cut < b - MIN_SECS {
-                if best.map_or(true, |(g, _)| gap > g) {
+            if cut > a + MIN_SECS && cut < b - MIN_SECS
+                && best.is_none_or(|(g, _)| gap > g) {
                     best = Some((gap, cut));
                 }
-            }
         }
         match best {
             Some((_, cut)) => {
@@ -122,7 +121,7 @@ fn join_short(mut pieces: Vec<TrainPiece>) -> Vec<TrainPiece> {
             let same = last.path == p.path && last.stream == p.stream && last.person == p.person && !last.holdout && !p.holdout;
             let gap = p.src_start - last.src_end;
             let joined = last.src_end.max(p.src_end) - last.src_start;
-            if same && gap >= 0.0 && gap < 0.35 && joined <= MAX_SECS {
+            if same && (0.0..0.35).contains(&gap) && joined <= MAX_SECS {
                 last.src_end = last.src_end.max(p.src_end);
                 if !p.text.is_empty() {
                     if !last.text.is_empty() {

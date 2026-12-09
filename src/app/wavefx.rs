@@ -19,6 +19,7 @@ struct Job {
 }
 
 /// Rendered peaks per clip, and the work that makes them.
+#[derive(Default)]
 pub struct FxWaves {
     /// Clip -> (signature it was made for, peaks per PEAK_BLOCK frames of the clip).
     done: HashMap<u64, (u64, Arc<Vec<u8>>)>,
@@ -28,11 +29,6 @@ pub struct FxWaves {
     rx: Option<Receiver<(u64, u64, Vec<u8>)>>,
 }
 
-impl Default for FxWaves {
-    fn default() -> Self {
-        FxWaves { done: HashMap::new(), latest: Default::default(), tx: None, rx: None }
-    }
-}
 
 impl FxWaves {
     /// Finished renders in. True if any came (draw again).

@@ -74,10 +74,10 @@ fn ror32(a: i32, rot: i32) -> i32 {
         a
     } else if rot < 0 {
         let m = (-rot) as u32;
-        ((x << m) | (x >> (32 - m))) as i32
+        x.rotate_left(m) as i32
     } else {
         let r = rot as u32;
-        ((x << (32 - r)) | (x >> r)) as i32
+        x.rotate_right(r) as i32
     }
 }
 
@@ -574,8 +574,8 @@ impl Chan {
             };
             self.prev_gain_q16 = c.gains_q16[k];
             let exc_k = &exc[k * sl..(k + 1) * sl];
-            let use_res;
-            if signal_type == TYPE_VOICED {
+            
+            let use_res = if signal_type == TYPE_VOICED {
                 let lag = c.pitch_l[k] as usize;
                 if k == 0 || (k == 2 && interp) {
                     let start = self.ltp_mem_length - lag - order - LTP_ORDER / 2;
@@ -595,23 +595,22 @@ impl Chan {
                         s_ltp_q15[buf_idx - i - 1] = smulww(gain_adj_q16, s_ltp_q15[buf_idx - i - 1]);
                     }
                 }
-                let mut p = buf_idx - lag + LTP_ORDER / 2;
-                for i in 0..sl {
+                let p0 = buf_idx - lag + LTP_ORDER / 2;
+                for (i, p) in (0..sl).zip(p0..) {
                     let mut pred = 2i32;
                     pred = smlawb(pred, s_ltp_q15[p], b[0]);
                     pred = smlawb(pred, s_ltp_q15[p - 1], b[1]);
                     pred = smlawb(pred, s_ltp_q15[p - 2], b[2]);
                     pred = smlawb(pred, s_ltp_q15[p - 3], b[3]);
                     pred = smlawb(pred, s_ltp_q15[p - 4], b[4]);
-                    p += 1;
                     res[i] = exc_k[i].wrapping_add(lshift(pred, 1));
                     s_ltp_q15[buf_idx] = lshift(res[i], 1);
                     buf_idx += 1;
                 }
-                use_res = true;
+                true
             } else {
-                use_res = false;
-            }
+                false
+            };
             for i in 0..sl {
                 let r = if use_res { res[i] } else { exc_k[i] };
                 let mut pred = (order >> 1) as i32;

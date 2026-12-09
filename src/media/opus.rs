@@ -164,7 +164,7 @@ impl<'a> Ec<'a> {
         let mut l = ilog(self.rng);
         let mut r = self.rng >> (l - 16);
         for _ in 0..3 {
-            r = r * r >> 15;
+            r = (r * r) >> 15;
             let b = (r >> 16) as i32;
             l = l << 1 | b;
             r >>= b;
@@ -307,7 +307,7 @@ fn laplace_decode(ec: &mut Ec, fs0: u32, decay: i32) -> i32 {
     if fm >= fs {
         val += 1;
         fl = fs;
-        fs = ((32768 - 32 - fs0) * (16384 - decay) as u32 >> 15) + 1;
+        fs = (((32768 - 32 - fs0) * (16384 - decay) as u32) >> 15) + 1;
         while fs > 1 && fm >= fl + 2 * fs {
             fs *= 2;
             fl += fs;
@@ -343,7 +343,7 @@ impl Fft {
         let mut f = Vec::new();
         let mut m = n;
         for r in [4usize, 2, 3, 5] {
-            while m % r == 0 {
+            while m.is_multiple_of(r) {
                 f.push(r);
                 m /= r;
             }
@@ -496,7 +496,7 @@ impl Imdct {
 
 fn haar1(x: &mut [f32], n0: usize, stride: usize) {
     let n0 = n0 >> 1;
-    let s = 0.707_106_78f32;
+    let s = std::f32::consts::FRAC_1_SQRT_2;
     for i in 0..stride {
         for j in 0..n0 {
             let t1 = s * x[stride * 2 * j + i];
@@ -817,11 +817,11 @@ fn quant_band(st: &mut Bands, i: usize, x: &mut [f32], y: Option<&mut [f32]>, n:
                 if fm < (half * (half + 1)) >> 1 {
                     it = (isqrt32(8 * fm + 1) - 1) >> 1;
                     fs = it + 1;
-                    fl = it * (it + 1) >> 1;
+                    fl = (it * (it + 1)) >> 1;
                 } else {
                     it = (2 * (qn as u32 + 1) - isqrt32(8 * (ft - fm - 1) + 1)) >> 1;
                     fs = qn as u32 + 1 - it;
-                    fl = ft - ((qn as u32 + 1 - it) * (qn as u32 + 2 - it) >> 1);
+                    fl = ft - (((qn as u32 + 1 - it) * (qn as u32 + 2 - it)) >> 1);
                 }
                 st.ec.update(ext, fl, fl + fs, ft);
                 itheta = it as i32;
@@ -881,10 +881,10 @@ fn quant_band(st: &mut Bands, i: usize, x: &mut [f32], y: Option<&mut [f32]>, n:
             ya[1] *= side;
             let t = xa[0];
             xa[0] = t - ya[0];
-            ya[0] = t + ya[0];
+            ya[0] += t;
             let t = xa[1];
             xa[1] = t - ya[1];
-            ya[1] = t + ya[1];
+            ya[1] += t;
             x_ref = xa;
             if inv {
                 for v in ya.iter_mut().take(n) {
@@ -1055,7 +1055,7 @@ impl Celt {
             let s = (std::f64::consts::FRAC_PI_2 * (n as f64 + 0.5) / OVERLAP as f64).sin();
             (std::f64::consts::FRAC_PI_2 * s * s).sin() as f32
         });
-        let imdct = (0..4).map(|lm| Imdct::new(2 * SHORT << lm)).collect();
+        let imdct = (0..4).map(|lm| Imdct::new((2 * SHORT) << lm)).collect();
         let mut c = Celt { channels, rng: 0, pf_period: 0, pf_period_old: 0, pf_gain: 0.0, pf_gain_old: 0.0, pf_tapset: 0, pf_tapset_old: 0, preemph: [0.0; 2], mem: vec![vec![0.0; DEC_BUF + OVERLAP]; channels], old_e: [0.0; 2 * NB], old_log: [0.0; 2 * NB], old_log2: [0.0; 2 * NB], background: [0.0; 2 * NB], window, imdct, start: 0, end: NB };
         c.reset();
         c
@@ -1180,7 +1180,7 @@ impl Celt {
             let mut budget = ec.storage as u32 * 8;
             let mut tell = ec.tell() as u32;
             let mut logp = if transient { 2 } else { 4 };
-            let tf_select_rsv = lm > 0 && tell + logp + 1 <= budget;
+            let tf_select_rsv = lm > 0 && tell + logp < budget;
             budget -= tf_select_rsv as u32;
             let (mut changed, mut curr) = (0i32, 0i32);
             for r in tf_res.iter_mut().take(end).skip(start) {
@@ -1207,7 +1207,7 @@ impl Celt {
         let mut cap = [0i32; NB];
         for (i, c) in cap.iter_mut().enumerate() {
             let w = ((EBANDS[i + 1] - EBANDS[i]) << lm) as i32;
-            *c = (CACHE_CAPS[NB * (2 * lm + c_ - 1) + i] as i32 + 64) * c_ as i32 * w >> 2;
+            *c = ((CACHE_CAPS[NB * (2 * lm + c_ - 1) + i] as i32 + 64) * c_ as i32 * w) >> 2;
         }
         let mut offsets = [0i32; NB];
         let mut dynalloc_logp = 6;
@@ -1406,7 +1406,7 @@ impl Celt {
 /// The pitch post-filter, in place on `y[at..at + n]` (history before it).
 #[allow(clippy::too_many_arguments)]
 fn comb_filter(y: &mut [f32], at: usize, t0: i32, t1: i32, n: usize, g0: f32, g1: f32, tap0: usize, tap1: usize, window: &[f32]) {
-    const GAINS: [[f32; 3]; 3] = [[0.306_640_63, 0.217_041_02, 0.129_638_67], [0.463_867_19, 0.268_066_4, 0.0], [0.799_804_7, 0.100_097_66, 0.0]];
+    const GAINS: [[f32; 3]; 3] = [[0.306_640_63, 0.217_041_02, 0.129_638_67], [0.463_867_2, 0.268_066_4, 0.0], [0.799_804_7, 0.100_097_66, 0.0]];
     if g0 == 0.0 && g1 == 0.0 {
         return;
     }
@@ -1606,8 +1606,8 @@ fn compute_allocation(start: usize, end: usize, offsets: &[i32], cap: &[i32], al
     let mut trim_offset = [0i32; NB];
     let w = |j: usize| (EBANDS[j + 1] - EBANDS[j]) as i32;
     for j in start..end {
-        thresh[j] = (c << BITRES).max((3 * w(j) << lm << BITRES) >> 4);
-        trim_offset[j] = c * w(j) * (alloc_trim - 5 - lm) * (end - j - 1) as i32 * (1 << (lm + BITRES)) >> 6;
+        thresh[j] = (c << BITRES).max(((3 * w(j)) << lm << BITRES) >> 4);
+        trim_offset[j] = (c * w(j) * (alloc_trim - 5 - lm) * (end - j - 1) as i32 * (1 << (lm + BITRES))) >> 6;
         if w(j) << lm == 1 {
             trim_offset[j] -= c << BITRES;
         }
@@ -1619,7 +1619,7 @@ fn compute_allocation(start: usize, end: usize, offsets: &[i32], cap: &[i32], al
         let mut psum = 0;
         let mid = (lo + hi) >> 1;
         for j in (start..end).rev() {
-            let mut bitsj = c * w(j) * alloc(mid as usize, j) << lm >> 2;
+            let mut bitsj = (c * w(j) * alloc(mid as usize, j)) << lm >> 2;
             if bitsj > 0 {
                 bitsj = 0.max(bitsj + trim_offset[j]);
             }
@@ -1643,8 +1643,8 @@ fn compute_allocation(start: usize, end: usize, offsets: &[i32], cap: &[i32], al
     let hi = lo;
     let lo = lo - 1;
     for j in start..end {
-        let mut b1 = c * w(j) * alloc(lo as usize, j) << lm >> 2;
-        let mut b2 = if hi >= 11 { cap[j] } else { c * w(j) * alloc(hi as usize, j) << lm >> 2 };
+        let mut b1 = (c * w(j) * alloc(lo as usize, j)) << lm >> 2;
+        let mut b2 = if hi >= 11 { cap[j] } else { (c * w(j) * alloc(hi as usize, j)) << lm >> 2 };
         if b1 > 0 {
             b1 = 0.max(b1 + trim_offset[j]);
         }
@@ -1676,7 +1676,7 @@ fn interp_bits2pulses(start: usize, end: usize, skip_start: usize, bits1: &[i32]
         let mut psum = 0;
         let mut done = false;
         for j in (start..end).rev() {
-            let tmp = bits1[j] + (mid * bits2[j] >> 6);
+            let tmp = bits1[j] + ((mid * bits2[j]) >> 6);
             if tmp >= thresh[j] || done {
                 done = true;
                 psum += tmp.min(cap[j]);
@@ -1693,7 +1693,7 @@ fn interp_bits2pulses(start: usize, end: usize, skip_start: usize, bits1: &[i32]
     let mut psum = 0;
     let mut done = false;
     for j in (start..end).rev() {
-        let mut tmp = bits1[j] + (lo * bits2[j] >> 6);
+        let mut tmp = bits1[j] + ((lo * bits2[j]) >> 6);
         if tmp < thresh[j] && !done {
             tmp = if tmp >= alloc_floor { alloc_floor } else { 0 };
         } else {
@@ -1774,9 +1774,9 @@ fn interp_bits2pulses(start: usize, end: usize, skip_start: usize, bits1: &[i32]
             if n == 2 {
                 offset += den << BITRES >> 2;
             }
-            if bits[j] + offset < den * 2 << BITRES {
+            if bits[j] + offset < (den * 2) << BITRES {
                 offset += nclogn >> 2;
-            } else if bits[j] + offset < den * 3 << BITRES {
+            } else if bits[j] + offset < (den * 3) << BITRES {
                 offset += nclogn >> 3;
             }
             ebits[j] = 0.max((bits[j] + offset + (den << (BITRES - 1))) / (den << BITRES));
@@ -1785,7 +1785,7 @@ fn interp_bits2pulses(start: usize, end: usize, skip_start: usize, bits1: &[i32]
             }
             ebits[j] = ebits[j].min(MAX_FINE_BITS);
             fine_priority[j] = (ebits[j] * (den << BITRES) >= bits[j] + offset) as i32;
-            bits[j] -= c * ebits[j] << BITRES;
+            bits[j] -= (c * ebits[j]) << BITRES;
         } else {
             excess = 0.max(bits[j] - (c << BITRES));
             bits[j] -= excess;
@@ -1795,7 +1795,7 @@ fn interp_bits2pulses(start: usize, end: usize, skip_start: usize, bits1: &[i32]
         if excess > 0 {
             let extra_fine = (excess >> (stereo + BITRES)).min(MAX_FINE_BITS - ebits[j]);
             ebits[j] += extra_fine;
-            let extra_bits = extra_fine * c << BITRES;
+            let extra_bits = (extra_fine * c) << BITRES;
             fine_priority[j] = (extra_bits >= excess - balance) as i32;
             excess -= extra_bits;
         }
@@ -1834,7 +1834,7 @@ pub fn parse_packet(d: &[u8]) -> Option<(u8, Vec<&[u8]>)> {
     match toc & 3 {
         0 => frames.push(p),
         1 => {
-            if p.len() % 2 != 0 {
+            if !p.len().is_multiple_of(2) {
                 return None;
             }
             let h = p.len() / 2;
@@ -1890,7 +1890,7 @@ pub fn parse_packet(d: &[u8]) -> Option<(u8, Vec<&[u8]>)> {
                     p = &p[s..];
                 }
             } else {
-                if body_len % count != 0 {
+                if !body_len.is_multiple_of(count) {
                     return None;
                 }
                 let s = body_len / count;

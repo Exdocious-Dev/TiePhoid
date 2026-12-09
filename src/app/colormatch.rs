@@ -62,7 +62,7 @@ fn cost(a: &Stats, b: &Stats) -> f32 {
 
 /// A small copy of `im` (W wide), so each try is quick.
 pub fn small(im: &Image) -> Image {
-    let w = im.w.min(W).max(1);
+    let w = im.w.clamp(1, W);
     let h = (im.h * w / im.w.max(1)).max(1);
     Image { w, h, px: (0..w * h).map(|i| im.px[((i / w) * im.h / h) * im.w + (i % w) * im.w / w]).collect() }
 }

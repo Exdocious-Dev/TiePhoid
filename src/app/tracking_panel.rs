@@ -626,11 +626,10 @@ pub fn draw_framing(ui: &mut Ui, pic: Rect, kind: u8, zoom: f32, src: (f32, f32)
     if stuck {
         msg += ", the picture's edge keeps the subject off centre";
     }
+    let caution = (kind == 1 && up > 1.2) || (kind != 1 && up > sharp * 0.85);
     let col = if stuck || soft {
         th.warn_text
-    } else if kind == 1 && up > 1.2 {
-        th.caution_text
-    } else if kind != 1 && up > sharp * 0.85 {
+    } else if caution {
         th.caution_text
     } else {
         th.ok_text

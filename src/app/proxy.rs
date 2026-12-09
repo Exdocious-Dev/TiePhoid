@@ -365,7 +365,7 @@ fn make(path: &Path, stream: usize, codec: crate::media::Codec, dur: f64, hw: bo
                 return Err("cancelled".into());
             }
             // Cap / free-space guard every ~2 s of frames (`.part` is already in usage()).
-            if n % 60 == 0 {
+            if n.is_multiple_of(60) {
                 check_room(0, cap_gb, 0)?;
             }
             let t = n as f64 / fps;

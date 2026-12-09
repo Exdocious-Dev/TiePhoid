@@ -218,7 +218,7 @@ pub fn draw_select(ui: &mut Ui) {
 }
 
 fn draw_select_inner(ui: &mut Ui) -> Option<(u64, usize)> {
-    let Some(mut open) = ui.st.select.clone() else { return None };
+    let mut open = ui.st.select.clone()?;
     let th = ui.th;
     let s = ui.s();
     let rh = ui.m.row_h;

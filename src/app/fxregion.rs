@@ -175,7 +175,7 @@ pub fn adjustment_grades(tracks: &[super::editor::Track], t: f64) -> Vec<(usize,
         .map(|(j, tr)| (j, grade_at(&VideoFx::default(), &tr.fx, t).into_owned()))
         .filter(|(_, g)| !g.is_empty())
         .collect();
-    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v.sort_by_key(|(i, _)| std::cmp::Reverse(*i));
     v
 }
 

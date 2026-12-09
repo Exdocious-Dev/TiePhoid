@@ -2396,7 +2396,7 @@ impl Tiephoid {
                 let mut cx = inner.x;
                 let cy = inner.y + 3 * rh + 16 * s;
                 for (k, sc, label) in [(0usize, libstore::Scope::Local, "This office / project"), (1, libstore::Scope::Global, "Every project")] {
-                    let w = timeline_popups::chip_w(&mut ui, label);
+                    let w = timeline_popups::chip_w(&ui, label);
                     let cr = Rect::new(cx, cy, w, rh);
                     if (sc == libstore::Scope::Global || local_ok) && timeline_popups::chip(&mut ui, id_n("tpl-scope", k), cr, label, *scope == sc) {
                         *scope = sc;

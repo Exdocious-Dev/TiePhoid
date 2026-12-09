@@ -181,21 +181,22 @@ pub fn edit_mono_16k(pcm: &[f32], id: &str) -> Vec<f32> {
             clean_48k_to_16k(&st, train_voice_fx())
         }
         "denoise_strong" => {
-            let mut fx = AudioFx::default();
-            fx.denoise = Some(0.9);
+            let fx = AudioFx { denoise: Some(0.9), ..AudioFx::default() };
             let st = mono_to_stereo48(pcm);
             clean_48k_to_16k(&st, fx)
         }
         "hp80_comp" => {
-            let mut fx = AudioFx::default();
-            fx.highpass = Some(80.0);
-            fx.comp = Some((-20.0, 3.0));
-            fx.limiter = Some(-1.0);
+            let fx = AudioFx {
+                highpass: Some(80.0),
+                comp: Some((-20.0, 3.0)),
+                limiter: Some(-1.0),
+                ..AudioFx::default()
+            };
             let st = mono_to_stereo48(pcm);
             clean_48k_to_16k(&st, fx)
         }
         "add_noise" => {
-            let mut seed = 0xC0FF_EEu64;
+            let mut seed = 0x00C0_FFEE_u64;
             let rms = (pcm.iter().map(|v| v * v).sum::<f32>() / pcm.len().max(1) as f32).sqrt().max(1e-6);
             let noise_rms = rms / 4.0; // ~12 dB SNR
             let mut out = Vec::with_capacity(pcm.len());
@@ -225,9 +226,11 @@ pub fn edit_mono_16k(pcm: &[f32], id: &str) -> Vec<f32> {
             })
             .collect(),
         "band_speech" => {
-            let mut fx = AudioFx::default();
-            fx.highpass = Some(80.0);
-            fx.lowpass = Some(8_000.0);
+            let fx = AudioFx {
+                highpass: Some(80.0),
+                lowpass: Some(8_000.0),
+                ..AudioFx::default()
+            };
             let st = mono_to_stereo48(pcm);
             clean_48k_to_16k(&st, fx)
         }

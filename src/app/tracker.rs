@@ -187,7 +187,7 @@ impl Tracker {
         let workers = std::thread::available_parallelism().map(|p| p.get()).unwrap_or(1).clamp(1, 8);
         let use_par = workers > 1 && rows.len() >= 8;
         let (mut best, mut all) = if use_par {
-            let chunk = (rows.len() + workers - 1) / workers;
+            let chunk = rows.len().div_ceil(workers);
             let mut parts = Vec::with_capacity(workers);
             std::thread::scope(|scope| {
                 let mut handles = Vec::with_capacity(workers);

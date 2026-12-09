@@ -168,7 +168,7 @@ impl Shadow {
     }
 
     /// "on color angle distance size fade dx dy".
-    pub fn to_text(&self) -> String {
+    pub fn to_text(self) -> String {
         format!("{} {:08X} {} {} {} {} {} {}", self.on as u8, self.color, self.angle, self.distance, self.size, self.fade, self.dx, self.dy)
     }
 

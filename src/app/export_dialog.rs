@@ -536,8 +536,8 @@ impl ExportDialog {
             ui.c.fill_rect(full, with_alpha(0, 140));
             let w = (600 * s).min(full.w - 40 * s);
             let h = (456 * s).min(full.h - 40 * s);
-            let b = full.center_sized(w, h);
-            b
+            
+            full.center_sized(w, h)
         };
         ui.popup_box_r(b, if self.detached { 0 } else { 8 * s }, !self.detached);
         ui.c.push_clip(b);

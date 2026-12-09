@@ -1442,11 +1442,10 @@ impl H264Decoder {
         let sps = self.sps.get(&pps.sps_id).cloned().ok_or("missing SPS")?;
         let frame_num = r.f(sps.log2_max_frame_num);
         let mut field = 0u8;
-        if !sps.frame_mbs_only {
-            if r.flag() {
+        if !sps.frame_mbs_only
+            && r.flag() {
                 field = if r.flag() { 2 } else { 1 };
             }
-        }
         if idr {
             r.ue(); // idr_pic_id
         }
@@ -1739,7 +1738,7 @@ fn decode_picture(mut pic: Pic, jobs: Vec<SliceJob>, sps: &Sps, light: bool) -> 
                 }
             });
             if let Some(e) = errs.into_iter().find_map(|m| m.into_inner().unwrap_or_else(|p| p.into_inner())) {
-                r = Err(e.into());
+                r = Err(e);
             }
         } else {
             for j in &jobs {
@@ -1940,13 +1939,14 @@ fn output(pic: &Pic, sps: &Sps) -> Frame {
             let (ox, oy) = if pic.cf == 3 { (cl, ct) } else { (cl / 2, ct * pic.cmh() / 16) };
             (pic.cs(), pic.h_mbs * pic.cmh(), ox, oy)
         };
-        let pw = ss - ox - if i == 0 { cr } else if pic.cf == 3 { cr } else { cr / 2 };
-        let ph = sh - oy - if i == 0 { cb } else if pic.cf == 3 { cb } else { cb * pic.cmh() / 16 };
+        // Full-resolution luma (i == 0) and 4:4:4 chroma (cf == 3) use the same crop.
+        let pw = ss - ox - if i == 0 || pic.cf == 3 { cr } else { cr / 2 };
+        let ph = sh - oy - if i == 0 || pic.cf == 3 { cb } else { cb * pic.cmh() / 16 };
         let mut data = vec![0u16; pw * ph];
         for (y, row) in data.chunks_exact_mut(pw).enumerate() {
             let s = &src[(y + oy) * ss + ox..(y + oy) * ss + ox + pw];
             for (d, v) in row.iter_mut().zip(s) {
-                *d = *v as u16;
+                *d = *v;
             }
         }
         planes.push(Plane { data, stride: pw, width: pw, height: ph });
@@ -1998,7 +1998,7 @@ fn decode_slice_data(c: &mut Cabac, pic: &mut Pic, pps: &Pps, sl: &Slice, end: u
 fn infer_field(pic: &Pic, top: usize, slice: u32) -> bool {
     let w = pic.w_mbs;
     let ok = |t: usize| pic.mbs[t].slice == slice && pic.mbs[t].kind != MbKind::None;
-    if top % w > 0 && ok(top - 1) {
+    if !top.is_multiple_of(w) && ok(top - 1) {
         return pic.mbs[top - 1].field;
     }
     if top >= 2 * w && ok(top - 2 * w) {
@@ -2034,7 +2034,7 @@ fn decode_slice_data_mbaff(c: &mut Cabac, pic: &mut Pic, pps: &Pps, sl: &Slice) 
     };
     let field_flag = |c: &mut Cabac, pic: &Pic, top: usize| -> bool {
         let ok = |t: usize| pic.mbs[t].slice == slice_id && pic.mbs[t].kind != MbKind::None && pic.mbs[t].field;
-        let a = top % w > 0 && ok(top - 1);
+        let a = !top.is_multiple_of(w) && ok(top - 1);
         let b = top >= 2 * w && ok(top - 2 * w);
         c.decision(70 + a as usize + b as usize) == 1
     };
@@ -2116,7 +2116,7 @@ fn decode_slice_data_cavlc_mbaff(c: &mut Cavlc, pic: &mut Pic, pps: &Pps, sl: &S
                     return Err("macroblock address past end of picture".into());
                 }
                 let addr = slot(cur);
-                if cur % 2 == 0 {
+                if cur.is_multiple_of(2) {
                     let inferred = infer_field(pic, addr, slice_id);
                     // The bottom coded next: its field flag is the next thing in the stream.
                     let f = if i + 1 == run && c.more_data() {
@@ -2142,7 +2142,7 @@ fn decode_slice_data_cavlc_mbaff(c: &mut Cavlc, pic: &mut Pic, pps: &Pps, sl: &S
             return Err("macroblock address past end of picture".into());
         }
         let addr = slot(cur);
-        if cur % 2 == 0 {
+        if cur.is_multiple_of(2) {
             let f = c.r.flag();
             set_pair_field(pic, addr, f, slice_id);
         } else if prev_skipped {
@@ -3403,7 +3403,7 @@ fn cabac_residual(c: &mut Cabac, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
     pic.mbs[addr].t8x8 = mb.t8x8;
     if pic.cf == 3 {
         // ChromaArrayType 3: Cb and Cr residual like luma (cats 6..13).
-        return cabac_residual_444(c, pic, addr, slice, mb, field, &scan4, &scan8, cbf_dc);
+        return cabac_residual_444(c, pic, addr, slice, mb, field, scan4, scan8, cbf_dc);
     }
     // Chroma DC: 4 levels (2x2) for 4:2:0, 8 (2x4) for 4:2:2.
     let ncd = 4 * pic.cf;
@@ -3926,7 +3926,7 @@ fn cavlc_residual(c: &mut Cavlc, pic: &mut Pic, addr: usize, slice: u32, mb: &mu
         info.t8x8 = mb.t8x8;
     }
     if pic.cf == 3 {
-        return cavlc_residual_444(c, pic, addr, slice, mb, &scan4, &scan8);
+        return cavlc_residual_444(c, pic, addr, slice, mb, scan4, scan8);
     }
     // Chroma DC: 4 levels (2x2) for 4:2:0, 8 (2x4) for 4:2:2 (nC -1 / -2).
     let ncd = 4 * pic.cf;
@@ -5626,7 +5626,7 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
     } else {
         // Exact v0.2.1 vertical chroma edges (do not gate on t8x8 here: chroma
         // edge xe=4 uses luma strength ei=2 / luma x=8, which 8x8 still filters).
-        let yc_i = if cf == 2 { y_i } else { (y_i + 1) / 2 };
+        let yc_i = if cf == 2 { y_i } else { y_i.div_ceil(2) };
         for (ei, xe) in [(0usize, 0usize), (2, 4)] {
             for c in 0..cmh {
                 let k = if cf == 2 { c } else if f { 2 * c } else { 4 * (c / 2) + c % 2 };
@@ -5669,7 +5669,7 @@ fn deblock_mb_mbaff(pic: &Pic, planes: &DeblockPlanes, addr: usize) {
             }
         }
     }
-    let yc_i = if cf >= 2 { y_i } else { (y_i + 1) / 2 };
+    let yc_i = if cf >= 2 { y_i } else { y_i.div_ceil(2) };
     for (ye, fm, luma) in edges {
         let d = 1 + fm as usize;
         let mb_edge = ye <= 1;

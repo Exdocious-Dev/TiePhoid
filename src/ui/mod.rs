@@ -815,7 +815,7 @@ impl<'a> Ui<'a> {
         if *value {
             self.c.fill_round_rect(bx, 3 * s, if b.hovered { th.accent_hover } else { th.accent });
             self.outline(bx, 3 * s, true);
-            self.icon(bx.shrink(1 * s), Icon::Check, th.on_accent);
+            self.icon(bx.shrink(s), Icon::Check, th.on_accent);
         } else {
             self.c.fill_round_rect(bx, 3 * s, if b.hovered { th.button_hover } else { th.panel_alt });
             self.outline(bx, 3 * s, b.hovered);

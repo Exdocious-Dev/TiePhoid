@@ -588,7 +588,7 @@ impl Vp9Decoder {
             return Err(format!("VP9 picture size {}x{} is out of range (damaged?)", h.width, h.height));
         }
         let same = self.sized && h.width == self.last_w && h.height == self.last_h;
-        let mi = ((h.width + 63) / 64 * 8) * ((h.height + 63) / 64 * 8);
+        let mi = (h.width.div_ceil(64) * 8) * (h.height.div_ceil(64) * 8);
         if !same {
             self.prev_seg_ids = vec![0; mi];
             self.prev_mvs = vec![[ZERO_MV; 2]; mi];
@@ -2083,15 +2083,15 @@ impl<'a> Fd<'a> {
         self.c.mv_sign[comp][sign as usize] += 1;
         let class = read_tree(bd, &TREE_MV_CLASS, &self.p.mv_class[comp]);
         self.c.mv_class[comp][class] += 1;
-        let mag;
-        if class == 0 {
+        
+        let mag = if class == 0 {
             let c0 = bd.read(self.p.mv_class0_bit[comp]) as usize;
             self.c.mv_class0_bit[comp][c0] += 1;
             let fr = read_tree(bd, &TREE_MV_FR, &self.p.mv_class0_fr[comp][c0]);
             self.c.mv_class0_fr[comp][c0][fr] += 1;
             let hp = if use_hp { bd.read(self.p.mv_class0_hp[comp]) as usize } else { 1 };
             self.c.mv_class0_hp[comp][hp] += 1;
-            mag = ((c0 << 3) | (fr << 1) | hp) as i32 + 1;
+            ((c0 << 3) | (fr << 1) | hp) as i32 + 1
         } else {
             let mut d = 0usize;
             for i in 0..class {
@@ -2104,8 +2104,8 @@ impl<'a> Fd<'a> {
             self.c.mv_fr[comp][fr] += 1;
             let hp = if use_hp { bd.read(self.p.mv_hp[comp]) as usize } else { 1 };
             self.c.mv_hp[comp][hp] += 1;
-            mag = base + ((d << 3) | (fr << 1) | hp) as i32 + 1;
-        }
+            base + ((d << 3) | (fr << 1) | hp) as i32 + 1
+        };
         if sign {
             -mag
         } else {
@@ -2894,15 +2894,13 @@ impl<'a> Fd<'a> {
                     let is_intra = rf <= INTRA_FRAME;
                     let is_block_edge = if pass == 0 { x % (8 * NUM_8X8_WIDE[sb_size as usize] as usize) == 0 } else { y % (8 * NUM_8X8_HIGH[sb_size as usize] as usize) == 0 };
                     let is32 = edge % 8 == 0;
-                    // filter size (8.8.3)
+                    // filter size (8.8.3): at a chroma-subsampled picture edge the wide
+                    // filter (size 2) has no samples past the edge, so drop to size 1.
+                    // Horizontal pass uses the last MI column; vertical pass the last row.
                     let base_size = if tx_sz == 0 && is32 { 1 } else { tx_sz.min(2) };
-                    let filter_size = if pass == 0 && sub_x == 1 && base_size == 2 && (x >> 3) == mi_cols - 1 {
-                        1
-                    } else if pass == 1 && sub_y == 1 && base_size == 2 && (y >> 3) == mi_rows - 1 {
-                        1
-                    } else {
-                        base_size
-                    };
+                    let at_chroma_edge = (pass == 0 && sub_x == 1 && (x >> 3) == mi_cols - 1)
+                        || (pass == 1 && sub_y == 1 && (y >> 3) == mi_rows - 1);
+                    let filter_size = if base_size == 2 && at_chroma_edge { 1 } else { base_size };
                     // adaptive filter strength (8.8.4)
                     let seg = self.seg_ids[mi] as usize;
                     let mode = self.y_modes[mi];

@@ -794,12 +794,12 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
     if ui.inp.pressed[0] && ed.crop_drag.is_none() {
         if let Some(p) = hover {
             ed.record_edit(if p >= 5 { "Crop" } else { "Move / size" });
-            ed.crop_drag = Some((p, (mx, my), xf.clone()));
+            ed.crop_drag = Some((p, (mx, my), xf));
         }
     }
-    let Some((part, (x0, y0), start)) = ed.crop_drag.clone() else { return };
+    let Some((part, (x0, y0), start)) = ed.crop_drag else { return };
     let (dx, dy) = ((mx - x0) as f32, (my - y0) as f32);
-    let mut n = start.clone();
+    let mut n = start;
     let alt = ui.inp.mods.alt;
     let (full_w, full_h) = (sw * k * start.scale, sh * k * start.scale);
     match part {
@@ -5780,7 +5780,7 @@ fn shot_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: &dyn 
         .shots
         .iter()
         .map(|h| h.id)
-        .filter(|id| only.map_or(true, |want| want.contains(id)))
+        .filter(|id| only.is_none_or(|want| want.contains(id)))
         .collect();
     let at_play = ed.shot_at(ed.program.position).map(|s| s.id);
     let mut remove = None;
@@ -5890,7 +5890,7 @@ fn highlight_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: 
         .highlights
         .iter()
         .map(|h| h.id)
-        .filter(|id| only.map_or(true, |want| want.contains(id)))
+        .filter(|id| only.is_none_or(|want| want.contains(id)))
         .collect();
     let mut remove = None;
     let pad = 2 * s;

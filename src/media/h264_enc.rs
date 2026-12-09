@@ -1019,7 +1019,7 @@ fn satd4(d: &[i32; 16]) -> u32 {
     for j in 0..4 {
         let (a, b, c, e) = (t[j], t[4 + j], t[8 + j], t[12 + j]);
         let (s0, s1, d0, d1) = (a + b, c + e, a - b, c - e);
-        sum += ((s0 + s1).unsigned_abs() + (s0 - s1).unsigned_abs() + (d0 + d1).unsigned_abs() + (d0 - d1).unsigned_abs()) as u32;
+        sum += (s0 + s1).unsigned_abs() + (s0 - s1).unsigned_abs() + (d0 + d1).unsigned_abs() + (d0 - d1).unsigned_abs();
     }
     sum.div_ceil(2)
 }

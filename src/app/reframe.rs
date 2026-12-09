@@ -214,7 +214,7 @@ impl Editor {
         let seq = self.width as f32 / self.height.max(1) as f32;
         let (scale, cw, room) = framing(v.width as f32 / v.height.max(1) as f32, seq, VERTICAL.min(seq));
         let path = smooth_path(looks);
-        let mut base = c.xf.clone();
+        let mut base = c.xf;
         base.y = 0.0;
         base.scale = scale;
         base.crop = [0.0; 4];
@@ -224,7 +224,7 @@ impl Editor {
             .enumerate()
             .filter(|(k, _)| k % KEY_EVERY == 0 || *k == path.len() - 1)
             .map(|(_, &(t, u))| {
-                let mut x = base.clone();
+                let mut x = base;
                 x.x = ((0.5 - u) * cw).clamp(-room, room);
                 XfKey::of(t, &x, &fx)
             })

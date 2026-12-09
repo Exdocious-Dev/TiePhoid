@@ -267,7 +267,10 @@ pub fn is_remote(path: &std::path::Path) -> bool {
             fn GetDriveTypeW(root: *const u16) -> u32;
         }
         let Some(std::path::Component::Prefix(p)) = path.components().next() else { return false };
-        let root: Vec<u16> = std::path::Path::new(p.as_os_str()).join("\\").as_os_str().encode_wide().chain(Some(0)).collect();
+        // Drive root as "X:\" for GetDriveTypeW (prefix + backslash + NUL).
+        let mut root: Vec<u16> = p.as_os_str().encode_wide().collect();
+        root.push(b'\\' as u16);
+        root.push(0);
         // SAFETY: a nul-terminated drive root.
         unsafe { GetDriveTypeW(root.as_ptr()) == 4 } // DRIVE_REMOTE
     }

@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** Clippy cleanup (C1): the two lint errors are gone, VP9 loop-filter size at chroma edges follows 8.8.3 without identical `if` arms, and style autofixes leave only two large-enum size warnings.
 - **Changed:** every remaining `unsafe` block, function, and Send/Sync impl now has a SAFETY note (code health C4; comments only).
 - **Fixed:** titles follow the V1 channel while and after clips are moved; partial placed effects (e.g. a blur on only part of a clip) move with their clip instead of staying behind.
 - **Changed:** Subject / tracking controls sit in a content-hugging left | middle | right box (Source/Drives/Follow | Smoothness settings | Framing/Start/End) instead of a tall left stack with a void on the right.

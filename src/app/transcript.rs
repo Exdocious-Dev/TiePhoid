@@ -986,7 +986,7 @@ fn sample_caption() -> super::captions::Caption {
 fn dusk(c: &mut crate::gfx::Canvas, y0: usize, h: usize) {
     for yy in 0..c.height() {
         let k = (y0 + yy as usize) as f32 / h.max(1) as f32;
-        c.fill_rect(Rect::new(0, yy as i32, c.width() as i32, 1), crate::gfx::rgb((50.0 + 50.0 * k) as u8, (70.0 + 40.0 * k) as u8, (100.0 - 30.0 * k) as u8));
+        c.fill_rect(Rect::new(0, yy, c.width(), 1), crate::gfx::rgb((50.0 + 50.0 * k) as u8, (70.0 + 40.0 * k) as u8, (100.0 - 30.0 * k) as u8));
     }
 }
 

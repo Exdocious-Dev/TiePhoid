@@ -2429,7 +2429,7 @@ impl<'a> FrameDecoder<'a> {
             if !t.play {
                 t.push(tag);
             } else if t.next() != tag {
-                return Err(format!("the rebuilding side lost its place at block ({r}, {c})").into());
+                return Err(format!("the rebuilding side lost its place at block ({r}, {c})"));
             }
         }
         self.mi_row = r;

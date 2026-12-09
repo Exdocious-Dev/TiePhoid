@@ -938,9 +938,7 @@ impl VideoCache {
 
     /// Proxy heights already on disk for `media` at `path` (cached; tallest first).
     pub fn proxy_heights_for(&mut self, media: u64, path: &Path) -> &[usize] {
-        if !self.proxy_heights.contains_key(&media) {
-            self.proxy_heights.insert(media, super::proxy::heights_present(path));
-        }
+        self.proxy_heights.entry(media).or_insert_with(|| super::proxy::heights_present(path));
         self.proxy_heights.get(&media).map(|v| v.as_slice()).unwrap_or(&[])
     }
 

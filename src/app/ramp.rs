@@ -153,7 +153,7 @@ impl SpeedMap {
 }
 
 /// A zone's keys tidied: sorted by moment, speeds within MIN..MAX.
-pub fn tidy(keys: &mut Vec<RampKey>) {
+pub fn tidy(keys: &mut [RampKey]) {
     for k in keys.iter_mut() {
         k.speed = k.speed.clamp(MIN, MAX);
     }
