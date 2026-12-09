@@ -5,6 +5,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 ## [Unreleased]
 
 - **Changed:** AV1 binary and ternary symbol decode use unrolled CDF compares (bit-exact vs ffmpeg on Sample_1).
+- **Changed:** AV1 scaled inter prediction vertical filters use AVX2 (horizontal gather stays scalar).
 - **Changed:** own H.264 encoder 8-wide partition SAD uses SSE2 `psadbw` too.
 - **Changed:** HEVC explicit uni/bi weighted prediction uses AVX2 (was scalar fallthrough).
 - **Added:** title text Glow — soft centred light halo (designer chip next to Drop shadow).

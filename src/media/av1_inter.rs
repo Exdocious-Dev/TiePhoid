@@ -2349,9 +2349,12 @@ unsafe fn block_inter_prediction_avx2(
     round0: u32, round1: u32, tmp: &mut Vec<i32>, pred: &mut Vec<i32>,
 ) {
     use std::arch::x86_64::*;
-    // Scaled refs stay on the scalar body.
-    if x_step != 1024 || y_step != 1024 || w < 8 {
+    if w < 8 {
         return block_inter_prediction_body(refp, last_x, last_y, x, y, x_step, y_step, w, h, filt, round0, round1, tmp, pred);
+    }
+    // Scaled refs: horizontal gather stays scalar; vertical MAC is AVX2.
+    if x_step != 1024 || y_step != 1024 {
+        return block_inter_prediction_scaled_avx2(refp, last_x, last_y, x, y, x_step, y_step, w, h, filt, round0, round1, tmp, pred);
     }
     let inter_h = ((((h as i64 - 1) * y_step + (1 << 10) - 1) >> 10) + 8) as usize;
     let small = |f: u8| -> usize {
@@ -2482,6 +2485,81 @@ unsafe fn block_inter_prediction_avx2(
             let mut s = r1;
             for t in 0..8 {
                 s += vf[t] as i32 * tmp[(r + t) * w + i];
+            }
+            out[i] = s >> round1;
+            i += 1;
+        }
+    }
+}
+
+/// Scaled (or anisotropically stepped) inter: per-column horizontal gather is scalar;
+/// the vertical 8-tap across contiguous `tmp` rows uses AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn block_inter_prediction_scaled_avx2(
+    refp: &Plane, last_x: i64, last_y: i64, x: i64, y: i64, x_step: i64, y_step: i64, w: usize, h: usize, filt: [u8; 2],
+    round0: u32, round1: u32, tmp: &mut Vec<i32>, pred: &mut Vec<i32>,
+) {
+    use std::arch::x86_64::*;
+    let inter_h = ((((h as i64 - 1) * y_step + (1 << 10) - 1) >> 10) + 8) as usize;
+    let small = |f: u8| -> usize {
+        match f as i32 {
+            EIGHTTAP | EIGHTTAP_SHARP => 4,
+            EIGHTTAP_SMOOTH => 5,
+            v => v as usize,
+        }
+    };
+    let fx_idx = if w <= 4 { small(filt[1]) } else { filt[1] as usize };
+    let fy_idx = if h <= 4 { small(filt[0]) } else { filt[0] as usize };
+    tmp.clear();
+    tmp.resize(inter_h * w, 0);
+    pred.clear();
+    pred.resize(w * h, 0);
+    let r0 = 1i32 << (round0 - 1);
+    let r1 = 1i32 << (round1 - 1);
+    let stride = refp.stride;
+    let data = &refp.data;
+    let y0 = (y >> 10) - 3;
+    for r in 0..inter_h {
+        let ry = (y0 + r as i64).clamp(0, last_y) as usize;
+        let row = &data[ry * stride..];
+        for c in 0..w {
+            let p = x + x_step * c as i64;
+            let filter = &SUBPEL_FILTERS[fx_idx][((p >> 6) & 15) as usize];
+            let mut s = 0i32;
+            for t in 0..8 {
+                let xx = ((p >> 10) + t as i64 - 3).clamp(0, last_x) as usize;
+                s += filter[t] as i32 * row[xx] as i32;
+            }
+            tmp[r * w + c] = (s + r0) >> round0;
+        }
+    }
+    let r1v = _mm256_set1_epi32(r1);
+    let r1sh = _mm256_set1_epi32(round1 as i32);
+    for r in 0..h {
+        let p = (y & 1023) + y_step * r as i64;
+        let filter = &SUBPEL_FILTERS[fy_idx][((p >> 6) & 15) as usize];
+        let base = (p >> 10) as usize;
+        let out = &mut pred[r * w..r * w + w];
+        let mut i = 0;
+        while i + 8 <= w {
+            let mut acc = r1v;
+            for t in 0..8 {
+                let f = filter[t] as i32;
+                if f == 0 {
+                    continue;
+                }
+                let src = _mm256_loadu_si256(tmp.as_ptr().add((base + t) * w + i) as *const __m256i);
+                acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(src, _mm256_set1_epi32(f)));
+            }
+            _mm256_storeu_si256(out.as_mut_ptr().add(i) as *mut __m256i, _mm256_srav_epi32(acc, r1sh));
+            i += 8;
+        }
+        while i < w {
+            let mut s = r1;
+            for t in 0..8 {
+                s += filter[t] as i32 * tmp[(base + t) * w + i];
             }
             out[i] = s >> round1;
             i += 1;
@@ -2793,3 +2871,36 @@ static SUBPEL_FILTERS: [[[i16; 8]; 16]; 6] = [
         [0, 0, 2, 34, 62, 30, 0, 0],
     ],
 ];
+
+#[cfg(test)]
+mod scaled_tests {
+    use super::*;
+    use crate::media::av1_decode::Plane;
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn scaled_vertical_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut data = vec![0u16; 64 * 64];
+        for (i, v) in data.iter_mut().enumerate() {
+            *v = ((i * 37) % 1024) as u16;
+        }
+        let plane = Plane { data, stride: 64, width: 64, height: 64 };
+        let filt = [EIGHTTAP as u8, EIGHTTAP as u8];
+        let mut tmp_a = Vec::new();
+        let mut pred_a = Vec::new();
+        let mut tmp_b = Vec::new();
+        let mut pred_b = Vec::new();
+        // Mild scale (not 1:1).
+        let (x, y, x_step, y_step) = (3i64 << 10, 2i64 << 10, 1100i64, 900i64);
+        block_inter_prediction_body(&plane, 63, 63, x, y, x_step, y_step, 16, 8, filt, 3, 3, &mut tmp_a, &mut pred_a);
+        // SAFETY: AVX2 checked above.
+        unsafe {
+            block_inter_prediction_scaled_avx2(&plane, 63, 63, x, y, x_step, y_step, 16, 8, filt, 3, 3, &mut tmp_b, &mut pred_b);
+        }
+        assert_eq!(pred_a, pred_b);
+        assert_eq!(tmp_a, tmp_b);
+    }
+}
