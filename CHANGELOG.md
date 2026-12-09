@@ -5,6 +5,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 ## [Unreleased]
 
 - **Changed:** AV1 binary and ternary symbol decode use unrolled CDF compares (bit-exact vs ffmpeg on Sample_1).
+- **Changed:** AV1 inverse DCT B/H butterflies use AVX2 (8-wide lanes; was a stub path).
 - **Added:** OpenType GPOS PairPos (`kern` feature) for fonts without a legacy `kern` table.
 - **Changed:** HEVC inverse DCT lane MACs and butterflies use AVX2 (was a stub).
 - **Changed:** HEVC whole-sample motion-compensation copies use AVX2 (fractional filters still scalar).

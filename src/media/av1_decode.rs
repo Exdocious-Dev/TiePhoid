@@ -1538,6 +1538,7 @@ fn idct_columns(residual: &mut [i32], w: usize, n: u32, r: u32, shift: u32) {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn idct_columns_avx2(residual: &mut [i32], w: usize, n: u32, r: u32, shift: u32) {
+    // Lane work is in `butterflies_avx2` (via `butterflies`).
     idct_columns_body(residual, w, n, r, shift);
 }
 
@@ -1574,6 +1575,16 @@ fn idct_columns_in(buf: &mut [[i32; 64]; 64], residual: &mut [i32], w: usize, h:
 /// `buf` (row = logical element, after the input permutation), 32-bit.
 #[inline(always)]
 fn butterflies(buf: &mut [[i32; 64]; 64], w: usize, n: u32, lo: i32, hi: i32) {
+    #[cfg(target_arch = "x86_64")]
+    if w >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 is present (checked above).
+        return unsafe { butterflies_avx2(buf, w, n, lo, hi) };
+    }
+    butterflies_body(buf, w, n, lo, hi)
+}
+
+#[inline(always)]
+fn butterflies_body(buf: &mut [[i32; 64]; 64], w: usize, n: u32, lo: i32, hi: i32) {
     for op in tx_ops(0, n) {
         match *op {
             TxOp::B(a, b, c, s, flip) => {
@@ -1604,6 +1615,83 @@ fn butterflies(buf: &mut [[i32; 64]; 64], w: usize, n: u32, lo: i32, hi: i32) {
     }
 }
 
+/// Same B / H butterflies as `butterflies_body`, 8 lanes at a time.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn butterflies_avx2(buf: &mut [[i32; 64]; 64], w: usize, n: u32, lo: i32, hi: i32) {
+    use std::arch::x86_64::*;
+    let round = _mm256_set1_epi32(2048);
+    let vlo = _mm256_set1_epi32(lo);
+    let vhi = _mm256_set1_epi32(hi);
+    for op in tx_ops(0, n) {
+        match *op {
+            TxOp::B(a, b, c, s, flip) => {
+                let (c, s) = (c as i32, s as i32);
+                let vc = _mm256_set1_epi32(c);
+                let vs = _mm256_set1_epi32(s);
+                let (ra, rb) = two_rows(buf, a as usize, b as usize);
+                let mut i = 0;
+                while i + 8 <= w {
+                    let p = _mm256_loadu_si256(ra.as_ptr().add(i) as *const __m256i);
+                    let q = _mm256_loadu_si256(rb.as_ptr().add(i) as *const __m256i);
+                    let pc = _mm256_mullo_epi32(p, vc);
+                    let qs = _mm256_mullo_epi32(q, vs);
+                    let ps = _mm256_mullo_epi32(p, vs);
+                    let qc = _mm256_mullo_epi32(q, vc);
+                    let u = _mm256_srai_epi32(_mm256_add_epi32(_mm256_sub_epi32(pc, qs), round), 12);
+                    let v = _mm256_srai_epi32(_mm256_add_epi32(_mm256_add_epi32(ps, qc), round), 12);
+                    if flip {
+                        _mm256_storeu_si256(ra.as_mut_ptr().add(i) as *mut __m256i, v);
+                        _mm256_storeu_si256(rb.as_mut_ptr().add(i) as *mut __m256i, u);
+                    } else {
+                        _mm256_storeu_si256(ra.as_mut_ptr().add(i) as *mut __m256i, u);
+                        _mm256_storeu_si256(rb.as_mut_ptr().add(i) as *mut __m256i, v);
+                    }
+                    i += 8;
+                }
+                while i < w {
+                    let (p, q) = (ra[i], rb[i]);
+                    let u = (p * c - q * s + 2048) >> 12;
+                    let v = (p * s + q * c + 2048) >> 12;
+                    if flip {
+                        ra[i] = v;
+                        rb[i] = u;
+                    } else {
+                        ra[i] = u;
+                        rb[i] = v;
+                    }
+                    i += 1;
+                }
+            }
+            TxOp::H(a, b) => {
+                let (ra, rb) = two_rows(buf, a as usize, b as usize);
+                let mut i = 0;
+                while i + 8 <= w {
+                    let p = _mm256_loadu_si256(ra.as_ptr().add(i) as *const __m256i);
+                    let q = _mm256_loadu_si256(rb.as_ptr().add(i) as *const __m256i);
+                    let sum = _mm256_add_epi32(p, q);
+                    let dif = _mm256_sub_epi32(p, q);
+                    _mm256_storeu_si256(
+                        ra.as_mut_ptr().add(i) as *mut __m256i,
+                        _mm256_min_epi32(_mm256_max_epi32(sum, vlo), vhi),
+                    );
+                    _mm256_storeu_si256(
+                        rb.as_mut_ptr().add(i) as *mut __m256i,
+                        _mm256_min_epi32(_mm256_max_epi32(dif, vlo), vhi),
+                    );
+                    i += 8;
+                }
+                while i < w {
+                    let (p, q) = (ra[i], rb[i]);
+                    ra[i] = (p + q).clamp(lo, hi);
+                    rb[i] = (p - q).clamp(lo, hi);
+                    i += 1;
+                }
+            }
+        }
+    }
+}
+
 /// The row DCTs (8 and 10-bit) of rows 0..rows of `dequant` (stride 64) all at
 /// once, transposed so each butterfly works on whole rows; the scalar path's
 /// arithmetic (rectangular scaling, clamp to `r` bits, Round2 by `shift`, clamp
@@ -1623,6 +1711,7 @@ fn idct_rows(dequant: &[i32], residual: &mut [i32], rows: usize, w: usize, n: u3
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn idct_rows_avx2(dequant: &[i32], residual: &mut [i32], rows: usize, w: usize, n: u32, rect: bool, r: u32, shift: u32, clo: i32, chi: i32) {
+    // Lane work is in `butterflies_avx2` (via `butterflies`).
     idct_rows_body(dequant, residual, rows, w, n, rect, r, shift, clo, chi);
 }
 
@@ -5876,4 +5965,40 @@ fn rebuild_side(
     }
     drop(std::mem::ManuallyDrop::into_inner(d));
     r
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn butterflies_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut seed = 99u64;
+        let mut rnd = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 33) as i32
+        };
+        for n in 2..=6u32 {
+            let h = 1usize << n;
+            for w in [8usize, 16, 24, 32] {
+                let lo = -(1i32 << 15);
+                let hi = (1i32 << 15) - 1;
+                let mut a = Box::new([[0i32; 64]; 64]);
+                for row in a.iter_mut().take(h) {
+                    for v in row.iter_mut().take(w) {
+                        *v = rnd() % 4096 - 2048;
+                    }
+                }
+                let mut b = a.clone();
+                super::butterflies_body(&mut a, w, n, lo, hi);
+                // SAFETY: AVX2 checked above.
+                unsafe { super::butterflies_avx2(&mut b, w, n, lo, hi) };
+                for r in 0..h {
+                    assert_eq!(&a[r][..w], &b[r][..w], "n={n} w={w} row={r}");
+                }
+            }
+        }
+    }
 }
