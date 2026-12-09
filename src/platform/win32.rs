@@ -247,6 +247,7 @@ struct Gpu {
 
 impl Drop for Gpu {
     fn drop(&mut self) {
+        super::dxgl::detach();
         if !self.dx_device.is_null() {
             if let Some(close) = self.close_dx {
                 // SAFETY: device was opened with wglDXOpenDeviceNV on this context.
@@ -303,6 +304,10 @@ unsafe fn init_gpu(hwnd: HWND) -> Result<Gpu, String> {
                 f(1);
             }
             let (dx_device, close_dx) = open_dx_interop(&load, &mut renderer);
+            if !dx_device.is_null() {
+                // Wire MF NV12 share slots to this GL context.
+                let _ = super::dxgl::attach(dx_device, &load);
+            }
             Ok(Gpu {
                 dc,
                 renderer,
@@ -351,6 +356,7 @@ unsafe fn open_dx_interop(
         return (null_mut(), None);
     }
     renderer.name = renderer.name.replace("DX interop", "DX interop open");
+    renderer.dx_interop = true;
     (handle, Some(close))
 }
 

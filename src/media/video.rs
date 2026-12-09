@@ -217,15 +217,41 @@ pub struct VideoFrame {
     pub frame: Frame,
     pub color: ColorParams,
     rgb: std::sync::OnceLock<Image>,
+    /// Windows: DX↔GL NV12 share token (preview samples without CPU widen).
+    #[cfg(windows)]
+    pub gpu_nv12: Option<crate::platform::dxgl::Nv12Token>,
 }
 
 impl VideoFrame {
     pub fn new(id: u64, frame: Frame, color: ColorParams) -> Self {
+        Self::new_gpu(id, frame, color, None)
+    }
+
+    #[cfg(windows)]
+    pub fn new_gpu(id: u64, frame: Frame, color: ColorParams, gpu_nv12: Option<crate::platform::dxgl::Nv12Token>) -> Self {
+        VideoFrame { id, frame, color, rgb: std::sync::OnceLock::new(), gpu_nv12 }
+    }
+
+    #[cfg(not(windows))]
+    pub fn new_gpu(id: u64, frame: Frame, color: ColorParams, _gpu: Option<()>) -> Self {
         VideoFrame { id, frame, color, rgb: std::sync::OnceLock::new() }
     }
 
     pub fn rgb(&self) -> &Image {
-        self.rgb.get_or_init(|| to_rgb(&self.frame, &self.color))
+        self.rgb.get_or_init(|| {
+            #[cfg(windows)]
+            if self.frame.planes.first().is_some_and(|p| p.data.is_empty()) {
+                if let Some(tok) = &self.gpu_nv12 {
+                    if let Some(f) = crate::platform::dxgl::materialize(tok) {
+                        return to_rgb(&f, &self.color);
+                    }
+                }
+                // Share gone / readback failed: black placeholder (FX rare without planes).
+                let n = self.frame.width.max(1) * self.frame.height.max(1);
+                return Image { w: self.frame.width.max(1), h: self.frame.height.max(1), px: vec![0xFF00_0000; n] };
+            }
+            to_rgb(&self.frame, &self.color)
+        })
     }
 }
 
@@ -304,7 +330,7 @@ fn hw_key(idx: &KeyIndex, i: usize) -> Result<Frame> {
     for _ in 0..600 {
         n += 1;
         match r.next().map_err(super::MediaError)? {
-            Some((pts, f)) => {
+            Some((pts, f, _)) => {
                 if pts >= t - 1e-3 {
                     got = Some(f);
                     break;
@@ -345,7 +371,7 @@ pub fn decode_key(idx: &KeyIndex, i: usize) -> Result<VideoFrame> {
             }
         }
     };
-    Ok(VideoFrame { id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), frame, color: idx.color, rgb: std::sync::OnceLock::new() })
+    Ok(VideoFrame::new(NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed), frame, idx.color))
 }
 
 /// YUV -> RGB on the CPU (fallback when no GPU), split across threads.

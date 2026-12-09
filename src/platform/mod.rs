@@ -16,7 +16,7 @@ pub mod hwdec;
 pub mod hwenc;
 pub mod install;
 #[cfg(windows)]
-mod dxgl;
+pub mod dxgl;
 #[cfg(windows)]
 mod mfcom;
 #[cfg(windows)]

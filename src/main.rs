@@ -833,7 +833,7 @@ fn hw_decode(args: &[String]) -> i32 {
     let mut first = None;
     while n < max {
         match r.next() {
-            Ok(Some((pts, f))) => {
+            Ok(Some((pts, f, _))) => {
                 first.get_or_insert(pts);
                 yuv.extend_from_slice(&f.to_yuv8());
                 n += 1;

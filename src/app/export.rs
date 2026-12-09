@@ -1304,7 +1304,15 @@ impl FrameSource for HwReader {
         HwReader::seek(self, t)
     }
     fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
-        HwReader::next(self)
+        // Export / compare paths want CPU planar; drop any DX↔GL token.
+        #[cfg(windows)]
+        {
+            Ok(HwReader::next(self)?.map(|(t, f, _)| (t, f)))
+        }
+        #[cfg(not(windows))]
+        {
+            HwReader::next(self)
+        }
     }
 }
 
@@ -1628,7 +1636,7 @@ mod tests {
             FrameSource::seek(&mut own, start).unwrap();
             let mut worst = f64::MAX;
             for _ in 0..30 {
-                let (ta, a) = HwReader::next(&mut hw).unwrap().unwrap();
+                let (ta, a) = FrameSource::next(&mut hw).unwrap().unwrap();
                 let (tb, b) = FrameSource::next(&mut own).unwrap().unwrap();
                 assert!((ta - tb).abs() < 0.002, "times {ta} vs {tb}");
                 let (ya, yb) = (a.to_yuv8(), b.to_yuv8());
@@ -1654,7 +1662,7 @@ mod tests {
         let mut own = media::av1_source::Av1Source::open(p, v.index).unwrap();
         let mut worst = f64::MAX;
         for _ in 0..20 {
-            let (ta, a) = HwReader::next(&mut hw).unwrap().unwrap();
+            let (ta, a) = FrameSource::next(&mut hw).unwrap().unwrap();
             let (tb, b) = FrameSource::next(&mut own).unwrap().unwrap();
             assert!((ta - tb).abs() < 0.002, "times {ta} vs {tb}");
             let (ya, yb) = (a.to_yuv8(), b.to_yuv8());

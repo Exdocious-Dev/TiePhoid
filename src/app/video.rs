@@ -560,14 +560,23 @@ impl Reader {
             Reader::OwnVp9(r) => r.seek(t),
         }
     }
-    fn next(&mut self) -> Result<Option<(f64, crate::media::av1_decode::Frame)>, String> {
+    fn next(&mut self) -> Result<Option<(f64, crate::media::av1_decode::Frame, Option<HwGpu>)>, String> {
         match self {
-            Reader::Hw(r) => r.next(),
-            Reader::Own(r) => r.next(),
-            Reader::OwnHevc(r) => r.next(),
-            Reader::OwnVp9(r) => r.next(),
+            #[cfg(windows)]
+            Reader::Hw(r) => Ok(r.next()?.map(|(t, f, g)| (t, f, g.map(HwGpu::Nv12)))),
+            #[cfg(not(windows))]
+            Reader::Hw(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
+            Reader::Own(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
+            Reader::OwnHevc(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
+            Reader::OwnVp9(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
         }
     }
+}
+
+/// Hardware GPU share attached to a decoded frame (Windows NV12↔GL).
+enum HwGpu {
+    #[cfg(windows)]
+    Nv12(crate::platform::dxgl::Nv12Token),
 }
 
 /// The graphics card's reader opened again (after it failed).
@@ -725,7 +734,7 @@ fn hw_worker(
         };
         let mut s = lock();
         match got {
-            Some((pts, f)) => {
+            Some((pts, f, gpu)) => {
                 if let Some(lp) = last_pts {
                     let d = pts - lp;
                     if d > 1e-4 && d < 1.0 {
@@ -736,7 +745,12 @@ fn hw_worker(
                 // Pictures well before the target are skipped (decoding them is cheap here).
                 if s.wanted(pts, s.target, keep, step) {
                     drop(s);
-                    let vf = Arc::new(VideoFrame::new(next_id(), f, idx.color));
+                    let id = next_id();
+                    let vf = match gpu {
+                        #[cfg(windows)]
+                        Some(HwGpu::Nv12(tok)) => Arc::new(VideoFrame::new_gpu(id, f, idx.color, Some(tok))),
+                        _ => Arc::new(VideoFrame::new(id, f, idx.color)),
+                    };
                     if cpu_rgb {
                         vf.rgb();
                     }

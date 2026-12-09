@@ -86,6 +86,9 @@ pub struct HwReader {
     /// late), so its times are moved onto the demuxer's (= ffmpeg's).
     shift: f64,
     /// The first frame, read at open to measure `shift`.
+    #[cfg(windows)]
+    pending: Option<(f64, Frame, Option<crate::platform::dxgl::Nv12Token>)>,
+    #[cfg(not(windows))]
     pending: Option<(f64, Frame)>,
     /// Shared with the player worker: set on Player drop so `next` unblocks.
     cancel: Arc<AtomicBool>,
@@ -113,7 +116,7 @@ fn first_video_time(path: &Path) -> Option<f64> {
 /// or that a seek is done.
 #[cfg(windows)]
 enum Msg {
-    Frame(Result<Option<(f64, Frame)>, String>),
+    Frame(Result<Option<(f64, Frame, Option<crate::platform::dxgl::Nv12Token>)>, String>),
     Seeked(Result<(), String>),
 }
 
@@ -192,7 +195,7 @@ impl Ahead {
         Ok(Ahead { seek: seek_tx, rx, cancel })
     }
 
-    fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+    fn next(&mut self) -> Result<Option<(f64, Frame, Option<crate::platform::dxgl::Nv12Token>)>, String> {
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("hardware reader cancelled".into());
@@ -250,12 +253,12 @@ impl HwReader {
         {
             let inner = Ahead::open(path, width, height, cancel.clone())?;
             let mut r = HwReader { inner, shift: 0.0, pending: None, cancel };
-            if let (Ok(Some((t, f))), Some(ours)) = (r.inner.next(), first_video_time(path)) {
+            if let (Ok(Some((t, f, g))), Some(ours)) = (r.inner.next(), first_video_time(path)) {
                 let d = t - ours;
                 if d.abs() > 1e-4 && d.abs() < 2.0 {
                     r.shift = d;
                 }
-                r.pending = Some((t - r.shift, f));
+                r.pending = Some((t - r.shift, f, g));
             }
             Ok(r)
         }
@@ -282,25 +285,24 @@ impl HwReader {
         }
     }
 
-    /// The next decoded frame in display order: (presentation time, frame).
+    /// The next decoded frame in display order: (presentation time, frame, optional DX↔GL token).
     /// None at the end of the stream.
-    pub fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
-        #[cfg(windows)]
-        {
-            if self.cancel.load(Ordering::Relaxed) {
-                return Err("hardware reader cancelled".into());
-            }
-            if let Some(f) = self.pending.take() {
-                return Ok(Some(f));
-            }
-            Ok(self.inner.next()?.map(|(t, f)| (t - self.shift, f)))
+    #[cfg(windows)]
+    pub fn next(&mut self) -> Result<Option<(f64, Frame, Option<crate::platform::dxgl::Nv12Token>)>, String> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err("hardware reader cancelled".into());
         }
-        #[cfg(not(windows))]
-        {
-            Err("unavailable".into())
+        if let Some(f) = self.pending.take() {
+            return Ok(Some(f));
         }
+        Ok(self.inner.next()?.map(|(t, f, g)| (t - self.shift, f, g)))
     }
 
+    /// The next decoded frame in display order: (presentation time, frame).
+    #[cfg(not(windows))]
+    pub fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+        Err("unavailable".into())
+    }
 }
 
 impl Drop for HwReader {
@@ -435,7 +437,19 @@ mod win {
     const SR_SET_CURRENT_POSITION: usize = 8;
     const SR_READ_SAMPLE: usize = 9;
     // IMFSample slots (after IMFAttributes' 33).
+    const SAMPLE_GET_BUFFER_BY_INDEX: usize = 40;
     const SAMPLE_CONVERT_TO_CONTIGUOUS: usize = 41;
+    const IID_IMFDXGI_BUFFER: GUID = guid(0x1ce950a0, 0x7c7a, 0x4b79, [0x9f, 0x1a, 0x1a, 0x83, 0x1e, 0x76, 0xc0, 0xde]);
+    /// `MR_BUFFER_SERVICE` — alternate way to reach an `ID3D11Texture2D` from a sample buffer.
+    const MR_BUFFER_SERVICE: GUID = guid(0xa562248c, 0x9ac6, 0x48d0, [0x9e, 0xe6, 0x3c, 0x27, 0x43, 0xcf, 0x4f, 0x0a]);
+    // IMFDXGIBuffer after IUnknown: GetResource=3, GetSubresourceIndex=4.
+    const DXGI_GET_RESOURCE: usize = 3;
+    const DXGI_GET_SUBRESOURCE: usize = 4;
+
+    #[link(name = "mf")]
+    extern "system" {
+        fn MFGetService(obj: P, guid_service: *const GUID, riid: *const GUID, ppv: *mut P) -> HRESULT;
+    }
     // IMFMediaBuffer / IMF2DBuffer slots.
     const BUF_LOCK: usize = 3;
     const BUF_UNLOCK: usize = 4;
@@ -514,9 +528,16 @@ mod win {
         pub fn open(path: &Path) -> Result<Reader, String> {
             let _gate = super::HW_GATE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mgr) = dxgi_manager() {
-                if let Ok(r) = Self::open_with(path, Some(mgr)) {
-                    return Ok(r);
+                match Self::open_with(path, Some(mgr)) {
+                    Ok(r) => return Ok(r),
+                    Err(e) => {
+                        if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+                            eprintln!("dxgl: DXGI reader open failed ({e}); CPU fallback");
+                        }
+                    }
                 }
+            } else if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+                eprintln!("dxgl: no DXGI manager");
             }
             Self::open_with(path, None)
         }
@@ -533,9 +554,12 @@ mod win {
                 set_u32(attrs, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
                 match d3d {
                     Some(mgr) => {
-                        set_unknown(attrs, &MF_SOURCE_READER_D3D_MANAGER, mgr);
-                        // (The plain video processing can't be used with a device.)
-                        set_u32(attrs, &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+                        let hr_mgr = set_unknown(attrs, &MF_SOURCE_READER_D3D_MANAGER, mgr);
+                        // Required with a D3D manager (MSDN); keeps colour convert on the GPU.
+                        let hr_adv = set_u32(attrs, &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+                        if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+                            eprintln!("dxgl: set D3D_MANAGER hr={hr_mgr:#x} ADVANCED_VP hr={hr_adv:#x}");
+                        }
                     }
                     // Lets the reader convert to NV12 when the decoder outputs something else.
                     None => {
@@ -585,7 +609,7 @@ mod win {
             }
         }
 
-        pub fn next(&mut self, w: usize, h: usize) -> Result<Option<(f64, super::Frame)>, String> {
+        pub fn next(&mut self, w: usize, h: usize) -> Result<Option<(f64, super::Frame, Option<super::super::dxgl::Nv12Token>)>, String> {
             // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
                 loop {
@@ -608,13 +632,107 @@ mod win {
                     }
                     let frame = self.sample_to_frame(sample, w, h);
                     release(sample);
-                    return frame.map(|f| Some((ts as f64 / 1e7, f)));
+                    return frame.map(|(f, g)| Some((ts as f64 / 1e7, f, g)));
                 }
             }
         }
 
+        /// Try Media Foundation DXGI buffer → DX↔GL share (no CPU widen). None = use CPU path.
+        // SAFETY: sample is a live IMFSample on this thread.
+        unsafe fn try_dxgi_gl(&self, sample: P, w: usize, h: usize) -> Option<(super::Frame, super::super::dxgl::Nv12Token)> {
+            let trace = std::env::var_os("TIEPHOID_DXGL_TRACE").is_some();
+            if !super::super::dxgl::bridge_ready() {
+                if trace {
+                    eprintln!("dxgl: bridge not ready");
+                }
+                return None;
+            }
+            let get_buf: unsafe extern "system" fn(P, u32, *mut P) -> HRESULT = method(sample, SAMPLE_GET_BUFFER_BY_INDEX);
+            let mut buf: P = null_mut();
+            if get_buf(sample, 0, &mut buf) < 0 || buf.is_null() {
+                if trace {
+                    eprintln!("dxgl: no sample buffer");
+                }
+                return None;
+            }
+            let qi: unsafe extern "system" fn(P, *const GUID, *mut P) -> HRESULT = method(buf, 0);
+            let mut dxgi: P = null_mut();
+            let qihr = qi(buf, &IID_IMFDXGI_BUFFER, &mut dxgi);
+            let mut tex: P = null_mut();
+            let mut slice = 0u32;
+            let ok = if qihr >= 0 && !dxgi.is_null() {
+                let get_res: unsafe extern "system" fn(P, *const GUID, *mut P) -> HRESULT = method(dxgi, DXGI_GET_RESOURCE);
+                let get_sub: unsafe extern "system" fn(P, *mut u32) -> HRESULT = method(dxgi, DXGI_GET_SUBRESOURCE);
+                let ok = get_res(dxgi, &super::super::dxgl::iid_texture2d(), &mut tex) >= 0 && !tex.is_null();
+                let _ = get_sub(dxgi, &mut slice);
+                release(dxgi);
+                ok
+            } else {
+                // Some stacks (seen on Arc with Source Reader) expose the texture via MFGetService
+                // instead of IMFDXGIBuffer.
+                let mut svc: P = null_mut();
+                let hr_svc = MFGetService(buf, &MR_BUFFER_SERVICE, &super::super::dxgl::iid_texture2d(), &mut svc);
+                if hr_svc >= 0 && !svc.is_null() {
+                    if trace {
+                        eprintln!("dxgl: texture via MFGetService(MR_BUFFER_SERVICE)");
+                    }
+                    tex = svc;
+                    true
+                } else {
+                    if trace {
+                        let mut b2d: P = null_mut();
+                        let b2 = qi(buf, &IID_IMF2DBUFFER, &mut b2d);
+                        if b2 >= 0 && !b2d.is_null() {
+                            release(b2d);
+                        }
+                        eprintln!("dxgl: no DXGI texture (QI hr={qihr:#x}, MFGetService hr={hr_svc:#x}, IMF2DBuffer hr={b2:#x})");
+                    }
+                    false
+                }
+            };
+            release(buf);
+            if !ok {
+                if !tex.is_null() {
+                    release(tex);
+                }
+                return None;
+            }
+            let (cw, ch) = (self.coded.0.max(w), self.coded.1.max(h));
+            let (dw, dh) = (w.min(cw) as u32, h.min(ch) as u32);
+            let token = super::super::dxgl::import_nv12(tex, slice, dw, dh);
+            release(tex);
+            let Some(token) = token else {
+                if trace {
+                    eprintln!("dxgl: import_nv12 failed ({dw}x{dh} slice={slice})");
+                }
+                return None;
+            };
+            if trace {
+                eprintln!("dxgl: share ok slot={} {dw}x{dh}", token.slot);
+            }
+            // Shell frame: dimensions only; `rgb()` materialises from the share when needed.
+            let (ww, hh) = (dw as usize, dh as usize);
+            let (uw, uh) = (ww.div_ceil(2), hh.div_ceil(2));
+            let frame = super::Frame {
+                planes: vec![
+                    super::Plane { data: Vec::new(), stride: ww, width: ww, height: hh },
+                    super::Plane { data: Vec::new(), stride: uw, width: uw, height: uh },
+                    super::Plane { data: Vec::new(), stride: uw, width: uw, height: uh },
+                ],
+                width: ww,
+                height: hh,
+                bit_depth: 8,
+                sub_x: true,
+                sub_y: true,
+            };
+            Some((frame, token))
+        }
+
         // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
-        unsafe fn sample_to_frame(&self, sample: P, w: usize, h: usize) -> Result<super::Frame, String> {
+        unsafe fn sample_to_frame(&self, sample: P, w: usize, h: usize) -> Result<(super::Frame, Option<super::super::dxgl::Nv12Token>), String> {
+            if let Some((f, t)) = self.try_dxgi_gl(sample, w, h) {
+                return Ok((f, Some(t)));
+            }
             let conv: unsafe extern "system" fn(P, *mut P) -> HRESULT = method(sample, SAMPLE_CONVERT_TO_CONTIGUOUS);
             let mut buf: P = null_mut();
             check(conv(sample, &mut buf), "reading the frame buffer")?;
@@ -683,7 +801,7 @@ mod win {
                 r
             };
             release(buf);
-            out
+            out.map(|f| (f, None))
         }
     }
 }

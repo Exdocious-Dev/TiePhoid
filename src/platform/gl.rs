@@ -126,12 +126,31 @@ void main() {
     gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
 }";
 
+// NV12 share: Y as R8, UV as RG8 (8-bit samples, full range before matrix).
+const FS_NV12: &str = "#version 120
+uniform sampler2D ty;
+uniform sampler2D tuv;
+uniform vec4 p; // y_off, y_scale, chroma half, unused
+uniform vec4 m; // cr_r, cb_g, cr_g, cb_b
+void main() {
+    vec2 st = gl_TexCoord[0].st;
+    float Y = texture2D(ty, st).r * 255.0;
+    vec2 uv = texture2D(tuv, st).rg * 255.0;
+    float U = uv.x - p.z;
+    float V = uv.y - p.z;
+    float y = (Y - p.x) * p.y;
+    vec3 rgb = vec3(y + m.x * V, y + m.y * U + m.z * V, y + m.w * U);
+    gl_FragColor = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+}";
+
 struct VideoTex {
     tex: [GLuint; 3],
     /// Texture coordinate extent of the visible picture (planes are padded).
     s_max: f32,
     t_max: f32,
     used: bool,
+    /// Bound from DX↔GL NV12 share (do not delete the GL ids — bridge owns them).
+    nv12_share: bool,
 }
 
 pub struct GlRenderer {
@@ -140,12 +159,17 @@ pub struct GlRenderer {
     ui_size: (i32, i32),
     prog_ui: GLuint,
     prog_yuv: GLuint,
+    prog_nv12: GLuint,
     u_ui_tex: GLint,
     u_y: GLint,
     u_u: GLint,
     u_v: GLint,
     u_p: GLint,
     u_m: GLint,
+    u_nv_y: GLint,
+    u_nv_uv: GLint,
+    u_nv_p: GLint,
+    u_nv_m: GLint,
     videos: HashMap<u64, VideoTex>,
     pub name: String,
     /// WGL_NV_DX_interop / interop2 entry points resolved (Windows GPU path to
@@ -194,12 +218,15 @@ impl GlRenderer {
         let dx_interop = dx_interop_entry_points(load);
         let prog_ui = link(&f, VS, FS_UI)?;
         let prog_yuv = link(&f, VS, FS_YUV)?;
+        let prog_nv12 = link(&f, VS, FS_NV12)?;
         let u = |p: GLuint, n: &str| {
             let c = CString::new(n).unwrap();
             (f.glGetUniformLocation)(p, c.as_ptr())
         };
         let (u_ui_tex, u_y, u_u, u_v, u_p, u_m) =
             (u(prog_ui, "tex"), u(prog_yuv, "ty"), u(prog_yuv, "tu"), u(prog_yuv, "tv"), u(prog_yuv, "p"), u(prog_yuv, "m"));
+        let (u_nv_y, u_nv_uv, u_nv_p, u_nv_m) =
+            (u(prog_nv12, "ty"), u(prog_nv12, "tuv"), u(prog_nv12, "p"), u(prog_nv12, "m"));
         let mut ui_tex = 0;
         (f.glGenTextures)(1, &mut ui_tex);
         let interop = if dx_interop {
@@ -213,12 +240,17 @@ impl GlRenderer {
             ui_size: (0, 0),
             prog_ui,
             prog_yuv,
+            prog_nv12,
             u_ui_tex,
             u_y,
             u_u,
             u_v,
             u_p,
             u_m,
+            u_nv_y,
+            u_nv_uv,
+            u_nv_p,
+            u_nv_m,
             videos: HashMap::new(),
             name: format!("{renderer} ({vendor}, OpenGL {version}, {interop})"),
             dx_interop,
@@ -242,7 +274,19 @@ impl GlRenderer {
             v.used = true;
             return;
         }
+        #[cfg(windows)]
+        if o.frame.gpu_nv12.is_some() {
+            // Shared R8 + RG8 textures; GL ids come from lock_draw at draw time.
+            self.videos.insert(
+                id,
+                VideoTex { tex: [0; 3], s_max: 1.0, t_max: 1.0, used: true, nv12_share: true },
+            );
+            return;
+        }
         let fr = &o.frame.frame;
+        if fr.planes.first().is_none_or(|p| p.data.is_empty()) {
+            return;
+        }
         let mut tex = [0u32; 3];
         (self.f.glGenTextures)(3, tex.as_mut_ptr());
         (self.f.glPixelStorei)(GL_UNPACK_ALIGNMENT, 2);
@@ -264,7 +308,13 @@ impl GlRenderer {
         let p0 = &fr.planes[0];
         self.videos.insert(
             id,
-            VideoTex { tex, s_max: fr.width as f32 / p0.stride as f32, t_max: fr.height as f32 / p0.height as f32, used: true },
+            VideoTex {
+                tex,
+                s_max: fr.width as f32 / p0.stride as f32,
+                t_max: fr.height as f32 / p0.height as f32,
+                used: true,
+                nv12_share: false,
+            },
         );
     }
 
@@ -287,39 +337,63 @@ impl GlRenderer {
         }
         let f = &self.f;
         (f.glDisable)(GL_BLEND);
-        (f.glUseProgram)(self.prog_yuv);
-        (f.glUniform1i)(self.u_y, 0);
-        (f.glUniform1i)(self.u_u, 1);
-        (f.glUniform1i)(self.u_v, 2);
         for o in video {
             let Some(vt) = self.videos.get(&o.frame.id) else { continue };
             let c = &o.frame.color;
-            (f.glUniform4f)(self.u_p, c.y_off, c.y_scale, c.half, 0.0);
-            (f.glUniform4f)(self.u_m, c.cr_r, c.cb_g, c.cr_g, c.cb_b);
-            for i in 0..3 {
-                (f.glActiveTexture)(GL_TEXTURE0 + i as u32);
-                (f.glBindTexture)(GL_TEXTURE_2D, vt.tex[i.min(o.frame.frame.planes.len() - 1)]);
-            }
-            (f.glActiveTexture)(GL_TEXTURE0);
             let r = o.rect;
             let (x0, y0) = to_clip(r.x, r.y);
             let (x1, y1) = to_clip(r.right(), r.bottom());
-            (f.glBegin)(GL_QUADS);
-            (f.glTexCoord2f)(0.0, 0.0);
-            (f.glVertex2f)(x0, y0);
-            (f.glTexCoord2f)(vt.s_max, 0.0);
-            (f.glVertex2f)(x1, y0);
-            (f.glTexCoord2f)(vt.s_max, vt.t_max);
-            (f.glVertex2f)(x1, y1);
-            (f.glTexCoord2f)(0.0, vt.t_max);
-            (f.glVertex2f)(x0, y1);
-            (f.glEnd)();
+            let draw_quad = |f: &Fns, s_max: f32, t_max: f32| {
+                (f.glBegin)(GL_QUADS);
+                (f.glTexCoord2f)(0.0, 0.0);
+                (f.glVertex2f)(x0, y0);
+                (f.glTexCoord2f)(s_max, 0.0);
+                (f.glVertex2f)(x1, y0);
+                (f.glTexCoord2f)(s_max, t_max);
+                (f.glVertex2f)(x1, y1);
+                (f.glTexCoord2f)(0.0, t_max);
+                (f.glVertex2f)(x0, y1);
+                (f.glEnd)();
+            };
+            #[cfg(windows)]
+            if vt.nv12_share {
+                let Some(tok) = &o.frame.gpu_nv12 else { continue };
+                let Some((gy, guv, _, _)) = super::dxgl::lock_draw(tok) else { continue };
+                (f.glUseProgram)(self.prog_nv12);
+                (f.glUniform1i)(self.u_nv_y, 0);
+                (f.glUniform1i)(self.u_nv_uv, 1);
+                (f.glUniform4f)(self.u_nv_p, c.y_off, c.y_scale, c.half, 0.0);
+                (f.glUniform4f)(self.u_nv_m, c.cr_r, c.cb_g, c.cr_g, c.cb_b);
+                (f.glActiveTexture)(GL_TEXTURE0);
+                (f.glBindTexture)(GL_TEXTURE_2D, gy);
+                (f.glActiveTexture)(GL_TEXTURE0 + 1);
+                (f.glBindTexture)(GL_TEXTURE_2D, guv);
+                (f.glActiveTexture)(GL_TEXTURE0);
+                draw_quad(f, vt.s_max, vt.t_max);
+                super::dxgl::unlock_draw(tok);
+                continue;
+            }
+            (f.glUseProgram)(self.prog_yuv);
+            (f.glUniform1i)(self.u_y, 0);
+            (f.glUniform1i)(self.u_u, 1);
+            (f.glUniform1i)(self.u_v, 2);
+            (f.glUniform4f)(self.u_p, c.y_off, c.y_scale, c.half, 0.0);
+            (f.glUniform4f)(self.u_m, c.cr_r, c.cb_g, c.cr_g, c.cb_b);
+            let nplanes = o.frame.frame.planes.len().max(1);
+            for i in 0..3 {
+                (f.glActiveTexture)(GL_TEXTURE0 + i as u32);
+                (f.glBindTexture)(GL_TEXTURE_2D, vt.tex[i.min(nplanes - 1)]);
+            }
+            (f.glActiveTexture)(GL_TEXTURE0);
+            draw_quad(f, vt.s_max, vt.t_max);
         }
-        // Free textures of pictures no longer on screen.
+        // Free textures of pictures no longer on screen (CPU uploads only).
         let stale: Vec<u64> = self.videos.iter().filter(|(_, v)| !v.used).map(|(k, _)| *k).collect();
         for k in stale {
             if let Some(v) = self.videos.remove(&k) {
-                (self.f.glDeleteTextures)(3, v.tex.as_ptr());
+                if !v.nv12_share {
+                    (self.f.glDeleteTextures)(3, v.tex.as_ptr());
+                }
             }
         }
 

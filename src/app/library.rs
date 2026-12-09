@@ -260,7 +260,7 @@ fn poster(path: &Path, stream: usize, dur: f64) -> Option<Image> {
                 let mut last = None;
                 for _ in 0..90 {
                     match r.next() {
-                        Ok(Some((pts, f))) => {
+                        Ok(Some((pts, f, _))) => {
                             let done = pts >= t + 0.5;
                             last = Some(f);
                             if done {
