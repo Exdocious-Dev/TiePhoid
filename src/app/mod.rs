@@ -38,6 +38,7 @@ pub mod library;
 pub mod menu;
 pub mod multicam;
 pub mod panels;
+mod timeline_draw;
 pub mod prefs;
 pub mod prefs_dialog;
 pub mod proxy;
