@@ -102,7 +102,8 @@ impl Vp9Source {
 mod tests {
     /// A WebM with transparency (AlphaMode 1): picture and alpha both match
     /// the reference decoder. TIEPHOID_VP9_ALPHA_FILE=<file.webm> with
-    /// TIEPHOID_VP9_ALPHA_REF=<raw yuva420p of its first frames> (ffmpeg -c:v libvpx-vp9).
+    /// TIEPHOID_VP9_ALPHA_REF=<raw yuva420p> from `ffmpeg -c:v libvpx-vp9`
+    /// (the default decoder may fill opaque alpha and is not a valid oracle).
     #[test]
     fn webm_alpha_matches_the_reference() {
         let (Ok(f), Ok(r)) = (std::env::var("TIEPHOID_VP9_ALPHA_FILE"), std::env::var("TIEPHOID_VP9_ALPHA_REF")) else { return };
@@ -135,4 +136,5 @@ mod tests {
         assert!(n > 0);
         eprintln!("{n} frames with alpha match");
     }
+
 }

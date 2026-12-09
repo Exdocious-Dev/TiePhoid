@@ -153,6 +153,8 @@ pub enum Codec {
     Hevc,
     Vp9,
     Vp8,
+    /// Apple ProRes (QuickTime / MP4 sample entries `ap4h`, `ap4x`, `apch`, …).
+    ProRes,
     /// One JPEG per frame (Tiephoid's proxy files).
     Mjpeg,
     Aac,
@@ -175,6 +177,7 @@ impl Codec {
             Codec::Hevc => "HEVC",
             Codec::Vp9 => "VP9",
             Codec::Vp8 => "VP8",
+            Codec::ProRes => "ProRes",
             Codec::Mjpeg => "Motion JPEG",
             Codec::Aac => "AAC",
             Codec::Opus => "Opus",
@@ -267,6 +270,19 @@ impl StreamInfo {
             }
             Codec::H264 => {
                 self.detail = describe_avcc(&self.extradata);
+            }
+            Codec::ProRes => {
+                self.detail = match self.codec_tag.as_bytes() {
+                    b"apco" => "ProRes 422 Proxy".into(),
+                    b"apcs" => "ProRes 422 LT".into(),
+                    b"apcn" => "ProRes 422".into(),
+                    b"apch" => "ProRes 422 HQ".into(),
+                    b"ap4h" => "ProRes 4444".into(),
+                    b"ap4x" => "ProRes 4444 XQ".into(),
+                    _ => "ProRes".into(),
+                };
+                // Alpha in 4444 / 4444 XQ (art-pack transparent .mov).
+                self.alpha = matches!(self.codec_tag.as_bytes(), b"ap4h" | b"ap4x");
             }
             Codec::Aac => {
                 self.aac = AudioSpecificConfig::parse(&self.extradata);

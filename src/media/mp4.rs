@@ -563,6 +563,8 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
                 b"hvc1" | b"hev1" => Codec::Hevc,
                 b"vp09" => Codec::Vp9,
                 b"vp08" => Codec::Vp8,
+                // ProRes 422: apco/apcs/apcn/apch; 4444: ap4h/ap4x (art pack).
+                b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x" => Codec::ProRes,
                 _ => Codec::Unknown,
             };
             let cfg = match s.codec {
