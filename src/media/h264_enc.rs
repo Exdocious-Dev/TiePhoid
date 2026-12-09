@@ -3180,24 +3180,41 @@ impl Encoder {
         let c = &self.cur[0];
         let mut row = [0u8; 16];
         #[cfg(target_arch = "x86_64")]
-        if w == 16 && std::arch::is_x86_feature_detected!("sse2") {
-            // SAFETY: SSE2 present; 16-byte loads inside cur / row.
+        if (w == 16 || w == 8) && std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 present; loads stay inside cur / row for w bytes.
             return unsafe {
-                use std::arch::x86_64::{__m128i, _mm_add_epi64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128};
+                use std::arch::x86_64::{__m128i, _mm_add_epi64, _mm_cvtsi128_si64, _mm_loadl_epi64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128};
                 let mut sum = _mm_setzero_si128();
                 for y in 0..h {
                     self.pred_row(rs, x0, y0, mv, y, &mut row);
-                    let a = _mm_loadu_si128(c.d.as_ptr().add((y0 + y) * c.w + x0) as *const __m128i);
-                    let b = _mm_loadu_si128(row.as_ptr() as *const __m128i);
+                    let a = if w == 16 {
+                        _mm_loadu_si128(c.d.as_ptr().add((y0 + y) * c.w + x0) as *const __m128i)
+                    } else {
+                        _mm_loadl_epi64(c.d.as_ptr().add((y0 + y) * c.w + x0) as *const __m128i)
+                    };
+                    let b = if w == 16 {
+                        _mm_loadu_si128(row.as_ptr() as *const __m128i)
+                    } else {
+                        _mm_loadl_epi64(row.as_ptr() as *const __m128i)
+                    };
                     sum = _mm_add_epi64(sum, _mm_sad_epu8(a, b));
                     if (y & 3) == 3 {
-                        let s = sad_fold_m128(sum);
+                        let s = if w == 16 {
+                            sad_fold_m128(sum)
+                        } else {
+                            // Low 64-bit lane only holds the 8-byte SAD.
+                            _mm_cvtsi128_si64(sum) as u32
+                        };
                         if s >= best {
                             return s;
                         }
                     }
                 }
-                sad_fold_m128(sum)
+                if w == 16 {
+                    sad_fold_m128(sum)
+                } else {
+                    _mm_cvtsi128_si64(sum) as u32
+                }
             };
         }
         let mut s = 0u32;
