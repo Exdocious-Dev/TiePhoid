@@ -3150,6 +3150,92 @@ fn use_mv_hp(d: Mv) -> bool {
 /// Block inter prediction (8.5.2.4) into `out` (w x h). Positions in 1/16
 /// samples.
 #[allow(clippy::too_many_arguments)]
+/// One horizontal 8-tap row into `out` (src needs `out.len() + 7` samples).
+fn vp9_hfilter_row(src: &[u16], f: &[i32; 8], maxv: i32, out: &mut [u16]) {
+    let w = out.len();
+    let mut c = 0;
+    #[cfg(target_arch = "x86_64")]
+    if w >= 8 && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 checked; reads stay inside src (caller guarantees +7).
+        unsafe {
+            c = vp9_hfilter_row_avx2(src, f, maxv, out);
+        }
+    }
+    while c < w {
+        let mut sum = 0i32;
+        for t in 0..8 {
+            sum += f[t] * src[c + t] as i32;
+        }
+        out[c] = clip3(0, maxv, (sum + 64) >> 7) as u16;
+        c += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vp9_hfilter_row_avx2(src: &[u16], f: &[i32; 8], maxv: i32, out: &mut [u16]) -> usize {
+    use std::arch::x86_64::*;
+    let w = out.len() & !7;
+    let pair = |t: usize| _mm256_set1_epi32(((f[t + 1] as i16 as u16 as u32) << 16 | (f[t] as i16 as u16 as u32)) as i32);
+    let k = [pair(0), pair(2), pair(4), pair(6)];
+    let rnd = _mm256_set1_epi32(64);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(maxv);
+    let p = src.as_ptr();
+    let mut c = 0;
+    while c < w {
+        let mut acc = rnd;
+        for (j, kj) in k.iter().enumerate() {
+            let t = 2 * j;
+            let a = _mm_loadu_si128(p.add(c + t) as *const __m128i);
+            let b = _mm_loadu_si128(p.add(c + t + 1) as *const __m128i);
+            let lo = _mm_unpacklo_epi16(a, b);
+            let hi = _mm_unpackhi_epi16(a, b);
+            let ab = _mm256_set_m128i(hi, lo);
+            acc = _mm256_add_epi32(acc, _mm256_madd_epi16(ab, *kj));
+        }
+        // (sum + 64) >> 7, then clamp to [0, maxv].
+        let shifted = _mm256_srai_epi32(acc, 7);
+        let clipped = _mm256_min_epi32(_mm256_max_epi32(shifted, zero), vmax);
+        let lo32 = _mm256_castsi256_si128(clipped);
+        let hi32 = _mm256_extracti128_si256(clipped, 1);
+        let p16 = _mm_packs_epi32(lo32, hi32);
+        _mm_storeu_si128(out.as_mut_ptr().add(c) as *mut __m128i, p16);
+        c += 8;
+    }
+    c
+}
+
+/// Vertical 8-tap for one output row: 8 columns at a time. Returns columns written.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vp9_vfilter_row_avx2(inter: &[u16], w: usize, r: usize, f: &[i32; 8], maxv: i32, out: &mut [u16]) -> usize {
+    use std::arch::x86_64::*;
+    let n = out.len() & !7;
+    let fv: [__m256i; 8] = std::array::from_fn(|t| _mm256_set1_epi32(f[t]));
+    let rnd = _mm256_set1_epi32(64);
+    let zero = _mm256_setzero_si256();
+    let vmax = _mm256_set1_epi32(maxv);
+    let mut c = 0;
+    while c < n {
+        let mut acc = rnd;
+        for t in 0..8 {
+            // Load 8 u16 → 8 i32.
+            let v = _mm_loadu_si128(inter.as_ptr().add((r + t) * w + c) as *const __m128i);
+            let wide = _mm256_cvtepu16_epi32(v);
+            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(wide, fv[t]));
+        }
+        let shifted = _mm256_srai_epi32(acc, 7);
+        let clipped = _mm256_min_epi32(_mm256_max_epi32(shifted, zero), vmax);
+        let lo32 = _mm256_castsi256_si128(clipped);
+        let hi32 = _mm256_extracti128_si256(clipped, 1);
+        let p16 = _mm_packs_epi32(lo32, hi32);
+        _mm_storeu_si128(out.as_mut_ptr().add(c) as *mut __m128i, p16);
+        c += 8;
+    }
+    c
+}
+
 fn block_inter(rp: &Pic, plane: usize, x: i64, y: i64, xs: i64, ys: i64, w: usize, h: usize, filt: &[[i32; 8]; 16], bd: u32, out: &mut [u16]) {
     let (psx, psy) = if plane == 0 { (0, 0) } else { (rp.ssx, rp.ssy) };
     let last_x = (((rp.width as i64) + psx as i64) >> psx) - 1;
@@ -3185,13 +3271,7 @@ fn block_inter(rp: &Pic, plane: usize, x: i64, y: i64, xs: i64, ys: i64, w: usiz
             let f = &filt[fx];
             for r in 0..h {
                 let o = off + (r + 3) * ss;
-                for c in 0..w {
-                    let mut sum = 0;
-                    for t in 0..8 {
-                        sum += f[t] * s[o + c + t] as i32;
-                    }
-                    out[r * w + c] = clip(sum);
-                }
+                vp9_hfilter_row(&s[o..], f, maxv, &mut out[r * w..r * w + w]);
             }
         } else if fx == 0 {
             let f = &filt[fy];
@@ -3209,22 +3289,29 @@ fn block_inter(rp: &Pic, plane: usize, x: i64, y: i64, xs: i64, ys: i64, w: usiz
             let f = &filt[fx];
             for r in 0..bh {
                 let o = off + r * ss;
-                for c in 0..w {
-                    let mut sum = 0;
-                    for t in 0..8 {
-                        sum += f[t] * s[o + c + t] as i32;
-                    }
-                    inter[r * w + c] = clip(sum);
-                }
+                vp9_hfilter_row(&s[o..], f, maxv, &mut inter[r * w..r * w + w]);
             }
             let f = &filt[fy];
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = w >= 8 && std::arch::is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2 = false;
             for r in 0..h {
-                for c in 0..w {
+                let mut c = 0;
+                if use_avx2 {
+                    #[cfg(target_arch = "x86_64")]
+                    // SAFETY: AVX2 checked; vertical taps stay inside `inter`.
+                    unsafe {
+                        c = vp9_vfilter_row_avx2(&inter, w, r, f, maxv, &mut out[r * w..r * w + w]);
+                    }
+                }
+                while c < w {
                     let mut sum = 0;
                     for t in 0..8 {
                         sum += f[t] * inter[(r + t) * w + c] as i32;
                     }
                     out[r * w + c] = clip(sum);
+                    c += 1;
                 }
             }
         }
@@ -3824,5 +3911,25 @@ mod tests {
         }
         assert_eq!(pos, reference.len(), "frame count ({n} decoded)");
         eprintln!("{n} frames match ({:.1} ms/frame)", t0.elapsed().as_secs_f64() * 1000.0 / n.max(1) as f64);
+    }
+
+    #[test]
+    fn vp9_hfilter_row_matches_scalar() {
+        let f = &crate::media::vp9_tables::SUBPEL_FILTERS[0][5];
+        let mut src = [0u16; 32];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = ((i * 13 + 7) % 256) as u16;
+        }
+        let mut a = [0u16; 16];
+        let mut b = [0u16; 16];
+        for c in 0..16 {
+            let mut sum = 0i32;
+            for t in 0..8 {
+                sum += f[t] * src[c + t] as i32;
+            }
+            a[c] = super::clip3(0, 255, (sum + 64) >> 7) as u16;
+        }
+        super::vp9_hfilter_row(&src, f, 255, &mut b);
+        assert_eq!(a, b);
     }
 }
