@@ -4,7 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Changed:** timeline drawing lives in `timeline_draw.rs` (C2), so `panels.rs` is about half the size; behaviour unchanged.
+- **Changed:** code-health C2: timeline drawing lives in `timeline_draw.rs` (panels about half the size), and menu `Action` handling lives in `actions_apply.rs`; behaviour unchanged.
 - **Changed:** undo snapshots share the recogniser word list through an `Arc` until an edit changes it (C7), so long talking edits stop copying tens of megabytes on every step.
 - **Changed:** Clippy large-enum leftovers (C1): proxy writer `Out::Mp4` boxes the MP4 writer; the encoder’s local Pick enum keeps `Copy` with an allow note.
 - **Changed:** the opt-in multi-clip export smoke test uses `../samples/Sample_1.mkv` instead of a hard-coded personal Videos path.
