@@ -1036,6 +1036,12 @@ fn motion_lambda(qp: i32) -> u32 {
     ((0.85 * 2f64.powf((qp - 12) as f64 / 3.0)).sqrt() * m).round().max(1.0) as u32
 }
 
+/// SAD below which a predictor / Direct / Skip is taken without a wider search
+/// (same formula as the P / B early exits).
+fn early_sad(qp: i32) -> u32 {
+    ((4.0 * 0.85 * 2f64.powf((qp - 12) as f64 / 6.0)) as u32).max(256)
+}
+
 /// ctxIdx increments of the mvd prefix bins after the first (Table 9-39).
 const MVD_INC: [usize; 8] = [3, 4, 5, 6, 6, 6, 6, 6];
 
@@ -1427,6 +1433,34 @@ fn clip1(v: i32) -> u8 {
     v.clamp(0, 255) as u8
 }
 
+/// 16x16 whole-sample SAD with early exit (SSE2 `psadbw` on each row).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn sad_ref_sse2(cur: &[u8], cw: usize, refr: &[u8], rw: usize, x0: usize, y0: usize, rx: usize, ry: usize, best: u32) -> u32 {
+    use std::arch::x86_64::{
+        __m128i, _mm_add_epi64, _mm_cvtsi128_si64, _mm_loadu_si128, _mm_sad_epu8, _mm_setzero_si128, _mm_unpackhi_epi64,
+    };
+    let fold = |sum: __m128i| -> u32 {
+        let lo = _mm_cvtsi128_si64(sum) as u64;
+        let hi = _mm_cvtsi128_si64(_mm_unpackhi_epi64(sum, sum)) as u64;
+        (lo + hi) as u32
+    };
+    let mut sum = _mm_setzero_si128();
+    for y in 0..16 {
+        let a = _mm_loadu_si128(cur.as_ptr().add((y0 + y) * cw + x0) as *const __m128i);
+        let b = _mm_loadu_si128(refr.as_ptr().add((ry + y) * rw + rx) as *const __m128i);
+        sum = _mm_add_epi64(sum, _mm_sad_epu8(a, b));
+        // Check every four rows so a bad candidate still aborts early.
+        if (y & 3) == 3 {
+            let s = fold(sum);
+            if s >= best {
+                return s;
+            }
+        }
+    }
+    fold(sum)
+}
+
 const LOG2_MAX_FRAME_NUM: u32 = 16;
 
 impl Encoder {
@@ -1786,10 +1820,23 @@ impl Encoder {
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
         for (p, src, sw, sh) in [(0usize, y, w, h), (1, u, cw, ch), (2, v, cw, ch)] {
             let dst = &mut self.cur[p];
+            if dst.w == sw && dst.h == sh {
+                dst.d[..sw * sh].copy_from_slice(src);
+                continue;
+            }
             for yy in 0..dst.h {
                 let sy = yy.min(sh - 1);
-                for xx in 0..dst.w {
-                    dst.d[yy * dst.w + xx] = src[sy * sw + xx.min(sw - 1)];
+                let row = &mut dst.d[yy * dst.w..yy * dst.w + dst.w];
+                if dst.w == sw {
+                    row.copy_from_slice(&src[sy * sw..sy * sw + sw]);
+                } else {
+                    let src_row = &src[sy * sw..sy * sw + sw];
+                    let n = sw.min(dst.w);
+                    row[..n].copy_from_slice(&src_row[..n]);
+                    let edge = src_row[sw - 1];
+                    for px in &mut row[n..] {
+                        *px = edge;
+                    }
                 }
             }
         }
@@ -3300,7 +3347,7 @@ impl Encoder {
         // (TIEPHOID_ENC_NOEARLY: always the full choice, for comparing.)
         static NOEARLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*NOEARLY.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOEARLY").is_some()) {
-            let early = ((4.0 * 0.85 * 2f64.powf((qp - 12) as f64 / 6.0)) as u32).max(256);
+            let early = early_sad(qp);
             if self.sad16(&direct.0, mbx, mby) < early {
                 let pr: BPred = (SYN_BDIR, direct.0, direct.1, BInfo { r: [[dref[0]; 4], [dref[1]; 4]], mv: dmv }, None);
                 self.b_code(w, mbx, mby, qp, last_qp, Some(&pr), (p0, p1), cab);
@@ -3360,7 +3407,8 @@ impl Encoder {
         // searched from the 16x16 vectors, where they predict better.
         // (TIEPHOID_ENC_NOBPART: whole macroblocks only, for comparing.)
         static NOBPART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if rd && best > 512 && !*NOBPART.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOBPART").is_some()) {
+        // Calm Direct / L0 / L1: skip the expensive partition search.
+        if rd && best > early_sad(qp).saturating_mul(4) && !*NOBPART.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOBPART").is_some()) {
             let (x0, y0) = (mbx * 16, mby * 16);
             let nbq = |l: usize| {
                 move |dx: isize, dy: isize, q: usize| -> (bool, i32, (i32, i32)) {
@@ -3447,7 +3495,7 @@ impl Encoder {
             // list 0, list 1 or both, in order (each predicts from those before).
             // (TIEPHOID_ENC_NOB8X8: not tried, for comparing.)
             static NOB8X8: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !*NOB8X8.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOB8X8").is_some()) {
+            if best > early_sad(qp).saturating_mul(4) && !*NOB8X8.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOB8X8").is_some()) {
                 let none = (false, -1i32, (0, 0));
                 let mut own = [[none; 4]; 2];
                 let mut modes = [3u8; 4];
@@ -3861,6 +3909,13 @@ impl Encoder {
         let (x0, y0) = (mbx * 16, mby * 16);
         let (rx, ry) = (x0 as isize + dx as isize, y0 as isize + dy as isize);
         let inside = rx >= 0 && ry >= 0 && rx as usize + 16 <= r.w && ry as usize + 16 <= r.h;
+        if inside {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("sse2") {
+                // SAFETY: SSE2 is present; each load is 16 bytes inside cur / ref rows.
+                return unsafe { sad_ref_sse2(&c.d, c.w, &r.d, r.w, x0, y0, rx as usize, ry as usize, best) };
+            }
+        }
         let mut s = 0u32;
         for y in 0..16 {
             let src = &c.d[(y0 + y) * c.w + x0..(y0 + y) * c.w + x0 + 16];
@@ -3883,6 +3938,7 @@ impl Encoder {
 
     /// Whole-sample motion search: the predictor, zero, then a small diamond
     /// walk from the best (and a wider first step). Returns (mv in quarter samples, SAD).
+    /// When the predictor (or zero) is already calm, skips the diamond and sub-sample steps.
     fn search(&self, rs: &RefSet, mbx: usize, mby: usize, pred: (i32, i32)) -> ((i32, i32), u32) {
         let range = RANGE;
         // The vector's bits weigh in a little (lambda ~ the quantiser).
@@ -3901,6 +3957,11 @@ impl Encoder {
         };
         try_at(0, 0, &mut best);
         try_at(pred.0 >> 2, pred.1 >> 2, &mut best);
+        // Still picture / tiny residual: take it without a wider search.
+        let best_sad = best.1.saturating_sub(cost(best.0 .0, best.0 .1));
+        if best_sad < early_sad(self.qp) {
+            return ((best.0 .0 * 4, best.0 .1 * 4), best.1);
+        }
         for step in [8, 4, 2, 1] {
             loop {
                 let (cx, cy) = best.0;
@@ -3953,7 +4014,7 @@ impl Encoder {
         // skipped), without trying the rest. (TIEPHOID_ENC_NOEARLY: never.)
         static NOEARLY_P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if mv == skip_mv && !*NOEARLY_P.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOEARLY").is_some()) {
-            let early = ((4.0 * 0.85 * 2f64.powf((qp - 12) as f64 / 6.0)) as u32).max(256);
+            let early = early_sad(qp);
             if sad < early {
                 return self.p_inter(w, mbx, mby, qp, last_qp, skip_run, PMot::One(mv, pred), skip_mv);
             }
@@ -3978,7 +4039,7 @@ impl Encoder {
         // 16x16 vector, where they predict better than it.
         // (TIEPHOID_ENC_NOPART: 16x16 only, for comparing.)
         static NOPART: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if cab.is_some() && !*NOPART.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOPART").is_some()) && sad > 512 {
+        if cab.is_some() && !*NOPART.get_or_init(|| std::env::var_os("TIEPHOID_ENC_NOPART").is_some()) && sad > early_sad(qp).saturating_mul(2) {
             let rs = self.rs_last();
             let (x0, y0) = (mbx * 16, mby * 16);
             // 16x16 from the reference before the last.
