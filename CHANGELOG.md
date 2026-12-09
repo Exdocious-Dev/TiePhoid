@@ -5,6 +5,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 ## [Unreleased]
 
 - **Changed:** AV1 binary and ternary symbol decode use unrolled CDF compares (bit-exact vs ffmpeg on Sample_1).
+- **Changed:** own H.264 encoder chroma MC copies whole-sample blocks and skips edge clamps when in-bounds.
 - **Changed:** own H.264 encoder quarter-pel / 16-wide partition SAD uses SSE2 `psadbw`.
 - **Changed:** AV1 unscaled inter prediction uses AVX2 for integer copies and vertical filters (was a stub).
 - **Changed:** HEVC fractional motion-compensation filter rows use AVX2 MACs.

@@ -3274,6 +3274,29 @@ impl Encoder {
         let (cx, cy) = ((mbx * 8) as isize + (mv.0 >> 3) as isize, (mby * 8) as isize + (mv.1 >> 3) as isize);
         for (k, out) in c.iter_mut().enumerate() {
             let r = &rs.refp[1 + k];
+            let inside = cx >= 0 && cy >= 0 && cx + 9 <= r.w as isize && cy + 9 <= r.h as isize;
+            if inside && fx == 0 && fy == 0 {
+                for y in 0..8 {
+                    let src = &r.d[(cy as usize + y) * r.w + cx as usize..(cy as usize + y) * r.w + cx as usize + 8];
+                    out[y * 8..y * 8 + 8].copy_from_slice(src);
+                }
+                continue;
+            }
+            if inside {
+                let wa = (8 - fx) * (8 - fy);
+                let wb = fx * (8 - fy);
+                let wc = (8 - fx) * fy;
+                let wd = fx * fy;
+                for y in 0..8 {
+                    let top = &r.d[(cy as usize + y) * r.w + cx as usize..(cy as usize + y) * r.w + cx as usize + 9];
+                    let bot = &r.d[(cy as usize + y + 1) * r.w + cx as usize..(cy as usize + y + 1) * r.w + cx as usize + 9];
+                    for x in 0..8 {
+                        let (a, b, cc, d) = (top[x] as u32, top[x + 1] as u32, bot[x] as u32, bot[x + 1] as u32);
+                        out[y * 8 + x] = ((wa * a + wb * b + wc * cc + wd * d + 32) >> 6) as u8;
+                    }
+                }
+                continue;
+            }
             for y in 0..8 {
                 for x in 0..8 {
                     let (px, py) = (cx + x as isize, cy + y as isize);
