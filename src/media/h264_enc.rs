@@ -1549,7 +1549,23 @@ impl Encoder {
             w.ue(0);
             w.ue((cb / 2) as u32);
         }
-        w.flag(false); // vui_parameters_present_flag
+        // VUI: tag limited-range BT.709 (art-pack / YouTube HD export target).
+        w.flag(true); // vui_parameters_present_flag
+        w.flag(false); // aspect_ratio_info_present_flag
+        w.flag(false); // overscan_info_present_flag
+        w.flag(true); // video_signal_type_present_flag
+        w.u(3, 5); // video_format = unspecified
+        w.flag(false); // video_full_range_flag = limited
+        w.flag(true); // colour_description_present_flag
+        w.u(8, 1); // colour_primaries = BT.709
+        w.u(8, 1); // transfer_characteristics = BT.709
+        w.u(8, 1); // matrix_coefficients = BT.709
+        w.flag(false); // chroma_loc_info_present_flag
+        w.flag(false); // timing_info_present_flag
+        w.flag(false); // nal_hrd_parameters_present_flag
+        w.flag(false); // vcl_hrd_parameters_present_flag
+        w.flag(false); // pic_struct_present_flag
+        w.flag(false); // bitstream_restriction_flag
         w.trailing();
         nal(3, 7, &w.into_bytes())
     }
@@ -4570,6 +4586,18 @@ mod tests {
             assert_eq!(seen, 12);
             // P / B pictures are much smaller than key pictures.
             assert!(sizes[2] * 2 < sizes[0], "P {} vs I {}", sizes[2], sizes[0]);
+        }
+    }
+
+    /// Own-encoder SPS VUI tags limited-range BT.709 for HD exports.
+    #[test]
+    fn sps_tags_bt709_colour() {
+        for cabac in [false, true] {
+            let enc = Encoder::new(Settings { width: 64, height: 48, fps: 30.0, bitrate: 0, qp: 26, gop: 5, cabac, bframes: false });
+            let dec = crate::media::h264::H264Decoder::new(&enc.avcc()).expect("avcC");
+            let sps = dec.active_sps().expect("SPS");
+            assert_eq!(sps.matrix_coefficients, 1, "BT.709 matrix (cabac={cabac})");
+            assert!(!sps.full_range, "limited range (cabac={cabac})");
         }
     }
 
