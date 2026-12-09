@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** Sequence inspector size presets (1920×1080, 1280×720, 1080×1920, 1080×1080) and a Shorts / Reels safe-zone guide on the program preview (never exported); saved as `safe=` on the sequence.
 - **Changed:** QuickTime / MP4 ProRes sample entries (`ap4h`, `ap4x`, `apch`, …) are recognised as ProRes (4444 marked as having alpha); the frame decoder is still to build.
 - **Changed:** code-health C2: timeline drawing lives in `timeline_draw.rs` (panels about half the size), and menu `Action` handling lives in `actions_apply.rs`; behaviour unchanged.
 - **Changed:** undo snapshots share the recogniser word list through an `Arc` until an edit changes it (C7), so long talking edits stop copying tens of megabytes on every step.

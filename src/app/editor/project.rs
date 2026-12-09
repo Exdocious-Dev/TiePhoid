@@ -443,6 +443,7 @@ impl Editor {
             .f("height", self.height)
             .f("rate", self.sample_rate)
             .f("adopted", self.adopted_format as u8)
+            .f("safe", self.safe_zone as u8)
             .end();
         // Auto transitions: the settings and the project's seed (random picks stay the same).
         let sm = &self.smooth;
@@ -784,6 +785,7 @@ impl Editor {
                     fresh.height = (f.u64("height", fresh.height as u64) as u32).clamp(16, 16384);
                     fresh.sample_rate = (f.u64("rate", 48_000) as u32).clamp(8_000, 384_000);
                     fresh.adopted_format = f.b("adopted", true);
+                    fresh.safe_zone = f.b("safe", false);
                 }
                 "auto_tr" => {
                     let sm = &mut fresh.smooth;
@@ -1172,6 +1174,9 @@ mod tests {
         ed.tracks[ai].solo = true;
         ed.zoom = 55.0;
         ed.program.position = 4.5;
+        ed.width = 1080;
+        ed.height = 1920;
+        ed.safe_zone = true;
         // Titles, ducks, fades (with a curve) and a space effect come back too.
         ed.titles.push(crate::app::titles::Title { start: 1.0, end: 3.5, design: crate::app::design::builtin_presets()[1].clone() });
         ed.tracks[ai].ducks.push(crate::app::audio::Duck { start: 2.0, end: 4.0, db: -15.0, fade_in: 0.2, fade_out: 0.4 });
@@ -1218,6 +1223,9 @@ mod tests {
         assert_eq!(back.markers.len(), 1);
         assert_eq!(back.mark_in, Some(1.0));
         assert_eq!(back.program.position, 4.5);
+        assert_eq!(back.width, 1080);
+        assert_eq!(back.height, 1920);
+        assert!(back.safe_zone);
         assert_eq!(back.titles, ed.titles);
         assert_eq!(back.highlights.len(), 1);
         assert_eq!(back.highlights[0].clips.len(), ed.highlights[0].clips.len());

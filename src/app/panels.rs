@@ -558,6 +558,10 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
         if program {
             path_mask_handles(ui, ed, frame);
         }
+        // Shorts safe-zone guide (preview only; never drawn into exports).
+        if program && ed.safe_zone {
+            draw_safe_zone(ui, frame);
+        }
         ui.c.pop_clip();
         // Non-blocking proxy busy chip on the picture (generation / quality switch).
         if program {
@@ -1400,7 +1404,32 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
             kv(ui, Rect::new(kx, y, kw, rh), k, v);
             y += rh;
         }
-        y += pad;
+        // Size presets (art pack vertical Shorts / landscape / square).
+        const SIZES: [(&str, u32, u32); 4] = [("1920×1080", 1920, 1080), ("1280×720", 1280, 720), ("1080×1920", 1080, 1920), ("1080×1080", 1080, 1080)];
+        let mut x = kx;
+        for (i, (label, w, h)) in SIZES.iter().enumerate() {
+            let bw = (ui.measure(label) + 14 * s).min(kw);
+            if x + bw > kx + kw {
+                x = kx;
+                y += rh + 2 * s;
+            }
+            let br = Rect::new(x, y, bw, rh);
+            let on = ed.width == *w && ed.height == *h;
+            ui.tip(br, "Set the sequence frame size (clips keep their own media; export can still pick Vertical 9:16)");
+            if super::timeline_popups::chip(ui, id_n("insp-seq-sz", i), br, label, on) && !on {
+                ed.record_edit("Sequence size");
+                ed.width = *w;
+                ed.height = *h;
+            }
+            x += bw + 4 * s;
+        }
+        y += rh + 4 * s;
+        let gr = Rect::new(kx, y, kw.min(220 * s), rh);
+        ui.tip(gr, "Show the Shorts / Reels keep-clear guide on the program preview (never exported)");
+        if super::timeline_popups::chip(ui, id("insp-safe-zone"), gr, "Safe-zone guide", ed.safe_zone) {
+            ed.safe_zone = !ed.safe_zone;
+        }
+        y += rh + pad;
     }
 
     let hr = Rect::new(r.x, y, r.w, rh + 2 * s);
@@ -3207,6 +3236,66 @@ mod tests {
             }
             save(name, &c, 700, 520);
         }
+    }
+
+    /// Safe-zone wash and dashed outline paint into the program frame (preview only).
+    #[test]
+    fn safe_zone_guide_paints_preview() {
+        let mut canvas = Canvas::new(108, 192);
+        let clear = canvas.pixels()[0];
+        let inp = Input::default();
+        let mut st = UiState::default();
+        {
+            let mut ui = Ui { c: &mut canvas, inp: &inp, st: &mut st, th: &DARK, m: Metrics::new(1), blocked: false };
+            super::draw_safe_zone(&mut ui, Rect::new(0, 0, 108, 192));
+        }
+        let px = canvas.pixels();
+        let top = px[0];
+        // Mid of the safe text area (below top bar ~25, above bottom ~42, left of right ~18).
+        let mid = px[96 * 108 + 54];
+        let bot = px[(192 - 5) * 108 + 54];
+        assert_ne!(top, clear, "top keep-clear wash");
+        assert_ne!(bot, clear, "bottom keep-clear wash");
+        assert_eq!(mid, clear, "safe middle stays clear");
+    }
+}
+
+/// Shorts / Reels keep-clear zones scaled into `frame` (from the 1080×1920 art-pack guide).
+fn draw_safe_zone(ui: &mut Ui, frame: Rect) {
+    let th = ui.th;
+    let s = ui.s();
+    let (fw, fh) = (frame.w as f32, frame.h as f32);
+    // Fractions of 1080×1920: top bar, bottom captions, right buttons, dashed safe rect.
+    let top = (250.0 / 1920.0 * fh).round() as i32;
+    let bot = (420.0 / 1920.0 * fh).round() as i32;
+    let right = (180.0 / 1080.0 * fw).round() as i32;
+    let safe_x = (60.0 / 1080.0 * fw).round() as i32;
+    let safe_y = top;
+    let safe_w = frame.w - safe_x - right;
+    let safe_h = frame.h - top - bot;
+    let wash = with_alpha(th.warn_text, if th.dark { 70 } else { 50 });
+    ui.c.fill_rect(Rect::new(frame.x, frame.y, frame.w, top), wash);
+    ui.c.fill_rect(Rect::new(frame.x, frame.bottom() - bot, frame.w, bot), wash);
+    ui.c.fill_rect(Rect::new(frame.right() - right, frame.y + top, right, frame.h - top - bot), wash);
+    let safe = Rect::new(frame.x + safe_x, frame.y + safe_y, safe_w.max(1), safe_h.max(1));
+    // Dashed outline of the safe text/logo area.
+    let dash = (6 * s).max(4);
+    let gap = (4 * s).max(3);
+    let t = s.max(1);
+    let col = th.accent;
+    let mut x = safe.x;
+    while x < safe.right() {
+        let x2 = (x + dash).min(safe.right());
+        ui.c.line(x, safe.y, x2, safe.y, t, col);
+        ui.c.line(x, safe.bottom() - 1, x2, safe.bottom() - 1, t, col);
+        x += dash + gap;
+    }
+    let mut y = safe.y;
+    while y < safe.bottom() {
+        let y2 = (y + dash).min(safe.bottom());
+        ui.c.line(safe.x, y, safe.x, y2, t, col);
+        ui.c.line(safe.right() - 1, y, safe.right() - 1, y2, t, col);
+        y += dash + gap;
     }
 }
 

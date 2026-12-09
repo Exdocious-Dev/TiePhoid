@@ -590,6 +590,8 @@ pub struct Editor {
     pub fps: f64,
     pub width: u32,
     pub height: u32,
+    /// Shorts / Reels safe-zone guide on the program preview (never exported).
+    pub safe_zone: bool,
     pub sample_rate: u32,
     /// Visible sequence length (seconds) - grows with content.
     pub duration: f64,
@@ -982,6 +984,7 @@ impl Default for Editor {
             fps: 30.0,
             width: 1920,
             height: 1080,
+            safe_zone: false,
             sample_rate: 48_000,
             duration: 60.0,
             program: Transport::new(),
