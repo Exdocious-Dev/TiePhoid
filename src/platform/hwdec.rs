@@ -185,8 +185,20 @@ impl Ahead {
                     }
                     let f = reader.next(w, h);
                     idle = !matches!(f, Ok(Some(_)));
-                    if tx.send(Msg::Frame(f)).is_err() {
-                        return;
+                    // try_send loop so Drop/cancel can unblock when the queue is full.
+                    let mut msg = Msg::Frame(f);
+                    loop {
+                        if cancel_w.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        match tx.try_send(msg) {
+                            Ok(()) => break,
+                            Err(std::sync::mpsc::TrySendError::Full(m)) => {
+                                msg = m;
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+                        }
                     }
                 }
             })
@@ -439,7 +451,9 @@ mod win {
     // IMFSample slots (after IMFAttributes' 33).
     const SAMPLE_GET_BUFFER_BY_INDEX: usize = 40;
     const SAMPLE_CONVERT_TO_CONTIGUOUS: usize = 41;
-    const IID_IMFDXGI_BUFFER: GUID = guid(0x1ce950a0, 0x7c7a, 0x4b79, [0x9f, 0x1a, 0x1a, 0x83, 0x1e, 0x76, 0xc0, 0xde]);
+    // Mfobjects.idl: uuid(e7174cfa-1c9e-48b1-8866-626226bfc258) — not the
+    // look-alike GUID that was previously wired (that QI always failed here).
+    const IID_IMFDXGI_BUFFER: GUID = guid(0xe7174cfa, 0x1c9e, 0x48b1, [0x88, 0x66, 0x62, 0x62, 0x26, 0xbf, 0xc2, 0x58]);
     /// `MR_BUFFER_SERVICE` — alternate way to reach an `ID3D11Texture2D` from a sample buffer.
     const MR_BUFFER_SERVICE: GUID = guid(0xa562248c, 0x9ac6, 0x48d0, [0x9e, 0xe6, 0x3c, 0x27, 0x43, 0xcf, 0x4f, 0x0a]);
     // IMFDXGIBuffer after IUnknown: GetResource=3, GetSubresourceIndex=4.
@@ -555,10 +569,20 @@ mod win {
                 match d3d {
                     Some(mgr) => {
                         let hr_mgr = set_unknown(attrs, &MF_SOURCE_READER_D3D_MANAGER, mgr);
-                        // Required with a D3D manager (MSDN); keeps colour convert on the GPU.
-                        let hr_adv = set_u32(attrs, &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1);
+                        // Advanced VP is usually required with a D3D manager (MSDN). On some
+                        // stacks (Intel Arc Source Reader) it still yields CPU IMF2DBuffer;
+                        // TIEPHOID_DXGL_NO_ADV_VP=1 skips it so we can probe DXGI textures.
+                        let skip_adv = std::env::var_os("TIEPHOID_DXGL_NO_ADV_VP").is_some();
+                        let hr_adv = if skip_adv {
+                            set_u32(attrs, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1)
+                        } else {
+                            set_u32(attrs, &MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)
+                        };
                         if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
-                            eprintln!("dxgl: set D3D_MANAGER hr={hr_mgr:#x} ADVANCED_VP hr={hr_adv:#x}");
+                            eprintln!(
+                                "dxgl: set D3D_MANAGER hr={hr_mgr:#x} VP hr={hr_adv:#x} (advanced={})",
+                                !skip_adv
+                            );
                         }
                     }
                     // Lets the reader convert to NV12 when the decoder outputs something else.
@@ -803,6 +827,22 @@ mod win {
             release(buf);
             out.map(|f| (f, None))
         }
+    }
+}
+
+/// One-shot DXGI frame on this thread (no Ahead worker) — for interop probes.
+#[cfg(all(windows, test))]
+pub fn decode_one_nv12_token(
+    path: &Path,
+    w: usize,
+    h: usize,
+) -> Result<Option<(Frame, crate::platform::dxgl::Nv12Token)>, String> {
+    reject_unsafe_h264(path)?;
+    let mut r = win::Reader::open(path)?;
+    match r.next(w, h)? {
+        Some((_t, f, Some(tok))) => Ok(Some((f, tok))),
+        Some(_) => Ok(None),
+        None => Ok(None),
     }
 }
 

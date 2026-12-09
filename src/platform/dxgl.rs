@@ -103,63 +103,276 @@ pub fn detach() {
     }
 }
 
-/// Import an NV12 `ID3D11Texture2D` (from `IMFDXGIBuffer`) into a share slot.
-///
-/// Copies Y → R8 and UV → RG8 on the GPU, then returns a token the compositor
-/// can bind. `array_slice` is `IMFDXGIBuffer::GetSubresourceIndex`.
-pub fn import_nv12(tex: P, array_slice: u32, w: u32, h: u32) -> Option<Nv12Token> {
-    if tex.is_null() || w < 2 || h < 2 {
-        return None;
-    }
-    let mut g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
-    let b = g.as_mut()?;
-    if !b.attached {
-        return None;
-    }
-    // SAFETY: D3D device/context and interop handles owned by the bridge.
-    unsafe { b.import_nv12(tex, array_slice, w, h) }
-}
-
 /// GL texture ids (Y R8, UV RG8) for a token, after locking the DX objects.
 /// Call [`unlock_draw`] when finished sampling. Must run on the GL thread.
+///
+/// Never call WGL/D3D while holding `BRIDGE`: the decode thread takes that
+/// mutex around slot setup and uses the same D3D device for copies — holding
+/// both deadlocks the D3D11 multithread lock against interop register/lock.
 pub fn lock_draw(token: &Nv12Token) -> Option<(u32, u32, u32, u32)> {
-    let mut g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
-    let b = g.as_mut()?;
     let i = token.slot as usize;
-    let slot = b.slots.get_mut(i)?;
-    if slot.gen != token.gen || !slot.live {
-        return None;
+    // Snapshot / register without holding BRIDGE across WGL.
+    let need_reg = {
+        let g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+        let b = g.as_ref()?;
+        let slot = b.slots.get(i)?;
+        if slot.gen != token.gen || !slot.live {
+            return None;
+        }
+        slot.handle_y.is_null() || slot.handle_uv.is_null() || slot.gl_y == 0 || slot.gl_uv == 0
+    };
+    if need_reg {
+        // SAFETY: GL context current on this thread.
+        unsafe {
+            if !register_slot_gl(i, token.gen) {
+                return None;
+            }
+        }
+        if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+            eprintln!("dxgl: register_slot_gl done");
+        }
     }
-    // SAFETY: GL context current; register / lock on the compositor thread.
+    let (dx_device, d3d, ctx, fns, mut objs, gl_y, gl_uv, pending_src, pending_slice, w, h) = {
+        let mut g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+        let b = g.as_mut()?;
+        let slot = b.slots.get_mut(i)?;
+        if slot.gen != token.gen || !slot.live || slot.handle_y.is_null() {
+            return None;
+        }
+        let src = slot.pending_src;
+        let slice = slot.pending_slice;
+        slot.pending_src = ptr::null_mut();
+        slot.pending_slice = 0;
+        (
+            b.dx_device,
+            b.d3d,
+            b.ctx,
+            b.fns,
+            [slot.handle_y, slot.handle_uv],
+            slot.gl_y,
+            slot.gl_uv,
+            src,
+            slice,
+            slot.w,
+            slot.h,
+        )
+    };
+    // SAFETY: lock empty registered textures (Arc hangs if D3D wrote them first),
+    // then upload pending MF pixels with glTexSubImage2D while locked.
+    if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+        eprintln!("dxgl: lock empty share…");
+    }
+    let _dx = DX_GATE.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        if !b.ensure_gl(i) {
+        if (fns.lock)(dx_device, 1, objs.as_mut_ptr()) == 0 {
+            if !pending_src.is_null() {
+                mfcom::release(pending_src);
+            }
             return None;
         }
-        // Flush pending CopySubresourceRegion from the decode thread before GL samples.
-        if !b.ctx.is_null() {
-            let flush: unsafe extern "system" fn(P) = mfcom::method(b.ctx, 13);
-            flush(b.ctx);
-        }
-        let slot = &mut b.slots[i];
-        let mut objs = [slot.handle_y, slot.handle_uv];
-        if (b.fns.lock)(b.dx_device, 2, objs.as_mut_ptr()) == 0 {
+        if (fns.lock)(dx_device, 1, objs[1..].as_mut_ptr()) == 0 {
+            let _ = (fns.unlock)(dx_device, 1, objs.as_mut_ptr());
+            if !pending_src.is_null() {
+                mfcom::release(pending_src);
+            }
             return None;
         }
-        Some((slot.gl_y, slot.gl_uv, token.width, token.height))
+        if !pending_src.is_null() {
+            if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+                eprintln!("dxgl: GL upload while locked…");
+            }
+            if !gl_upload_from_mf(d3d, ctx, &fns, pending_src, pending_slice, gl_y, gl_uv, w, h) {
+                let _ = (fns.unlock)(dx_device, 1, objs.as_mut_ptr());
+                let _ = (fns.unlock)(dx_device, 1, objs[1..].as_mut_ptr());
+                mfcom::release(pending_src);
+                return None;
+            }
+            mfcom::release(pending_src);
+            if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+                eprintln!("dxgl: GL upload ok");
+            }
+        }
     }
+    if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+        eprintln!("dxgl: lock ok");
+    }
+    Some((gl_y, gl_uv, token.width, token.height))
+}
+
+/// Register D3D share textures with GL for slot `i` (GL thread). WGL calls run
+/// outside `BRIDGE`; only the final handle store takes the mutex.
+unsafe fn register_slot_gl(i: usize, gen: u64) -> bool {
+    let (dx_device, fns, w, h, y, uv) = {
+        let g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = g.as_ref() else { return false };
+        let Some(s) = b.slots.get(i) else { return false };
+        if s.gen != gen || !s.live || s.d3d_y.is_null() {
+            return false;
+        }
+        if !s.handle_y.is_null() && !s.handle_uv.is_null() && s.gl_y != 0 {
+            return true;
+        }
+        (b.dx_device, b.fns, s.w, s.h, s.d3d_y, s.d3d_uv)
+    };
+    let cw = w.div_ceil(2);
+    let ch = h.div_ceil(2);
+    if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+        eprintln!("dxgl: gen/alloc GL {w}x{h} + {cw}x{ch}");
+    }
+    let mut gl = [0u32; 2];
+    (fns.gl_gen)(2, gl.as_mut_ptr());
+    alloc_gl_tex(&fns, gl[0], w, h, GL_R8, GL_RED);
+    alloc_gl_tex(&fns, gl[1], cw, ch, GL_RG8, GL_RG);
+    if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+        eprintln!("dxgl: GL tex ids {} {}", gl[0], gl[1]);
+    }
+    // READ_WRITE matches smoke_share_r8 (READ_ONLY hung Lock after Copy on Arc).
+    const WGL_ACCESS_READ_WRITE_NV: u32 = 0x0001;
+    let _dx = DX_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+        eprintln!("dxgl: register Y…");
+    }
+    let hy = (fns.register)(dx_device, y, gl[0], GL_TEXTURE_2D, WGL_ACCESS_READ_WRITE_NV);
+    if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+        eprintln!("dxgl: register Y → {hy:?}; register UV…");
+    }
+    let huv = (fns.register)(dx_device, uv, gl[1], GL_TEXTURE_2D, WGL_ACCESS_READ_WRITE_NV);
+    if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+        eprintln!("dxgl: register UV → {huv:?}");
+    }
+    if hy.is_null() || huv.is_null() {
+        if !hy.is_null() {
+            (fns.unregister)(dx_device, hy);
+        }
+        if !huv.is_null() {
+            (fns.unregister)(dx_device, huv);
+        }
+        drop(_dx);
+        (fns.gl_del)(2, gl.as_ptr());
+        return false;
+    }
+    drop(_dx);
+    let mut g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(b) = g.as_mut() else { return false };
+    let Some(s) = b.slots.get_mut(i) else { return false };
+    if s.gen != gen || !s.live {
+        (fns.unregister)(dx_device, hy);
+        (fns.unregister)(dx_device, huv);
+        (fns.gl_del)(2, gl.as_ptr());
+        return false;
+    }
+    s.gl_y = gl[0];
+    s.gl_uv = gl[1];
+    s.handle_y = hy;
+    s.handle_uv = huv;
+    true
+}
+
+/// MF NV12 → staging Map → `glTexSubImage2D` into locked WGL share textures.
+/// Arc hangs `wglDXLockObjectsNV` after any D3D write into a registered share tex,
+/// so pixels enter through GL while the objects are locked.
+unsafe fn gl_upload_from_mf(
+    d3d: P,
+    ctx: P,
+    fns: &InteropFns,
+    src: P,
+    slice: u32,
+    gl_y: u32,
+    gl_uv: u32,
+    w: u32,
+    h: u32,
+) -> bool {
+    let create: unsafe extern "system" fn(P, *const D3d11Texture2dDesc, *const c_void, *mut P) -> i32 = mfcom::method(d3d, 5);
+    let copy: unsafe extern "system" fn(P, P, u32, u32, u32, u32, P, u32, *const D3d11Box) = mfcom::method(ctx, 46);
+    let map: unsafe extern "system" fn(P, P, u32, u32, u32, *mut MappedSub) -> i32 = mfcom::method(ctx, 14);
+    let unmap: unsafe extern "system" fn(P, P, u32) = mfcom::method(ctx, 15);
+    let staging = |w: u32, h: u32, format: u32| -> P {
+        let desc = D3d11Texture2dDesc {
+            width: w,
+            height: h,
+            mip_levels: 1,
+            array_size: 1,
+            format,
+            sample_count: 1,
+            sample_quality: 0,
+            usage: 3,
+            bind_flags: 0,
+            cpu_access: 0x20000,
+            misc_flags: 0,
+        };
+        let mut t: P = ptr::null_mut();
+        if create(d3d, &desc, ptr::null(), &mut t) < 0 {
+            ptr::null_mut()
+        } else {
+            t
+        }
+    };
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    let sy = staging(w, h, DXGI_FORMAT_R8_UNORM);
+    let suv = staging(cw, ch, DXGI_FORMAT_R8G8_UNORM);
+    if sy.is_null() || suv.is_null() {
+        if !sy.is_null() {
+            mfcom::release(sy);
+        }
+        if !suv.is_null() {
+            mfcom::release(suv);
+        }
+        return false;
+    }
+    let array_size = tex2d_array_size(src).max(1);
+    let box_y = D3d11Box { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+    let box_uv = D3d11Box { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
+    copy(ctx, sy, 0, 0, 0, 0, src, slice, &box_y);
+    copy(ctx, suv, 0, 0, 0, 0, src, slice + array_size, &box_uv);
+    let mut my = MappedSub { p: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+    if map(ctx, sy, 0, 1, 0, &mut my) < 0 || my.p.is_null() {
+        mfcom::release(sy);
+        mfcom::release(suv);
+        return false;
+    }
+    let mut ybuf = vec![0u8; (w * h) as usize];
+    for r in 0..h as usize {
+        let src_row = std::slice::from_raw_parts(my.p.add(r * my.row_pitch as usize), w as usize);
+        ybuf[r * w as usize..(r + 1) * w as usize].copy_from_slice(src_row);
+    }
+    unmap(ctx, sy, 0);
+    (fns.gl_bind)(GL_TEXTURE_2D, gl_y);
+    (fns.gl_tex_sub)(GL_TEXTURE_2D, 0, 0, 0, w as i32, h as i32, GL_RED, GL_UNSIGNED_BYTE, ybuf.as_ptr() as *const c_void);
+    let mut muv = MappedSub { p: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+    if map(ctx, suv, 0, 1, 0, &mut muv) < 0 || muv.p.is_null() {
+        mfcom::release(sy);
+        mfcom::release(suv);
+        return false;
+    }
+    let mut uvbuf = vec![0u8; (cw * ch * 2) as usize];
+    for r in 0..ch as usize {
+        let src_row = std::slice::from_raw_parts(muv.p.add(r * muv.row_pitch as usize), (cw * 2) as usize);
+        uvbuf[r * (cw as usize) * 2..(r + 1) * (cw as usize) * 2].copy_from_slice(src_row);
+    }
+    unmap(ctx, suv, 0);
+    (fns.gl_bind)(GL_TEXTURE_2D, gl_uv);
+    (fns.gl_tex_sub)(GL_TEXTURE_2D, 0, 0, 0, cw as i32, ch as i32, GL_RG, GL_UNSIGNED_BYTE, uvbuf.as_ptr() as *const c_void);
+    mfcom::release(sy);
+    mfcom::release(suv);
+    true
 }
 
 pub fn unlock_draw(token: &Nv12Token) {
-    let mut g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(b) = g.as_mut() else { return };
-    let Some(slot) = b.slots.get_mut(token.slot as usize) else { return };
-    if slot.gen != token.gen {
-        return;
-    }
-    // SAFETY: matching lock_draw on this device.
+    let i = token.slot as usize;
+    let (dx_device, unlock, mut objs) = {
+        let g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(b) = g.as_ref() else { return };
+        let Some(slot) = b.slots.get(i) else { return };
+        if slot.gen != token.gen {
+            return;
+        }
+        (b.dx_device, b.fns.unlock, [slot.handle_y, slot.handle_uv])
+    };
+    // SAFETY: matching lock_draw on this device; unlock outside BRIDGE, under DX_GATE.
+    let _dx = DX_GATE.lock().unwrap_or_else(|e| e.into_inner());
     unsafe {
-        let mut objs = [slot.handle_y, slot.handle_uv];
-        (b.fns.unlock)(b.dx_device, 2, objs.as_mut_ptr());
+        let _ = unlock(dx_device, 1, objs.as_mut_ptr());
+        let _ = unlock(dx_device, 1, objs[1..].as_mut_ptr());
     }
 }
 
@@ -178,6 +391,8 @@ pub fn materialize(token: &Nv12Token) -> Option<crate::media::av1_decode::Frame>
 }
 
 static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
+/// Serialises D3D copies and WGL interop on the shared device (decode vs GL threads).
+static DX_GATE: Mutex<()> = Mutex::new(());
 static SLOT_RETAIN: [AtomicU64; SLOT_N] = [const { AtomicU64::new(0) }; SLOT_N];
 const SLOT_N: usize = 8;
 
@@ -202,7 +417,11 @@ fn release_slot(slot: u8, gen: u64) {
     if i >= SLOT_N {
         return;
     }
-    let mut g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    // try_lock: Drop may run while the decode thread briefly holds BRIDGE; never block Drop.
+    let Ok(mut g) = BRIDGE.try_lock() else {
+        SLOT_RETAIN[i].fetch_sub(1, Ordering::Relaxed);
+        return;
+    };
     if let Some(b) = g.as_mut() {
         if let Some(s) = b.slots.get_mut(i) {
             if s.gen == gen && s.live {
@@ -213,6 +432,7 @@ fn release_slot(slot: u8, gen: u64) {
     }
 }
 
+#[derive(Clone, Copy)]
 struct InteropFns {
     register: unsafe extern "system" fn(*mut c_void, *mut c_void, u32, u32, u32) -> *mut c_void,
     unregister: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32,
@@ -222,6 +442,7 @@ struct InteropFns {
     gl_del: unsafe extern "system" fn(i32, *const u32),
     gl_bind: unsafe extern "system" fn(u32, u32),
     gl_tex_image: unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+    gl_tex_sub: unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
     gl_tex_param: unsafe extern "system" fn(u32, u32, i32),
 }
 
@@ -236,6 +457,7 @@ impl InteropFns {
             gl_del: std::mem::transmute(load("glDeleteTextures")),
             gl_bind: std::mem::transmute(load("glBindTexture")),
             gl_tex_image: std::mem::transmute(load("glTexImage2D")),
+            gl_tex_sub: std::mem::transmute(load("glTexSubImage2D")),
             gl_tex_param: std::mem::transmute(load("glTexParameteri")),
         }
     }
@@ -253,6 +475,9 @@ struct Slot {
     gl_uv: u32,
     handle_y: *mut c_void,
     handle_uv: *mut c_void,
+    /// MF NV12 texture held until after WGL register (copy-before-register hangs Lock on Arc).
+    pending_src: P,
+    pending_slice: u32,
 }
 
 impl Slot {
@@ -269,6 +494,8 @@ impl Slot {
             gl_uv: 0,
             handle_y: ptr::null_mut(),
             handle_uv: ptr::null_mut(),
+            pending_src: ptr::null_mut(),
+            pending_slice: 0,
         }
     }
 }
@@ -322,6 +549,11 @@ impl Bridge {
             mfcom::release(s.d3d_uv);
             s.d3d_uv = ptr::null_mut();
         }
+        if !s.pending_src.is_null() {
+            mfcom::release(s.pending_src);
+            s.pending_src = ptr::null_mut();
+            s.pending_slice = 0;
+        }
         s.live = false;
         s.refs = 0;
         s.w = 0;
@@ -365,49 +597,14 @@ impl Bridge {
             gl_uv: 0,
             handle_y: ptr::null_mut(),
             handle_uv: ptr::null_mut(),
+            pending_src: ptr::null_mut(),
+            pending_slice: 0,
         };
         true
     }
 
-    /// Bind D3D share textures to GL (compositor / GL thread only).
-    unsafe fn ensure_gl(&mut self, i: usize) -> bool {
-        let s = &self.slots[i];
-        if !s.live || s.d3d_y.is_null() {
-            return false;
-        }
-        if !s.handle_y.is_null() && !s.handle_uv.is_null() && s.gl_y != 0 && s.gl_uv != 0 {
-            return true;
-        }
-        let (w, h, y, uv) = (s.w, s.h, s.d3d_y, s.d3d_uv);
-        let cw = w.div_ceil(2);
-        let ch = h.div_ceil(2);
-        let mut gl = [0u32; 2];
-        (self.fns.gl_gen)(2, gl.as_mut_ptr());
-        alloc_gl_tex(&self.fns, gl[0], w, h, GL_R8, GL_RED);
-        alloc_gl_tex(&self.fns, gl[1], cw, ch, GL_RG8, GL_RG);
-        const WGL_ACCESS_READ_ONLY_NV: u32 = 0x0000;
-        let hy = (self.fns.register)(self.dx_device, y, gl[0], GL_TEXTURE_2D, WGL_ACCESS_READ_ONLY_NV);
-        let huv = (self.fns.register)(self.dx_device, uv, gl[1], GL_TEXTURE_2D, WGL_ACCESS_READ_ONLY_NV);
-        if hy.is_null() || huv.is_null() {
-            if !hy.is_null() {
-                (self.fns.unregister)(self.dx_device, hy);
-            }
-            if !huv.is_null() {
-                (self.fns.unregister)(self.dx_device, huv);
-            }
-            (self.fns.gl_del)(2, gl.as_ptr());
-            return false;
-        }
-        let s = &mut self.slots[i];
-        s.gl_y = gl[0];
-        s.gl_uv = gl[1];
-        s.handle_y = hy;
-        s.handle_uv = huv;
-        true
-    }
-
-    unsafe fn import_nv12(&mut self, tex: P, array_slice: u32, w: u32, h: u32) -> Option<Nv12Token> {
-        // Prefer a free slot; else the next ring index with refs==0; else fail (CPU fallback).
+    /// Prepare a ring slot; GPU copy is deferred until after WGL register on the GL thread.
+    unsafe fn prepare_import(&mut self, w: u32, h: u32, src: P, slice: u32) -> Option<(usize, u64)> {
         let mut idx = None;
         for k in 0..SLOT_N {
             let i = (self.next + k) % SLOT_N;
@@ -421,21 +618,35 @@ impl Bridge {
         if !self.ensure_d3d(i, w, h) {
             return None;
         }
-        // NV12: subresource = ArraySlice + Plane * ArraySize * MipLevels (mip=1).
-        // IMFDXGIBuffer::GetSubresourceIndex is the Y-plane index (= array slice).
-        let array_size = tex2d_array_size(tex).max(1);
-        let y_sub = array_slice;
-        let uv_sub = array_slice + array_size;
-        let copy: unsafe extern "system" fn(P, P, u32, u32, u32, u32, P, u32, *const D3d11Box) =
-            mfcom::method(self.ctx, 46);
-        let box_y = D3d11Box { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-        let box_uv = D3d11Box { left: 0, top: 0, front: 0, right: w.div_ceil(2), bottom: h.div_ceil(2), back: 1 };
-        copy(self.ctx, self.slots[i].d3d_y, 0, 0, 0, 0, tex, y_sub, &box_y);
-        copy(self.ctx, self.slots[i].d3d_uv, 0, 0, 0, 0, tex, uv_sub, &box_uv);
-        self.slots[i].refs = 1;
-        let gen = self.slots[i].gen;
-        Some(Nv12Token { slot: i as u8, gen, width: w, height: h })
+        let s = &mut self.slots[i];
+        if !s.pending_src.is_null() {
+            mfcom::release(s.pending_src);
+        }
+        // AddRef source so the MF sample can be released after import returns.
+        let addref: unsafe extern "system" fn(P) -> u32 = mfcom::method(src, 1);
+        addref(src);
+        s.pending_src = src;
+        s.pending_slice = slice;
+        s.refs = 1;
+        Some((i, s.gen))
     }
+}
+
+/// Import an NV12 `ID3D11Texture2D`: keep a pending source until the GL thread
+/// registers the share textures, then copy (register-before-copy; Lock hangs on
+/// Arc if we copy first).
+pub fn import_nv12(tex: P, array_slice: u32, w: u32, h: u32) -> Option<Nv12Token> {
+    if tex.is_null() || w < 2 || h < 2 {
+        return None;
+    }
+    let mut g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+    let b = g.as_mut()?;
+    if !b.attached {
+        return None;
+    }
+    // SAFETY: bridge owns slots; AddRef on `tex` inside prepare_import.
+    let (i, gen) = unsafe { b.prepare_import(w, h, tex, array_slice)? };
+    Some(Nv12Token { slot: i as u8, gen, width: w, height: h })
 }
 
 #[repr(C)]
@@ -497,6 +708,17 @@ unsafe fn tex2d_array_size(tex: P) -> u32 {
 }
 
 unsafe fn create_tex(d3d: P, w: u32, h: u32, format: u32) -> P {
+    // SRV+RTV + SHARED (same as smoke_share_r8). If RTV is refused for this
+    // format (some drivers reject RG8 RTV), fall back to SRV-only.
+    let t = create_tex_flags(d3d, w, h, format, 0x2, 0x8 | 0x20);
+    if !t.is_null() {
+        t
+    } else {
+        create_tex_flags(d3d, w, h, format, 0x2, 0x8)
+    }
+}
+
+unsafe fn create_tex_flags(d3d: P, w: u32, h: u32, format: u32, misc: u32, bind: u32) -> P {
     let create: unsafe extern "system" fn(P, *const D3d11Texture2dDesc, *const c_void, *mut P) -> i32 = mfcom::method(d3d, 5);
     let desc = D3d11Texture2dDesc {
         width: w,
@@ -507,9 +729,9 @@ unsafe fn create_tex(d3d: P, w: u32, h: u32, format: u32) -> P {
         sample_count: 1,
         sample_quality: 0,
         usage: 0,
-        bind_flags: 0x8, // SHADER_RESOURCE
+        bind_flags: bind,
         cpu_access: 0,
-        misc_flags: 0x2, // SHARED
+        misc_flags: misc,
     };
     let mut tex: P = ptr::null_mut();
     if create(d3d, &desc, ptr::null(), &mut tex) < 0 {
@@ -832,12 +1054,7 @@ mod tests {
         // SAFETY: private hidden context; attach/detach cleaned before return.
         let ok = unsafe { mf_nv12_import_lock_inner(sample) };
         eprintln!("mf_nv12_import_lock ({}): {ok}", sample.display());
-        // Arc A580 Source Reader currently yields IMF2DBuffer only (no IMFDXGIBuffer)
-        // even with MF_SOURCE_READER_D3D_MANAGER set. CPU fallback stays correct;
-        // treat missing DXGI as skip, not failure.
-        if !ok {
-            eprintln!("mf_nv12_import_lock: no DXGI sample buffers on this stack; CPU path only");
-        }
+        assert!(ok, "expected DXGI NV12 share + GL lock on this Arc stack");
     }
 }
 
@@ -914,44 +1131,30 @@ unsafe fn mf_nv12_import_lock_inner(path: &std::path::Path) -> bool {
         return false;
     }
     eprintln!("bridge_ready={}", bridge_ready());
-    let mut reader = match crate::platform::hwdec::HwReader::open(path, v.width as usize, v.height as usize) {
-        Ok(r) => r,
+    // Same-thread MF reader (no Ahead) so WGL lock is not racing a decode worker.
+    crate::platform::hwdec::set_sync_close(true);
+    let got = match crate::platform::hwdec::decode_one_nv12_token(path, v.width as usize, v.height as usize) {
+        Ok(Some((f, tok))) => {
+            let empty = f.planes.first().is_some_and(|p| p.data.is_empty());
+            eprintln!("DXGI token slot={} empty_planes={empty}", tok.slot);
+            eprintln!("locking share slot={}", tok.slot);
+            let locked = lock_draw(&tok).is_some();
+            if locked {
+                unlock_draw(&tok);
+            }
+            eprintln!("lock: {locked}");
+            empty && locked
+        }
+        Ok(None) => {
+            eprintln!("decode_one: CPU path / no token");
+            false
+        }
         Err(e) => {
-            eprintln!("HwReader open: {e}");
-            detach();
-            close(dx_dev);
-            cleanup_gl(hwnd, dc, ctx);
-            return false;
+            eprintln!("decode_one: {e}");
+            false
         }
     };
-    // Drain a few frames: first may be shift-calibration / non-DXGI.
-    let mut got = false;
-    for i in 0..8 {
-        match reader.next() {
-            Ok(Some((_, f, Some(tok)))) => {
-                let empty = f.planes.first().is_some_and(|p| p.data.is_empty());
-                let locked = lock_draw(&tok).is_some();
-                if locked {
-                    unlock_draw(&tok);
-                }
-                eprintln!("frame {i}: token slot={} empty_planes={empty} lock={locked}", tok.slot);
-                got = empty && locked;
-                break;
-            }
-            Ok(Some((_, f, None))) => {
-                eprintln!("frame {i}: CPU {}x{} planes={}", f.width, f.height, f.planes.len());
-            }
-            Ok(None) => {
-                eprintln!("frame {i}: eos");
-                break;
-            }
-            Err(e) => {
-                eprintln!("frame {i}: {e}");
-                break;
-            }
-        }
-    }
-    drop(reader);
+    crate::platform::hwdec::set_sync_close(false);
     detach();
     close(dx_dev);
     cleanup_gl(hwnd, dc, ctx);
