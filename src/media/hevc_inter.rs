@@ -482,6 +482,68 @@ pub fn weighted(p0: Option<&[i32]>, p1: Option<&[i32]>, wt: [Option<Weights>; 2]
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn weighted_avx2(p0: Option<&[i32]>, p1: Option<&[i32]>, wt: [Option<Weights>; 2], c: usize, bd: u32, out: &mut [u16]) {
+    use std::arch::x86_64::*;
+    let max = (1i32 << bd) - 1;
+    let shift1 = (14 - bd as i32).max(2);
+    // Default bi-prediction (no explicit weights): (a + b + off) >> shift2.
+    if let (Some(a), Some(b), None, None) = (p0, p1, wt[0], wt[1]) {
+        let shift2 = (15 - bd as i32).max(3);
+        let off = 1 << (shift2 - 1);
+        let n = out.len();
+        let max_v = _mm256_set1_epi32(max);
+        let zero = _mm256_setzero_si256();
+        let off_v = _mm256_set1_epi32(off);
+        let sh = _mm256_set1_epi32(shift2);
+        let mut i = 0;
+        while i + 8 <= n {
+            let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+            let vb = _mm256_loadu_si256(b.as_ptr().add(i) as *const __m256i);
+            let v = _mm256_srav_epi32(_mm256_add_epi32(_mm256_add_epi32(va, vb), off_v), sh);
+            let clipped = _mm256_min_epi32(_mm256_max_epi32(v, zero), max_v);
+            // Pack 8×i32 → 8×u16 in the low 128 bits of each lane pair.
+            let lo = _mm256_castsi256_si128(clipped);
+            let hi = _mm256_extracti128_si256::<1>(clipped);
+            let packed = _mm_packus_epi32(lo, hi);
+            _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, packed);
+            i += 8;
+        }
+        if i < n {
+            let off = 1 << (shift2 - 1);
+            for j in i..n {
+                out[j] = ((a[j] + b[j] + off) >> shift2).clamp(0, max) as u16;
+            }
+        }
+        return;
+    }
+    // Default uni-prediction (no weights): (a + off) >> shift1.
+    if let (Some(a), None) | (None, Some(a)) = (p0, p1) {
+        let w = if p0.is_some() { wt[0] } else { wt[1] };
+        if w.is_none() {
+            let off = 1 << (shift1 - 1);
+            let n = out.len();
+            let max_v = _mm256_set1_epi32(max);
+            let zero = _mm256_setzero_si256();
+            let off_v = _mm256_set1_epi32(off);
+            let sh = _mm256_set1_epi32(shift1);
+            let mut i = 0;
+            while i + 8 <= n {
+                let va = _mm256_loadu_si256(a.as_ptr().add(i) as *const __m256i);
+                let v = _mm256_srav_epi32(_mm256_add_epi32(va, off_v), sh);
+                let clipped = _mm256_min_epi32(_mm256_max_epi32(v, zero), max_v);
+                let lo = _mm256_castsi256_si128(clipped);
+                let hi = _mm256_extracti128_si256::<1>(clipped);
+                let packed = _mm_packus_epi32(lo, hi);
+                _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, packed);
+                i += 8;
+            }
+            if i < n {
+                for j in i..n {
+                    out[j] = ((a[j] + off) >> shift1).clamp(0, max) as u16;
+                }
+            }
+            return;
+        }
+    }
     weighted_body(p0, p1, wt, c, bd, out)
 }
 
@@ -541,6 +603,22 @@ mod tests {
         assert_eq!(scale_mv([16, -8], 2, 2), [16, -8]);
         assert_eq!(scale_mv([16, -8], 1, 2), [32, -16]);
         assert_eq!(scale_mv([16, -8], 2, -2), [-16, 8]);
+    }
+
+    #[test]
+    fn default_bi_pred_matches_scalar() {
+        let a: Vec<i32> = (0..64).map(|i| 40 + (i % 11) * 3).collect();
+        let b: Vec<i32> = (0..64).map(|i| 80 + (i % 7) * 5).collect();
+        let mut got = vec![0u16; 64];
+        let mut want = vec![0u16; 64];
+        weighted(Some(&a), Some(&b), [None, None], 0, 8, &mut got);
+        weighted_body(Some(&a), Some(&b), [None, None], 0, 8, &mut want);
+        assert_eq!(got, want);
+        let mut got = vec![0u16; 64];
+        let mut want = vec![0u16; 64];
+        weighted(Some(&a), None, [None, None], 0, 10, &mut got);
+        weighted_body(Some(&a), None, [None, None], 0, 10, &mut want);
+        assert_eq!(got, want);
     }
 
     #[test]
