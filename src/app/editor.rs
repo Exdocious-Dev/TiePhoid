@@ -3,6 +3,7 @@
 
 use crate::media::{MediaInfo, StreamKind};
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub mod areas;
@@ -492,7 +493,8 @@ struct Snapshot {
     areas: Vec<areas::Area>,
     invalid: Vec<areas::Area>,
     captions: Vec<super::captions::Caption>,
-    words: Vec<crate::media::speech::Word>,
+    /// Shared across undo steps that did not change the word list (C7).
+    words: Arc<Vec<crate::media::speech::Word>>,
     beats: Vec<f64>,
     multicam: Vec<u64>,
     titles: Vec<super::titles::Title>,
@@ -774,8 +776,9 @@ pub struct Editor {
     /// Closed captions (by start time).
     pub captions: Vec<super::captions::Caption>,
     /// The recogniser's words with their times (all speakers, by time): exact
-    /// places for Cut fillers and editing by the text.
-    pub words: Vec<crate::media::speech::Word>,
+    /// places for Cut fillers and editing by the text. Held in an `Arc` so
+    /// undo snapshots that leave the list alone share the same buffer (C7).
+    pub words: Arc<Vec<crate::media::speech::Word>>,
     /// Titles (by start time), the one being edited in the title builder, its
     /// text field, and the builder's scroll / content height.
     pub titles: Vec<super::titles::Title>,
@@ -1087,7 +1090,7 @@ impl Default for Editor {
             area_menu: None,
             fullscreen: None,
             captions: Vec::new(),
-            words: Vec::new(),
+            words: Arc::new(Vec::new()),
             titles: Vec::new(),
             title_sel: None,
             title_field: Default::default(),
@@ -1388,7 +1391,7 @@ impl Editor {
             areas: self.areas.clone(),
             invalid: self.invalid.clone(),
             captions: self.captions.clone(),
-            words: self.words.clone(),
+            words: Arc::clone(&self.words),
             beats: self.beats.clone(),
             multicam: self.multicam.clone(),
             compounds: self.compounds.clone(),
@@ -1425,6 +1428,11 @@ impl Editor {
         if !self.subjects.iter().any(|x| x.id == self.subject_sel) {
             self.subject_sel = self.subjects.last().map_or(0, |x| x.id);
         }
+    }
+
+    /// Exclusive access to the word list (clones only when undo still shares it).
+    pub fn words_mut(&mut self) -> &mut Vec<crate::media::speech::Word> {
+        Arc::make_mut(&mut self.words)
     }
 
     /// An undo step for an edit made by the caller (panels, effects).
@@ -2804,7 +2812,7 @@ impl Editor {
         (self.mark_in, self.mark_out) = before.marks;
         self.areas = before.areas.clone();
         self.invalid = before.invalid.clone();
-        self.words = before.words.clone();
+        self.words = Arc::clone(&before.words);
         self.beats = before.beats.clone();
         self.highlights = before.highlights.clone();
         self.shots = before.shots.clone();
@@ -3392,7 +3400,7 @@ mod hold_tests {
         let b = tests_support::add(&mut ed, 2, 5.0);
         ed.insert_media(b, 10.0, None);
         ed.push_marker(12.0, "after", MarkerKind::default());
-        ed.words = vec![crate::media::speech::Word { start: 11.0, end: 11.4, text: "hi".into(), doubt: false }];
+        ed.words = Arc::new(vec![crate::media::speech::Word { start: 11.0, end: 11.4, text: "hi".into(), doubt: false }]);
         let first = ed.clips.iter().find(|c| c.media == a && c.kind == TrackKind::Video).unwrap().id;
         let n = ed.clips.len();
         let msg = ed.hold_last_frame(first, 2.0);
@@ -3407,6 +3415,37 @@ mod hold_tests {
         ed.undo();
         assert_eq!(ed.clips.len(), n);
         assert!((ed.words[0].start - 11.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn undo_shares_the_word_list_until_it_changes() {
+        let mut ed = Editor::default();
+        ed.words = Arc::new(vec![crate::media::speech::Word {
+            start: 0.0,
+            end: 0.2,
+            text: "hi".into(),
+            doubt: false,
+        }]);
+        let ptr0 = Arc::as_ptr(&ed.words);
+        ed.record_edit("before a caption");
+        ed.captions.push(crate::app::captions::Caption {
+            start: 0.0,
+            end: 1.0,
+            text: "hi".into(),
+            top: false,
+            color: 0,
+            check: false,
+            confirmed: false,
+            who: String::new(),
+        });
+        assert_eq!(Arc::as_ptr(&ed.words), ptr0, "caption edit must share the word Arc");
+        assert_eq!(Arc::as_ptr(&ed.undo.last().unwrap().words), ptr0);
+        ed.words_mut()[0].text = "hey".into();
+        assert_ne!(Arc::as_ptr(&ed.words), ptr0, "first mutate clones");
+        assert_eq!(Arc::as_ptr(&ed.undo.last().unwrap().words), ptr0);
+        ed.undo();
+        assert_eq!(ed.words[0].text, "hi");
+        assert_eq!(Arc::as_ptr(&ed.words), ptr0);
     }
 }
 

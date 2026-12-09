@@ -807,10 +807,13 @@ impl Editor {
         self.captions.retain(|c| c.end - c.start >= super::super::captions::MIN_LEN * 0.5);
         // The recogniser's word times too (editing by the text and Cut fillers
         // stay exact after a cut); words that were cut go.
-        self.words.retain(|w| !ranges.iter().any(|(a, b)| (w.start + w.end) / 2.0 > *a && (w.start + w.end) / 2.0 < *b));
-        for w in &mut self.words {
-            w.start = shift(w.start);
-            w.end = shift(w.end);
+        {
+            let words = self.words_mut();
+            words.retain(|w| !ranges.iter().any(|(a, b)| (w.start + w.end) / 2.0 > *a && (w.start + w.end) / 2.0 < *b));
+            for w in words.iter_mut() {
+                w.start = shift(w.start);
+                w.end = shift(w.end);
+            }
         }
         for t in &mut self.titles {
             t.start = shift(t.start);

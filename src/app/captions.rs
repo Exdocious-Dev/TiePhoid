@@ -688,8 +688,11 @@ impl Editor {
                     self.record_edit("Captions from speech");
                     self.captions.extend(new);
                     self.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
-                    self.words.extend(new_words);
-                    self.words.sort_by(|a, b| a.start.total_cmp(&b.start));
+                    {
+                        let words = self.words_mut();
+                        words.extend(new_words);
+                        words.sort_by(|a, b| a.start.total_cmp(&b.start));
+                    }
                 }
                 let where_ = if on_gpu { " on the GPU" } else { " on the CPU" };
                 format!("{n} caption line(s) from speech{where_}; check them in Captions")
@@ -1233,7 +1236,7 @@ impl Editor {
             self.record_edit("Clear all captions");
             self.captions.clear();
             // The recogniser's word times go too (they'd come back as cuts by text).
-            self.words.clear();
+            self.words_mut().clear();
             // Transcript selection / edit indices would otherwise point past the list.
             self.transcript.clear_lines_ui();
         }
@@ -1765,10 +1768,10 @@ mod tests {
         let mut ed = crate::app::editor::Editor::default();
         ed.add_caption(1.0, "one");
         ed.add_caption(4.0, "two");
-        ed.words = vec![
+        ed.words = std::sync::Arc::new(vec![
             Word { start: 1.0, end: 1.4, text: "one".into(), doubt: false },
             Word { start: 4.0, end: 4.5, text: "two".into(), doubt: false },
-        ];
+        ]);
         ed.transcript.focus(1);
         assert_eq!(crate::app::transcript::selected_line(&ed.transcript), Some(1));
         // UI pattern that crashed: capture count, clear, then only index 0..live_len.
@@ -1927,7 +1930,7 @@ mod tests {
         let w = |a: f64, b: f64, t: &str| Word { start: a, end: b, text: t.into(), doubt: false };
         let mut ed = Editor::default();
         // "so um this is it ... (3 s) ... right"
-        ed.words = vec![w(1.0, 1.3, "so"), w(1.5, 1.8, "Um,"), w(2.0, 2.3, "this"), w(2.4, 2.6, "is"), w(2.7, 3.0, "it"), w(6.0, 6.4, "right")];
+        ed.words = std::sync::Arc::new(vec![w(1.0, 1.3, "so"), w(1.5, 1.8, "Um,"), w(2.0, 2.3, "this"), w(2.4, 2.6, "is"), w(2.7, 3.0, "it"), w(6.0, 6.4, "right")]);
         let (f, exact) = ed.cut_fillers();
         assert_eq!((f, exact), (1, true));
         let fill = ed.areas.iter().find(|a| a.label == "Filler: um").expect("the filler");
@@ -1965,7 +1968,7 @@ mod tests {
         let end = |e: &Editor| e.clips.iter().map(|c| c.end()).fold(0.0, f64::max);
         let len0 = end(&ed);
         ed.captions = vec![Caption { start: 1.0, end: 4.0, text: "so I went to teh shop yesterday".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
-        ed.words = vec![w(1.0, 1.2, "so"), w(1.3, 1.4, "I"), w(1.5, 1.8, "went"), w(1.9, 2.0, "to"), w(2.1, 2.3, "teh"), w(2.4, 2.8, "shop"), w(3.0, 3.8, "yesterday")];
+        ed.words = std::sync::Arc::new(vec![w(1.0, 1.2, "so"), w(1.3, 1.4, "I"), w(1.5, 1.8, "went"), w(1.9, 2.0, "to"), w(2.1, 2.3, "teh"), w(2.4, 2.8, "shop"), w(3.0, 3.8, "yesterday")]);
         // "teh" fixed (not cut); "so I" and "yesterday" taken out: cut from the timeline at once.
         let r = cut_removed_words(&mut ed, 0, "went to the shop".into());
         assert_eq!(r, Some((2, true)));
@@ -1991,7 +1994,7 @@ mod tests {
         assert!(ed.captions.is_empty() && (end(&ed) - (len0 - 3.0)).abs() < 0.05, "{}", end(&ed));
         ed.undo();
         // Without word times: suggestions only.
-        ed.words.clear();
+        ed.words_mut().clear();
         assert_eq!(cut_removed_words(&mut ed, 0, "so I went to the shop".into()), Some((1, false)));
         assert!(!ed.areas[0].remove);
     }

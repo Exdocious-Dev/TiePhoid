@@ -639,7 +639,7 @@ impl Editor {
             let list: Vec<String> = self.beats.iter().map(|t| format!("{t:.3}")).collect();
             Rec::new(&mut o, "beats").f("t", list.join(",")).end();
         }
-        for w in &self.words {
+        for w in self.words.iter() {
             let r = Rec::new(&mut o, "word").f("start", w.start).f("end", w.end).s("text", &w.text);
             if w.doubt { r.s("doubt", "1").end() } else { r.end() }
         }
@@ -989,7 +989,7 @@ impl Editor {
                 "word" => {
                     let (a, b) = (f.f64("start", 0.0).max(0.0), f.f64("end", 0.0));
                     if b >= a {
-                        fresh.words.push(crate::media::speech::Word { start: a, end: b, text: f.s("text"), doubt: f.s("doubt") == "1" });
+                        fresh.words_mut().push(crate::media::speech::Word { start: a, end: b, text: f.s("text"), doubt: f.s("doubt") == "1" });
                     }
                 }
                 "caption" => {

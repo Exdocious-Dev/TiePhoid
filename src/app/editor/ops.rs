@@ -998,9 +998,12 @@ impl Editor {
             *t = mv(*t);
         }
         // The recogniser's word times follow too (Cut fillers stays exact).
-        self.words.retain(|w| !inside(w.start, w.end));
-        for w in &mut self.words {
-            (w.start, w.end) = (mv(w.start), mv(w.end));
+        {
+            let words = self.words_mut();
+            words.retain(|w| !inside(w.start, w.end));
+            for w in words.iter_mut() {
+                (w.start, w.end) = (mv(w.start), mv(w.end));
+            }
         }
         self.titles.retain(|t| !inside(t.start, t.end));
         for t in &mut self.titles {

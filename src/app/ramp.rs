@@ -459,7 +459,7 @@ impl Editor {
         };
         let clips = self.clips.clone();
         let to = |t: f64| moved(t, &clips).or_else(|| gap.map(|g| g(t))).unwrap_or(t);
-        for w in &mut self.words {
+        for w in self.words_mut().iter_mut() {
             let mid = (w.start + w.end) / 2.0;
             let k = to(mid) - mid;
             w.start += k;
