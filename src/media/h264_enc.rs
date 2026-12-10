@@ -1006,6 +1006,15 @@ fn level_bits(scan: &[i32]) -> f64 {
 /// The sum of absolute Hadamard-transformed differences of a 4x4 block,
 /// halved (closer to the coded cost than the plain SAD).
 fn satd4(d: &[i32; 16]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse2") {
+        // SAFETY: SSE2 present; residuals fit i16 through both Hadamard stages.
+        return unsafe { satd4_sse2(d) };
+    }
+    satd4_body(d)
+}
+
+fn satd4_body(d: &[i32; 16]) -> u32 {
     let mut t = [0i32; 16];
     for i in 0..4 {
         let (a, b, c, e) = (d[i * 4], d[i * 4 + 1], d[i * 4 + 2], d[i * 4 + 3]);
@@ -1022,6 +1031,67 @@ fn satd4(d: &[i32; 16]) -> u32 {
         sum += (s0 + s1).unsigned_abs() + (s0 - s1).unsigned_abs() + (d0 + d1).unsigned_abs() + (d0 - d1).unsigned_abs();
     }
     sum.div_ceil(2)
+}
+
+/// Two 4-point Hadamards on i16 lanes `[a,b,c,e | a2,b2,c2,e2]` → same layout.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn satd_had4x2(v: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let sum = _mm_madd_epi16(v, _mm_setr_epi16(1, 1, 1, 1, 1, 1, 1, 1));
+    let dif = _mm_madd_epi16(v, _mm_setr_epi16(1, -1, 1, -1, 1, -1, 1, -1));
+    // sum/dif = [s0,s1,s0b,s1b] / [d0,d1,d0b,d1b] as i32.
+    let s_sw = _mm_shuffle_epi32::<0b10_11_00_01>(sum);
+    let d_sw = _mm_shuffle_epi32::<0b10_11_00_01>(dif);
+    let s_add = _mm_add_epi32(sum, s_sw);
+    let s_sub = _mm_sub_epi32(sum, s_sw);
+    let d_add = _mm_add_epi32(dif, d_sw);
+    let d_sub = _mm_sub_epi32(dif, d_sw);
+    let o01 = _mm_unpacklo_epi32(s_add, s_sub);
+    let o23 = _mm_unpacklo_epi32(d_add, d_sub);
+    let first = _mm_unpacklo_epi64(o01, o23);
+    let o01b = _mm_unpackhi_epi32(s_add, s_sub);
+    let o23b = _mm_unpackhi_epi32(d_add, d_sub);
+    let second = _mm_unpacklo_epi64(o01b, o23b);
+    _mm_packs_epi32(first, second)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn satd4_sse2(d: &[i32; 16]) -> u32 {
+    use std::arch::x86_64::*;
+    let lo = _mm_packs_epi32(
+        _mm_loadu_si128(d.as_ptr() as *const __m128i),
+        _mm_loadu_si128(d.as_ptr().add(4) as *const __m128i),
+    );
+    let hi = _mm_packs_epi32(
+        _mm_loadu_si128(d.as_ptr().add(8) as *const __m128i),
+        _mm_loadu_si128(d.as_ptr().add(12) as *const __m128i),
+    );
+    let t_lo = satd_had4x2(lo);
+    let t_hi = satd_had4x2(hi);
+    let r0 = t_lo;
+    let r1 = _mm_srli_si128(t_lo, 8);
+    let r2 = t_hi;
+    let r3 = _mm_srli_si128(t_hi, 8);
+    let u0 = _mm_unpacklo_epi16(r0, r1);
+    let u1 = _mm_unpacklo_epi16(r2, r3);
+    let c01 = _mm_unpacklo_epi32(u0, u1);
+    let c23 = _mm_unpackhi_epi32(u0, u1);
+    let h01 = satd_had4x2(c01);
+    let h23 = satd_had4x2(c23);
+    let abs_sum = |v: __m128i| -> u32 {
+        let sign = _mm_srai_epi16(v, 15);
+        let a = _mm_sub_epi16(_mm_xor_si128(v, sign), sign);
+        let z = _mm_setzero_si128();
+        let lo = _mm_unpacklo_epi16(a, z);
+        let hi = _mm_unpackhi_epi16(a, z);
+        let s = _mm_add_epi32(lo, hi);
+        let s = _mm_add_epi32(s, _mm_srli_si128(s, 8));
+        let s = _mm_add_epi32(s, _mm_srli_si128(s, 4));
+        _mm_cvtsi128_si32(s) as u32
+    };
+    (abs_sum(h01) + abs_sum(h23)).div_ceil(2)
 }
 
 /// About the bits of a motion vector difference component (its Exp-Golomb length).
@@ -1520,6 +1590,32 @@ unsafe fn ssd8_sse2(cur: &[u8], cw: usize, rec: &[u8], rw: usize, x0: usize, y0:
     let sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
     let sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
     _mm_cvtsi128_si32(sum) as u32 as u64
+}
+
+/// Average two equal-length byte buffers (`(a + b + 1) >> 1`) with SSE2 `pavgb`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn avg_bytes_sse2(a: &[u8], b: &[u8], out: &mut [u8]) {
+    use std::arch::x86_64::{__m128i, _mm_avg_epu8, _mm_loadl_epi64, _mm_loadu_si128, _mm_storel_epi64, _mm_storeu_si128};
+    debug_assert_eq!(a.len(), b.len());
+    debug_assert_eq!(a.len(), out.len());
+    let mut i = 0usize;
+    while i + 16 <= a.len() {
+        let pa = _mm_loadu_si128(a.as_ptr().add(i) as *const __m128i);
+        let pb = _mm_loadu_si128(b.as_ptr().add(i) as *const __m128i);
+        _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, _mm_avg_epu8(pa, pb));
+        i += 16;
+    }
+    while i + 8 <= a.len() {
+        let pa = _mm_loadl_epi64(a.as_ptr().add(i) as *const __m128i);
+        let pb = _mm_loadl_epi64(b.as_ptr().add(i) as *const __m128i);
+        _mm_storel_epi64(out.as_mut_ptr().add(i) as *mut __m128i, _mm_avg_epu8(pa, pb));
+        i += 8;
+    }
+    while i < a.len() {
+        out[i] = ((a[i] as u16 + b[i] as u16 + 1) >> 1) as u8;
+        i += 1;
+    }
 }
 
 /// In-bounds 8×8 chroma bilinear (8.4.2.2.2) with fixed eighth-sample weights.
@@ -3490,6 +3586,14 @@ impl Encoder {
             }
         }
         let avg = |p: &[u8], q: &[u8], out: &mut [u8]| {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("sse2") {
+                // SAFETY: SSE2 present; p/q/out share one length (16×16 or 8×8).
+                unsafe {
+                    avg_bytes_sse2(p, q, out);
+                }
+                return;
+            }
             for ((o, a), b) in out.iter_mut().zip(p).zip(q) {
                 *o = ((*a as u16 + *b as u16 + 1) >> 1) as u8;
             }
@@ -3623,13 +3727,58 @@ impl Encoder {
                     // Both: the average of the two.
                     let mut cb = vb(m0, pr[part][0]) + vb(m1, pr[part][1]);
                     let (mut ra, mut rb) = ([0u8; 16], [0u8; 16]);
-                    for yy in 0..h {
-                        self.pred_row(&rs0, px, py, m0, yy, &mut ra);
-                        self.pred_row(&rs1, px, py, m1, yy, &mut rb);
-                        let src = &self.cur[0].d[(py + yy) * self.cur[0].w + px..(py + yy) * self.cur[0].w + px + w];
-                        for x in 0..w {
-                            let p = (ra[x] as i32 + rb[x] as i32 + 1) >> 1;
-                            cb += (src[x] as i32 - p).unsigned_abs();
+                    #[cfg(target_arch = "x86_64")]
+                    if std::arch::is_x86_feature_detected!("sse2") {
+                        // SAFETY: SSE2 present; pred rows and src loads cover w bytes.
+                        cb = unsafe {
+                            use std::arch::x86_64::{
+                                __m128i, _mm_add_epi64, _mm_avg_epu8, _mm_cvtsi128_si64, _mm_loadl_epi64, _mm_loadu_si128,
+                                _mm_sad_epu8, _mm_setzero_si128,
+                            };
+                            let mut sum = _mm_setzero_si128();
+                            let c = &self.cur[0];
+                            for yy in 0..h {
+                                self.pred_row(&rs0, px, py, m0, yy, &mut ra);
+                                self.pred_row(&rs1, px, py, m1, yy, &mut rb);
+                                let avg = _mm_avg_epu8(
+                                    _mm_loadu_si128(ra.as_ptr() as *const __m128i),
+                                    _mm_loadu_si128(rb.as_ptr() as *const __m128i),
+                                );
+                                let srcp = c.d.as_ptr().add((py + yy) * c.w + px);
+                                if w == 16 {
+                                    sum = _mm_add_epi64(sum, _mm_sad_epu8(_mm_loadu_si128(srcp as *const __m128i), avg));
+                                } else {
+                                    sum = _mm_add_epi64(sum, _mm_sad_epu8(_mm_loadl_epi64(srcp as *const __m128i), avg));
+                                }
+                            }
+                            let sad = if w == 16 {
+                                sad_fold_m128(sum)
+                            } else {
+                                _mm_cvtsi128_si64(sum) as u32
+                            };
+                            cb.saturating_add(sad)
+                        };
+                    } else {
+                        for yy in 0..h {
+                            self.pred_row(&rs0, px, py, m0, yy, &mut ra);
+                            self.pred_row(&rs1, px, py, m1, yy, &mut rb);
+                            let src = &self.cur[0].d[(py + yy) * self.cur[0].w + px..(py + yy) * self.cur[0].w + px + w];
+                            for x in 0..w {
+                                let p = (ra[x] as i32 + rb[x] as i32 + 1) >> 1;
+                                cb += (src[x] as i32 - p).unsigned_abs();
+                            }
+                        }
+                    }
+                    #[cfg(not(target_arch = "x86_64"))]
+                    {
+                        for yy in 0..h {
+                            self.pred_row(&rs0, px, py, m0, yy, &mut ra);
+                            self.pred_row(&rs1, px, py, m1, yy, &mut rb);
+                            let src = &self.cur[0].d[(py + yy) * self.cur[0].w + px..(py + yy) * self.cur[0].w + px + w];
+                            for x in 0..w {
+                                let p = (ra[x] as i32 + rb[x] as i32 + 1) >> 1;
+                                cb += (src[x] as i32 - p).unsigned_abs();
+                            }
                         }
                     }
                     let (mode, cost) = [(0u8, c0), (1, c1), (2, cb)].into_iter().min_by_key(|c| c.1).unwrap_or((0, c0));
@@ -4055,6 +4204,14 @@ impl Encoder {
             None => out.copy_from_slice(pa),
             Some(b) => {
                 let pb = &rs.ext[b.0][base + b.1..base + b.1 + 16];
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("sse2") {
+                    // SAFETY: SSE2 present; pa/pb/out are 16 bytes each.
+                    unsafe {
+                        avg_bytes_sse2(pa, pb, out);
+                    }
+                    return;
+                }
                 for ((o, p), q) in out.iter_mut().zip(pa).zip(pb) {
                     *o = ((*p as u32 + *q as u32 + 1) >> 1) as u8;
                 }
@@ -4922,6 +5079,47 @@ mod tests {
         }
         let got8 = unsafe { ssd8_sse2(&cur, w, &rec, w, x0, y0) };
         assert_eq!(want8, got8);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn satd4_sse2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("sse2") {
+            return;
+        }
+        let patterns: [[i32; 16]; 4] = [
+            [0; 16],
+            std::array::from_fn(|i| (i as i32 % 7) - 3),
+            std::array::from_fn(|i| ((i * 13) % 251) as i32 - 120),
+            [255, -255, 128, -128, 1, -1, 40, -40, 7, -7, 90, -90, 2, -2, 15, -15],
+        ];
+        for d in patterns {
+            let want = satd4_body(&d);
+            let got = unsafe { satd4_sse2(&d) };
+            assert_eq!(want, got, "d={d:?}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avg_bytes_sse2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("sse2") {
+            return;
+        }
+        for n in [8usize, 16, 64, 256] {
+            let a: Vec<u8> = (0..n).map(|i| ((i * 37 + 3) % 256) as u8).collect();
+            let b: Vec<u8> = (0..n).map(|i| ((i * 19 + 11) % 256) as u8).collect();
+            let mut want = vec![0u8; n];
+            for i in 0..n {
+                want[i] = ((a[i] as u16 + b[i] as u16 + 1) >> 1) as u8;
+            }
+            let mut got = vec![0u8; n];
+            // SAFETY: SSE2 checked; buffers length n.
+            unsafe {
+                avg_bytes_sse2(&a, &b, &mut got);
+            }
+            assert_eq!(want, got, "n={n}");
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
