@@ -4,6 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** own H.264 encoder 8×8 inverse DCT uses SSE2 for the column stage.
+- **Changed:** AV1 distance-weighted compound rows use AVX2 (8-wide) when width ≥ 8.
 - **Changed:** own H.264 encoder 4×4 forward/inverse DCT and luma DC Hadamard use SSE2.
 - **Changed:** AV1 compound-average rows use AVX2 (8-wide) when width ≥ 8.
 - **Changed:** own H.264 encoder 4×4 SATD and bi-pred / quarter-sample averages use SSE2.

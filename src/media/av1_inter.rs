@@ -1982,11 +1982,24 @@ impl<'a> FrameDecoder<'a> {
             let (fwd, bck) = self.distance_weights(cand_row, cand_col);
             let p = &mut self.frame.planes[plane];
             let stride = p.stride;
+            #[cfg(target_arch = "x86_64")]
+            let use_avx2 = w >= 8 && std::arch::is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let use_avx2 = false;
             for i in 0..h {
                 let row = &mut p.data[(y + i) * stride + x..(y + i) * stride + x + w];
-                for (j, v) in row.iter_mut().enumerate() {
-                    let s = (fwd * preds[0][i * w + j] + bck * preds[1][i * w + j]) as i64;
-                    *v = round2(s, 4 + post_round).clamp(0, maxv as i64) as u16;
+                let a = &preds[0][i * w..i * w + w];
+                let b = &preds[1][i * w..i * w + w];
+                if use_avx2 {
+                    // SAFETY: AVX2 checked; a/b/row length w.
+                    unsafe {
+                        compound_distance_row_avx2(a, b, row, fwd, bck, post_round, maxv);
+                    }
+                } else {
+                    for (j, v) in row.iter_mut().enumerate() {
+                        let s = (fwd * a[j] + bck * b[j]) as i64;
+                        *v = round2(s, 4 + post_round).clamp(0, maxv as i64) as u16;
+                    }
                 }
             }
         } else {
@@ -2274,6 +2287,42 @@ unsafe fn compound_avg_row_avx2(a: &[i32], b: &[i32], out: &mut [u16], post_roun
     }
     while j < w {
         out[j] = round2((a[j] + b[j]) as i64, n).clamp(0, maxv as i64) as u16;
+        j += 1;
+    }
+}
+
+/// Distance-weighted compound one row: `out[j] = round2(fwd*a[j]+bck*b[j], 4+post_round)` clamped.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn compound_distance_row_avx2(a: &[i32], b: &[i32], out: &mut [u16], fwd: i32, bck: i32, post_round: u32, maxv: i32) {
+    use std::arch::x86_64::*;
+    let n = 4u32 + post_round;
+    let bias = if n == 0 { 0i32 } else { 1i32 << (n - 1) };
+    let bias_v = _mm256_set1_epi32(bias);
+    let sh_v = _mm256_set1_epi32(n as i32);
+    let fwd_v = _mm256_set1_epi32(fwd);
+    let bck_v = _mm256_set1_epi32(bck);
+    let zero = _mm256_setzero_si256();
+    let mx = _mm256_set1_epi32(maxv);
+    let w = out.len();
+    let mut j = 0;
+    while j + 8 <= w {
+        // Same wrapping i32 mul/add as the scalar path before the i64 round.
+        let s = _mm256_add_epi32(
+            _mm256_mullo_epi32(fwd_v, _mm256_loadu_si256(a.as_ptr().add(j) as *const __m256i)),
+            _mm256_mullo_epi32(bck_v, _mm256_loadu_si256(b.as_ptr().add(j) as *const __m256i)),
+        );
+        let r = if n == 0 { s } else { _mm256_srav_epi32(_mm256_add_epi32(s, bias_v), sh_v) };
+        let c = _mm256_min_epi32(_mm256_max_epi32(r, zero), mx);
+        let mut tmp = [0i32; 8];
+        _mm256_storeu_si256(tmp.as_mut_ptr() as *mut __m256i, c);
+        for (k, v) in tmp.iter().enumerate() {
+            *out.get_unchecked_mut(j + k) = *v as u16;
+        }
+        j += 8;
+    }
+    while j < w {
+        out[j] = round2((fwd * a[j] + bck * b[j]) as i64, n).clamp(0, maxv as i64) as u16;
         j += 1;
     }
 }
@@ -3024,6 +3073,34 @@ mod scaled_tests {
                 compound_avg_row_avx2(&a, &b, &mut got, post_round, maxv);
             }
             assert_eq!(want, got, "w={w} post_round={post_round} maxv={maxv}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn compound_distance_row_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        for (w, fwd, bck, post_round, maxv) in [
+            (8usize, 9i32, 7i32, 0u32, 255i32),
+            (16, 12, 4, 1, 255),
+            (12, 5, 11, 3, 1023),
+            (9, 16, 0, 0, 255),
+            (8, 0, 16, 2, 255),
+        ] {
+            let a: Vec<i32> = (0..w).map(|i| ((i * 37 + 3) % (maxv as usize + 1)) as i32 - 20).collect();
+            let b: Vec<i32> = (0..w).map(|i| ((i * 19 + 11) % (maxv as usize + 1)) as i32 + 5).collect();
+            let mut want = vec![0u16; w];
+            for j in 0..w {
+                want[j] = round2((fwd * a[j] + bck * b[j]) as i64, 4 + post_round).clamp(0, maxv as i64) as u16;
+            }
+            let mut got = vec![0u16; w];
+            // SAFETY: AVX2 checked; buffers length w.
+            unsafe {
+                compound_distance_row_avx2(&a, &b, &mut got, fwd, bck, post_round, maxv);
+            }
+            assert_eq!(want, got, "w={w} fwd={fwd} bck={bck} post_round={post_round}");
         }
     }
 

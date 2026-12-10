@@ -1130,26 +1130,115 @@ fn dequant8(blk: &mut [i32; 64], qp: i32) {
     }
 }
 
+/// One 8-point inverse DCT (decoder 8.5.13.2 butterflies, no final round).
+fn idct8_1d(d: [i32; 8]) -> [i32; 8] {
+    let (a0, a4, a2, a6) = (d[0] + d[4], d[0] - d[4], (d[2] >> 1) - d[6], d[2] + (d[6] >> 1));
+    let (b0, b2, b4, b6) = (a0 + a6, a4 + a2, a4 - a2, a0 - a6);
+    let a1 = -d[3] + d[5] - d[7] - (d[7] >> 1);
+    let a3 = d[1] + d[7] - d[3] - (d[3] >> 1);
+    let a5 = -d[1] + d[7] + d[5] + (d[5] >> 1);
+    let a7 = d[3] + d[5] + d[1] + (d[1] >> 1);
+    let (b1, b7, b3, b5) = (a1 + (a7 >> 2), a7 - (a1 >> 2), a3 + (a5 >> 2), (a3 >> 2) - a5);
+    [b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7]
+}
+
 /// The decoder's 8x8 inverse transform (8.5.13.2), rows then columns.
 fn idct8(blk: &mut [i32; 64]) {
-    let one = |d: [i32; 8]| -> [i32; 8] {
-        let (a0, a4, a2, a6) = (d[0] + d[4], d[0] - d[4], (d[2] >> 1) - d[6], d[2] + (d[6] >> 1));
-        let (b0, b2, b4, b6) = (a0 + a6, a4 + a2, a4 - a2, a0 - a6);
-        let a1 = -d[3] + d[5] - d[7] - (d[7] >> 1);
-        let a3 = d[1] + d[7] - d[3] - (d[3] >> 1);
-        let a5 = -d[1] + d[7] + d[5] + (d[5] >> 1);
-        let a7 = d[3] + d[5] + d[1] + (d[1] >> 1);
-        let (b1, b7, b3, b5) = (a1 + (a7 >> 2), a7 - (a1 >> 2), a3 + (a5 >> 2), (a3 >> 2) - a5);
-        [b0 + b7, b2 + b5, b4 + b3, b6 + b1, b6 - b1, b4 - b3, b2 - b5, b0 - b7]
-    };
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse2") {
+        // SAFETY: SSE2 present; blk is 64 i32s for unaligned column loads.
+        unsafe {
+            idct8_sse2(blk);
+        }
+        return;
+    }
+    idct8_body(blk)
+}
+
+fn idct8_body(blk: &mut [i32; 64]) {
     for i in 0..8 {
-        let r = one(blk[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        let r = idct8_1d(blk[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
         blk[i * 8..i * 8 + 8].copy_from_slice(&r);
     }
     for j in 0..8 {
-        let o = one(std::array::from_fn(|i| blk[i * 8 + j]));
+        let o = idct8_1d(std::array::from_fn(|i| blk[i * 8 + j]));
         for i in 0..8 {
             blk[i * 8 + j] = (o[i] + 32) >> 6;
+        }
+    }
+}
+
+/// 8-point inverse butterfly on four columns in parallel (same as `idct8_1d`).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn idct8_butter_x4(
+    d0: std::arch::x86_64::__m128i, d1: std::arch::x86_64::__m128i, d2: std::arch::x86_64::__m128i, d3: std::arch::x86_64::__m128i,
+    d4: std::arch::x86_64::__m128i, d5: std::arch::x86_64::__m128i, d6: std::arch::x86_64::__m128i, d7: std::arch::x86_64::__m128i,
+) -> [std::arch::x86_64::__m128i; 8] {
+    use std::arch::x86_64::*;
+    let a0 = _mm_add_epi32(d0, d4);
+    let a4 = _mm_sub_epi32(d0, d4);
+    let a2 = _mm_sub_epi32(_mm_srai_epi32(d2, 1), d6);
+    let a6 = _mm_add_epi32(d2, _mm_srai_epi32(d6, 1));
+    let b0 = _mm_add_epi32(a0, a6);
+    let b2 = _mm_add_epi32(a4, a2);
+    let b4 = _mm_sub_epi32(a4, a2);
+    let b6 = _mm_sub_epi32(a0, a6);
+    let a1 = _mm_sub_epi32(_mm_sub_epi32(_mm_add_epi32(_mm_sub_epi32(_mm_setzero_si128(), d3), d5), d7), _mm_srai_epi32(d7, 1));
+    let a3 = _mm_sub_epi32(_mm_add_epi32(d1, d7), _mm_add_epi32(d3, _mm_srai_epi32(d3, 1)));
+    let a5 = _mm_add_epi32(_mm_add_epi32(_mm_sub_epi32(_mm_setzero_si128(), d1), d7), _mm_add_epi32(d5, _mm_srai_epi32(d5, 1)));
+    let a7 = _mm_add_epi32(_mm_add_epi32(d3, d5), _mm_add_epi32(d1, _mm_srai_epi32(d1, 1)));
+    let b1 = _mm_add_epi32(a1, _mm_srai_epi32(a7, 2));
+    let b7 = _mm_sub_epi32(a7, _mm_srai_epi32(a1, 2));
+    let b3 = _mm_add_epi32(a3, _mm_srai_epi32(a5, 2));
+    let b5 = _mm_sub_epi32(_mm_srai_epi32(a3, 2), a5);
+    [
+        _mm_add_epi32(b0, b7),
+        _mm_add_epi32(b2, b5),
+        _mm_add_epi32(b4, b3),
+        _mm_add_epi32(b6, b1),
+        _mm_sub_epi32(b6, b1),
+        _mm_sub_epi32(b4, b3),
+        _mm_sub_epi32(b2, b5),
+        _mm_sub_epi32(b0, b7),
+    ]
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn idct8_sse2(blk: &mut [i32; 64]) {
+    use std::arch::x86_64::*;
+    // Rows: contiguous 8-vectors stay scalar (lane butterflies are awkward in SSE2).
+    for i in 0..8 {
+        let r = idct8_1d(blk[i * 8..i * 8 + 8].try_into().unwrap_or([0; 8]));
+        blk[i * 8..i * 8 + 8].copy_from_slice(&r);
+    }
+    // Columns: four at a time.
+    let bias = _mm_set1_epi32(32);
+    for base in [0usize, 4] {
+        let mut tmp = [[0i32; 4]; 8];
+        for i in 0..8 {
+            tmp[i] = [blk[i * 8 + base], blk[i * 8 + base + 1], blk[i * 8 + base + 2], blk[i * 8 + base + 3]];
+        }
+        let d = [
+            _mm_loadu_si128(tmp[0].as_ptr() as *const __m128i),
+            _mm_loadu_si128(tmp[1].as_ptr() as *const __m128i),
+            _mm_loadu_si128(tmp[2].as_ptr() as *const __m128i),
+            _mm_loadu_si128(tmp[3].as_ptr() as *const __m128i),
+            _mm_loadu_si128(tmp[4].as_ptr() as *const __m128i),
+            _mm_loadu_si128(tmp[5].as_ptr() as *const __m128i),
+            _mm_loadu_si128(tmp[6].as_ptr() as *const __m128i),
+            _mm_loadu_si128(tmp[7].as_ptr() as *const __m128i),
+        ];
+        let o = idct8_butter_x4(d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]);
+        for i in 0..8 {
+            let v = _mm_srai_epi32(_mm_add_epi32(o[i], bias), 6);
+            let mut out = [0i32; 4];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, v);
+            blk[i * 8 + base] = out[0];
+            blk[i * 8 + base + 1] = out[1];
+            blk[i * 8 + base + 2] = out[2];
+            blk[i * 8 + base + 3] = out[3];
         }
     }
 }
@@ -5288,6 +5377,29 @@ mod tests {
                 idct4_sse2(&mut got_i);
             }
             assert_eq!(want_i, got_i, "idct d={d:?}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn idct8_sse2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("sse2") {
+            return;
+        }
+        let patterns: [[i32; 64]; 4] = [
+            [0; 64],
+            [1; 64],
+            std::array::from_fn(|i| (i as i32 % 9) - 4),
+            std::array::from_fn(|i| ((i * 17) % 251) as i32 - 120),
+        ];
+        for d in patterns {
+            let mut want = d;
+            let mut got = d;
+            idct8_body(&mut want);
+            unsafe {
+                idct8_sse2(&mut got);
+            }
+            assert_eq!(want, got, "idct8");
         }
     }
 
