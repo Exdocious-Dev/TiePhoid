@@ -2488,7 +2488,7 @@ impl Tiephoid {
                         d.follows = self.editor.titles.get(i).map(|t| t.design.clone());
                         d.target = Some(i);
                         d.recorded = true;
-                        self.status = "Title placed at the playhead (on the Titles row); changes now go straight into it".into();
+                        self.status = "Title placed at the playhead (on the Titles bar); changes now go straight into it".into();
                     }
                 }
             }

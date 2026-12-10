@@ -1333,7 +1333,7 @@ mod tests {
     use super::super::tests_support::*;
     use super::*;
 
-    /// Titles on the Titles row follow the V1 (main picture) clip under them
+    /// Titles on the Titles bar follow the V1 (main picture) clip under them
     /// while and after that clip is moved — including when another clip pulls
     /// into the vacated gap (so gap-close must not delete the title).
     #[test]
@@ -1456,9 +1456,8 @@ mod tests {
         assert_eq!(names, vec!["Intro", "Part 2"]);
     }
 
-    /// Moving clips places them as dropping a file does: never onto the
-    /// Titles track (a new video track instead), in between clips (the rest
-    /// moves later), Ctrl onto a free track, Alt cutting at the drop point.
+    /// Moving clips places them as dropping a file does: in between clips
+    /// (the rest moves later), Ctrl onto a free track, Alt cutting at the drop point.
     #[test]
     fn moving_places_like_dropping() {
         let setup = || {
@@ -1486,16 +1485,6 @@ mod tests {
         assert_eq!(span(&e, b), vec![(vt, 0.0, 4.0)]);
         assert_eq!(span(&e, a), vec![(vt, 4.0, 14.0)]);
         assert!(e.clips.iter().filter(|c| c.media == b).all(|c| (c.start - 0.0).abs() < 1e-9), "its sound went with it");
-        // Up onto Titles: a new video track (never the Titles track).
-        let (mut e, a, b) = setup();
-        let titles = e.tracks.iter().position(|t| t.titles).unwrap();
-        let vt = span(&e, b)[0].0;
-        let n = e.tracks.len();
-        drag(&mut e, b, 0.0, titles as i64 - vt as i64, plain);
-        assert_eq!(e.tracks.len(), n + 1, "a new track");
-        let (t, ..) = span(&e, b)[0];
-        assert!(!e.tracks[t].titles && e.tracks[t].kind == TrackKind::Video);
-        assert_ne!(t, span(&e, a)[0].0);
         // Ctrl onto a: a free (here new) track, a stays.
         let (mut e, a, b) = setup();
         drag(&mut e, b, -17.0, 0, crate::app::editor::Place { new_track: true, split_insert: false });

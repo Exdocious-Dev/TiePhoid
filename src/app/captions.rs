@@ -1,7 +1,7 @@
 //! Closed captions (CC): timed lines of text, all Tiephoid's own.
 //!
 //! * Typed and timed in the Captions window (CC on the toolbar), shown on the
-//!   timeline (Titles row) and over the preview.
+//!   timeline (Titles bar) and over the preview.
 //! * Saved with the project, part of undo, moved by Finish cuts like markers.
 //! * Exported as SubRip (.srt) next to the video, or burned into the picture
 //!   (drawn with the interface font into the exported frames).

@@ -47,7 +47,7 @@ pub fn titles_tab(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) 
     }
     ui.tip(br, "Opens the Title designer: text and picture layers, any font, sizes, colours, and keyframed place, scale, opacity and turn. Save it as a custom title to reuse it in any project.");
     y += br.h + pad;
-    ui.text_left(Rect::new(r.x + pad, y, r.w - 2 * pad, rh), "Drag a title onto the timeline (it goes on the Titles row).", th.text_faint);
+    ui.text_left(Rect::new(r.x + pad, y, r.w - 2 * pad, rh), "Drag a title onto the timeline (it goes on the Titles bar).", th.text_faint);
     y += rh + 2 * s;
     // Tiles: picture on top, name and Edit below; custom first, then built in.
     let list = Rect::new(r.x, y, r.w, (r.bottom() - y).max(0));

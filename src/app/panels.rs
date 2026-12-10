@@ -2916,15 +2916,34 @@ mod tests {
         let mut h = Harness::new();
         h.ed.program.position = 1.0;
         let i = h.ed.add_title(crate::app::design::builtin_presets()[0].clone());
-        let tt = h.ed.tracks.iter().position(|t| t.titles).expect("a Titles row");
         h.frame();
+        let m = Metrics::new(1);
+        let (hv, ha) = row_heights(&m, 1.0);
+        let g = Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll);
+        assert!(g.titles.h > 0, "Titles bar appears after first title");
         let mid = (h.ed.titles[i].start + h.ed.titles[i].end) / 2.0;
-        h.at(h.x(mid), h.y(tt));
+        h.at(h.x(mid), g.titles.cy());
         h.inp.pressed[1] = true;
         h.inp.down[1] = true;
         h.frame();
         assert!(h.ed.title_menu.is_some(), "title menu open");
         assert!(h.ed.lane_menu.is_none() && h.ed.clip_menu.is_none(), "no second menu");
+    }
+
+    #[test]
+    fn titles_bar_hidden_until_first_title() {
+        let mut h = Harness::new();
+        let m = Metrics::new(1);
+        let (hv, ha) = row_heights(&m, 1.0);
+        let g0 = Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll);
+        assert_eq!(g0.titles.h, 0, "no Titles bar before any title");
+        assert!(!h.ed.tracks.iter().any(|t| t.titles), "Main only — no Titles video track");
+        h.ed.add_title(crate::app::design::builtin_presets()[0].clone());
+        let g1 = Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll);
+        assert!(g1.titles.h > 0, "Titles bar after first title");
+        h.ed.titles_bar_exp = false;
+        let g2 = Geo::new(&h.ed, lanes_rect(h.r, &m), 1, hv, ha, h.ed.vscroll);
+        assert_eq!(g2.titles.h, Geo::banner_header_h(1), "minimized Titles keeps header");
     }
 
     /// Where the placed-effect bar of track `tr` is (its middle row).

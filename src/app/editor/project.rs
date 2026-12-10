@@ -1090,6 +1090,8 @@ impl Editor {
             }
         }
 
+        // Titles live on the Titles banner bar — drop legacy Titles video tracks first.
+        fresh.strip_titles_video_tracks();
         // Keep only consistent clips (valid track, kind and media).
         let ntracks = fresh.tracks.len();
         let media_ids: Vec<u64> = fresh.media.iter().map(|m| m.id).collect();
@@ -1097,8 +1099,8 @@ impl Editor {
         let tracks = fresh.tracks.clone();
         fresh.clips.retain(|c| tracks[c.track].kind == c.kind);
         if fresh.tracks.is_empty() {
-            fresh.add_track(TrackKind::Video, "");
-            fresh.add_track(TrackKind::Audio, "");
+            fresh.add_track(TrackKind::Video, "Main");
+            fresh.add_track(TrackKind::Audio, "Main");
         }
         fresh.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
         fresh.next_id = max_id; // the last id handed out; new_id() goes above it

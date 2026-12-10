@@ -141,7 +141,8 @@ pub struct Track {
     /// Whether the track is cut with the media (split of everything at the
     /// playhead now; flagged stretch removal later).
     pub follow: Follow,
-    /// The Titles track: only titles go here (media dropped on it goes to Main).
+    /// Legacy Titles video track flag (old projects). Titles live on the Titles
+    /// banner bar now; these tracks are stripped on load and never drawn as V-rows.
     pub titles: bool,
     /// An adjustment track (video): its placed picture effects grade every
     /// clip on the video tracks below it.
@@ -580,7 +581,7 @@ impl EditDrag {
     pub fn kind_at(&self, i: usize) -> Option<TrackKind> {
         self.before.tracks.get(i).map(|t| t.kind)
     }
-    /// The Titles track's index at the press.
+    /// Legacy Titles video track index at the press (usually none — titles are a banner bar).
     pub fn titles_at(&self) -> Option<usize> {
         self.before.tracks.iter().position(|t| t.titles)
     }
@@ -858,6 +859,8 @@ pub struct Editor {
     pub areas_bar_exp: bool,
     /// Captions banner strip expanded (far-left ▶); off = header-only minimize.
     pub cap_bar_exp: bool,
+    /// Titles banner strip expanded (far-left ▶); off = header-only minimize.
+    pub titles_bar_exp: bool,
     /// Last click on an area banner (index, when): a second click soon after
     /// opens or closes the Areas dock field only.
     pub last_area_click: Option<(usize, Instant)>,
@@ -1137,6 +1140,7 @@ impl Default for Editor {
             area_timeline: true,
             areas_bar_exp: true,
             cap_bar_exp: true,
+            titles_bar_exp: true,
             last_area_click: None,
             hl_timeline: true,
             shot_timeline: true,
@@ -1195,10 +1199,8 @@ impl Default for Editor {
             adopted_format: false,
             last_tick: None,
         };
-        // Top down: Titles (titles only), Main video; audio Main, Ambiance.
+        // Video Main only (titles live on the Titles banner bar, not a V-track); audio Main, Ambiance.
         e.add_track(TrackKind::Video, "Main");
-        let t = e.add_track(TrackKind::Video, "Titles");
-        e.tracks[t].titles = true;
         e.add_track(TrackKind::Audio, "Main");
         e.add_track(TrackKind::Audio, "Ambiance");
         e
@@ -1992,8 +1994,28 @@ impl Editor {
 
     // ----- tracks ----------------------------------------------------------
 
+    /// Drop legacy Titles video tracks (titles are a banner bar). Remap clip tracks.
+    pub fn strip_titles_video_tracks(&mut self) {
+        let mut i = 0;
+        while i < self.tracks.len() {
+            if self.tracks[i].kind == TrackKind::Video && self.tracks[i].titles {
+                self.tracks.remove(i);
+                let fallback = self.tracks.iter().position(|t| t.kind == TrackKind::Video).unwrap_or(0);
+                for c in &mut self.clips {
+                    if c.track == i {
+                        c.track = fallback;
+                    } else if c.track > i {
+                        c.track -= 1;
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     pub fn add_track(&mut self, kind: TrackKind, label: &str) -> usize {
-        let n = self.tracks.iter().filter(|t| t.kind == kind).count() + 1;
+        let n = self.tracks.iter().filter(|t| t.kind == kind && !t.titles).count() + 1;
         let color = match kind {
             TrackKind::Video => VIDEO_COLORS[(n - 1) % VIDEO_COLORS.len()],
             TrackKind::Audio => AUDIO_COLORS[(n - 1) % AUDIO_COLORS.len()],
@@ -2022,8 +2044,7 @@ impl Editor {
             cfx: Default::default(),
         };
         match kind {
-            // New video tracks go on top of the media tracks (below Titles; V1
-            // stays the bottom-most video track).
+            // New video tracks go on top (V1 stays the bottom-most video track).
             TrackKind::Video => {
                 let at = self.tracks.iter().take_while(|t| t.kind == TrackKind::Video && t.titles).count();
                 self.tracks.insert(at, t);
@@ -2977,17 +2998,17 @@ mod tests {
         }
     }
 
-    /// Alt = cut at the drop point and make room.
+    /// Alt = cut at the drop point and make room; Ctrl = free / new track.
     #[test]
     fn drop_modes() {
         let mut e = Editor::default();
-        let titles = e.tracks.iter().position(|t| t.titles).unwrap();
-        assert_eq!(titles, 0, "Titles is the top track");
+        assert_eq!(e.tracks.iter().filter(|t| t.kind == TrackKind::Video).count(), 1, "Main video only");
+        assert!(!e.tracks.iter().any(|t| t.titles), "no Titles video track");
         let a = super::tests_support::add(&mut e, 1, 10.0);
         let b = super::tests_support::add(&mut e, 1, 4.0);
-        assert!(e.insert_media(a, 0.0, Some(titles)));
+        assert!(e.insert_media(a, 0.0, None));
         let ca = e.clips.iter().find(|c| c.media == a && c.kind == TrackKind::Video).unwrap().clone();
-        assert!(!e.tracks[ca.track].titles, "media dropped on Titles gets a video track of its own");
+        assert_eq!(e.tracks[ca.track].label, "Main");
         // Ctrl at 3 s: onto a free video track, the first clip untouched.
         e.place = Place { new_track: true, split_insert: false };
         assert!(e.insert_media(b, 3.0, None));

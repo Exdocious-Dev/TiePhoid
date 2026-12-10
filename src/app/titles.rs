@@ -1,9 +1,10 @@
 //! Titles: designs (layers of text and pictures moved by keyframes, see
-//! design.rs) placed on the Titles row. They act like clips there - select,
-//! move, trim, delete, duplicate - and are drawn over the picture like a
-//! video overlay, in the preview and in exports. Made and changed in the
-//! Title designer window. Saved with the project, part of undo, moved by
-//! Finish and by ripple edits.
+//! design.rs) placed on the Titles banner bar (like Areas / Captions — not a
+//! video track). They act like clips there - select, move, trim, delete,
+//! duplicate - and are drawn over the picture like a video overlay, in the
+//! preview and in exports. The bar appears once the first title exists. Made
+//! and changed in the Title designer window. Saved with the project, part of
+//! undo, moved by Finish and by ripple edits.
 
 use super::design::Design;
 use super::editor::Editor;
@@ -73,7 +74,7 @@ impl Editor {
         i
     }
 
-    /// Drops a title at `t` on the Titles row, with the media rules: Ctrl
+    /// Drops a title at `t` on the Titles bar, with the media rules: Ctrl
     /// (`place.new_track`): exactly there, nothing else moves; Alt
     /// (`place.split_insert`): exactly there, the titles from there on move
     /// later to make room; neither: onto a title it goes to that title's

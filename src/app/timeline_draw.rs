@@ -68,10 +68,10 @@ pub(crate) fn row_heights(m: &crate::ui::Metrics, scale: f64) -> (i32, i32) {
     (f(m.track_h * 17 / 10), f(m.track_h + 10 * m.s))
 }
 
-/// Timeline rows: an optional Areas bar under the ruler, video tracks, a
-/// divider, optional Captions lane, then audio. Each track section scrolls on
-/// its own. If one kind fits in half the height it keeps all its rows and the
-/// other gets the rest; otherwise they get half each.
+/// Timeline rows: an optional Areas bar under the ruler, optional Titles bar,
+/// video tracks, a divider, optional Captions lane, then audio. Each track
+/// section scrolls on its own. If one kind fits in half the height it keeps
+/// all its rows and the other gets the rest; otherwise they get half each.
 pub(crate) struct Geo {
     /// Section rects: [video, audio].
     pub(crate) sec: [Rect; 2],
@@ -79,6 +79,8 @@ pub(crate) struct Geo {
     /// Cut / quiet / review bar under the ruler (0 high when there are no areas).
     /// One physical lane: banners and their handles live inside this rect.
     pub(crate) bar: Rect,
+    /// Titles banner under Areas (0 high until the first title exists).
+    pub(crate) titles: Rect,
     /// The Captions lane under the divider (0 high when captions aren't shown on the timeline).
     pub(crate) cc: Rect,
     /// (track, row rect on screen - may extend outside its section, section index).
@@ -139,15 +141,38 @@ impl Geo {
         (rows * row_h + 4 * s).min((lanes_h / 2).max(row_h + 4 * s)).max(Geo::banner_header_h(s))
     }
 
+    /// How many stagger rows overlapping titles need (Areas-style).
+    pub(crate) fn titles_bar_rows(ed: &Editor) -> i32 {
+        if ed.titles.is_empty() {
+            return 0;
+        }
+        let lanes = title_stagger_lanes(&ed.titles);
+        (lanes.iter().copied().max().unwrap_or(0) + 1) as i32
+    }
+
+    /// Titles banner height (0 until the first title exists). Minimized: header only.
+    pub(crate) fn titles_bar_h(ed: &Editor, s: i32) -> i32 {
+        let rows = Geo::titles_bar_rows(ed);
+        if rows == 0 {
+            return 0;
+        }
+        if !ed.titles_bar_exp {
+            return Geo::banner_header_h(s);
+        }
+        rows * 18 * s + 4 * s
+    }
+
     /// `split`: share of the height for the video section (None = automatic).
     pub(crate) fn with_split(ed: &Editor, lanes: Rect, s: i32, hv: i32, ha: i32, scroll: [i32; 2], split: Option<f32>) -> Geo {
-        let vt: Vec<usize> = (0..ed.tracks.len()).filter(|i| ed.tracks[*i].kind == TrackKind::Video).collect();
+        // Titles are a banner bar, not a video track — skip legacy Titles V-tracks.
+        let vt: Vec<usize> = (0..ed.tracks.len()).filter(|i| ed.tracks[*i].kind == TrackKind::Video && !ed.tracks[*i].titles).collect();
         let at: Vec<usize> = (0..ed.tracks.len()).filter(|i| ed.tracks[*i].kind == TrackKind::Audio).collect();
         let (cv, ca) = (vt.len() as i32 * hv, at.len() as i32 * ha);
         let div = if vt.is_empty() || at.is_empty() { 0 } else { 6 * s };
         let bar_h = Geo::areas_bar_h(ed, s);
+        let titles_h = Geo::titles_bar_h(ed, s);
         let cc_h = Geo::captions_lane_h(ed, s, lanes.h);
-        let avail = (lanes.h - div - cc_h - bar_h).max(0);
+        let avail = (lanes.h - div - cc_h - bar_h - titles_h).max(0);
         let half = avail / 2;
         let min = (24 * s).min(avail / 2);
         let hvs = if at.is_empty() {
@@ -164,7 +189,8 @@ impl Geo {
             half
         };
         let bar = Rect::new(lanes.x, lanes.y, lanes.w, bar_h);
-        let vsec = Rect::new(lanes.x, bar.bottom(), lanes.w, hvs);
+        let titles = Rect::new(lanes.x, bar.bottom(), lanes.w, titles_h);
+        let vsec = Rect::new(lanes.x, titles.bottom(), lanes.w, hvs);
         let divider = Rect::new(lanes.x, vsec.bottom(), lanes.w, div);
         let cc = Rect::new(lanes.x, divider.bottom(), lanes.w, cc_h);
         let asec = Rect::new(lanes.x, cc.bottom(), lanes.w, (lanes.bottom() - cc.bottom()).max(0));
@@ -177,7 +203,7 @@ impl Geo {
         for (k, &t) in at.iter().enumerate() {
             rows.push((t, Rect::new(lanes.x, asec.y + k as i32 * ha - sc[1], lanes.w, ha), 1));
         }
-        Geo { sec: [vsec, asec], divider, bar, cc, rows, max_v, row_h: [hv, ha] }
+        Geo { sec: [vsec, asec], divider, bar, titles, cc, rows, max_v, row_h: [hv, ha] }
     }
 
     /// Row rect of `track` and the section it is drawn in.
@@ -429,7 +455,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         let hit = Rect::new(headers.x, geo.divider.y - 2 * s, body.right() - headers.x, geo.divider.h + 4 * s);
         let b = ui.behave(id("tl-divider"), hit);
         if b.held {
-            let avail = (lanes.h - geo.divider.h - geo.cc.h - geo.bar.h).max(1);
+            let avail = (lanes.h - geo.divider.h - geo.cc.h - geo.bar.h - geo.titles.h).max(1);
             let f = (ui.inp.my - geo.sec[0].y - geo.divider.h / 2) as f32 / avail as f32;
             ed.tl_split = Some(f.clamp(0.0, 1.0));
             geo = Geo::new(ed, lanes, s, hv, ha, ed.vscroll);
@@ -540,6 +566,22 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         )
     {
         ed.cap_bar_exp = !ed.cap_bar_exp;
+    }
+    if geo.titles.h > 0
+        && lane_popout(
+            ui,
+            headers,
+            geo.titles,
+            "tl-titles-pop",
+            if ed.titles_bar_exp {
+                "Bar height: shrink the Titles bar (thin range lines stay on the timeline)"
+            } else {
+                "Bar height: grow the Titles bar"
+            },
+            ed.titles_bar_exp,
+        )
+    {
+        ed.titles_bar_exp = !ed.titles_bar_exp;
     }
 
     let scroll = ed.scroll;
@@ -906,9 +948,9 @@ Put the file back, or use Replace media."));
             let len = d.len.max(0.5);
             let t = if ui.inp.mods.shift { x2t(mx).max(0.0) } else { snap_time(ed, x2t(mx).max(0.0), pxps, ed.view.snap_px * s as f64) };
             let x0 = t2x(t);
-            let row = ed.tracks.iter().position(|t| t.titles).and_then(|tt| geo.row(tt)).map(|(lr, _)| lr).unwrap_or(lanes);
+            let row = if geo.titles.h > 0 { geo.titles } else { lanes };
             ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, row.y, (t2x(t + len) - x0).max(2), row.h), with_alpha(th.title_clip, 120));
+            ui.c.fill_rect(Rect::new(x0, row.y, (t2x(t + len) - x0).max(2), row.h.max(14 * s)), with_alpha(th.title_clip, 120));
             ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.title_clip);
             ui.c.pop_clip();
             if ui.inp.released[0] {
@@ -1125,96 +1167,11 @@ Put the file back, or use Replace media."));
     for (ci, cr, area) in vol_hits {
         clip_volume(ui, ed, ci, cr, area);
     }
-    // ---- titles on the Titles row: like clips (click selects, drag moves, edges trim,
-    // double-click opens the Title designer, right-click for its menu, Delete removes it)
-    // A right click on a title opens only its menu (not the lane's as well).
-    let mut title_rclick = false;
-    if let Some(tt) = ed.tracks.iter().position(|t| t.titles) {
-        if let Some((lr, sec)) = geo.row(tt) {
-            let band = lr.intersect(&sec).intersect(&lanes);
-            if !ui.inp.down[0]
-                && ed.title_drag.take().is_some() {
-                    // Back in time order, keeping the selection.
-                    let sel = ed.title_sel.and_then(|i| ed.titles.get(i).cloned());
-                    ed.titles.sort_by(|a, b| a.start.total_cmp(&b.start));
-                    ed.title_sel = sel.and_then(|t| ed.titles.iter().position(|x| *x == t));
-                }
-            if band.h > 6 * s && !ed.titles.is_empty() {
-                ui.c.push_clip(band);
-                let (mut open, mut menu) = (None, None);
-                let snap = |ed: &Editor, t: f64| if ui.inp.mods.shift { t.max(0.0) } else { ed.snap_frame(t.max(0.0)) };
-                for i in 0..ed.titles.len() {
-                    let t = ed.titles[i].clone();
-                    let (xa, xb) = (t2x(t.start), t2x(t.end));
-                    if xb < lanes.x || xa > lanes.right() {
-                        continue;
-                    }
-                    let r = Rect::new(xa, lr.y + 2 * s, (xb - xa).max(6 * s), (lr.h - 4 * s).max(10 * s));
-                    let grab = (6 * s).min(r.w / 3);
-                    let sel = ed.title_sel == Some(i);
-                    for (part, pr) in [(0u8, Rect::new(r.x, r.y, grab, r.h)), (1, Rect::new(r.right() - grab, r.y, grab, r.h)), (2, Rect::new(r.x + grab, r.y, (r.w - 2 * grab).max(1), r.h))] {
-                        let b = ui.behave(id_n(&format!("title-{part}"), i), pr);
-                        if b.hovered {
-                            ui.st.cursor = if part == 2 { Cursor::Move } else { Cursor::ResizeH };
-                        }
-                        if b.held && ui.inp.pressed[0] {
-                            ed.record_edit("Move title");
-                            ed.title_sel = Some(i);
-                            ed.selected.clear();
-                            ed.title_drag = Some((i, part, x2t(ui.inp.mx) - t.start));
-                            ed.banner_press = Some(ui.inp.mx);
-                            let now = std::time::Instant::now();
-                            if ed.title_click.is_some_and(|(k, at)| k == i && now.duration_since(at).as_millis() < 400) {
-                                open = Some(i);
-                                ed.title_click = None;
-                            } else {
-                                ed.title_click = Some((i, now));
-                            }
-                        }
-                        let moved = ed.banner_press.is_some_and(|x| (ui.inp.mx - x).abs() > 3 * s);
-                        if b.held && moved && ed.title_drag.is_some_and(|d| d.0 == i && d.1 == part) {
-                            let off = ed.title_drag.map_or(0.0, |d| d.2);
-                            let x = x2t(ui.inp.mx);
-                            let (st, en) = (ed.titles[i].start, ed.titles[i].end);
-                            match part {
-                                0 => ed.titles[i].start = snap(ed, x).min(en - 0.2),
-                                1 => ed.titles[i].end = snap(ed, x).max(st + 0.2),
-                                _ => {
-                                    let ns = snap(ed, x - off);
-                                    ed.titles[i].start = ns;
-                                    ed.titles[i].end = ns + (en - st);
-                                }
-                            }
-                        }
-                        if b.hovered && ui.inp.pressed[1] {
-                            menu = Some((ui.inp.mx, ui.inp.my, i));
-                            ed.title_sel = Some(i);
-                        }
-                    }
-                    let col = th.title_clip;
-                    ui.c.fill_round_rect(r, 3 * s, with_alpha(col, if sel { 250 } else { 205 }));
-                    ui.c.stroke_rect(r, if sel { 2 * s } else { 1 }, if sel { th.clip_ink } else { with_alpha(0, 170) });
-                    ui.c.fill_rect(Rect::new(r.x + 2 * s, r.y + r.h / 3, s.max(1), r.h / 3), with_alpha(0xFF_FFFF, 160));
-                    ui.c.fill_rect(Rect::new(r.right() - 3 * s, r.y + r.h / 3, s.max(1), r.h / 3), with_alpha(0xFF_FFFF, 160));
-                    if r.w > 24 * s {
-                        ui.c.push_clip(r.shrink(grab).intersect(&band));
-                        ui.text_left(Rect::new(r.x + grab + 2 * s, r.y, r.w - 2 * grab, r.h), &format!("T  {}", ed.titles[i].label()), th.clip_ink);
-                        ui.c.pop_clip();
-                    }
-                    ui.tip_hot(r, &format!("Title: {} - drag to move, edges to trim, double-click to change it in the Title designer, right-click for more, Delete removes it", ed.titles[i].label()));
-                }
-                ui.c.pop_clip();
-                if let Some(i) = open {
-                    ed.title_drag = None;
-                    out.push(Action::OpenTitleDesigner(Some(i)));
-                }
-                if menu.is_some() {
-                    ed.title_menu = menu;
-                    title_rclick = true;
-                }
-            }
-        }
-    }
+    // ---- Titles bar (banner under Areas): like Areas / Captions — not a video track.
+    // Click selects, drag moves, edges trim, double-click opens the Title designer,
+    // right-click for its menu, Delete removes it. A right click on a title opens
+    // only its menu (not a lane menu as well).
+    let title_rclick = draw_titles_bar(ui, ed, lanes, geo.titles, headers, &t2x, &x2t, out);
     // ---- the Captions lane (between video and audio): a block per caption.
     // Click: show it in the Transcript panel; drag its sides to time it, its
     // middle to move it; a line across every track shows the edge being set.
@@ -2548,18 +2505,19 @@ fn draw_fade_bumpers(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: 
 }
 
 /// Far-left Bar height button rect on a lane header (`headers` column).
+/// Always the small (collapsed) chevron box — never grows with an expanded bar.
 fn lane_height_btn(headers: Rect, lane: Rect, s: i32) -> Option<Rect> {
     if lane.h <= 0 || headers.w < 8 {
         return None;
     }
-    let sz = (lane.h - 2 * s).clamp(14 * s, 20 * s);
-    Some(Rect::new(headers.x + 2 * s, lane.y + (lane.h - sz) / 2, sz, sz))
+    let sz = 14 * s;
+    Some(Rect::new(headers.x + 2 * s, lane.y + (lane.h - sz).max(0) / 2, sz, sz.min(lane.h.max(1))))
 }
 
-/// Hit-test + tip for Bar height. Uses `press` so the first claim wins —
-/// call this before ruler / clip hits. Drawing is separate (`draw_lane_height`)
-/// because Areas / Captions chrome fills paint over early draws.
-/// Never opens panels or menus.
+/// Hit-test + tip for Bar height (Areas / Captions / Titles). Uses `press` so
+/// the first claim wins — call this before ruler / clip hits. Drawing is
+/// separate (`draw_lane_height`) because banner chrome fills paint over early
+/// draws. Never opens panels or menus. Button size is always the small box.
 fn lane_popout(ui: &mut Ui, headers: Rect, lane: Rect, wid: &str, tip: &str, _expanded: bool) -> bool {
     let Some(btn) = lane_height_btn(headers, lane, ui.s()) else {
         return false;
@@ -3468,6 +3426,163 @@ fn area_col(q: &super::editor::areas::Area) -> u32 {
         (_, true) => crate::ui::theme::current().mark_should_cut,
         (_, false) => crate::ui::theme::current().mark_suggest,
     }
+}
+
+/// Stagger overlapping titles onto separate rows (same algorithm as Areas).
+fn title_stagger_lanes(titles: &[super::titles::Title]) -> Vec<usize> {
+    use super::editor::areas::{stagger_lanes, StaggerItem, StaggerKind};
+    let items: Vec<StaggerItem> = titles
+        .iter()
+        .enumerate()
+        .map(|(index, t)| StaggerItem {
+            start: t.start,
+            end: t.end,
+            kind: StaggerKind::Cut,
+            confirmed: false,
+            index,
+        })
+        .collect();
+    stagger_lanes(&items)
+}
+
+/// Titles banner under Areas: chrome + staggered title blocks (not a video track).
+fn draw_titles_bar(
+    ui: &mut Ui,
+    ed: &mut Editor,
+    lanes: Rect,
+    bar: Rect,
+    headers: Rect,
+    t2x: &dyn Fn(f64) -> i32,
+    x2t: &dyn Fn(i32) -> f64,
+    out: &mut Vec<Action>,
+) -> bool {
+    if bar.h <= 0 || ed.titles.is_empty() {
+        if !ui.inp.down[0] {
+            ed.title_drag = None;
+        }
+        return false;
+    }
+    let th = ui.th;
+    let s = ui.s();
+    ui.c.fill_rect(Rect::new(headers.x, bar.y, lanes.right() - headers.x, bar.h), th.lane_alt);
+    ui.c.hline(headers.x, lanes.right(), bar.bottom() - 1, 1, th.border);
+    draw_lane_height(ui, headers, bar, "tl-titles-pop", ed.titles_bar_exp);
+    let label_x = headers.x + 22 * s;
+    let label = Rect::new(label_x, bar.y, (headers.right() - label_x).max(0), bar.h);
+    ui.text_left(label, &format!("Titles ({})", ed.titles.len()), th.text_dim);
+    ui.tip(
+        label,
+        "Titles bar: overlapping titles stack on separate rows. Far-left Bar height shrinks or grows this banner. Double-click a title for the Title designer; right-click for more. Appears when the first title is added.",
+    );
+    if !ui.inp.down[0] && ed.title_drag.take().is_some() {
+        let sel = ed.title_sel.and_then(|i| ed.titles.get(i).cloned());
+        ed.titles.sort_by(|a, b| a.start.total_cmp(&b.start));
+        ed.title_sel = sel.and_then(|t| ed.titles.iter().position(|x| *x == t));
+    }
+    let lane_of = title_stagger_lanes(&ed.titles);
+    let n_rows = (lane_of.iter().copied().max().unwrap_or(0) + 1) as i32;
+    if !ed.titles_bar_exp {
+        // Minimized: thin coloured range lines per stagger row.
+        let line_h = (3 * s).max(2).min((bar.h - 2).max(1));
+        let gap = 1.max(s / 2);
+        let step = ((line_h + gap).min(((bar.h - 2) / n_rows.max(1)).max(line_h))).max(line_h);
+        ui.c.push_clip(Rect::new(lanes.x, bar.y, lanes.w, bar.h));
+        for (i, t) in ed.titles.iter().enumerate() {
+            let (xa, xb) = (t2x(t.start), t2x(t.end));
+            if xb < lanes.x || xa > lanes.right() {
+                continue;
+            }
+            let row = lane_of.get(i).copied().unwrap_or(0) as i32;
+            let y = (bar.y + 1 + row * step).min(bar.bottom() - line_h);
+            let a = xa.max(lanes.x);
+            let w = (xb.min(lanes.right()) - a).max(2);
+            ui.c.fill_rect(Rect::new(a, y, w, line_h), with_alpha(th.title_clip, 235));
+        }
+        ui.c.pop_clip();
+        return false;
+    }
+    let row_h = ((bar.h - 2 * s) / n_rows.max(1)).max(10 * s);
+    ui.c.push_clip(Rect::new(lanes.x, bar.y, lanes.w, bar.h));
+    let (mut open, mut menu) = (None, None);
+    let snap = |ed: &Editor, t: f64| if ui.inp.mods.shift { t.max(0.0) } else { ed.snap_frame(t.max(0.0)) };
+    for i in 0..ed.titles.len() {
+        let t = ed.titles[i].clone();
+        let (xa, xb) = (t2x(t.start), t2x(t.end));
+        if xb < lanes.x || xa > lanes.right() {
+            continue;
+        }
+        let row = lane_of.get(i).copied().unwrap_or(0) as i32;
+        let ry = bar.y + s + row * row_h;
+        let r = Rect::new(xa, ry, (xb - xa).max(6 * s), (row_h - s).max(8 * s).min(bar.bottom() - ry));
+        let grab = (6 * s).min(r.w / 3);
+        let sel = ed.title_sel == Some(i);
+        for (part, pr) in [(0u8, Rect::new(r.x, r.y, grab, r.h)), (1, Rect::new(r.right() - grab, r.y, grab, r.h)), (2, Rect::new(r.x + grab, r.y, (r.w - 2 * grab).max(1), r.h))] {
+            let b = ui.behave(id_n(&format!("title-{part}"), i), pr);
+            if b.hovered {
+                ui.st.cursor = if part == 2 { Cursor::Move } else { Cursor::ResizeH };
+            }
+            if b.held && ui.inp.pressed[0] {
+                ed.record_edit("Move title");
+                ed.title_sel = Some(i);
+                ed.selected.clear();
+                ed.title_drag = Some((i, part, x2t(ui.inp.mx) - t.start));
+                ed.banner_press = Some(ui.inp.mx);
+                let now = std::time::Instant::now();
+                if ed.title_click.is_some_and(|(k, at)| k == i && now.duration_since(at).as_millis() < 400) {
+                    open = Some(i);
+                    ed.title_click = None;
+                } else {
+                    ed.title_click = Some((i, now));
+                }
+            }
+            let moved = ed.banner_press.is_some_and(|x| (ui.inp.mx - x).abs() > 3 * s);
+            if b.held && moved && ed.title_drag.is_some_and(|d| d.0 == i && d.1 == part) {
+                let off = ed.title_drag.map_or(0.0, |d| d.2);
+                let x = x2t(ui.inp.mx);
+                let (st, en) = (ed.titles[i].start, ed.titles[i].end);
+                match part {
+                    0 => ed.titles[i].start = snap(ed, x).min(en - 0.2),
+                    1 => ed.titles[i].end = snap(ed, x).max(st + 0.2),
+                    _ => {
+                        let ns = snap(ed, x - off);
+                        ed.titles[i].start = ns;
+                        ed.titles[i].end = ns + (en - st);
+                    }
+                }
+            }
+            if b.hovered && ui.inp.pressed[1] {
+                menu = Some((ui.inp.mx, ui.inp.my, i));
+                ed.title_sel = Some(i);
+            }
+        }
+        let col = th.title_clip;
+        ui.c.fill_round_rect(r, 3 * s, with_alpha(col, if sel { 250 } else { 205 }));
+        ui.c.stroke_rect(r, if sel { 2 * s } else { 1 }, if sel { th.clip_ink } else { with_alpha(0, 170) });
+        ui.c.fill_rect(Rect::new(r.x + 2 * s, r.y + r.h / 3, s.max(1), r.h / 3), with_alpha(0xFF_FFFF, 160));
+        ui.c.fill_rect(Rect::new(r.right() - 3 * s, r.y + r.h / 3, s.max(1), r.h / 3), with_alpha(0xFF_FFFF, 160));
+        if r.w > 24 * s {
+            ui.c.push_clip(r.shrink(grab).intersect(&bar));
+            ui.text_left(Rect::new(r.x + grab + 2 * s, r.y, r.w - 2 * grab, r.h), &format!("T  {}", ed.titles[i].label()), th.clip_ink);
+            ui.c.pop_clip();
+        }
+        ui.tip_hot(
+            r,
+            &format!(
+                "Title: {} - drag to move, edges to trim, double-click to change it in the Title designer, right-click for more, Delete removes it",
+                ed.titles[i].label()
+            ),
+        );
+    }
+    ui.c.pop_clip();
+    if let Some(i) = open {
+        ed.title_drag = None;
+        out.push(Action::OpenTitleDesigner(Some(i)));
+    }
+    if menu.is_some() {
+        ed.title_menu = menu;
+        return true;
+    }
+    false
 }
 
 /// Areas bar under the ruler: chrome + staggered Social / Highlight / cut-quiet-review rows.
