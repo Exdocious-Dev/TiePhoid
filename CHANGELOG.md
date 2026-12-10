@@ -4,6 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** own H.264 encoder 4×4 forward/inverse DCT and luma DC Hadamard use SSE2.
+- **Changed:** AV1 compound-average rows use AVX2 (8-wide) when width ≥ 8.
 - **Changed:** own H.264 encoder 4×4 SATD and bi-pred / quarter-sample averages use SSE2.
 - **Changed:** own H.264 encoder RD squared-error uses SSE2; calm partition motion search exits early like the 16×16 diamond.
 - **Changed:** HEVC SAO band-offset rows use AVX2 gather (edge-offset AVX2 already landed); bit-exact vs scalar.

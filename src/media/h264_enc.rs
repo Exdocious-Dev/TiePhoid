@@ -125,6 +125,15 @@ fn class(idx: usize) -> usize {
 
 /// The core forward transform of a 4x4 residual (raster).
 fn fdct4(x: &[i32; 16]) -> [i32; 16] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse2") {
+        // SAFETY: SSE2 present; x is 16 aligned-enough i32s for unaligned loads.
+        return unsafe { fdct4_sse2(x) };
+    }
+    fdct4_body(x)
+}
+
+fn fdct4_body(x: &[i32; 16]) -> [i32; 16] {
     let mut t = [0i32; 16];
     for i in 0..4 {
         let r = &x[i * 4..i * 4 + 4];
@@ -143,6 +152,66 @@ fn fdct4(x: &[i32; 16]) -> [i32; 16] {
         y[8 + j] = s03 - s12;
         y[12 + j] = d03 - 2 * d12;
     }
+    y
+}
+
+/// 4×4 transpose of four SSE2 rows (each register = one row of four i32).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn transpose4_epi32(
+    r0: std::arch::x86_64::__m128i, r1: std::arch::x86_64::__m128i, r2: std::arch::x86_64::__m128i, r3: std::arch::x86_64::__m128i,
+) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i, std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    let t0 = _mm_unpacklo_epi32(r0, r1);
+    let t1 = _mm_unpackhi_epi32(r0, r1);
+    let t2 = _mm_unpacklo_epi32(r2, r3);
+    let t3 = _mm_unpackhi_epi32(r2, r3);
+    (
+        _mm_unpacklo_epi64(t0, t2),
+        _mm_unpackhi_epi64(t0, t2),
+        _mm_unpacklo_epi64(t1, t3),
+        _mm_unpackhi_epi64(t1, t3),
+    )
+}
+
+/// Forward 4-point butterfly on four columns in parallel (fdct stages).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn fdct_butter4(
+    a: std::arch::x86_64::__m128i, b: std::arch::x86_64::__m128i, c: std::arch::x86_64::__m128i, d: std::arch::x86_64::__m128i,
+) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i, std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    let s03 = _mm_add_epi32(a, d);
+    let d03 = _mm_sub_epi32(a, d);
+    let s12 = _mm_add_epi32(b, c);
+    let d12 = _mm_sub_epi32(b, c);
+    (
+        _mm_add_epi32(s03, s12),
+        _mm_add_epi32(_mm_add_epi32(d03, d03), d12),
+        _mm_sub_epi32(s03, s12),
+        _mm_sub_epi32(d03, _mm_add_epi32(d12, d12)),
+    )
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn fdct4_sse2(x: &[i32; 16]) -> [i32; 16] {
+    use std::arch::x86_64::*;
+    let r0 = _mm_loadu_si128(x.as_ptr() as *const __m128i);
+    let r1 = _mm_loadu_si128(x.as_ptr().add(4) as *const __m128i);
+    let r2 = _mm_loadu_si128(x.as_ptr().add(8) as *const __m128i);
+    let r3 = _mm_loadu_si128(x.as_ptr().add(12) as *const __m128i);
+    // Transpose so each register holds one original row; vertical butterfly = row pass.
+    let (c0, c1, c2, c3) = transpose4_epi32(r0, r1, r2, r3);
+    let (t0, t1, t2, t3) = fdct_butter4(c0, c1, c2, c3);
+    // Back to rows, then vertical butterfly = column pass.
+    let (u0, u1, u2, u3) = transpose4_epi32(t0, t1, t2, t3);
+    let (y0, y1, y2, y3) = fdct_butter4(u0, u1, u2, u3);
+    let mut y = [0i32; 16];
+    _mm_storeu_si128(y.as_mut_ptr() as *mut __m128i, y0);
+    _mm_storeu_si128(y.as_mut_ptr().add(4) as *mut __m128i, y1);
+    _mm_storeu_si128(y.as_mut_ptr().add(8) as *mut __m128i, y2);
+    _mm_storeu_si128(y.as_mut_ptr().add(12) as *mut __m128i, y3);
     y
 }
 
@@ -174,6 +243,18 @@ fn dequant4(blk: &mut [i32; 16], qp: i32, keep_dc: bool) {
 }
 
 fn idct4(blk: &mut [i32; 16]) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse2") {
+        // SAFETY: SSE2 present; blk is 16 i32s for unaligned loads/stores.
+        unsafe {
+            idct4_sse2(blk);
+        }
+        return;
+    }
+    idct4_body(blk)
+}
+
+fn idct4_body(blk: &mut [i32; 16]) {
     for i in 0..4 {
         let d = &mut blk[i * 4..i * 4 + 4];
         let e0 = d[0] + d[2];
@@ -198,8 +279,54 @@ fn idct4(blk: &mut [i32; 16]) {
     }
 }
 
+/// Inverse 4-point butterfly on four columns (idct row stage; no final round).
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn idct_butter4(
+    a: std::arch::x86_64::__m128i, b: std::arch::x86_64::__m128i, c: std::arch::x86_64::__m128i, d: std::arch::x86_64::__m128i,
+) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i, std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    let e0 = _mm_add_epi32(a, c);
+    let e1 = _mm_sub_epi32(a, c);
+    let e2 = _mm_sub_epi32(_mm_srai_epi32(b, 1), d);
+    let e3 = _mm_add_epi32(b, _mm_srai_epi32(d, 1));
+    (_mm_add_epi32(e0, e3), _mm_add_epi32(e1, e2), _mm_sub_epi32(e1, e2), _mm_sub_epi32(e0, e3))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn idct4_sse2(blk: &mut [i32; 16]) {
+    use std::arch::x86_64::*;
+    let r0 = _mm_loadu_si128(blk.as_ptr() as *const __m128i);
+    let r1 = _mm_loadu_si128(blk.as_ptr().add(4) as *const __m128i);
+    let r2 = _mm_loadu_si128(blk.as_ptr().add(8) as *const __m128i);
+    let r3 = _mm_loadu_si128(blk.as_ptr().add(12) as *const __m128i);
+    let (c0, c1, c2, c3) = transpose4_epi32(r0, r1, r2, r3);
+    let (t0, t1, t2, t3) = idct_butter4(c0, c1, c2, c3);
+    let (u0, u1, u2, u3) = transpose4_epi32(t0, t1, t2, t3);
+    let (v0, v1, v2, v3) = idct_butter4(u0, u1, u2, u3);
+    let bias = _mm_set1_epi32(32);
+    let y0 = _mm_srai_epi32(_mm_add_epi32(v0, bias), 6);
+    let y1 = _mm_srai_epi32(_mm_add_epi32(v1, bias), 6);
+    let y2 = _mm_srai_epi32(_mm_add_epi32(v2, bias), 6);
+    let y3 = _mm_srai_epi32(_mm_add_epi32(v3, bias), 6);
+    _mm_storeu_si128(blk.as_mut_ptr() as *mut __m128i, y0);
+    _mm_storeu_si128(blk.as_mut_ptr().add(4) as *mut __m128i, y1);
+    _mm_storeu_si128(blk.as_mut_ptr().add(8) as *mut __m128i, y2);
+    _mm_storeu_si128(blk.as_mut_ptr().add(12) as *mut __m128i, y3);
+}
+
 /// 4x4 Hadamard (the luma DC transform, both ways; raster).
 fn hadamard4(c: &[i32; 16]) -> [i32; 16] {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("sse2") {
+        // SAFETY: SSE2 present; c is 16 i32s for unaligned loads.
+        return unsafe { hadamard4_sse2(c) };
+    }
+    hadamard4_body(c)
+}
+
+fn hadamard4_body(c: &[i32; 16]) -> [i32; 16] {
     let mut f = [0i32; 16];
     for i in 0..4 {
         let (a, b, cc, d) = (c[i * 4], c[i * 4 + 1], c[i * 4 + 2], c[i * 4 + 3]);
@@ -216,6 +343,40 @@ fn hadamard4(c: &[i32; 16]) -> [i32; 16] {
         o[8 + j] = a - b - cc + d;
         o[12 + j] = a - b + cc - d;
     }
+    o
+}
+
+/// Hadamard 4-point on four columns: o0=a+b+c+d, o1=a+b-c-d, o2=a-b-c+d, o3=a-b+c-d.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn had_butter4(
+    a: std::arch::x86_64::__m128i, b: std::arch::x86_64::__m128i, c: std::arch::x86_64::__m128i, d: std::arch::x86_64::__m128i,
+) -> (std::arch::x86_64::__m128i, std::arch::x86_64::__m128i, std::arch::x86_64::__m128i, std::arch::x86_64::__m128i) {
+    use std::arch::x86_64::*;
+    let s01 = _mm_add_epi32(a, b);
+    let d01 = _mm_sub_epi32(a, b);
+    let s23 = _mm_add_epi32(c, d);
+    let d23 = _mm_sub_epi32(c, d);
+    (_mm_add_epi32(s01, s23), _mm_sub_epi32(s01, s23), _mm_sub_epi32(d01, d23), _mm_add_epi32(d01, d23))
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn hadamard4_sse2(c: &[i32; 16]) -> [i32; 16] {
+    use std::arch::x86_64::*;
+    let r0 = _mm_loadu_si128(c.as_ptr() as *const __m128i);
+    let r1 = _mm_loadu_si128(c.as_ptr().add(4) as *const __m128i);
+    let r2 = _mm_loadu_si128(c.as_ptr().add(8) as *const __m128i);
+    let r3 = _mm_loadu_si128(c.as_ptr().add(12) as *const __m128i);
+    let (c0, c1, c2, c3) = transpose4_epi32(r0, r1, r2, r3);
+    let (t0, t1, t2, t3) = had_butter4(c0, c1, c2, c3);
+    let (u0, u1, u2, u3) = transpose4_epi32(t0, t1, t2, t3);
+    let (y0, y1, y2, y3) = had_butter4(u0, u1, u2, u3);
+    let mut o = [0i32; 16];
+    _mm_storeu_si128(o.as_mut_ptr() as *mut __m128i, y0);
+    _mm_storeu_si128(o.as_mut_ptr().add(4) as *mut __m128i, y1);
+    _mm_storeu_si128(o.as_mut_ptr().add(8) as *mut __m128i, y2);
+    _mm_storeu_si128(o.as_mut_ptr().add(12) as *mut __m128i, y3);
     o
 }
 
@@ -5097,6 +5258,36 @@ mod tests {
             let want = satd4_body(&d);
             let got = unsafe { satd4_sse2(&d) };
             assert_eq!(want, got, "d={d:?}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn fdct_idct_hadamard_sse2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("sse2") {
+            return;
+        }
+        let patterns: [[i32; 16]; 5] = [
+            [0; 16],
+            [1; 16],
+            std::array::from_fn(|i| (i as i32 % 7) - 3),
+            std::array::from_fn(|i| ((i * 13) % 251) as i32 - 120),
+            [255, -255, 128, -128, 1, -1, 40, -40, 7, -7, 90, -90, 2, -2, 15, -15],
+        ];
+        for d in patterns {
+            let want_f = fdct4_body(&d);
+            let got_f = unsafe { fdct4_sse2(&d) };
+            assert_eq!(want_f, got_f, "fdct d={d:?}");
+            let want_h = hadamard4_body(&d);
+            let got_h = unsafe { hadamard4_sse2(&d) };
+            assert_eq!(want_h, got_h, "hadamard d={d:?}");
+            let mut want_i = d;
+            let mut got_i = d;
+            idct4_body(&mut want_i);
+            unsafe {
+                idct4_sse2(&mut got_i);
+            }
+            assert_eq!(want_i, got_i, "idct d={d:?}");
         }
     }
 
