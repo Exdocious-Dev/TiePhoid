@@ -2294,6 +2294,7 @@ mod tests {
     #[test]
     fn video_and_audio_sections_scroll_on_their_own() {
         let mut h = Harness::new();
+        h.ed.add_track(TrackKind::Video, "");
         for _ in 0..8 {
             h.ed.add_track(TrackKind::Audio, "");
         }
@@ -2333,6 +2334,7 @@ mod tests {
     #[test]
     fn divider_zoom_corner_and_add_track_buttons() {
         let mut h = Harness::new();
+        h.ed.add_track(TrackKind::Video, "");
         h.frame();
         let m = Metrics::new(1);
         let (hv, ha) = row_heights(&m, 1.0);

@@ -1304,15 +1304,7 @@ impl FrameSource for HwReader {
         HwReader::seek(self, t)
     }
     fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
-        // Export / compare paths want CPU planar; drop any DX↔GL token.
-        #[cfg(windows)]
-        {
-            Ok(HwReader::next(self)?.map(|(t, f, _)| (t, f)))
-        }
-        #[cfg(not(windows))]
-        {
-            HwReader::next(self)
-        }
+        Ok(HwReader::next(self)?.map(|(t, f, _)| (t, f)))
     }
 }
 

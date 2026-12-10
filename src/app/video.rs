@@ -565,7 +565,7 @@ impl Reader {
             #[cfg(windows)]
             Reader::Hw(r) => Ok(r.next()?.map(|(t, f, g)| (t, f, g.map(HwGpu::Nv12)))),
             #[cfg(not(windows))]
-            Reader::Hw(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
+            Reader::Hw(r) => Ok(r.next()?.map(|(t, f, _)| (t, f, None))),
             Reader::Own(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
             Reader::OwnHevc(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
             Reader::OwnVp9(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),

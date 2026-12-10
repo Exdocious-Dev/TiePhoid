@@ -78,6 +78,12 @@ pub fn sync_close() -> bool {
     SYNC_CLOSE.load(Ordering::SeqCst)
 }
 
+/// A decoded picture kept on the graphics card (see `dxgl`); nothing elsewhere.
+#[cfg(windows)]
+pub type Share = crate::platform::dxgl::Nv12Token;
+#[cfg(not(windows))]
+pub type Share = ();
+
 pub struct HwReader {
     #[cfg(windows)]
     inner: Ahead,
@@ -86,10 +92,7 @@ pub struct HwReader {
     /// late), so its times are moved onto the demuxer's (= ffmpeg's).
     shift: f64,
     /// The first frame, read at open to measure `shift`.
-    #[cfg(windows)]
-    pending: Option<(f64, Frame, Option<crate::platform::dxgl::Nv12Token>)>,
-    #[cfg(not(windows))]
-    pending: Option<(f64, Frame)>,
+    pending: Option<(f64, Frame, Option<Share>)>,
     /// Shared with the player worker: set on Player drop so `next` unblocks.
     cancel: Arc<AtomicBool>,
 }
@@ -116,7 +119,7 @@ fn first_video_time(path: &Path) -> Option<f64> {
 /// or that a seek is done.
 #[cfg(windows)]
 enum Msg {
-    Frame(Result<Option<(f64, Frame, Option<crate::platform::dxgl::Nv12Token>)>, String>),
+    Frame(Result<Option<(f64, Frame, Option<Share>)>, String>),
     Seeked(Result<(), String>),
 }
 
@@ -131,7 +134,7 @@ struct Ahead {
 
 #[cfg(windows)]
 impl Ahead {
-    fn open(path: &Path, w: usize, h: usize, cancel: Arc<AtomicBool>) -> Result<Ahead, String> {
+    fn open(path: &Path, w: usize, h: usize, cancel: Arc<AtomicBool>, share: bool) -> Result<Ahead, String> {
         let (seek_tx, seek_rx) = std::sync::mpsc::channel::<f64>();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(3);
         let (open_tx, open_rx) = std::sync::mpsc::channel::<Result<(), String>>();
@@ -141,7 +144,7 @@ impl Ahead {
             .name("tiephoid-hwdec".into())
             .spawn(move || {
                 // Opened here: the reader lives on this thread (its COM apartment).
-                let mut reader = match win::Reader::open(&path) {
+                let mut reader = match win::Reader::open(&path, share) {
                     Ok(r) => {
                         let _ = open_tx.send(Ok(()));
                         r
@@ -207,7 +210,7 @@ impl Ahead {
         Ok(Ahead { seek: seek_tx, rx, cancel })
     }
 
-    fn next(&mut self) -> Result<Option<(f64, Frame, Option<crate::platform::dxgl::Nv12Token>)>, String> {
+    fn next(&mut self) -> Result<Option<(f64, Frame, Option<Share>)>, String> {
         loop {
             if self.cancel.load(Ordering::Relaxed) {
                 return Err("hardware reader cancelled".into());
@@ -243,9 +246,10 @@ impl Ahead {
 }
 
 impl HwReader {
-    /// Open the first video stream of `path` for hardware decoding.
+    /// Open the first video stream of `path` for hardware decoding. Every frame
+    /// comes out with its picture in memory (exports, thumbnails, key frames).
     pub fn open(path: &Path, width: usize, height: usize) -> Result<HwReader, String> {
-        Self::open_cancel(path, width, height, Arc::new(AtomicBool::new(false)))
+        Self::open_with(path, width, height, Arc::new(AtomicBool::new(false)), false)
     }
 
     /// Same as [`open`], with a cancel flag the player Drop can flip so `next`
@@ -256,6 +260,11 @@ impl HwReader {
         height: usize,
         cancel: Arc<AtomicBool>,
     ) -> Result<HwReader, String> {
+        Self::open_with(path, width, height, cancel, true)
+    }
+
+    /// `share`: frames may stay on the graphics card (empty planes + a `Share`).
+    fn open_with(path: &Path, width: usize, height: usize, cancel: Arc<AtomicBool>, share: bool) -> Result<HwReader, String> {
         if !ENABLED.load(Ordering::Relaxed) {
             return Err("hardware decoding is turned off in Preferences".into());
         }
@@ -263,7 +272,7 @@ impl HwReader {
         reject_unsafe_h264(path)?;
         #[cfg(windows)]
         {
-            let inner = Ahead::open(path, width, height, cancel.clone())?;
+            let inner = Ahead::open(path, width, height, cancel.clone(), share)?;
             let mut r = HwReader { inner, shift: 0.0, pending: None, cancel };
             if let (Ok(Some((t, f, g))), Some(ours)) = (r.inner.next(), first_video_time(path)) {
                 let d = t - ours;
@@ -277,7 +286,7 @@ impl HwReader {
         #[cfg(not(windows))]
         {
             let _ = (path, width, height);
-            let _ = cancel;
+            let _ = (cancel, share);
             Err("hardware decoding is not available on this platform yet".into())
         }
     }
@@ -300,7 +309,7 @@ impl HwReader {
     /// The next decoded frame in display order: (presentation time, frame, optional DX↔GL token).
     /// None at the end of the stream.
     #[cfg(windows)]
-    pub fn next(&mut self) -> Result<Option<(f64, Frame, Option<crate::platform::dxgl::Nv12Token>)>, String> {
+    pub fn next(&mut self) -> Result<Option<(f64, Frame, Option<Share>)>, String> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("hardware reader cancelled".into());
         }
@@ -310,9 +319,9 @@ impl HwReader {
         Ok(self.inner.next()?.map(|(t, f, g)| (t - self.shift, f, g)))
     }
 
-    /// The next decoded frame in display order: (presentation time, frame).
+    /// The same (no hardware decoding here yet).
     #[cfg(not(windows))]
-    pub fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+    pub fn next(&mut self) -> Result<Option<(f64, Frame, Option<Share>)>, String> {
         Err("unavailable".into())
     }
 }
@@ -487,6 +496,8 @@ mod win {
         /// Decoded surface size (may be padded beyond the display size).
         coded: (usize, usize),
         stride: Option<usize>,
+        /// Frames may stay on the graphics card.
+        share: bool,
     }
 
     // The reader is created and used on one worker thread at a time.
@@ -539,10 +550,10 @@ mod win {
     impl Reader {
         /// Decoding on the graphics card (a Direct3D device for the decoder)
         /// when there is one; otherwise, or if that fails, as Windows can.
-        pub fn open(path: &Path) -> Result<Reader, String> {
+        pub fn open(path: &Path, share: bool) -> Result<Reader, String> {
             let _gate = super::HW_GATE.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(mgr) = dxgi_manager() {
-                match Self::open_with(path, Some(mgr)) {
+                match Self::open_with(path, Some(mgr), share) {
                     Ok(r) => return Ok(r),
                     Err(e) => {
                         if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
@@ -553,10 +564,10 @@ mod win {
             } else if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
                 eprintln!("dxgl: no DXGI manager");
             }
-            Self::open_with(path, None)
+            Self::open_with(path, None, share)
         }
 
-        fn open_with(path: &Path, d3d: Option<P>) -> Result<Reader, String> {
+        fn open_with(path: &Path, d3d: Option<P>, share: bool) -> Result<Reader, String> {
             use std::os::windows::ffi::OsStrExt;
             // SAFETY: pointers and handles used here are valid for this call and owned by this module.
             unsafe {
@@ -595,7 +606,7 @@ mod win {
                 let hr = MFCreateSourceReaderFromURL(url.as_ptr(), attrs, &mut reader);
                 release(attrs);
                 check(hr, "opening the file with Media Foundation")?;
-                let mut r = Reader { reader, coded: (0, 0), stride: None };
+                let mut r = Reader { reader, coded: (0, 0), stride: None, share };
                 let sel: unsafe extern "system" fn(P, u32, i32) -> HRESULT = method(reader, SR_SET_STREAM_SELECTION);
                 sel(reader, ALL_STREAMS, 0);
                 check(sel(reader, FIRST_VIDEO_STREAM, 1), "selecting the video stream")?;
@@ -754,8 +765,10 @@ mod win {
 
         // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
         unsafe fn sample_to_frame(&self, sample: P, w: usize, h: usize) -> Result<(super::Frame, Option<super::super::dxgl::Nv12Token>), String> {
-            if let Some((f, t)) = self.try_dxgi_gl(sample, w, h) {
-                return Ok((f, Some(t)));
+            if self.share {
+                if let Some((f, t)) = self.try_dxgi_gl(sample, w, h) {
+                    return Ok((f, Some(t)));
+                }
             }
             let conv: unsafe extern "system" fn(P, *mut P) -> HRESULT = method(sample, SAMPLE_CONVERT_TO_CONTIGUOUS);
             let mut buf: P = null_mut();
@@ -838,7 +851,7 @@ pub fn decode_one_nv12_token(
     h: usize,
 ) -> Result<Option<(Frame, crate::platform::dxgl::Nv12Token)>, String> {
     reject_unsafe_h264(path)?;
-    let mut r = win::Reader::open(path)?;
+    let mut r = win::Reader::open(path, true)?;
     match r.next(w, h)? {
         Some((_t, f, Some(tok))) => Ok(Some((f, tok))),
         Some(_) => Ok(None),

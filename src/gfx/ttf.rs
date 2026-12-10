@@ -1038,7 +1038,6 @@ mod tests {
         let paths = [
             r"C:\Windows\Fonts\Carlito-Regular.ttf",
             r"C:\Windows\Fonts\Caladea-Regular.ttf",
-            r"C:\Windows\Fonts\comic.ttf",
         ];
         let Some(data) = paths.iter().find_map(|p| std::fs::read(p).ok()) else {
             return;

@@ -1447,6 +1447,29 @@ impl<'a> Fd<'a> {
             above_part: (*mut u8, usize),
             above_segp: (*mut u8, usize),
         }
+        /// A tile's decoder working in the parent's buffers: they are taken out again, not freed.
+        struct Lent<'a>(Fd<'a>);
+        impl Drop for Lent<'_> {
+            fn drop(&mut self) {
+                use std::mem::{forget, take};
+                let w = &mut self.0;
+                for i in 0..3 {
+                    forget(take(&mut w.pic.planes[i]));
+                    forget(take(&mut w.above_nz[i]));
+                }
+                forget(take(&mut w.mi_sizes));
+                forget(take(&mut w.skips));
+                forget(take(&mut w.tx_sizes));
+                forget(take(&mut w.y_modes));
+                forget(take(&mut w.seg_ids));
+                forget(take(&mut w.ref_frames));
+                forget(take(&mut w.interp_filters));
+                forget(take(&mut w.sub_mvs));
+                forget(take(&mut w.sub_modes));
+                forget(take(&mut w.above_part));
+                forget(take(&mut w.above_segp));
+            }
+        }
         // SAFETY: each tile column writes only its own MI/x range; threads join before reuse.
         unsafe impl Send for Share {}
         unsafe impl Sync for Share {}
@@ -1488,8 +1511,11 @@ impl<'a> Fd<'a> {
                 let tile_data = &data[p0..p0 + sz];
                 let share = &share;
                 handles.push(s.spawn(move || -> Result<Box<Counts>, String> {
-                    let mut w = Fd::new(h, p, refs, prev_mvs, prev_refs, prev_seg);
-                    // Point every shared buffer at the parent frame; forget the worker copies.
+                    // (Its Drop gives the parent's buffers back however the tile ends: a damaged
+                    // tile's error or panic must not free them.)
+                    let mut guard = Lent(Fd::new(h, p, refs, prev_mvs, prev_refs, prev_seg));
+                    let w = &mut guard.0;
+                    // Point every shared buffer at the parent frame; free the worker's copies.
                     for i in 0..3 {
                         let (ptr, len, cap) = share.planes[i];
                         let own = std::mem::replace(&mut w.pic.planes[i], unsafe { Vec::from_raw_parts(ptr, len, cap) });
@@ -1525,23 +1551,7 @@ impl<'a> Fd<'a> {
                         drop(own);
                     }
                     w.decode_one_tile(tile_data, row_start, row_end, col_start, col_end)?;
-                    // Detach shared buffers so Drop does not free the parent frame.
-                    for i in 0..3 {
-                        std::mem::forget(std::mem::take(&mut w.pic.planes[i]));
-                        std::mem::forget(std::mem::take(&mut w.above_nz[i]));
-                    }
-                    std::mem::forget(std::mem::take(&mut w.mi_sizes));
-                    std::mem::forget(std::mem::take(&mut w.skips));
-                    std::mem::forget(std::mem::take(&mut w.tx_sizes));
-                    std::mem::forget(std::mem::take(&mut w.y_modes));
-                    std::mem::forget(std::mem::take(&mut w.seg_ids));
-                    std::mem::forget(std::mem::take(&mut w.ref_frames));
-                    std::mem::forget(std::mem::take(&mut w.interp_filters));
-                    std::mem::forget(std::mem::take(&mut w.sub_mvs));
-                    std::mem::forget(std::mem::take(&mut w.sub_modes));
-                    std::mem::forget(std::mem::take(&mut w.above_part));
-                    std::mem::forget(std::mem::take(&mut w.above_segp));
-                    Ok(w.c)
+                    Ok(std::mem::take(&mut w.c))
                 }));
             }
             for h in handles {
@@ -3868,6 +3878,33 @@ fn filter_sample(buf: &mut [u16], idx: usize, step: usize, limit: i32, blimit: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A damaged picture cut into tiles (each on a thread of its own) is an error or noise,
+    /// never a crash. (tests/fixtures/vp9_tiles.webm: ffmpeg -f lavfi -i testsrc2=s=512x64:r=10
+    /// -frames:v 2 -pix_fmt yuv420p -c:v libvpx-vp9 -tile-columns 1 -b:v 200k.)
+    #[test]
+    fn damaged_tiles_never_crash() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/vp9_tiles.webm");
+        let mut dmx = crate::media::open(&p).unwrap();
+        let mut packets = Vec::new();
+        while let Ok(Some(p)) = dmx.next_packet() {
+            packets.push(p.data.to_vec());
+        }
+        assert_eq!(packets.len(), 2);
+        let mut d = Vp9Decoder::new();
+        assert_eq!(d.decode(&packets[0]).unwrap().len(), 1);
+        let mut tile_errors = 0;
+        for i in 0..packets[0].len() {
+            let mut bad = packets[0].clone();
+            bad[i] ^= 0x80;
+            let mut d = Vp9Decoder::new();
+            if d.decode(&bad).is_err_and(|e| e.contains("marker bit")) {
+                tile_errors += 1;
+            }
+        }
+        // The compressed header's marker bit, and each tile's.
+        assert_eq!(tile_errors, 3, "the file has two tiles");
+    }
 
     #[test]
     fn dct_matches_its_definition_for_a_dc_block() {

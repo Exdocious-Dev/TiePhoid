@@ -4,6 +4,9 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** a damaged VP9 video made of tiles could crash the program.
+- **Fixed:** the Linux version builds again.
+- **Changed:** the preview no longer draws the graphics card's decoder pictures directly (off for now: it could show wrong frames and stop exports).
 - **Changed:** own H.264 encoder 8×8 inverse DCT uses SSE2 for the column stage.
 - **Changed:** AV1 distance-weighted compound rows use AVX2 (8-wide) when width ≥ 8.
 - **Changed:** own H.264 encoder 4×4 forward/inverse DCT and luma DC Hadamard use SSE2.

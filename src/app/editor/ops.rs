@@ -1754,6 +1754,7 @@ mod tests {
     #[test]
     fn moving_to_another_track_of_the_same_kind() {
         let (mut e, _va, vb) = two_clips();
+        e.add_track(TrackKind::Video, "Overlay");
         let v1 = e.clip(vb).unwrap().track;
         let orig = e.clips_of(&e.whole_groups(&[vb]));
         // V2 is the row above V1 (one index lower). At 0:00 the linked audio

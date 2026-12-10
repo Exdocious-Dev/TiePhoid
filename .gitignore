@@ -1,4 +1,5 @@
 /target
+/target-*
 
 # Internal: kept on this PC only, never on GitHub
 /CLAUDE.md

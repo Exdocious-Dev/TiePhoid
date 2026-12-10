@@ -330,6 +330,12 @@ unsafe fn open_dx_interop(
     load: &dyn Fn(&str) -> *const c_void,
     renderer: &mut super::gl::GlRenderer,
 ) -> (*mut c_void, Option<unsafe extern "system" fn(*mut c_void) -> i32>) {
+    // Off unless asked for (TIEPHOID_DXGL=1): showing the decoder's own textures isn't safe
+    // yet (frames may be reused before they are drawn). The preview uploads them instead.
+    if std::env::var_os("TIEPHOID_DXGL").is_none() {
+        renderer.dx_interop = false;
+        renderer.name = renderer.name.replace(", DX interop", "");
+    }
     if !renderer.dx_interop {
         return (null_mut(), None);
     }
