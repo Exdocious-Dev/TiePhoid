@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** Media Preview solid green wash on first scrub/frame — NV12 share no longer draws until Y+UV are uploaded; Arc UV read uses NV12 staging (R8/RG8 plane copies left chroma at zero → BT.709 green); empty UV falls back to neutral chroma. CPU path unchanged.
 - **Added:** Area tool drag marquee selects social and normal keyframes (highlight); Delete removes the set; Alt+click still removes one key. Empty span still flags a cut area.
 - **Added:** Titles banner bar on the timeline (like Areas / Captions): bar height, overlapping titles stack; hidden until the first title; no Titles video track (Main only).
 - **Fixed:** section Bar height chevrons (Areas, Captions, Titles) always stay the small collapsed size — no grow when expanded.

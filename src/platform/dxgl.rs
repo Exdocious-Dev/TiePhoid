@@ -17,7 +17,7 @@ use std::ffi::c_void;
 #[cfg(test)]
 use std::ffi::CString;
 use std::ptr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// Result of a one-shot register / lock / unlock / unregister smoke.
@@ -106,6 +106,9 @@ pub fn detach() {
 /// GL texture ids (Y R8, UV RG8) for a token, after locking the DX objects.
 /// Call [`unlock_draw`] when finished sampling. Must run on the GL thread.
 ///
+/// Returns `None` until Y+UV have been uploaded at least once for this slot
+/// generation — empty/zero UV through `FS_NV12` paints solid BT.709 green.
+///
 /// Never call WGL/D3D while holding `BRIDGE`: the decode thread takes that
 /// mutex around slot setup and uses the same D3D device for copies — holding
 /// both deadlocks the D3D11 multithread lock against interop register/lock.
@@ -132,7 +135,7 @@ pub fn lock_draw(token: &Nv12Token) -> Option<(u32, u32, u32, u32)> {
             eprintln!("dxgl: register_slot_gl done");
         }
     }
-    let (dx_device, d3d, ctx, fns, mut objs, gl_y, gl_uv, pending_src, pending_slice, w, h) = {
+    let (dx_device, d3d, ctx, fns, mut objs, gl_y, gl_uv, pending_src, pending_slice, w, h, already_ready) = {
         let mut g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
         let b = g.as_mut()?;
         let slot = b.slots.get_mut(i)?;
@@ -155,41 +158,62 @@ pub fn lock_draw(token: &Nv12Token) -> Option<(u32, u32, u32, u32)> {
             slice,
             slot.w,
             slot.h,
+            slot.pixels_ready.load(Ordering::Acquire),
         )
     };
+    // Nothing to show yet and no pending upload → skip (black hole, not green).
+    if pending_src.is_null() && !already_ready {
+        return None;
+    }
     // SAFETY: lock empty registered textures (Arc hangs if D3D wrote them first),
     // then upload pending MF pixels with glTexSubImage2D while locked.
     if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
         eprintln!("dxgl: lock empty share…");
     }
-    let _dx = DX_GATE.lock().unwrap_or_else(|e| e.into_inner());
-    unsafe {
-        if (fns.lock)(dx_device, 1, objs.as_mut_ptr()) == 0 {
-            if !pending_src.is_null() {
-                mfcom::release(pending_src);
-            }
-            return None;
-        }
-        if (fns.lock)(dx_device, 1, objs[1..].as_mut_ptr()) == 0 {
-            let _ = (fns.unlock)(dx_device, 1, objs.as_mut_ptr());
-            if !pending_src.is_null() {
-                mfcom::release(pending_src);
-            }
-            return None;
-        }
-        if !pending_src.is_null() {
-            if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
-                eprintln!("dxgl: GL upload while locked…");
-            }
-            if !gl_upload_from_mf(d3d, ctx, &fns, pending_src, pending_slice, gl_y, gl_uv, w, h) {
-                let _ = (fns.unlock)(dx_device, 1, objs.as_mut_ptr());
-                let _ = (fns.unlock)(dx_device, 1, objs[1..].as_mut_ptr());
-                mfcom::release(pending_src);
+    let uploaded = {
+        let _dx = DX_GATE.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: WGL lock + optional MF→GL upload; DX_GATE serialises D3D/WGL.
+        unsafe {
+            if (fns.lock)(dx_device, 1, objs.as_mut_ptr()) == 0 {
+                if !pending_src.is_null() {
+                    mfcom::release(pending_src);
+                }
                 return None;
             }
-            mfcom::release(pending_src);
-            if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
-                eprintln!("dxgl: GL upload ok");
+            if (fns.lock)(dx_device, 1, objs[1..].as_mut_ptr()) == 0 {
+                let _ = (fns.unlock)(dx_device, 1, objs.as_mut_ptr());
+                if !pending_src.is_null() {
+                    mfcom::release(pending_src);
+                }
+                return None;
+            }
+            if !pending_src.is_null() {
+                if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+                    eprintln!("dxgl: GL upload while locked…");
+                }
+                if !gl_upload_from_mf(d3d, ctx, &fns, pending_src, pending_slice, gl_y, gl_uv, w, h) {
+                    let _ = (fns.unlock)(dx_device, 1, objs.as_mut_ptr());
+                    let _ = (fns.unlock)(dx_device, 1, objs[1..].as_mut_ptr());
+                    mfcom::release(pending_src);
+                    return None;
+                }
+                mfcom::release(pending_src);
+                if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+                    eprintln!("dxgl: GL upload ok");
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }; // DX_GATE released; WGL objects stay locked until unlock_draw.
+    if uploaded {
+        let g = BRIDGE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(b) = g.as_ref() {
+            if let Some(slot) = b.slots.get(i) {
+                if slot.gen == token.gen {
+                    slot.pixels_ready.store(true, Ordering::Release);
+                }
             }
         }
     }
@@ -271,6 +295,8 @@ unsafe fn register_slot_gl(i: usize, gen: u64) -> bool {
 /// MF NV12 → staging Map → `glTexSubImage2D` into locked WGL share textures.
 /// Arc hangs `wglDXLockObjectsNV` after any D3D write into a registered share tex,
 /// so pixels enter through GL while the objects are locked.
+///
+/// UV must be real (or neutral 128): empty UV + dim Y through `FS_NV12` is solid green.
 unsafe fn gl_upload_from_mf(
     d3d: P,
     ctx: P,
@@ -286,74 +312,169 @@ unsafe fn gl_upload_from_mf(
     let copy: unsafe extern "system" fn(P, P, u32, u32, u32, u32, P, u32, *const D3d11Box) = mfcom::method(ctx, 46);
     let map: unsafe extern "system" fn(P, P, u32, u32, u32, *mut MappedSub) -> i32 = mfcom::method(ctx, 14);
     let unmap: unsafe extern "system" fn(P, P, u32) = mfcom::method(ctx, 15);
-    let staging = |w: u32, h: u32, format: u32| -> P {
-        let desc = D3d11Texture2dDesc {
-            width: w,
-            height: h,
+    let desc = tex2d_desc(src);
+    let mips = desc.mip_levels.max(1);
+    let arrays = desc.array_size.max(1);
+    // Y = D3D11CalcSubresource(0, slice, mips); UV plane is + ArraySize*MipLevels.
+    let y_sub = slice.saturating_mul(mips);
+    let uv_sub = y_sub.saturating_add(arrays.saturating_mul(mips));
+    if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+        eprintln!(
+            "dxgl: upload src {}x{} fmt={} arr={} mips={} slice={} y_sub={} uv_sub={} dest {}x{}",
+            desc.width, desc.height, desc.format, arrays, mips, slice, y_sub, uv_sub, w, h
+        );
+    }
+    let staging = |width: u32, height: u32, format: u32| -> P {
+        let d = D3d11Texture2dDesc {
+            width,
+            height,
             mip_levels: 1,
             array_size: 1,
             format,
             sample_count: 1,
             sample_quality: 0,
-            usage: 3,
+            usage: 3, // D3D11_USAGE_STAGING
             bind_flags: 0,
-            cpu_access: 0x20000,
+            cpu_access: 0x20000, // D3D11_CPU_ACCESS_READ
             misc_flags: 0,
         };
         let mut t: P = ptr::null_mut();
-        if create(d3d, &desc, ptr::null(), &mut t) < 0 {
+        if create(d3d, &d, ptr::null(), &mut t) < 0 {
             ptr::null_mut()
         } else {
             t
         }
     };
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-    let sy = staging(w, h, DXGI_FORMAT_R8_UNORM);
-    let suv = staging(cw, ch, DXGI_FORMAT_R8G8_UNORM);
-    if sy.is_null() || suv.is_null() {
-        if !sy.is_null() {
+    // Path A: NV12 staging, Map Y (sub 0); UV follows in the same map on some drivers,
+    // else Map subresource 1. Path B: R8 + RG8 plane copies.
+    let tw = desc.width.max(w).max(2);
+    let th = desc.height.max(h).max(2);
+    let from_nv12 = (|| -> Option<(Vec<u8>, Vec<u8>)> {
+        let sn = staging(tw, th, DXGI_FORMAT_NV12);
+        if sn.is_null() {
+            return None;
+        }
+        // Copy the whole array-slice NV12 into staging (Y subresource + UV subresource).
+        copy(ctx, sn, 0, 0, 0, 0, src, y_sub, ptr::null());
+        copy(ctx, sn, 1, 0, 0, 0, src, uv_sub, ptr::null());
+        let mut my = MappedSub { p: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+        if map(ctx, sn, 0, 1, 0, &mut my) < 0 || my.p.is_null() || my.row_pitch == 0 {
+            mfcom::release(sn);
+            return None;
+        }
+        let mut ybuf = vec![0u8; (w * h) as usize];
+        for r in 0..h as usize {
+            let src_row = std::slice::from_raw_parts(my.p.add(r * my.row_pitch as usize), w as usize);
+            ybuf[r * w as usize..(r + 1) * w as usize].copy_from_slice(src_row);
+        }
+        // Contiguous NV12: UV starts after coded height rows of Y.
+        let uv_from_y_map = {
+            let uv0 = (my.row_pitch as usize).saturating_mul(th as usize);
+            let need = (my.row_pitch as usize).saturating_mul(ch as usize);
+            // DepthPitch often spans Y+UV; if not, fall through to Map(1).
+            let ok = !my.p.is_null() && (my.depth_pitch as usize >= uv0 + need || need == 0);
+            if ok {
+                let mut uvbuf = vec![0u8; (cw * ch * 2) as usize];
+                for r in 0..ch as usize {
+                    let row = std::slice::from_raw_parts(my.p.add(uv0 + r * my.row_pitch as usize), (cw * 2) as usize);
+                    uvbuf[r * (cw as usize) * 2..(r + 1) * (cw as usize) * 2].copy_from_slice(row);
+                }
+                Some(uvbuf)
+            } else {
+                None
+            }
+        };
+        unmap(ctx, sn, 0);
+        let uvbuf = if let Some(u) = uv_from_y_map {
+            u
+        } else {
+            let mut muv = MappedSub { p: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+            if map(ctx, sn, 1, 1, 0, &mut muv) < 0 || muv.p.is_null() {
+                mfcom::release(sn);
+                return None;
+            }
+            let mut uvbuf = vec![0u8; (cw * ch * 2) as usize];
+            for r in 0..ch as usize {
+                let src_row = std::slice::from_raw_parts(muv.p.add(r * muv.row_pitch as usize), (cw * 2) as usize);
+                uvbuf[r * (cw as usize) * 2..(r + 1) * (cw as usize) * 2].copy_from_slice(src_row);
+            }
+            unmap(ctx, sn, 1);
+            uvbuf
+        };
+        mfcom::release(sn);
+        Some((ybuf, uvbuf))
+    })();
+    let (ybuf, mut uvbuf) = if let Some(v) = from_nv12 {
+        if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+            eprintln!("dxgl: upload via NV12 staging");
+        }
+        v
+    } else {
+        let sy = staging(w, h, DXGI_FORMAT_R8_UNORM);
+        let suv = staging(cw, ch, DXGI_FORMAT_R8G8_UNORM);
+        if sy.is_null() || suv.is_null() {
+            if !sy.is_null() {
+                mfcom::release(sy);
+            }
+            if !suv.is_null() {
+                mfcom::release(suv);
+            }
+            return false;
+        }
+        let box_y = D3d11Box { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
+        let box_uv = D3d11Box { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
+        copy(ctx, sy, 0, 0, 0, 0, src, y_sub, &box_y);
+        copy(ctx, suv, 0, 0, 0, 0, src, uv_sub, &box_uv);
+        let mut my = MappedSub { p: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+        if map(ctx, sy, 0, 1, 0, &mut my) < 0 || my.p.is_null() {
             mfcom::release(sy);
-        }
-        if !suv.is_null() {
             mfcom::release(suv);
+            return false;
         }
-        return false;
-    }
-    let array_size = tex2d_array_size(src).max(1);
-    let box_y = D3d11Box { left: 0, top: 0, front: 0, right: w, bottom: h, back: 1 };
-    let box_uv = D3d11Box { left: 0, top: 0, front: 0, right: cw, bottom: ch, back: 1 };
-    copy(ctx, sy, 0, 0, 0, 0, src, slice, &box_y);
-    copy(ctx, suv, 0, 0, 0, 0, src, slice + array_size, &box_uv);
-    let mut my = MappedSub { p: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
-    if map(ctx, sy, 0, 1, 0, &mut my) < 0 || my.p.is_null() {
+        let mut ybuf = vec![0u8; (w * h) as usize];
+        for r in 0..h as usize {
+            let src_row = std::slice::from_raw_parts(my.p.add(r * my.row_pitch as usize), w as usize);
+            ybuf[r * w as usize..(r + 1) * w as usize].copy_from_slice(src_row);
+        }
+        unmap(ctx, sy, 0);
+        let mut muv = MappedSub { p: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
+        if map(ctx, suv, 0, 1, 0, &mut muv) < 0 || muv.p.is_null() {
+            mfcom::release(sy);
+            mfcom::release(suv);
+            return false;
+        }
+        let mut uvbuf = vec![0u8; (cw * ch * 2) as usize];
+        for r in 0..ch as usize {
+            let src_row = std::slice::from_raw_parts(muv.p.add(r * muv.row_pitch as usize), (cw * 2) as usize);
+            uvbuf[r * (cw as usize) * 2..(r + 1) * (cw as usize) * 2].copy_from_slice(src_row);
+        }
+        unmap(ctx, suv, 0);
         mfcom::release(sy);
         mfcom::release(suv);
-        return false;
+        if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+            eprintln!("dxgl: upload via R8/RG8 staging");
+        }
+        (ybuf, uvbuf)
+    };
+    // Guard: zero UV + non-trivial Y is the green-wash signature — use neutral chroma.
+    let y_mean = ybuf.iter().map(|&b| b as u64).sum::<u64>() / ybuf.len().max(1) as u64;
+    let uv_sum: u64 = uvbuf.iter().map(|&b| b as u64).sum();
+    if y_mean > 8 && uv_sum == 0 {
+        if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+            eprintln!("dxgl: UV plane empty (y_mean={y_mean}); neutral chroma");
+        }
+        for b in &mut uvbuf {
+            *b = 128;
+        }
+    } else if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
+        let uv_mean = uv_sum / uvbuf.len().max(1) as u64;
+        eprintln!("dxgl: y_mean={y_mean} uv_mean={uv_mean}");
     }
-    let mut ybuf = vec![0u8; (w * h) as usize];
-    for r in 0..h as usize {
-        let src_row = std::slice::from_raw_parts(my.p.add(r * my.row_pitch as usize), w as usize);
-        ybuf[r * w as usize..(r + 1) * w as usize].copy_from_slice(src_row);
-    }
-    unmap(ctx, sy, 0);
     (fns.gl_bind)(GL_TEXTURE_2D, gl_y);
     (fns.gl_tex_sub)(GL_TEXTURE_2D, 0, 0, 0, w as i32, h as i32, GL_RED, GL_UNSIGNED_BYTE, ybuf.as_ptr() as *const c_void);
-    let mut muv = MappedSub { p: ptr::null_mut(), row_pitch: 0, depth_pitch: 0 };
-    if map(ctx, suv, 0, 1, 0, &mut muv) < 0 || muv.p.is_null() {
-        mfcom::release(sy);
-        mfcom::release(suv);
-        return false;
-    }
-    let mut uvbuf = vec![0u8; (cw * ch * 2) as usize];
-    for r in 0..ch as usize {
-        let src_row = std::slice::from_raw_parts(muv.p.add(r * muv.row_pitch as usize), (cw * 2) as usize);
-        uvbuf[r * (cw as usize) * 2..(r + 1) * (cw as usize) * 2].copy_from_slice(src_row);
-    }
-    unmap(ctx, suv, 0);
     (fns.gl_bind)(GL_TEXTURE_2D, gl_uv);
     (fns.gl_tex_sub)(GL_TEXTURE_2D, 0, 0, 0, cw as i32, ch as i32, GL_RG, GL_UNSIGNED_BYTE, uvbuf.as_ptr() as *const c_void);
-    mfcom::release(sy);
-    mfcom::release(suv);
     true
 }
 
@@ -478,6 +599,8 @@ struct Slot {
     /// MF NV12 texture held until after WGL register (copy-before-register hangs Lock on Arc).
     pending_src: P,
     pending_slice: u32,
+    /// True after a successful Y+UV `gl_upload_from_mf` for this generation.
+    pixels_ready: std::sync::atomic::AtomicBool,
 }
 
 impl Slot {
@@ -496,6 +619,7 @@ impl Slot {
             handle_uv: ptr::null_mut(),
             pending_src: ptr::null_mut(),
             pending_slice: 0,
+            pixels_ready: AtomicBool::new(false),
         }
     }
 }
@@ -554,6 +678,7 @@ impl Bridge {
             s.pending_src = ptr::null_mut();
             s.pending_slice = 0;
         }
+        s.pixels_ready.store(false, Ordering::Release);
         s.live = false;
         s.refs = 0;
         s.w = 0;
@@ -599,6 +724,7 @@ impl Bridge {
             handle_uv: ptr::null_mut(),
             pending_src: ptr::null_mut(),
             pending_slice: 0,
+            pixels_ready: AtomicBool::new(false),
         };
         true
     }
@@ -627,6 +753,7 @@ impl Bridge {
         addref(src);
         s.pending_src = src;
         s.pending_slice = slice;
+        s.pixels_ready.store(false, Ordering::Release);
         s.refs = 1;
         Some((i, s.gen))
     }
@@ -676,6 +803,7 @@ struct D3d11Texture2dDesc {
 
 const DXGI_FORMAT_R8_UNORM: u32 = 61;
 const DXGI_FORMAT_R8G8_UNORM: u32 = 49;
+const DXGI_FORMAT_NV12: u32 = 103;
 const GL_TEXTURE_2D: u32 = 0x0DE1;
 const GL_R8: i32 = 0x8229;
 const GL_RG8: i32 = 0x822B;
@@ -698,13 +826,13 @@ unsafe fn immediate_context(d3d: P) -> P {
     ctx
 }
 
-/// `ID3D11Texture2D::GetDesc` → `ArraySize` (NV12 UV plane offset).
-unsafe fn tex2d_array_size(tex: P) -> u32 {
+/// `ID3D11Texture2D::GetDesc`.
+unsafe fn tex2d_desc(tex: P) -> D3d11Texture2dDesc {
     // GetDesc = vtable 10 on ID3D11Texture2D.
     let get: unsafe extern "system" fn(P, *mut D3d11Texture2dDesc) = mfcom::method(tex, 10);
     let mut desc = std::mem::zeroed::<D3d11Texture2dDesc>();
     get(tex, &mut desc);
-    desc.array_size
+    desc
 }
 
 unsafe fn create_tex(d3d: P, w: u32, h: u32, format: u32) -> P {
@@ -747,7 +875,14 @@ unsafe fn alloc_gl_tex(fns: &InteropFns, id: u32, w: u32, h: u32, internal: i32,
     (fns.gl_tex_param)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     (fns.gl_tex_param)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     (fns.gl_tex_param)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    (fns.gl_tex_image)(GL_TEXTURE_2D, 0, internal, w as i32, h as i32, 0, format, GL_UNSIGNED_BYTE, ptr::null());
+    // UV (RG8): seed neutral chroma (128,128) so a missed upload cannot paint BT.709 green.
+    if format == GL_RG {
+        let n = (w as usize).saturating_mul(h as usize).saturating_mul(2);
+        let neutral = vec![128u8; n];
+        (fns.gl_tex_image)(GL_TEXTURE_2D, 0, internal, w as i32, h as i32, 0, format, GL_UNSIGNED_BYTE, neutral.as_ptr() as *const c_void);
+    } else {
+        (fns.gl_tex_image)(GL_TEXTURE_2D, 0, internal, w as i32, h as i32, 0, format, GL_UNSIGNED_BYTE, ptr::null());
+    }
 }
 
 #[repr(C)]
