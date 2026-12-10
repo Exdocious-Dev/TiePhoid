@@ -2492,8 +2492,8 @@ unsafe fn block_inter_prediction_avx2(
     }
 }
 
-/// Scaled (or anisotropically stepped) inter: per-column horizontal gather is scalar;
-/// the vertical 8-tap across contiguous `tmp` rows uses AVX2.
+/// Scaled (or anisotropically stepped) inter: horizontal gathers eight columns
+/// when every tap window sits inside the plane; vertical 8-tap uses AVX2 across `tmp`.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
@@ -2508,6 +2508,40 @@ unsafe fn scaled_h_mac8(row: &[u16], base: usize, filter: &[i16; 8]) -> i32 {
     let s2 = _mm_add_epi32(prod, hi);
     let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0b01_01_01_01));
     _mm_cvtsi128_si32(s1)
+}
+
+/// Eight independent columns: gather taps by column base, MAC with per-column filters.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn scaled_h_cols8(row: &[u16], bases: [usize; 8], filters: [&[i16; 8]; 8], r0: i32, round0: u32, out: &mut [i32]) {
+    use std::arch::x86_64::*;
+    let mut acc = _mm256_set1_epi32(r0);
+    for t in 0..8 {
+        // set_epi32 is high→low; out[0] is the lowest lane.
+        let samp = _mm256_set_epi32(
+            row[bases[7] + t] as i32,
+            row[bases[6] + t] as i32,
+            row[bases[5] + t] as i32,
+            row[bases[4] + t] as i32,
+            row[bases[3] + t] as i32,
+            row[bases[2] + t] as i32,
+            row[bases[1] + t] as i32,
+            row[bases[0] + t] as i32,
+        );
+        let f = _mm256_set_epi32(
+            filters[7][t] as i32,
+            filters[6][t] as i32,
+            filters[5][t] as i32,
+            filters[4][t] as i32,
+            filters[3][t] as i32,
+            filters[2][t] as i32,
+            filters[1][t] as i32,
+            filters[0][t] as i32,
+        );
+        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(samp, f));
+    }
+    let shifted = _mm256_srav_epi32(acc, _mm256_set1_epi32(round0 as i32));
+    _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, shifted);
 }
 
 unsafe fn block_inter_prediction_scaled_avx2(
@@ -2543,7 +2577,28 @@ unsafe fn block_inter_prediction_scaled_avx2(
     for r in 0..inter_h {
         let ry = (y0 + r as i64).clamp(0, last_y) as usize;
         let row = &data[ry * stride..];
-        for c in 0..w {
+        let mut c = 0;
+        while c < w {
+            if c + 8 <= w {
+                let mut bases = [0usize; 8];
+                let mut filters: [&[i16; 8]; 8] = [&SUBPEL_FILTERS[0][0]; 8];
+                let mut all_in = true;
+                for i in 0..8 {
+                    let p = x + x_step * (c + i) as i64;
+                    filters[i] = &SUBPEL_FILTERS[fx_idx][((p >> 6) & 15) as usize];
+                    if h_inside(p) {
+                        bases[i] = ((p >> 10) - 3) as usize;
+                    } else {
+                        all_in = false;
+                        break;
+                    }
+                }
+                if all_in {
+                    scaled_h_cols8(row, bases, filters, r0, round0, &mut tmp[r * w + c..r * w + c + 8]);
+                    c += 8;
+                    continue;
+                }
+            }
             let p = x + x_step * c as i64;
             let filter = &SUBPEL_FILTERS[fx_idx][((p >> 6) & 15) as usize];
             let s = if h_inside(p) {
@@ -2558,6 +2613,7 @@ unsafe fn block_inter_prediction_scaled_avx2(
                 s
             };
             tmp[r * w + c] = (s + r0) >> round0;
+            c += 1;
         }
     }
     let r1v = _mm256_set1_epi32(r1);

@@ -1478,6 +1478,38 @@ unsafe fn sad16_sse2(cur: &[u8], cw: usize, pred: &[u8; 256], x0: usize, y0: usi
     sad_fold_m128(sum)
 }
 
+/// In-bounds 8×8 chroma bilinear (8.4.2.2.2) with fixed eighth-sample weights.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn chroma_bilinear_sse2(d: &[u8], stride: usize, cx: usize, cy: usize, wa: u32, wb: u32, wc: u32, wd: u32, out: &mut [u8; 64]) {
+    use std::arch::x86_64::*;
+    let vwa = _mm_set1_epi16(wa as i16);
+    let vwb = _mm_set1_epi16(wb as i16);
+    let vwc = _mm_set1_epi16(wc as i16);
+    let vwd = _mm_set1_epi16(wd as i16);
+    let rnd = _mm_set1_epi16(32);
+    let zero = _mm_setzero_si128();
+    for y in 0..8 {
+        let top = d.as_ptr().add((cy + y) * stride + cx);
+        let bot = d.as_ptr().add((cy + y + 1) * stride + cx);
+        // 8+1 samples; load 16 bytes (plane rows are ≥9 inside).
+        let t = _mm_loadu_si128(top as *const __m128i);
+        let b = _mm_loadu_si128(bot as *const __m128i);
+        let t0 = _mm_unpacklo_epi8(t, zero); // top[0..7] as u16
+        let t1 = _mm_unpacklo_epi8(_mm_srli_si128(t, 1), zero); // top[1..8]
+        let b0 = _mm_unpacklo_epi8(b, zero);
+        let b1 = _mm_unpacklo_epi8(_mm_srli_si128(b, 1), zero);
+        let mut acc = rnd;
+        acc = _mm_add_epi16(acc, _mm_mullo_epi16(t0, vwa));
+        acc = _mm_add_epi16(acc, _mm_mullo_epi16(t1, vwb));
+        acc = _mm_add_epi16(acc, _mm_mullo_epi16(b0, vwc));
+        acc = _mm_add_epi16(acc, _mm_mullo_epi16(b1, vwd));
+        let shifted = _mm_srli_epi16(acc, 6);
+        let packed = _mm_packus_epi16(shifted, zero);
+        _mm_storel_epi64(out.as_mut_ptr().add(y * 8) as *mut __m128i, packed);
+    }
+}
+
 const LOG2_MAX_FRAME_NUM: u32 = 16;
 
 impl Encoder {
@@ -3304,6 +3336,14 @@ impl Encoder {
                 let wb = fx * (8 - fy);
                 let wc = (8 - fx) * fy;
                 let wd = fx * fy;
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("sse2") {
+                    // SAFETY: SSE2 checked; top/bot rows have +9 samples inside the plane.
+                    unsafe {
+                        chroma_bilinear_sse2(&r.d, r.w, cx as usize, cy as usize, wa, wb, wc, wd, out);
+                    }
+                    continue;
+                }
                 for y in 0..8 {
                     let top = &r.d[(cy as usize + y) * r.w + cx as usize..(cy as usize + y) * r.w + cx as usize + 9];
                     let bot = &r.d[(cy as usize + y + 1) * r.w + cx as usize..(cy as usize + y + 1) * r.w + cx as usize + 9];
@@ -4784,5 +4824,43 @@ mod tests {
         // 1 010 011 011 101 1 + padding
         assert_eq!(w.into_bytes(), vec![0b1010_0110, 0b1110_1100]);
         assert_eq!(nal(3, 5, &[0, 0, 1, 0, 0, 0]), vec![0x65, 0, 0, 3, 1, 0, 0, 3, 0]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn chroma_bilinear_sse2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("sse2") {
+            return;
+        }
+        let w = 32usize;
+        let mut d = vec![0u8; w * w];
+        for (i, v) in d.iter_mut().enumerate() {
+            *v = ((i * 41 + 7) % 256) as u8;
+        }
+        let (cx, cy) = (4usize, 5usize);
+        for (fx, fy) in [(0u32, 0u32), (3, 5), (7, 1), (4, 4)] {
+            let wa = (8 - fx) * (8 - fy);
+            let wb = fx * (8 - fy);
+            let wc = (8 - fx) * fy;
+            let wd = fx * fy;
+            let mut expect = [0u8; 64];
+            for y in 0..8 {
+                for x in 0..8 {
+                    let (a, b, cc, dd) = (
+                        d[(cy + y) * w + cx + x] as u32,
+                        d[(cy + y) * w + cx + x + 1] as u32,
+                        d[(cy + y + 1) * w + cx + x] as u32,
+                        d[(cy + y + 1) * w + cx + x + 1] as u32,
+                    );
+                    expect[y * 8 + x] = ((wa * a + wb * b + wc * cc + wd * dd + 32) >> 6) as u8;
+                }
+            }
+            let mut got = [0u8; 64];
+            // SAFETY: SSE2 checked; 8×8 window with +1 sits inside 32×32.
+            unsafe {
+                chroma_bilinear_sse2(&d, w, cx, cy, wa, wb, wc, wd, &mut got);
+            }
+            assert_eq!(expect, got, "fx={fx} fy={fy}");
+        }
     }
 }

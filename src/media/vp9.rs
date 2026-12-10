@@ -3368,33 +3368,91 @@ fn block_inter(rp: &Pic, plane: usize, x: i64, y: i64, xs: i64, ys: i64, w: usiz
         }
         return;
     }
-    // Scaled reference: the process as written.
+    // Scaled reference: horizontal per-column (inside taps → contiguous MAC);
+    // vertical across the intermediate uses the same AVX2 row path as unscaled HV.
     let ih = ((((h as i64 - 1) * ys + 15) >> 4) + 8) as usize;
     let mut inter = vec![0u16; ih * w];
+    let h_inside = |p: i64| {
+        let b = (p >> 4) - 3;
+        b >= 0 && b + 7 <= last_x
+    };
+    #[cfg(target_arch = "x86_64")]
+    let use_h_avx2 = std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_h_avx2 = false;
     for r in 0..ih {
         let ry = ((y >> 4) + r as i64 - 3).clamp(0, last_y) as usize * stride;
+        let row = &src[ry..];
         for c in 0..w {
             let p = x + xs * c as i64;
             let f = &filt[(p & 15) as usize];
-            let mut sum = 0;
-            for t in 0..8 {
-                sum += f[t] * src[ry + ((p >> 4) + t as i64 - 3).clamp(0, last_x) as usize] as i32;
-            }
-            inter[r * w + c] = clip(sum);
+            inter[r * w + c] = if use_h_avx2 && h_inside(p) {
+                #[cfg(target_arch = "x86_64")]
+                // SAFETY: AVX2 checked; eight taps sit inside `row`.
+                unsafe {
+                    vp9_scaled_h_mac8(row, ((p >> 4) - 3) as usize, f, maxv)
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    let mut sum = 0;
+                    for t in 0..8 {
+                        sum += f[t] * row[((p >> 4) + t as i64 - 3) as usize] as i32;
+                    }
+                    clip(sum)
+                }
+            } else {
+                let mut sum = 0;
+                for t in 0..8 {
+                    sum += f[t] * row[((p >> 4) + t as i64 - 3).clamp(0, last_x) as usize] as i32;
+                }
+                clip(sum)
+            };
         }
     }
+    #[cfg(target_arch = "x86_64")]
+    let use_v_avx2 = w >= 8 && std::arch::is_x86_feature_detected!("avx2");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_v_avx2 = false;
     for r in 0..h {
         let p = (y & 15) + ys * r as i64;
         let f = &filt[(p & 15) as usize];
         let base = (p >> 4) as usize;
-        for c in 0..w {
+        let mut c = 0;
+        if use_v_avx2 {
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: AVX2 checked; vertical taps stay inside `inter`.
+            unsafe {
+                c = vp9_vfilter_row_avx2(&inter, w, base, f, maxv, &mut out[r * w..r * w + w]);
+            }
+        }
+        while c < w {
             let mut sum = 0;
             for t in 0..8 {
                 sum += f[t] * inter[(base + t) * w + c] as i32;
             }
             out[r * w + c] = clip(sum);
+            c += 1;
         }
     }
+}
+
+/// Scaled horizontal: eight contiguous taps × 8-tap filter → clipped u16.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn vp9_scaled_h_mac8(row: &[u16], base: usize, f: &[i32; 8], maxv: i32) -> u16 {
+    use std::arch::x86_64::*;
+    let a = _mm_loadu_si128(row.as_ptr().add(base) as *const __m128i);
+    // Filter coeffs fit i16 (−24…128); samples are ≤12-bit.
+    let fi = [
+        f[0] as i16, f[1] as i16, f[2] as i16, f[3] as i16, f[4] as i16, f[5] as i16, f[6] as i16, f[7] as i16,
+    ];
+    let fv = _mm_loadu_si128(fi.as_ptr() as *const __m128i);
+    let prod = _mm_madd_epi16(a, fv);
+    let hi = _mm_shuffle_epi32(prod, 0b11_10_11_10);
+    let s2 = _mm_add_epi32(prod, hi);
+    let s1 = _mm_add_epi32(s2, _mm_shuffle_epi32(s2, 0b01_01_01_01));
+    let sum = _mm_cvtsi128_si32(s1);
+    clip3(0, maxv, (sum + 64) >> 7) as u16
 }
 
 // ---------------------------------------------------------------------------
@@ -3982,5 +4040,88 @@ mod tests {
         }
         super::vp9_hfilter_row(&src, f, 255, &mut b);
         assert_eq!(a, b);
+    }
+
+    /// Scaled inter AVX2 (inside H MAC + V row) matches the scalar formula.
+    #[test]
+    fn vp9_scaled_inter_matches_scalar() {
+        let filt = &crate::media::vp9_tables::SUBPEL_FILTERS[0];
+        let mut pic = super::Pic::new(64, 64, 0, 0, 8);
+        for y in 0..64 {
+            for x in 0..64 {
+                pic.planes[0][y * pic.stride[0] + x] = ((x * 17 + y * 29 + 11) % 256) as u16;
+            }
+        }
+        let (w, h) = (16usize, 8usize);
+        let (x, y, xs, ys) = (5i64 * 16 + 7, 4i64 * 16 + 3, 20i64, 18i64);
+        let last_x = 63i64;
+        let last_y = 63i64;
+        let maxv = 255i32;
+        let clip = |s: i32| super::clip3(0, maxv, (s + 64) >> 7) as u16;
+        let ih = ((((h as i64 - 1) * ys + 15) >> 4) + 8) as usize;
+        let mut inter = vec![0u16; ih * w];
+        let src = &pic.planes[0];
+        let stride = pic.stride[0];
+        for r in 0..ih {
+            let ry = ((y >> 4) + r as i64 - 3).clamp(0, last_y) as usize * stride;
+            for c in 0..w {
+                let p = x + xs * c as i64;
+                let f = &filt[(p & 15) as usize];
+                let mut sum = 0;
+                for t in 0..8 {
+                    sum += f[t] * src[ry + ((p >> 4) + t as i64 - 3).clamp(0, last_x) as usize] as i32;
+                }
+                inter[r * w + c] = clip(sum);
+            }
+        }
+        let mut expect = vec![0u16; w * h];
+        for r in 0..h {
+            let p = (y & 15) + ys * r as i64;
+            let f = &filt[(p & 15) as usize];
+            let base = (p >> 4) as usize;
+            for c in 0..w {
+                let mut sum = 0;
+                for t in 0..8 {
+                    sum += f[t] * inter[(base + t) * w + c] as i32;
+                }
+                expect[r * w + c] = clip(sum);
+            }
+        }
+        let mut got = vec![0u16; w * h];
+        super::block_inter(&pic, 0, x, y, xs, ys, w, h, filt, 8, &mut got);
+        assert_eq!(expect, got);
+
+        // Edge clamps (near left) stay scalar for H; V still AVX2 when w≥8.
+        let mut got_edge = vec![0u16; w * h];
+        let (xe, ye) = (2i64, 3i64 * 16 + 5);
+        super::block_inter(&pic, 0, xe, ye, xs, ys, w, h, filt, 8, &mut got_edge);
+        let ih_e = ((((h as i64 - 1) * ys + 15) >> 4) + 8) as usize;
+        let mut inter_e = vec![0u16; ih_e * w];
+        for r in 0..ih_e {
+            let ry = ((ye >> 4) + r as i64 - 3).clamp(0, last_y) as usize * stride;
+            for c in 0..w {
+                let p = xe + xs * c as i64;
+                let f = &filt[(p & 15) as usize];
+                let mut sum = 0;
+                for t in 0..8 {
+                    sum += f[t] * src[ry + ((p >> 4) + t as i64 - 3).clamp(0, last_x) as usize] as i32;
+                }
+                inter_e[r * w + c] = clip(sum);
+            }
+        }
+        let mut expect_e = vec![0u16; w * h];
+        for r in 0..h {
+            let p = (ye & 15) + ys * r as i64;
+            let f = &filt[(p & 15) as usize];
+            let base = (p >> 4) as usize;
+            for c in 0..w {
+                let mut sum = 0;
+                for t in 0..8 {
+                    sum += f[t] * inter_e[(base + t) * w + c] as i32;
+                }
+                expect_e[r * w + c] = clip(sum);
+            }
+        }
+        assert_eq!(expect_e, got_edge);
     }
 }
