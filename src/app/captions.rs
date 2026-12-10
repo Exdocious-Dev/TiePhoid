@@ -1770,6 +1770,9 @@ mod tests {
         assert_eq!(ed.speech_tracks(), vec![a[1]], "CC wins over Voice");
     }
 
+    /// The tests that make or remove the settings folder's speech.tiem take turns.
+    static MODEL_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// C8: without a speech.tiem the UI path fails before spawning (cheap check).
     #[test]
     fn start_speech_needs_a_model_file() {
@@ -1781,6 +1784,7 @@ mod tests {
         let mic = e.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().clone();
         e.tracks[mic.track].cc = true;
         e.audio.insert_pcm(mic.media, mic.stream, std::sync::Arc::new(Pcm::from_samples(48_000, vec![0i16; 48_000 * 2 * 2])));
+        let _turn = MODEL_FILE.lock().unwrap_or_else(|e| e.into_inner());
         // Test config_dir has no speech.tiem.
         let _ = std::fs::remove_file(crate::app::prefs::config_dir().unwrap().join("speech.tiem"));
         let err = e.start_speech().unwrap_err();
@@ -1800,6 +1804,7 @@ mod tests {
         let mic = e.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().clone();
         e.tracks[mic.track].cc = true;
         e.audio.insert_pcm(mic.media, mic.stream, std::sync::Arc::new(Pcm::from_samples(48_000, vec![0i16; 48_000 * 2 * 2])));
+        let _turn = MODEL_FILE.lock().unwrap_or_else(|e| e.into_inner());
         let path = crate::app::prefs::config_dir().unwrap().join("speech.tiem");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"not-a-tiephoid-speech-model").unwrap();
