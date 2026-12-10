@@ -570,7 +570,8 @@ impl Engine {
         let sh = shared.clone();
         let mut sources = sources;
         let thread = std::thread::spawn(move || {
-            let mut out = match AudioOut::open(RATE) {
+            // (Tests make no sound.)
+            let mut out = match if cfg!(test) { Err("no sound in tests".into()) } else { AudioOut::open(RATE) } {
                 Ok(o) => o,
                 Err(e) => {
                     *sh.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);

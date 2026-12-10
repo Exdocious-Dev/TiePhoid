@@ -12,9 +12,10 @@ pub fn clean_name(s: &str) -> String {
     s.trim().replace('|', "").trim().to_string()
 }
 
-/// Next stable id (`p1`, `p2`, …) not already used.
+/// A new id, never used before: one from a deleted person would give their projects' voice
+/// to the new one.
 pub fn next_person_id(people: &[VoicePerson]) -> String {
-    let mut n = people.len() + 1;
+    let mut n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(1, |d| d.as_micros());
     loop {
         let id = format!("p{n}");
         if !people.iter().any(|p| p.id == id) {
@@ -188,7 +189,8 @@ mod tests {
         add_person(&mut people, "Alice", "en").unwrap();
         set_channel_person(&mut channels, "Mic", &people[0].id, &people).unwrap();
         assert_eq!(channels.len(), 1);
-        remove_person(&mut people, &mut channels, "p1");
+        let id = people[0].id.clone();
+        remove_person(&mut people, &mut channels, &id);
         assert!(people.is_empty() && channels.is_empty());
     }
 

@@ -399,6 +399,19 @@ impl Editor {
         let n0 = self.clip(id).cloned().unwrap_or_else(|| c0.clone());
         let c0_start = c0.start;
         let inside = move |t: f64| t > c0_start + 1e-6 && t < old_end - 1e-6;
+        // Pulled earlier, everything after stops together at a clip that stays
+        // where it is (one still playing past this clip on another track).
+        let mut d = d;
+        if d < 0.0 {
+            let goes = |o: &Clip| !ids.contains(&o.id) && !is_locked(o.track) && (own_tracks.contains(&o.track) || (edit_wide && follows_t(o.track))) && o.start >= old_end - 1e-6;
+            for o in self.clips.iter().filter(|o| goes(o)) {
+                for x in self.clips.iter().filter(|x| x.track == o.track && !ids.contains(&x.id) && !goes(x) && x.start < o.start) {
+                    if own_tracks.contains(&x.track) || !inside(x.start) {
+                        d = d.max(-(o.start - x.end()).max(0.0));
+                    }
+                }
+            }
+        }
         let edit_map = move |t: f64| {
             if t <= c0.start {
                 t

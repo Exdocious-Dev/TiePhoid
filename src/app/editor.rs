@@ -1444,6 +1444,12 @@ impl Editor {
     }
 
     /// An undo step for an edit made by the caller (panels, effects).
+    /// The last edits made (for tests).
+    #[cfg(test)]
+    pub fn last_edit(&self) -> Vec<String> {
+        self.undo.iter().rev().take(4).map(|s| s.label.to_string()).collect()
+    }
+
     pub fn record_edit(&mut self, label: &str) {
         self.begin_edit(label);
     }
@@ -2526,7 +2532,7 @@ impl Editor {
         let (lo, hi) = (a.min(b), a.max(b));
         let mut out = Vec::new();
         for c in &self.clips {
-            if c.kind != TrackKind::Video {
+            if c.kind != TrackKind::Video || self.is_locked(c) {
                 continue;
             }
             for k in &c.keys {
@@ -2848,13 +2854,15 @@ impl Editor {
             for key in keys {
                 let idx: Vec<usize> = (0..placed.len()).filter(|&i| grp[i] == key).collect();
                 let fits = |e: &Editor, placed: &[Clip], o: usize| idx.iter().all(|&i| e.conflict(o, placed[i].start, placed[i].end(), &none).is_none());
+                // Where the other moved clips are going isn't free.
+                let aimed = |placed: &[Clip], o: usize| placed.iter().enumerate().any(|(i, n)| n.track == o && !idx.contains(&i));
                 let t = placed[idx[0]].track;
                 if fits(self, &placed, t) && !self.tracks[t].locked {
                     taken.push(t);
                     continue;
                 }
                 let k = self.tracks[t].kind;
-                let free = self.tracks_of(k).into_iter().find(|&o| !self.tracks[o].titles && !self.tracks[o].locked && !taken.contains(&o) && fits(self, &placed, o));
+                let free = self.tracks_of(k).into_iter().find(|&o| !self.tracks[o].titles && !self.tracks[o].locked && !taken.contains(&o) && !aimed(&placed, o) && fits(self, &placed, o));
                 let to = match free {
                     Some(o) => o,
                     None => {
@@ -2900,6 +2908,10 @@ impl Editor {
                 n.start += at - a;
             }
             self.make_room(at, b - a);
+        }
+        let on_each_other = placed.iter().enumerate().any(|(i, a)| placed[i + 1..].iter().any(|b| a.track == b.track && a.start < b.end() - 1e-6 && b.start < a.end() - 1e-6));
+        if on_each_other {
+            return false;
         }
         if placed.iter().any(|n| self.tracks[n.track].locked || n.start < -1e-6 || self.conflict(n.track, n.start, n.end(), &none).is_some()) {
             return false;

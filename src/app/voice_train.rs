@@ -73,43 +73,6 @@ fn words_in_range(words: &[Word], a: f64, b: f64) -> Vec<&Word> {
     v
 }
 
-/// Split a long span into ≤ MAX_SECS pieces at the largest pause between words.
-fn split_long(src_a: f64, src_b: f64, word_src: &[(f64, f64)]) -> Vec<(f64, f64)> {
-    let mut spans = vec![(src_a, src_b)];
-    let mut out = Vec::new();
-    while let Some((a, b)) = spans.pop() {
-        if b - a <= MAX_SECS + 1e-9 {
-            out.push((a, b));
-            continue;
-        }
-        // Largest gap between word ends/starts inside (a, b).
-        let inside: Vec<&(f64, f64)> = word_src.iter().filter(|(s, e)| *e > a && *s < b).collect();
-        let mut best: Option<(f64, f64)> = None; // (gap, cut)
-        for w in inside.windows(2) {
-            let gap = w[1].0 - w[0].1;
-            let cut = (w[0].1 + w[1].0) * 0.5;
-            if cut > a + MIN_SECS && cut < b - MIN_SECS
-                && best.is_none_or(|(g, _)| gap > g) {
-                    best = Some((gap, cut));
-                }
-        }
-        match best {
-            Some((_, cut)) => {
-                spans.push((cut, b));
-                spans.push((a, cut));
-            }
-            None => {
-                // No pause: hard split in the middle (still between ends).
-                let cut = (a + b) * 0.5;
-                spans.push((cut, b));
-                spans.push((a, cut));
-            }
-        }
-    }
-    out.sort_by(|x, y| x.0.total_cmp(&y.0));
-    out
-}
-
 /// Join neighbouring short pieces for the same person / file / stream when the gap is small.
 fn join_short(mut pieces: Vec<TrainPiece>) -> Vec<TrainPiece> {
     pieces.sort_by(|a, b| {
@@ -145,32 +108,28 @@ fn stream_index(stream: usize) -> i64 {
     stream as i64
 }
 
-/// Clip on a speech track covering timeline `t`, usable for training (forward, moving).
-fn clip_at(ed: &Editor, t: f64, prefer_track: Option<usize>) -> Option<&Clip> {
-    let speech = ed.speech_tracks();
-    let ok = |c: &Clip| {
-        c.kind == TrackKind::Audio
-            && c.speed > 0.0
-            && !c.reverse
-            && t >= c.start - 1e-9
-            && t < c.end() + 1e-9
-            && (speech.is_empty() || speech.contains(&c.track))
-    };
-    if let Some(tr) = prefer_track {
-        if let Some(c) = ed.clips.iter().find(|c| c.track == tr && ok(c)) {
-            return Some(c);
-        }
-    }
-    ed.clips.iter().find(|c| ok(c))
+/// Clip on track `tr` covering timeline `t`, usable for training (forward, moving).
+fn clip_at(ed: &Editor, t: f64, tr: usize) -> Option<&Clip> {
+    ed.clips.iter().find(|c| c.track == tr && c.kind == TrackKind::Audio && c.speed > 0.0 && !c.reverse && t >= c.start - 1e-9 && t < c.end() + 1e-9)
 }
 
-fn prefer_track_for(ed: &Editor, cap: &Caption) -> Option<usize> {
+/// The channel a line's speaker is heard on: the one named after them or linked to them in
+/// Preferences; with nobody named (or nothing matching) the speech channel, if there is only one.
+fn track_for(ed: &Editor, cap: &Caption) -> Option<usize> {
+    let audio = |t: &usize| ed.tracks[*t].kind == TrackKind::Audio;
     if !cap.who.is_empty() {
-        return (0..ed.tracks.len()).find(|&t| {
-            ed.tracks[t].kind == TrackKind::Audio && ed.speaker_name(t).eq_ignore_ascii_case(&cap.who)
-        });
+        let id = ed.voice_people.iter().find(|p| p.name.eq_ignore_ascii_case(&cap.who)).map(|p| p.id.as_str());
+        let named = (0..ed.tracks.len()).filter(audio).find(|&t| ed.speaker_name(t).eq_ignore_ascii_case(&cap.who));
+        let linked = || (0..ed.tracks.len()).filter(audio).find(|&t| id.is_some_and(|id| ed.tracks[t].person == id));
+        if let Some(t) = named.or_else(linked) {
+            return Some(t);
+        }
     }
-    ed.speech_tracks().into_iter().next()
+    let mut tracks = ed.speech_tracks();
+    if tracks.is_empty() {
+        tracks = (0..ed.tracks.len()).filter(audio).filter(|t| ed.clips.iter().any(|c| c.track == *t)).collect();
+    }
+    if tracks.len() == 1 || cap.who.is_empty() { tracks.first().copied() } else { None }
 }
 
 /// Confirmed lines → training pieces + skip reasons (no file I/O).
@@ -190,14 +149,21 @@ pub fn pieces_from_timeline(ed: &Editor) -> (Vec<TrainPiece>, Vec<TrainSkip>) {
                 continue;
             }
         };
-        let prefer = prefer_track_for(ed, cap);
-        let Some(clip) = clip_at(ed, (cap.start + cap.end) * 0.5, prefer) else {
+        let Some(track) = track_for(ed, cap) else {
+            skips.push(TrainSkip { start: cap.start, end: cap.end, reason: "don't know which channel the speaker is on (link it in Preferences)".into() });
+            continue;
+        };
+        let Some(clip) = clip_at(ed, (cap.start + cap.end) * 0.5, track) else {
             skips.push(TrainSkip { start: cap.start, end: cap.end, reason: "no forward speech clip under the line".into() });
             continue;
         };
         // Ends: clamp to the clip; map through src_at (speed changes / cuts).
         let tl_a = cap.start.clamp(clip.start, clip.end());
         let tl_b = cap.end.clamp(clip.start, clip.end());
+        if cap.start < clip.start - 0.3 || cap.end > clip.end() + 0.3 {
+            skips.push(TrainSkip { start: cap.start, end: cap.end, reason: "the line runs past its clip".into() });
+            continue;
+        }
         if tl_b - tl_a < 1e-3 {
             skips.push(TrainSkip { start: cap.start, end: cap.end, reason: "line falls outside its clip".into() });
             continue;
@@ -221,6 +187,10 @@ pub fn pieces_from_timeline(ed: &Editor) -> (Vec<TrainPiece>, Vec<TrainSkip>) {
             src_a = first.0;
             src_b = last.1;
         }
+        if src_b - src_a > MAX_SECS {
+            skips.push(TrainSkip { start: cap.start, end: cap.end, reason: "longer than 16 s (split the line)".into() });
+            continue;
+        }
         if src_b - src_a < MIN_SECS {
             skips.push(TrainSkip { start: cap.start, end: cap.end, reason: "shorter than 0.5 s in the source".into() });
             continue;
@@ -230,6 +200,10 @@ pub fn pieces_from_timeline(ed: &Editor) -> (Vec<TrainPiece>, Vec<TrainSkip>) {
             *m == clip.media && *st == clip.stream && who != &person && src_a < *b && *a < src_b
         });
         if overlap_other {
+            // Both voices are in it: the other person's piece can't be used either.
+            let path = media_path(ed, clip.media);
+            let st = stream_index(clip.stream);
+            raw.retain(|p| !(Some(&p.path) == path.as_ref() && p.stream == st && p.person != person && src_a < p.src_end && p.src_start < src_b));
             skips.push(TrainSkip { start: cap.start, end: cap.end, reason: "another person on the same channel".into() });
             continue;
         }
@@ -238,21 +212,8 @@ pub fn pieces_from_timeline(ed: &Editor) -> (Vec<TrainPiece>, Vec<TrainSkip>) {
             continue;
         };
         let stream = stream_index(clip.stream);
-        for (a, b) in split_long(src_a, src_b, &word_src) {
-            if b - a < MIN_SECS {
-                continue;
-            }
-            claimed.push((clip.media, clip.stream, a, b, person.clone()));
-            raw.push(TrainPiece {
-                path: path.clone(),
-                stream,
-                src_start: a,
-                src_end: b,
-                holdout: false,
-                text: text.clone(),
-                person: person.clone(),
-            });
-        }
+        claimed.push((clip.media, clip.stream, src_a, src_b, person.clone()));
+        raw.push(TrainPiece { path, stream, src_start: src_a, src_end: src_b, holdout: false, text, person });
     }
     let pieces = join_short(raw).into_iter().filter(|p| p.src_end - p.src_start >= MIN_SECS && p.src_end - p.src_start <= MAX_SECS + 1e-6).collect();
     (pieces, skips)
@@ -338,7 +299,7 @@ pub fn estimate_caption_offset(pcm16: &[f32], caps: &[Caption]) -> Option<(f64, 
     }
     let mean = best.1 / starts.len() as f64;
     if mean > 0.45 {
-        return Some((best.0, format!("timing looks loose (mean {mean:.2} s); check the transcription")));
+        return Some((0.0, format!("timing looks loose (mean {mean:.2} s), so it was left alone; check the transcription")));
     }
     if best.0.abs() >= 0.15 {
         Some((best.0, format!("transcription looks about {:+.2} s off; times will be shifted", best.0)))
@@ -376,23 +337,11 @@ pub fn pieces_from_file(path: &Path, stream: i64, caps: &[Caption], person: &str
             skips.push(TrainSkip { start: a, end: b, reason: "shorter than 0.5 s".into() });
             continue;
         }
-        for (sa, sb) in split_long(a, b, &[]) {
-            if sb - sa < MIN_SECS || sb - sa > MAX_SECS + 1e-6 {
-                if sb - sa > MAX_SECS {
-                    skips.push(TrainSkip { start: sa, end: sb, reason: "longer than 16 s without a pause".into() });
-                }
-                continue;
-            }
-            pieces.push(TrainPiece {
-                path: path.to_path_buf(),
-                stream,
-                src_start: sa,
-                src_end: sb,
-                holdout: false,
-                text: text.clone(),
-                person: person.to_string(),
-            });
+        if b - a > MAX_SECS {
+            skips.push(TrainSkip { start: a, end: b, reason: "longer than 16 s (split the line)".into() });
+            continue;
         }
+        pieces.push(TrainPiece { path: path.to_path_buf(), stream, src_start: a, src_end: b, holdout: false, text, person: person.to_string() });
     }
     (join_short(pieces), skips)
 }
@@ -417,24 +366,35 @@ fn skip_summary(skips: &[TrainSkip]) -> String {
     out
 }
 
-/// Write a `.tielist` beside `dir` (creates the folder). Returns path + skip summary.
+/// Add the timeline's pieces to a `.tielist` in `dir` (creates the folder). Returns path + skip summary.
 pub fn write_timeline_list(ed: &Editor, dir: &Path, name: &str) -> Result<(PathBuf, usize, usize, String), String> {
     let (pieces, skips) = pieces_from_timeline(ed);
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let path = dir.join(if name.ends_with(".tielist") { name.to_string() } else { format!("{name}.tielist") });
-    crate::app::safe_write::write_atomic(&path, to_tielist(&pieces)).map_err(|e| e.to_string())?;
+    append_pieces(&path, &pieces)?;
     let summary = format!("{} piece(s){}", pieces.len(), skip_summary(&skips));
     Ok((path, pieces.len(), skips.len(), summary))
 }
 
-/// Append pieces to an existing `.tielist` (or create it).
+/// Add pieces to a `.tielist` (made if it isn't there). A line already in it for the same
+/// stretch of the same sound is replaced; everything else (other projects') is kept.
 pub fn append_pieces(path: &Path, pieces: &[TrainPiece]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let mut body = if path.exists() { std::fs::read_to_string(path).map_err(|e| e.to_string())? } else { String::new() };
-    if !body.is_empty() && !body.ends_with('\n') {
-        body.push('\n');
+    let old = if path.exists() { std::fs::read_to_string(path).map_err(|e| e.to_string())? } else { String::new() };
+    let mut body = String::new();
+    for line in old.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        let again = f.len() >= 4
+            && pieces.iter().any(|p| {
+                let (Ok(a), Ok(b)) = (f[2].parse::<f64>(), f[3].parse::<f64>()) else { return false };
+                f[0] == p.path.display().to_string() && f[1] == p.stream.to_string() && a < p.src_end - 0.05 && p.src_start < b - 0.05
+            });
+        if !again {
+            body.push_str(line);
+            body.push('\n');
+        }
     }
     body.push_str(&to_tielist(pieces));
     crate::app::safe_write::write_atomic(path, body).map_err(|e| e.to_string())
@@ -472,7 +432,14 @@ pub fn training_dir() -> Option<PathBuf> {
 /// Check a file + .srt for timing, optionally shift, append pieces for `person`.
 /// Confirms every imported line first (file imports start unconfirmed).
 pub fn add_file_material(media: &Path, stream: i64, srt: &Path, person: &str, apply_shift: bool) -> Result<String, String> {
-    let mut caps = super::captions::from_srt(&std::fs::read_to_string(srt).map_err(|e| e.to_string())?);
+    let text = std::fs::read_to_string(srt).map_err(|e| format!("{}: {e}", srt.display()))?;
+    let vtt = srt.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtt"));
+    let mut caps = if vtt { super::captions::from_vtt(&text) } else { super::captions::from_srt(&text) };
+    // A video: its first sound.
+    let stream = match crate::media::probe(media) {
+        Ok(i) if stream < 0 && i.video().is_some() => i.audio().next().map(|s| s.index as i64).ok_or("that video has no sound")?,
+        _ => stream,
+    };
     if caps.is_empty() {
         return Err("no lines in that transcription".into());
     }
@@ -676,6 +643,26 @@ mod tests {
         let (pieces, skips) = pieces_from_timeline(&ed);
         assert!(pieces.is_empty());
         assert!(skips.iter().any(|s| s.reason.contains("forward")));
+    }
+
+    #[test]
+    fn lists_keep_other_projects_and_replace_repeats() {
+        let dir = std::env::temp_dir().join(format!("tie-list-{}", std::process::id()));
+        let list = dir.join("a.tielist");
+        let p = |path: &str, a: f64, b: f64, text: &str| TrainPiece { path: path.into(), stream: 0, src_start: a, src_end: b, holdout: false, text: text.into(), person: "Al".into() };
+        append_pieces(&list, &[p("one.wav", 1.0, 2.0, "first"), p("one.wav", 2.0, 3.0, "second")]).unwrap();
+        append_pieces(&list, &[p("two.wav", 1.0, 2.0, "other project")]).unwrap();
+        append_pieces(&list, &[p("one.wav", 1.1, 2.0, "put right")]).unwrap();
+        let t = std::fs::read_to_string(&list).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(t.contains("other project") && t.contains("second") && t.contains("put right") && !t.contains("first"), "{t}");
+    }
+
+    #[test]
+    fn a_long_line_is_left_out_not_taught_twice() {
+        let cap = |a: f64, b: f64| Caption { start: a, end: b, text: "one two three".into(), top: false, color: 0, check: false, confirmed: true, who: String::new() };
+        let (pieces, skips) = pieces_from_file(Path::new("a.wav"), -1, &[cap(0.0, 20.0), cap(21.0, 24.0)], "Al", &[]);
+        assert_eq!((pieces.len(), skips.len()), (1, 1));
     }
 
     #[test]

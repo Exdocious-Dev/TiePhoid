@@ -472,7 +472,8 @@ impl ExportJob {
         }
         std::thread::spawn(move || {
             let t0 = std::time::Instant::now();
-            let r = self.run(&pr);
+            // (A fault inside is reported like any other error: the dialog must not wait for ever.)
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run(&pr))).unwrap_or_else(|_| Err("the export stopped on a fault inside Tiephoid (see crash.log in the settings folder)".into()));
             // The finished file takes the target's place.
             let r = match r {
                 Ok(n) if staged && !pr.cancel.load(Ordering::Relaxed) => match std::fs::rename(&self.path, &final_path) {

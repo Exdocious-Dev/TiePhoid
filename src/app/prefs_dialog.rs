@@ -7,7 +7,7 @@ use crate::gfx::{font, with_alpha, Rect};
 use crate::platform::Key;
 use crate::ui::{id, id_n, Ui};
 
-const PAGES: [&str; 10] = ["General", "Timeline", "Playback", "Import", "Export", "Performance", "Quiet & Effects", "Captions & Words", "Training", "Keyboard"];
+pub(super) const PAGES: [&str; 10] = ["General", "Timeline", "Playback", "Import", "Export", "Performance", "Quiet & Effects", "Captions & Words", "Training", "Keyboard"];
 const QUIET_PAGE: usize = 6;
 const WORDS_PAGE: usize = 7;
 const TRAIN_PAGE: usize = 8;
@@ -37,6 +37,10 @@ pub struct PrefsDialog {
     train_person: u8,
     /// Last training status line (Add / Start).
     train_note: Option<String>,
+    /// A recording being checked on its own thread.
+    train_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
+    /// Minutes in the training lists (read when the page opens and after adding).
+    train_mins: Option<f64>,
     /// The audio tracks ticked at first ("1", "5, 14, 38", "Microphone").
     tracks_field: crate::ui::textfield::TextField,
     /// The offices folder being typed.
@@ -89,6 +93,8 @@ impl PrefsDialog {
             train_srt: Default::default(),
             train_person: 0,
             train_note: None,
+            train_job: None,
+            train_mins: None,
             tracks_field: {
                 let mut f = crate::ui::textfield::TextField::default();
                 f.set(&p.import_tracks);
@@ -920,8 +926,14 @@ fn choice(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, key: &str,
 
 impl PrefsDialog {
     /// Open on the Keyboard page (Help > Keyboard Shortcuts).
+    /// A recording is being checked (Training page): the window must keep drawing.
+    pub fn checking(&self) -> bool {
+        self.train_job.is_some()
+    }
+
     pub fn set_page(&mut self, page: usize) {
         self.page = page.min(PAGES.len() - 1);
+        self.train_mins = None;
         self.scroll = 0;
     }
 
@@ -929,7 +941,7 @@ impl PrefsDialog {
         self.set_page(PAGES.len() - 1);
     }
 
-    /// Voice-training stage 5: material summary, add from timeline / files; Start waits for stage 6.
+    /// Voice training: the material so far, adding recordings. (Training runs come later.)
     fn page_training(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
         let s = ui.s();
         let th = ui.th;
@@ -937,11 +949,27 @@ impl PrefsDialog {
         heading(ui, r, y, "Voice training");
         ui.text_wrap(
             Rect::new(r.x, *y, r.w - 10 * s, 3 * ui.m.text_h() + 4 * s),
-            "Material stays on this PC (settings/training). One shared personal model for now. Start is gated until safe hold-out runs (stage 6) — nothing trains overnight by itself.",
+            "Gathers speech for Tiephoid to learn your voice from. Everything stays on this PC. From a project: Transcript panel, Add to training list. Training itself comes in a later version.",
             th.text_faint,
         );
         *y += 3 * ui.m.text_h() + 12 * s;
-        let mins = super::voice_train::training_dir().map(|d| super::voice_train::training_minutes(&d)).unwrap_or(0.0);
+        if let Some(r) = self.train_job.as_ref().and_then(|j| match j.try_recv() {
+            Ok(r) => Some(r),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(Err("the check stopped unexpectedly".into())),
+        }) {
+            self.train_job = None;
+            self.train_mins = None;
+            self.train_note = Some(match r {
+                Ok(m) => {
+                    self.train_media.set("");
+                    self.train_srt.set("");
+                    m
+                }
+                Err(e) => e,
+            });
+        }
+        let mins = *self.train_mins.get_or_insert_with(|| super::voice_train::training_dir().map(|d| super::voice_train::training_minutes(&d)).unwrap_or(0.0));
         let people_n = self.draft.voice_people.len();
         heading(ui, r, y, "Material");
         ui.text_left(
@@ -958,16 +986,11 @@ impl PrefsDialog {
             );
             *y += 2 * ui.m.text_h() + 8 * s;
         }
-        let add_r = Rect::new(r.x, *y, 200 * s, rh);
-        if ui.button(id("p-tr-tl"), add_r, "Add from timeline") {
-            self.train_note = Some("Use Transcript → Add to training list while a project is open (Preferences only stores the list).".into());
-        }
-        ui.tip(add_r, "Confirmed lines → settings/training/from-timeline.tielist (Transcript panel)");
-        *y += rh + 14 * s;
+        *y += 6 * s;
         heading(ui, r, y, "Add from files");
         ui.text_wrap(
             Rect::new(r.x, *y, r.w - 10 * s, 2 * ui.m.text_h()),
-            "Recording or video path, its .srt / .vtt, and who speaks. Timing is checked against the sound; a ~0.5 s shift is noticed and corrected.",
+            "A recording and its transcription, checked by you first: every line is taken as right. If all of it is a little early or late, that is corrected.",
             th.text_faint,
         );
         *y += 2 * ui.m.text_h() + 8 * s;
@@ -997,15 +1020,14 @@ impl PrefsDialog {
                         let srt = self.train_srt.text.trim();
                         if media.is_empty() || srt.is_empty() {
                             self.train_note = Some("Type both a media path and a transcription path".into());
-                        } else {
-                            match super::voice_train::add_file_material(std::path::Path::new(media), -1, std::path::Path::new(srt), &name, true) {
-                                Ok(msg) => {
-                                    self.train_note = Some(msg);
-                                    self.train_media.set("");
-                                    self.train_srt.set("");
-                                }
-                                Err(e) => self.train_note = Some(e),
-                            }
+                        } else if self.train_job.is_none() {
+                            let (media, srt) = (std::path::PathBuf::from(media), std::path::PathBuf::from(srt));
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(super::voice_train::add_file_material(&media, -1, &srt, &name, true));
+                            });
+                            self.train_job = Some(rx);
+                            self.train_note = Some("Checking the recording...".into());
                         }
                     }
                     None => self.train_note = Some("Add a person on Captions & Words first".into()),
@@ -1016,17 +1038,6 @@ impl PrefsDialog {
             ui.text_left(Rect::new(r.x, *y, r.w - 10 * s, rh), "Add a person on Captions & Words first.", th.text_faint);
             *y += rh + 10 * s;
         }
-        heading(ui, r, y, "Run");
-        let start_r = Rect::new(r.x, *y, 120 * s, rh);
-        if ui.button(id("p-tr-start"), start_r, "Start") {
-            self.train_note = Some("Safe training runs are stage 6 (hold-out checks). Not started — no overnight GPU train.".into());
-        }
-        ui.tip(start_r, "Stage 6 will start training only when it helps; overnight this stays off");
-        let stop_r = Rect::new(start_r.right() + 8 * s, *y, 120 * s, rh);
-        if ui.button(id("p-tr-stop"), stop_r, "Stop") {
-            self.train_note = Some("Nothing is training right now.".into());
-        }
-        *y += rh + 10 * s;
         if let Some(n) = &self.train_note {
             ui.text_wrap(Rect::new(r.x, *y, r.w - 10 * s, 4 * ui.m.text_h()), n, th.text);
             *y += 4 * ui.m.text_h() + 8 * s;

@@ -18,8 +18,6 @@ pub mod install;
 #[cfg(windows)]
 pub mod dxgl;
 #[cfg(windows)]
-pub mod dxalloc;
-#[cfg(windows)]
 mod mfcom;
 #[cfg(windows)]
 mod mfstream;

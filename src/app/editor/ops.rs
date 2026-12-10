@@ -979,6 +979,9 @@ impl Editor {
     fn shift_marks_after(&mut self, b: f64, d: f64) {
         let a = b - d;
         let mv = |t: f64| if t >= b - EPS { t - d } else { t };
+        // A range's start in the closed stretch goes to where it closed (else
+        // the start would stay behind while the end moves past it).
+        let span = |s: f64, e: f64| if s > a && s < b - EPS && e >= b - EPS { (a, e - d) } else { (mv(s), mv(e)) };
         let inside = |s: f64, e: f64| s >= a - EPS && e <= b + EPS;
         for m in self.markers.iter_mut().filter(|m| m.t >= b - EPS) {
             m.t -= d;
@@ -990,7 +993,7 @@ impl Editor {
         }
         self.captions.retain(|c| !inside(c.start, c.end));
         for c in &mut self.captions {
-            (c.start, c.end) = (mv(c.start), mv(c.end));
+            (c.start, c.end) = span(c.start, c.end);
         }
         // Beats follow their music.
         self.beats.retain(|t| !(*t >= a - EPS && *t < b - EPS) || d < 0.0);
@@ -1002,19 +1005,19 @@ impl Editor {
             let words = self.words_mut();
             words.retain(|w| !inside(w.start, w.end));
             for w in words.iter_mut() {
-                (w.start, w.end) = (mv(w.start), mv(w.end));
+                (w.start, w.end) = span(w.start, w.end);
             }
         }
         self.titles.retain(|t| !inside(t.start, t.end));
         for t in &mut self.titles {
-            (t.start, t.end) = (mv(t.start), mv(t.end));
+            (t.start, t.end) = span(t.start, t.end);
         }
         for h in &mut self.highlights {
-            (h.start, h.end) = (mv(h.start), mv(h.end));
+            (h.start, h.end) = span(h.start, h.end);
         }
         self.areas.retain(|q| !inside(q.start, q.end));
         for q in &mut self.areas {
-            (q.start, q.end) = (mv(q.start), mv(q.end));
+            (q.start, q.end) = span(q.start, q.end);
         }
         for t in self.tracks.iter_mut().filter(|t| !t.locked) {
             t.levels.retain(|p| !(p.0 >= a - EPS && p.0 < b - EPS));
@@ -1023,12 +1026,12 @@ impl Editor {
             }
             t.ducks.retain(|du| !inside(du.start, du.end));
             for du in &mut t.ducks {
-                (du.start, du.end) = (mv(du.start), mv(du.end));
+                (du.start, du.end) = span(du.start, du.end);
             }
             // Placed effects: those on what went go with it, the rest move along.
             t.fx.retain(|g| !inside(g.start, g.end));
             for g in &mut t.fx {
-                (g.start, g.end) = (mv(g.start), mv(g.end));
+                (g.start, g.end) = span(g.start, g.end);
             }
         }
     }
@@ -1808,6 +1811,17 @@ mod tests {
         assert!((s - 0.5).abs() < 1e-9);
         assert_eq!(span(&e, vb), (3.5, 6.0));
         assert!((e.clip(vb).unwrap().in_point - (before - 0.5)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn closing_a_gap_never_turns_a_volume_zone_around() {
+        let mut ed = Editor::default();
+        ed.add_track(TrackKind::Audio, "A");
+        let ai = ed.tracks.iter().position(|t| t.kind == TrackKind::Audio).unwrap();
+        // From inside the closed stretch [2, 6) to past its end.
+        ed.tracks[ai].ducks.push(crate::app::audio::Duck { start: 5.0, end: 7.0, db: -12.0, fade_in: 0.1, fade_out: 0.1 });
+        ed.shift_marks_after(6.0, 4.0);
+        assert_eq!((ed.tracks[ai].ducks[0].start, ed.tracks[ai].ducks[0].end), (2.0, 3.0));
     }
 
     #[test]

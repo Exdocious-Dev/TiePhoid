@@ -186,6 +186,10 @@ pub struct Batch {
 impl Batch {
     /// Start the first of `jobs` (None when there are none).
     pub fn start(mut jobs: VecDeque<ExportJob>) -> Option<Batch> {
+        #[cfg(test)]
+        if super::click_test::SEALED.get() {
+            return None;
+        }
         let total = jobs.len();
         let job = jobs.pop_front()?;
         let now = Instant::now();

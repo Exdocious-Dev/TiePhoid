@@ -6,6 +6,12 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 - **Fixed:** a damaged VP9 video made of tiles could crash the program.
 - **Fixed:** the Linux version builds again.
+- **Fixed:** an export that hits a fault now always says so (it could seem to run forever).
+- **Fixed:** clips could end up on top of each other after a Ctrl-drag to another track, or after a speed zone shortened the edit.
+- **Fixed:** closing a gap could turn a volume zone, caption or title that crossed it back to front, and lose it on the next open.
+- **Fixed:** deleting keyframes over a stretch leaves locked tracks alone.
+- **Fixed:** voice training no longer learns a line from the wrong person's channel, and keeps the lists of other projects.
+- **Changed:** Preferences > Training shows only what works; its checks no longer freeze the window.
 - **Changed:** the preview no longer draws the graphics card's decoder pictures directly (off for now: it could show wrong frames and stop exports).
 - **Changed:** own H.264 encoder 8×8 inverse DCT uses SSE2 for the column stage.
 - **Changed:** AV1 distance-weighted compound rows use AVX2 (8-wide) when width ≥ 8.
@@ -29,7 +35,6 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Changed:** AV1 scaled inter horizontal filters use a contiguous 8-tap SSE MAC when taps sit inside the plane (vertical AVX2 already landed).
 - **Changed:** hardware-decode NV12→planar widen uses AVX2 for Y rows and UV deinterleave (CPU path until DXGI→GL lands).
 - **Fixed:** Media Foundation `IMFDXGIBuffer` used the wrong interface id — Arc Source Reader does yield DXGI NV12; DX↔GL path locks empty share textures then uploads via staging/`glTexSubImage2D` (this driver hangs Lock after a D3D write into a registered share tex). CPU `nv12_to_frame` fallback kept.
-- **Added:** `IMFVideoSampleAllocatorEx` helper (`dxalloc`) for D3D11 NV12 sample allocation.
 - **Added:** GPU path foundation — probe WGL_NV_DX_interop entry points at GL init, keep the shared D3D11 device for Media Foundation, open it with `wglDXOpenDeviceNV` when the driver allows (status bar notes DX interop), and a headless smoke that registers / locks a shared R8 texture (passes on this Arc).
 - **Changed:** AV1 binary and ternary symbol decode use unrolled CDF compares (bit-exact vs ffmpeg on Sample_1).
 - **Changed:** AV1 scaled inter prediction vertical filters use AVX2 (horizontal gather stays scalar).
