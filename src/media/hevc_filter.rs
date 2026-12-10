@@ -435,6 +435,52 @@ fn eo_row_body(src: &[u16], base: usize, oa: isize, ob: isize, eo: [i32; 5], max
     }
 }
 
+/// Band-offset one row (no lossless skips): table[(v >> shift) & 31] added then clamped.
+fn band_row(src: &[u16], table: &[i32; 32], shift: u32, max: i32, out: &mut [u16]) {
+    #[cfg(target_arch = "x86_64")]
+    if max <= 0x7FFF && std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 present; samples and max fit signed 16-bit; table indices 0..31.
+        return unsafe { band_row_avx2(src, table, shift, max, out) };
+    }
+    band_row_body(src, table, shift, max, out)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn band_row_avx2(src: &[u16], table: &[i32; 32], shift: u32, max: i32, out: &mut [u16]) {
+    use std::arch::x86_64::*;
+    let n = out.len();
+    let zero = _mm256_setzero_si256();
+    let max32 = _mm256_set1_epi32(max);
+    let mask31 = _mm256_set1_epi32(31);
+    let sh = _mm_cvtsi32_si128(shift as i32);
+    let mut i = 0;
+    while i + 8 <= n {
+        let v16 = _mm_loadu_si128(src.as_ptr().add(i) as *const __m128i);
+        let v = _mm256_cvtepu16_epi32(v16);
+        let idx = _mm256_and_si256(_mm256_srl_epi32(v, sh), mask31);
+        let off = _mm256_i32gather_epi32::<4>(table.as_ptr(), idx);
+        let sum = _mm256_add_epi32(v, off);
+        let clipped = _mm256_min_epi32(_mm256_max_epi32(sum, zero), max32);
+        // packus per 128-bit lane then gather the eight u16s contiguously.
+        let packed = _mm256_packus_epi32(clipped, zero);
+        let packed = _mm256_permute4x64_epi64::<0b11011000>(packed);
+        _mm_storeu_si128(out.as_mut_ptr().add(i) as *mut __m128i, _mm256_castsi256_si128(packed));
+        i += 8;
+    }
+    if i < n {
+        band_row_body(&src[i..], table, shift, max, &mut out[i..]);
+    }
+}
+
+#[inline(always)]
+fn band_row_body(src: &[u16], table: &[i32; 32], shift: u32, max: i32, out: &mut [u16]) {
+    for (d, &v) in out.iter_mut().zip(src.iter()) {
+        let v = v as i32;
+        *d = (v + table[(v >> shift) as usize & 31]).clamp(0, max) as u16;
+    }
+}
+
 /// Sample adaptive offset over the whole (deblocked) picture, CTB rows in parallel.
 pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
     let t_s = std::time::Instant::now();
@@ -508,10 +554,7 @@ pub fn sao(st: &mut PicState, sps: &Sps, pps: &Pps) {
                         let dst = &mut band[(y - r0) * pw..(y - r0) * pw + pw];
                         if !lossless {
                             // (An offset of 0 leaves the sample as it is.)
-                            for (d, &v) in dst[x0..x1].iter_mut().zip(&row[x0..x1]) {
-                                let v = v as i32;
-                                *d = (v + table[(v >> shift) as usize & 31]).clamp(0, max) as u16;
-                            }
+                            band_row(&row[x0..x1], &table, shift, max, &mut dst[x0..x1]);
                             continue;
                         }
                         for x in x0..x1 {
@@ -630,3 +673,36 @@ mod eo_row_tests {
         assert_eq!(got, want);
     }
 }
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod band_row_tests {
+    use super::{band_row, band_row_body};
+
+    #[test]
+    fn band_row_avx2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let mut src = vec![0u16; 40];
+        for (i, v) in src.iter_mut().enumerate() {
+            *v = ((i * 17 + 3) % 256) as u16;
+        }
+        let mut table = [0i32; 32];
+        for k in 0..4 {
+            table[k] = [2, -1, 3, -2][k];
+        }
+        let shift = 3u32;
+        let max = 255i32;
+        let mut want = vec![0u16; src.len()];
+        let mut got = vec![0u16; src.len()];
+        band_row_body(&src, &table, shift, max, &mut want);
+        band_row(&src, &table, shift, max, &mut got);
+        assert_eq!(want, got);
+        // Odd length leftover tail after 8-wide AVX2 chunks.
+        let n = 19;
+        band_row_body(&src[..n], &table, shift, max, &mut want[..n]);
+        band_row(&src[..n], &table, shift, max, &mut got[..n]);
+        assert_eq!(&want[..n], &got[..n]);
+    }
+}
+

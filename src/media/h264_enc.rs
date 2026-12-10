@@ -1478,6 +1478,50 @@ unsafe fn sad16_sse2(cur: &[u8], cw: usize, pred: &[u8; 256], x0: usize, y0: usi
     sad_fold_m128(sum)
 }
 
+/// Squared error of a 16×16 luma block (SSE2 unpack + `pmaddwd`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn ssd16_sse2(cur: &[u8], cw: usize, rec: &[u8], rw: usize, x0: usize, y0: usize) -> u64 {
+    use std::arch::x86_64::*;
+    let zero = _mm_setzero_si128();
+    let mut sum = _mm_setzero_si128();
+    for y in 0..16 {
+        let a = _mm_loadu_si128(cur.as_ptr().add((y0 + y) * cw + x0) as *const __m128i);
+        let b = _mm_loadu_si128(rec.as_ptr().add((y0 + y) * rw + x0) as *const __m128i);
+        let al = _mm_unpacklo_epi8(a, zero);
+        let ah = _mm_unpackhi_epi8(a, zero);
+        let bl = _mm_unpacklo_epi8(b, zero);
+        let bh = _mm_unpackhi_epi8(b, zero);
+        let dl = _mm_sub_epi16(al, bl);
+        let dh = _mm_sub_epi16(ah, bh);
+        sum = _mm_add_epi32(sum, _mm_madd_epi16(dl, dl));
+        sum = _mm_add_epi32(sum, _mm_madd_epi16(dh, dh));
+    }
+    let sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+    let sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
+    _mm_cvtsi128_si32(sum) as u32 as u64
+}
+
+/// Squared error of an 8×8 chroma plane block (SSE2).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn ssd8_sse2(cur: &[u8], cw: usize, rec: &[u8], rw: usize, x0: usize, y0: usize) -> u64 {
+    use std::arch::x86_64::*;
+    let zero = _mm_setzero_si128();
+    let mut sum = _mm_setzero_si128();
+    for y in 0..8 {
+        let a = _mm_loadl_epi64(cur.as_ptr().add((y0 + y) * cw + x0) as *const __m128i);
+        let b = _mm_loadl_epi64(rec.as_ptr().add((y0 + y) * rw + x0) as *const __m128i);
+        let al = _mm_unpacklo_epi8(a, zero);
+        let bl = _mm_unpacklo_epi8(b, zero);
+        let d = _mm_sub_epi16(al, bl);
+        sum = _mm_add_epi32(sum, _mm_madd_epi16(d, d));
+    }
+    let sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 8));
+    let sum = _mm_add_epi32(sum, _mm_srli_si128(sum, 4));
+    _mm_cvtsi128_si32(sum) as u32 as u64
+}
+
 /// In-bounds 8×8 chroma bilinear (8.4.2.2.2) with fixed eighth-sample weights.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "sse2")]
@@ -2574,10 +2618,17 @@ impl Encoder {
     /// Squared chroma error (both planes) of the rebuilt macroblock.
     fn ssd_chroma(&self, mbx: usize, mby: usize) -> u64 {
         let mut e = 0u64;
+        let (x0, y0) = (mbx * 8, mby * 8);
         for c in 1..3 {
             let (s, r) = (&self.cur[c], &self.rec[c]);
-            for y in mby * 8..mby * 8 + 8 {
-                for x in mbx * 8..mbx * 8 + 8 {
+            #[cfg(target_arch = "x86_64")]
+            if std::arch::is_x86_feature_detected!("sse2") {
+                // SAFETY: SSE2 present; 8×8 block sits inside padded chroma planes.
+                e += unsafe { ssd8_sse2(&s.d, s.w, &r.d, r.w, x0, y0) };
+                continue;
+            }
+            for y in y0..y0 + 8 {
+                for x in x0..x0 + 8 {
                     let d = s.d[y * s.w + x] as i64 - r.d[y * r.w + x] as i64;
                     e += (d * d) as u64;
                 }
@@ -2589,9 +2640,15 @@ impl Encoder {
     /// Squared luma error of the rebuilt macroblock.
     fn ssd_mb(&self, mbx: usize, mby: usize) -> u64 {
         let (c, r) = (&self.cur[0], &self.rec[0]);
+        let (x0, y0) = (mbx * 16, mby * 16);
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("sse2") {
+            // SAFETY: SSE2 present; 16×16 block sits inside padded luma planes.
+            return unsafe { ssd16_sse2(&c.d, c.w, &r.d, r.w, x0, y0) };
+        }
         let mut e = 0u64;
-        for y in mby * 16..mby * 16 + 16 {
-            for x in mbx * 16..mbx * 16 + 16 {
+        for y in y0..y0 + 16 {
+            for x in x0..x0 + 16 {
                 let d = c.d[y * c.w + x] as i64 - r.d[y * r.w + x] as i64;
                 e += (d * d) as u64;
             }
@@ -3283,6 +3340,13 @@ impl Encoder {
             if c < best.1 {
                 best = (cand, c);
             }
+        }
+        // Calm partition: keep the predictor / start without a wider diamond.
+        let bit_cost = bits(best.0 .0 - pred.0) + bits(best.0 .1 - pred.1);
+        let sad_only = best.1.saturating_sub(bit_cost);
+        let calm = early_sad(self.qp).saturating_mul((w * h) as u32) / 256;
+        if sad_only < calm {
+            return best;
         }
         for step in [8, 4] {
             loop {
@@ -4824,6 +4888,40 @@ mod tests {
         // 1 010 011 011 101 1 + padding
         assert_eq!(w.into_bytes(), vec![0b1010_0110, 0b1110_1100]);
         assert_eq!(nal(3, 5, &[0, 0, 1, 0, 0, 0]), vec![0x65, 0, 0, 3, 1, 0, 0, 3, 0]);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn ssd_sse2_matches_scalar() {
+        if !std::arch::is_x86_feature_detected!("sse2") {
+            return;
+        }
+        let w = 48usize;
+        let mut cur = vec![0u8; w * w];
+        let mut rec = vec![0u8; w * w];
+        for i in 0..cur.len() {
+            cur[i] = ((i * 13 + 5) % 256) as u8;
+            rec[i] = ((i * 7 + 11) % 256) as u8;
+        }
+        let (x0, y0) = (8usize, 8usize);
+        let mut want16 = 0u64;
+        for y in y0..y0 + 16 {
+            for x in x0..x0 + 16 {
+                let d = cur[y * w + x] as i64 - rec[y * w + x] as i64;
+                want16 += (d * d) as u64;
+            }
+        }
+        let got16 = unsafe { ssd16_sse2(&cur, w, &rec, w, x0, y0) };
+        assert_eq!(want16, got16);
+        let mut want8 = 0u64;
+        for y in y0..y0 + 8 {
+            for x in x0..x0 + 8 {
+                let d = cur[y * w + x] as i64 - rec[y * w + x] as i64;
+                want8 += (d * d) as u64;
+            }
+        }
+        let got8 = unsafe { ssd8_sse2(&cur, w, &rec, w, x0, y0) };
+        assert_eq!(want8, got8);
     }
 
     #[cfg(target_arch = "x86_64")]

@@ -4,6 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** own H.264 encoder RD squared-error uses SSE2; calm partition motion search exits early like the 16×16 diamond.
+- **Changed:** HEVC SAO band-offset rows use AVX2 gather (edge-offset AVX2 already landed); bit-exact vs scalar.
 - **Changed:** VP9 scaled inter prediction uses AVX2 (inside-plane horizontal 8-tap MAC + vertical row filter); edge clamps stay scalar.
 - **Changed:** AV1 scaled inter horizontal filters gather eight columns at once when every tap window sits inside the plane (was per-column MAC only).
 - **Changed:** own H.264 encoder in-bounds chroma bilinear uses SSE2.
