@@ -986,6 +986,7 @@ impl Editor {
         for m in self.markers.iter_mut().filter(|m| m.t >= b - EPS) {
             m.t -= d;
         }
+        self.markers.sort_by(|x, y| x.t.total_cmp(&y.t));
         for m in [&mut self.mark_in, &mut self.mark_out].into_iter().flatten() {
             if *m >= b - EPS {
                 *m -= d;
