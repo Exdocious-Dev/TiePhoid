@@ -1431,13 +1431,42 @@ Put the file back, or use Replace media."));
         Tool::Area | Tool::Suggest | Tool::Highlight | Tool::Shot => {
             // Drag across the timeline to mark an area, highlight, or shot (snaps like clips do);
             // Cut area with Ctrl held suggests a cut instead.
+            // Area tool: drag also marquee-selects social + normal keyframes in the span
+            // (keys win over creating an area); Alt+click a diamond still removes that key.
             let suggest = ed.tool == Tool::Suggest || (ed.tool == Tool::Area && mods.ctrl);
             use super::editor::areas::MarkKind;
             if lane_hover || held {
                 ui.st.cursor = Cursor::ResizeH;
             }
             let snapped = |ed: &Editor, x: i32| if mods.shift { x2t(x).max(0.0) } else { snap_time(ed, x2t(x).max(0.0), pxps, ed.view.snap_px * s as f64) };
-            if pressed {
+            if pressed && ed.tool == Tool::Area {
+                // Alt+click a keyframe diamond: remove that one (same as Keyframe tool).
+                let t = x2t(mx).max(0.0);
+                let hit = track_at(my).and_then(|tr| ed.clips.iter().position(|c| c.track == tr && t >= c.start && t < c.end()));
+                if let Some(ci) = hit {
+                    let c = ed.clips[ci].clone();
+                    let near_s = c.social_keys.iter().position(|k| (t2x(c.t_at(k.src)) - mx).abs() <= 5 * s);
+                    let near = c.keys.iter().position(|k| (t2x(c.t_at(k.src)) - mx).abs() <= 5 * s);
+                    if mods.alt {
+                        if let Some(i) = near_s {
+                            if ed.remove_key_at(c.id, true, c.social_keys[i].src) {
+                                out.push(Action::Notify("Social (blue) keyframe removed".into()));
+                            }
+                            // Don't start a drag after Alt-remove.
+                        } else if let Some(i) = near {
+                            if ed.remove_key_at(c.id, false, c.keys[i].src) {
+                                out.push(Action::Notify("Keyframe removed".into()));
+                            }
+                        } else {
+                            ed.area_new = Some(snapped(ed, mx));
+                        }
+                    } else {
+                        ed.area_new = Some(snapped(ed, mx));
+                    }
+                } else {
+                    ed.area_new = Some(snapped(ed, mx));
+                }
+            } else if pressed {
                 ed.area_new = Some(snapped(ed, mx));
             }
             if let Some(t0) = ed.area_new {
@@ -1472,6 +1501,26 @@ Put the file back, or use Replace media."));
                         "Drag across the timeline to mark a Social (at least 0.2 s)".to_string()
                     };
                     out.push(Action::Notify(msg));
+                } else if !ui.inp.down[0] && ed.tool == Tool::Area && !suggest {
+                    ed.area_new = None;
+                    let keys = ed.keys_in_span(a, b);
+                    if !keys.is_empty() {
+                        ed.select_keys(keys.clone(), mods.ctrl);
+                        ed.selected.clear();
+                        out.push(Action::Notify(format!(
+                            "Selected {} keyframe(s) (Delete removes them; Alt+click removes one)",
+                            ed.key_sel.len()
+                        )));
+                    } else {
+                        let msg = match ed.add_area(a, b, MarkKind::Cut, "", true) {
+                            Some(_) => "Area flagged to cut: left out when playing; click its strip to keep it, Finish cuts it".to_string(),
+                            None => "Drag across the timeline to mark an area or select keyframes (at least 0.2 s)".to_string(),
+                        };
+                        if !mods.ctrl {
+                            ed.key_sel.clear();
+                        }
+                        out.push(Action::Notify(msg));
+                    }
                 } else if !ui.inp.down[0] {
                     ed.area_new = None;
                     let (kind, closed) = if !suggest { (MarkKind::Cut, true) } else { (MarkKind::Review, false) };
@@ -1652,6 +1701,7 @@ Put the file back, or use Replace media."));
                             } else if !ed.selected.contains(&cid) {
                                 ed.selected = group.clone();
                             }
+                            ed.key_sel.clear();
                             let c = ed.clip(cid).cloned().unwrap();
                             let start_track = track_at(my);
                             // Ripple tool: wherever the clip is pressed, its end ripples
@@ -3366,22 +3416,29 @@ fn clip_marks(ui: &mut Ui, ed: &Editor, c: &Clip, cr: Rect, t2x: &dyn Fn(f64) ->
         mark(ui, x1 - w, x1, tr.label(), &tr.kind);
     }
     // Keyframes: orange (normal) and blue (social) diamonds along the clip's foot.
+    // Selected set (Area tool marquee) gets a light outline.
     {
         let d = (3 * s).max(2);
         let yk = cr.bottom() - d - 2 * s;
-        let draw = |ui: &mut Ui, keys: &[super::compose::XfKey], col: u32| {
+        let draw = |ui: &mut Ui, ed: &Editor, clip: u64, keys: &[super::compose::XfKey], social: bool, col: u32| {
             for k in keys {
                 let t = c.t_at(k.src);
                 if t < c.start - 1e-6 || t > c.end() + 1e-6 {
                     continue;
                 }
                 let xk = t2x(t);
-                ui.c.fill_triangle([(xk, yk - d), (xk + d, yk), (xk - d, yk)], col);
-                ui.c.fill_triangle([(xk - d, yk), (xk + d, yk), (xk, yk + d)], col);
+                let sel = ed.key_is_selected(clip, social, k.src);
+                let dd = if sel { d + s } else { d };
+                let fill = if sel { crate::gfx::mix(col, ui.th.clip_ink, 90) } else { col };
+                ui.c.fill_triangle([(xk, yk - dd), (xk + dd, yk), (xk - dd, yk)], fill);
+                ui.c.fill_triangle([(xk - dd, yk), (xk + dd, yk), (xk, yk + dd)], fill);
+                if sel {
+                    ui.c.stroke_rect(Rect::new(xk - dd - s, yk - dd - s, (dd + s) * 2, (dd + s) * 2), s.max(1), ui.th.clip_ink);
+                }
             }
         };
-        draw(ui, &c.keys, ui.th.keyframe);
-        draw(ui, &c.social_keys, ui.th.keyframe_social);
+        draw(ui, ed, c.id, &c.keys, false, ui.th.keyframe);
+        draw(ui, ed, c.id, &c.social_keys, true, ui.th.keyframe_social);
     }
     if c.kind == TrackKind::Video && (!c.vfx.is_empty() || !c.xf.is_identity() || !c.keys.is_empty() || !c.social_keys.is_empty()) {
         let tag = "fx";

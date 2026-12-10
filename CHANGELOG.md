@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** Area tool drag marquee selects social and normal keyframes (highlight); Delete removes the set; Alt+click still removes one key. Empty span still flags a cut area.
 - **Added:** Titles banner bar on the timeline (like Areas / Captions): bar height, overlapping titles stack; hidden until the first title; no Titles video track (Main only).
 - **Fixed:** section Bar height chevrons (Areas, Captions, Titles) always stay the small collapsed size — no grow when expanded.
 - **Added:** overlapping speaker captions — Captions bar uses one row per speaker (Areas-style); preview and burned exports stack active lines with the latest start primary; speech merge keeps cross-speaker overlaps.

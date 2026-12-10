@@ -896,6 +896,8 @@ pub struct Editor {
     /// The area shown in the Inspector (Alt+click its banner): a time inside it,
     /// so it stays the same area when areas are re-sorted or merged.
     pub area_sel: Option<f64>,
+    /// Keyframes selected with the Area tool marquee: (clip id, social lane, source time).
+    pub key_sel: Vec<(u64, bool, f64)>,
     /// The selected placed effect (sound effect / picture effect / colour floater on a track).
     pub fx_sel: Option<u64>,
     /// A placed effect being dragged: (id, part 0 start / 1 end / 2 body / 3 fade in / 4 fade out, grab offset).
@@ -1155,6 +1157,7 @@ impl Default for Editor {
             tr_sub: None,
             tr_sel: None,
             area_sel: None,
+            key_sel: Vec::new(),
             fx_sel: None,
             fx_rdrag: None,
             fx_menu: None,
@@ -2512,6 +2515,112 @@ impl Editor {
         self.delete_clips(&sel)
     }
 
+    /// Whether keyframe `(clip, social, src)` is in the Area-tool selection.
+    pub fn key_is_selected(&self, clip: u64, social: bool, src: f64) -> bool {
+        let half = 0.5 / self.fps.max(1.0);
+        self.key_sel.iter().any(|&(c, s, t)| c == clip && s == social && (t - src).abs() <= half)
+    }
+
+    /// Keyframes whose timeline time falls in `[a, b]` (inclusive), normal and social.
+    pub fn keys_in_span(&self, a: f64, b: f64) -> Vec<(u64, bool, f64)> {
+        let (lo, hi) = (a.min(b), a.max(b));
+        let mut out = Vec::new();
+        for c in &self.clips {
+            if c.kind != TrackKind::Video {
+                continue;
+            }
+            for k in &c.keys {
+                let t = c.t_at(k.src);
+                if t >= lo - 1e-9 && t <= hi + 1e-9 {
+                    out.push((c.id, false, k.src));
+                }
+            }
+            for k in &c.social_keys {
+                let t = c.t_at(k.src);
+                if t >= lo - 1e-9 && t <= hi + 1e-9 {
+                    out.push((c.id, true, k.src));
+                }
+            }
+        }
+        out
+    }
+
+    /// Replace or (with `add`) extend the keyframe selection.
+    pub fn select_keys(&mut self, keys: Vec<(u64, bool, f64)>, add: bool) {
+        if !add {
+            self.key_sel = keys;
+            return;
+        }
+        for k in keys {
+            if !self.key_is_selected(k.0, k.1, k.2) {
+                self.key_sel.push(k);
+            }
+        }
+    }
+
+    /// Remove one keyframe by clip / social / source time. Undoable. Returns true if removed.
+    pub fn remove_key_at(&mut self, clip: u64, social: bool, src: f64) -> bool {
+        let half = 0.5 / self.fps.max(1.0);
+        let Some(ci) = self.clips.iter().position(|c| c.id == clip) else { return false };
+        let c = self.clips[ci].clone();
+        let keys = if social { &c.social_keys } else { &c.keys };
+        let Some(i) = keys.iter().position(|k| (k.src - src).abs() <= half) else { return false };
+        self.record_edit(if social { "Remove social keyframe" } else { "Remove keyframe" });
+        if social {
+            self.clips[ci].social_keys.remove(i);
+        } else {
+            let now = c.t_at(c.keys[i].src);
+            let (nx, nf) = (super::compose::keyed(&c, now), super::compose::keyed_fx(&c, now));
+            self.clips[ci].keys.remove(i);
+            if self.clips[ci].keys.is_empty() {
+                self.clips[ci].xf = nx;
+                self.clips[ci].vfx = nf;
+            }
+        }
+        self.key_sel.retain(|&(id, s, t)| !(id == clip && s == social && (t - src).abs() <= half));
+        true
+    }
+
+    /// Delete every keyframe in `key_sel`. Undoable. Returns how many were removed.
+    pub fn delete_selected_keys(&mut self) -> usize {
+        if self.key_sel.is_empty() {
+            return 0;
+        }
+        let sel = std::mem::take(&mut self.key_sel);
+        self.record_edit("Delete keyframes");
+        let half = 0.5 / self.fps.max(1.0);
+        let mut n = 0;
+        let mut by_clip: std::collections::BTreeMap<u64, Vec<(bool, f64)>> = std::collections::BTreeMap::new();
+        for (id, social, src) in sel {
+            by_clip.entry(id).or_default().push((social, src));
+        }
+        for (id, keys) in by_clip {
+            let Some(ci) = self.clips.iter().position(|c| c.id == id) else { continue };
+            let before = self.clips[ci].clone();
+            for &(_, src) in keys.iter().filter(|(s, _)| *s) {
+                if let Some(i) = self.clips[ci].social_keys.iter().position(|k| (k.src - src).abs() <= half) {
+                    self.clips[ci].social_keys.remove(i);
+                    n += 1;
+                }
+            }
+            let drop_n: Vec<f64> = keys.iter().filter(|(s, _)| !*s).map(|(_, t)| *t).collect();
+            if drop_n.is_empty() {
+                continue;
+            }
+            let before_len = self.clips[ci].keys.len();
+            self.clips[ci].keys.retain(|k| !drop_n.iter().any(|t| (k.src - t).abs() <= half));
+            let removed = before_len - self.clips[ci].keys.len();
+            n += removed;
+            if removed > 0 && self.clips[ci].keys.is_empty() && !before.keys.is_empty() {
+                let now = before.t_at(before.keys[0].src);
+                let (nx, nf) = (super::compose::keyed(&before, now), super::compose::keyed_fx(&before, now));
+                self.clips[ci].xf = nx;
+                self.clips[ci].vfx = nf;
+            }
+        }
+        n
+    }
+
     /// The Razor tool's cut: `split_at`, plus the Razor's auto transition when that is on.
     pub fn razor_at(&mut self, clip: u64, t: f64) -> bool {
         if !self.split_at(clip, t) {
@@ -2996,6 +3105,37 @@ mod tests {
             assert_eq!(e.tracks[c.track].label, want, "the channel takes the typed name");
             assert!(c.label.starts_with(&file), "the clip keeps the file's name: {}", c.label);
         }
+    }
+
+    /// Area-tool marquee selection covers normal + social keys; Delete clears the set.
+    #[test]
+    fn area_tool_key_sel_delete() {
+        let mut e = Editor::default();
+        let m = super::tests_support::add(&mut e, 1, 10.0);
+        assert!(e.insert_media(m, 0.0, None));
+        let id = e.clips.iter().find(|c| c.kind == TrackKind::Video).unwrap().id;
+        let ci = e.clips.iter().position(|c| c.id == id).unwrap();
+        let xf = e.clips[ci].xf;
+        let fx = e.clips[ci].vfx.clone();
+        e.clips[ci].keys.push(crate::app::compose::XfKey::of(1.0, &xf, &fx));
+        e.clips[ci].keys.push(crate::app::compose::XfKey::of(3.0, &xf, &fx));
+        e.clips[ci].social_keys.push(crate::app::compose::XfKey::of(2.0, &xf, &fx));
+        let hit = e.keys_in_span(0.5, 3.5);
+        assert_eq!(hit.len(), 3, "{hit:?}");
+        assert!(hit.iter().any(|k| !k.1 && (k.2 - 1.0).abs() < 1e-9));
+        assert!(hit.iter().any(|k| !k.1 && (k.2 - 3.0).abs() < 1e-9));
+        assert!(hit.iter().any(|k| k.1 && (k.2 - 2.0).abs() < 1e-9));
+        e.select_keys(hit, false);
+        assert_eq!(e.key_sel.len(), 3);
+        assert!(e.key_is_selected(id, false, 1.0));
+        assert_eq!(e.delete_selected_keys(), 3);
+        assert!(e.key_sel.is_empty());
+        assert!(e.clips[ci].keys.is_empty());
+        assert!(e.clips[ci].social_keys.is_empty());
+        // Alt-style single remove still works.
+        e.clips[ci].keys.push(crate::app::compose::XfKey::of(1.5, &xf, &fx));
+        assert!(e.remove_key_at(id, false, 1.5));
+        assert!(e.clips[ci].keys.is_empty());
     }
 
     /// Alt = cut at the drop point and make room; Ctrl = free / new track.

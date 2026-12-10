@@ -256,6 +256,14 @@ impl Tiephoid {
                 self.editor.delete_title(i);
                 self.status = "Title deleted (Ctrl+Z brings it back)".into();
             }
+            Action::Delete if self.editor.selected.is_empty() && !self.editor.key_sel.is_empty() => {
+                let n = self.editor.delete_selected_keys();
+                self.status = if n > 0 {
+                    format!("Deleted {n} keyframe(s) (Ctrl+Z brings them back)")
+                } else {
+                    "Nothing selected".into()
+                };
+            }
             Action::Delete => {
                 let n = self.editor.delete_selected();
                 self.status = if n > 0 { format!("Deleted {n} clip(s)") } else { "Nothing selected".into() };
