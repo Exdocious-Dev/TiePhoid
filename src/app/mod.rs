@@ -5071,7 +5071,8 @@ mod clock_tests {
         let a = super::smooth_clock(&mut st, 1.0);
         std::thread::sleep(std::time::Duration::from_millis(10));
         let b = super::smooth_clock(&mut st, 1.0);
-        assert!(b > a && b - a < 0.04, "{a} {b}");
+        // A busy PC may sleep far longer than asked: the cap is 40 ms.
+        assert!(b > a && b - a < 0.041, "{a} {b}");
         // A small step back is held, a seek is followed.
         let c = super::smooth_clock(&mut st, b - 0.02);
         assert!(c >= b, "{b} {c}");
