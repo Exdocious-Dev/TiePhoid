@@ -466,11 +466,12 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                         _ => continue,
                     }
                 };
+                // At the size it shows.
+                let (lw, lh) = ((dw as f32 * xf.scale).ceil().max(2.0) as usize, (dh as f32 * xf.scale).ceil().max(2.0) as usize);
                 let mut img = if vfx.is_empty() {
-                    let r = f.rgb();
-                    crate::media::video::Image { w: r.w, h: r.h, px: r.px.clone() }
+                    f.rgb().shrunk(lw, lh)
                 } else {
-                    let (px, w, h) = crate::app::videofx::apply_rgb(&vfx, f.rgb(), 960);
+                    let (px, w, h) = crate::app::videofx::apply_rgb(&vfx, f.rgb(), lw.min(960));
                     crate::media::video::Image { w, h, px }
                 };
                 if black > 0.0 {
@@ -487,7 +488,7 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                 for (_, g) in &pending {
                     grade_buf(&mut buf, g);
                 }
-                ui.c.blit_scaled(frame, &buf, dw, dh);
+                ui.c.blit_smooth(frame, &buf, dw, dh);
                 blended = true;
                 lines.clear();
                 dim = None;
@@ -509,15 +510,16 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                 // each side with its own video effects.
                 let dw = (frame.w as usize).clamp(2, 960);
                 let dh = (dw * frame.h.max(1) as usize / frame.w.max(1) as usize).max(2);
-                let with_fx = |im: &crate::media::video::Image, fx: &crate::app::videofx::VideoFx| -> Option<crate::media::video::Image> {
-                    (!fx.is_empty()).then(|| {
-                        let (px, w, h) = crate::app::videofx::apply_rgb(fx, im, 960);
-                        crate::media::video::Image { w, h, px }
-                    })
+                let with_fx = |im: &crate::media::video::Image, fx: &crate::app::videofx::VideoFx| -> crate::media::video::Image {
+                    if fx.is_empty() {
+                        return im.shrunk(dw, dh);
+                    }
+                    let (px, w, h) = crate::app::videofx::apply_rgb(fx, im, dw);
+                    crate::media::video::Image { w, h, px }
                 };
                 let (ia, ib) = (with_fx(fa.rgb(), &pair_fx.0), with_fx(fb.rgb(), &pair_fx.1));
-                let px = super::transitions::blend_rgb(&kind, p, ia.as_ref().unwrap_or(fa.rgb()), ib.as_ref().unwrap_or(fb.rgb()), dw, dh);
-                ui.c.blit_scaled(frame, &px, dw, dh);
+                let px = super::transitions::blend_rgb(&kind, p, &ia, &ib, dw, dh);
+                ui.c.blit_smooth(frame, &px, dw, dh);
                 blended = true;
                 lines.clear();
                 dim = None;
@@ -544,8 +546,8 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
             if let Some(img) = img {
                 if !shown_fx.is_empty() {
                     // Video effects: drawn on the CPU so they show as they export.
-                    let (px, w, h) = crate::app::videofx::apply_rgb(&shown_fx, img.rgb(), 960);
-                    ui.c.blit_scaled(frame, &px, w, h);
+                    let (px, w, h) = crate::app::videofx::apply_rgb(&shown_fx, img.rgb(), (frame.w as usize).clamp(2, 960));
+                    ui.c.blit_smooth(frame, &px, w, h);
                 } else if ed.gpu {
                     // GPU path: leave a transparent window; the compositor draws
                     // the YUV frame underneath with GPU conversion + scaling.

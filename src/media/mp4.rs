@@ -685,40 +685,50 @@ impl Demuxer for Mp4Demuxer {
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
-        // Pick the track whose next sample is earliest in time.
-        let mut best: Option<(usize, f64)> = None;
-        for (ti, t) in self.tracks.iter().enumerate() {
-            if let Some(smp) = t.samples.get(t.cursor) {
-                let ts = smp.dts as f64 / t.timescale as f64;
-                if best.is_none_or(|(_, b)| ts < b) {
-                    best = Some((ti, ts));
+        loop {
+            // Pick the track whose next sample is earliest in time.
+            let mut best: Option<(usize, f64)> = None;
+            for (ti, t) in self.tracks.iter().enumerate() {
+                if let Some(smp) = t.samples.get(t.cursor) {
+                    let ts = smp.dts as f64 / t.timescale as f64;
+                    if best.is_none_or(|(_, b)| ts < b) {
+                        best = Some((ti, ts));
+                    }
                 }
             }
+            let Some((ti, _)) = best else { return Ok(None) };
+            let t = &mut self.tracks[ti];
+            let smp = t.samples[t.cursor];
+            let dur = t
+                .samples
+                .get(t.cursor + 1)
+                .map(|n| (n.dts - smp.dts) as f64 / t.timescale as f64)
+                .unwrap_or(0.0);
+            t.cursor += 1;
+            let (stream, ts, ms) = (t.stream, t.timescale, t.media_start);
+            if smp.size as u64 > 256 * 1024 * 1024 {
+                return err("sample too large");
+            }
+            self.f.seek(SeekFrom::Start(smp.offset))?;
+            let mut data = vec![0u8; smp.size as usize];
+            if let Err(e) = self.f.read_exact(&mut data) {
+                // A file cut off part way plays up to there.
+                if e.kind() == std::io::ErrorKind::UnexpectedEof {
+                    let t = &mut self.tracks[ti];
+                    t.cursor = t.samples.len();
+                    continue;
+                }
+                return Err(e.into());
+            }
+            return Ok(Some(Packet {
+                stream,
+                alpha: None,
+                pts: (smp.dts + smp.cts as i64 - ms) as f64 / ts as f64,
+                dur,
+                key: smp.key,
+                data,
+            }));
         }
-        let Some((ti, _)) = best else { return Ok(None) };
-        let t = &mut self.tracks[ti];
-        let smp = t.samples[t.cursor];
-        let dur = t
-            .samples
-            .get(t.cursor + 1)
-            .map(|n| (n.dts - smp.dts) as f64 / t.timescale as f64)
-            .unwrap_or(0.0);
-        t.cursor += 1;
-        let (stream, ts, ms) = (t.stream, t.timescale, t.media_start);
-        if smp.size as u64 > 256 * 1024 * 1024 {
-            return err("sample too large");
-        }
-        self.f.seek(SeekFrom::Start(smp.offset))?;
-        let mut data = vec![0u8; smp.size as usize];
-        self.f.read_exact(&mut data)?;
-        Ok(Some(Packet {
-            stream,
-            alpha: None,
-            pts: (smp.dts + smp.cts as i64 - ms) as f64 / ts as f64,
-            dur,
-            key: smp.key,
-            data,
-        }))
     }
 
     fn seek(&mut self, t: f64) -> Result<()> {

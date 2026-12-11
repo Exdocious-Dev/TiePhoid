@@ -878,6 +878,10 @@ impl Editor {
             h.start = shift(h.start);
             h.end = shift(h.end);
         }
+        for sh in &mut self.shots {
+            (sh.start, sh.end) = (shift(sh.start), shift(sh.end));
+        }
+        self.shots.retain(|sh| sh.end - sh.start >= 0.1);
         self.mark_in = self.mark_in.map(shift);
         self.mark_out = self.mark_out.map(shift);
         // Level points and volume zones are timeline moments on every track (see

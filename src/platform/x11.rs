@@ -1122,6 +1122,7 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                             p.canvas.resize(pw, ph);
                         }
                         let cur = app.popup_frame(p.spec.id, &mut p.canvas);
+                        need_redraw |= app.popup_resized(p.spec.id);
                         let img = XCreateImage(d, visual, depth as c_uint, 2, 0, p.canvas.pixels_mut().as_mut_ptr() as *mut c_char, p.canvas.width() as c_uint, p.canvas.height() as c_uint, 32, p.canvas.width() * 4);
                         if !img.is_null() {
                             XPutImage(d, p.win, gc, img, 0, 0, 0, 0, p.canvas.width() as c_uint, p.canvas.height() as c_uint);

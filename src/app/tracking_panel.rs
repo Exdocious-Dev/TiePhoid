@@ -113,7 +113,8 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                 if let Some(m) = &m {
                     if let super::video::FrameState::Ready(f) | super::video::FrameState::Pending(Some(f)) = ed.video.frame_at(b.media, b.stream, &m.info.path, src_t) {
                         let im = f.rgb();
-                        ui.c.blit_scaled(pic, &im.px, im.w, im.h);
+                        let im = im.shrunk(pic.w.max(1) as usize, pic.h.max(1) as usize);
+                        ui.c.blit_smooth(pic, &im.px, im.w, im.h);
                     } else {
                         ui.text_center(pic, "reading the picture...", th.text_faint);
                     }
@@ -482,9 +483,9 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         let done = j.done.load(std::sync::atomic::Ordering::Relaxed).min(j.total);
         ui.text_left(Rect::new(x, y, (inner_w - 80 * s).max(40 * s), rh), &format!("Tracking... {done} / {} looks", j.total), th.text);
         let sb = Rect::new(chrome.right() - pad_box - 70 * s, y, 70 * s, rh);
+        ui.tip(sb, "Stop here: what was followed so far is kept");
         if ui.button(id("trk-stop"), sb, "Stop") {
-            ed.tracking = None;
-            out.push(Action::Notify("Tracking stopped".into()));
+            out.push(Action::Notify(ed.stop_track()));
         }
         ui.st.animating = true;
         return;

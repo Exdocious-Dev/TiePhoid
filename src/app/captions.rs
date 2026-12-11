@@ -1331,6 +1331,8 @@ pub fn burn_i420_at(buf: &mut [u8], w: usize, h: usize, text: &str, top: bool) {
 pub struct CaptionsWindow {
     pub rect: Rect,
     content_h: i32,
+    /// The content's height changed when last drawn (its window is resized).
+    pub resized: bool,
     scroll: i32,
     grab: Option<(i32, i32)>,
     offset: (i32, i32),
@@ -1370,7 +1372,7 @@ impl Editor {
 
 impl CaptionsWindow {
     pub fn new() -> Self {
-        CaptionsWindow { rect: Rect::default(), content_h: 0, scroll: 0, grab: None, offset: (0, 0), editing: None, field: TextField::default(), last_click: None, pin: 0, detached: false }
+        CaptionsWindow { rect: Rect::default(), content_h: 0, resized: false, scroll: 0, grab: None, offset: (0, 0), editing: None, field: TextField::default(), last_click: None, pin: 0, detached: false }
     }
 
     /// Starts typing into line `i` (e.g. one just added).
@@ -1567,7 +1569,9 @@ impl CaptionsWindow {
             ui.tip(cr, "Remove every caption line (one undo step: Ctrl+Z brings them back)");
         }
         yy += rh;
-        self.content_h = yy - b.y + pad;
+        let h = yy - b.y + pad;
+        self.resized = h != self.content_h;
+        self.content_h = h;
         ui.c.pop_clip();
         for (k, _) in &ui.inp.keys {
             if *k == crate::platform::Key::Escape && self.editing.is_none() && ui.hover(b) {

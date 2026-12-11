@@ -5,6 +5,18 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 ## [Unreleased]
 
 - **Added:** sound that isn't cut with the video (music, ambience) is drawn where it is heard: torn at each closed area and carried on at its other side. Clicking, dragging, splitting and snapping match.
+- **Fixed:** burned-in captions on a Social (vertical) export ran off both sides of the picture.
+- **Fixed:** a recording cut off part way (a crash, a full disk) or with a damaged patch lost all its sound and picture; everything that can be read now plays.
+- **Fixed:** Socials stayed behind when Finish or a ripple delete closed a gap before them.
+- **Fixed:** stopping a track part way threw it away; what was followed so far is kept.
+- **Fixed:** recovering unsaved work after a crash left the start screen up, as if nothing had come back.
+- **Fixed:** clips with effects or transitions looked rough in the preview (small text lost pixels).
+- **Fixed:** Esc closes the Export and Preferences windows.
+- **Fixed:** the Quiet times window grows to show its results; the chime and message at the end of a hidden export come at once.
+- **Fixed:** the Export window's Range shows the length that is exported (closed areas left out).
+- **Fixed:** what went wrong with files opened at the start is no longer replaced by the graphics card's name.
+- **Fixed:** installing the version that is already there said a newer one was installed.
+- **Changed:** green headings are sharp in the light theme; torn clips show their name only where it fits.
 - **Fixed:** volume points, volume zones and placed effects stayed behind when Finish cut the areas before them.
 - **Fixed:** a damaged VP9 video made of tiles could crash the program.
 - **Fixed:** the Linux version builds again.

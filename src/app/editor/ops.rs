@@ -1029,6 +1029,10 @@ impl Editor {
         for h in &mut self.highlights {
             (h.start, h.end) = span(h.start, h.end);
         }
+        self.shots.retain(|sh| !inside(sh.start, sh.end));
+        for sh in &mut self.shots {
+            (sh.start, sh.end) = span(sh.start, sh.end);
+        }
         self.areas.retain(|q| !inside(q.start, q.end));
         for q in &mut self.areas {
             (q.start, q.end) = span(q.start, q.end);
@@ -1866,9 +1870,19 @@ mod tests {
         let a = super::super::tests_support::add(&mut e, 1, 10.0);
         e.insert_media(a, 0.0, None);
         let total = e.content_end();
-        // Delete 2..5: 3 s shorter, one undo step.
+        // Delete 2..5: 3 s shorter, one undo step (a Social after it moves along,
+        // as it does when Finish cuts an area).
+        e.shots.push(crate::app::shots::Shot { id: 900, name: "S".into(), start: 6.0, end: 8.0 });
         let n = e.delete_range(2.0, 5.0, true);
         assert!(n > 0);
+        assert_eq!((e.shots[0].start, e.shots[0].end), (3.0, 5.0));
+        e.undo();
+        e.areas.push(crate::app::editor::areas::Area { start: 2.0, end: 5.0, remove: true, kind: crate::app::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        e.finish_areas(None);
+        assert_eq!((e.shots[0].start, e.shots[0].end), (3.0, 5.0));
+        e.undo();
+        e.areas.clear();
+        e.delete_range(2.0, 5.0, true);
         assert!((e.content_end() - (total - 3.0)).abs() < 0.05, "{} vs {}", e.content_end(), total);
         e.undo();
         assert!((e.content_end() - total).abs() < 0.05);

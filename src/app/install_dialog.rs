@@ -363,7 +363,7 @@ impl InstallDialog {
                 if let Some(i) = &self.installed {
                     let note = match self.install_label() {
                         "Update" => format!("Tiephoid {} is installed on this computer: Update brings it to {}.", i.version, env!("CARGO_PKG_VERSION")),
-                        "Reinstall" => "This version is already installed on this computer.".to_string(),
+                        "Repair" => "This version is already installed on this computer.".to_string(),
                         _ => format!("A newer Tiephoid ({}) is installed on this computer.", i.version),
                     };
                     ui.text_wrap(Rect::new(inner.x, y, inner.w, 2 * rh), &note, th.text_dim);

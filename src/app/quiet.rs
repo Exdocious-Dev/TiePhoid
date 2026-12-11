@@ -655,6 +655,8 @@ pub struct QuietWindow {
     pub rect: Rect,
     /// Height the content needed last frame (the window fits it).
     content_h: i32,
+    /// The content's height changed when last drawn (its window is resized).
+    pub resized: bool,
     scroll: i32,
     grab: Option<(i32, i32)>,
     /// Where the window was moved to (offset from the default place).
@@ -679,7 +681,7 @@ pub enum QuietUi {
 
 impl QuietWindow {
     pub fn new() -> Self {
-        QuietWindow { rect: Rect::default(), content_h: 0, scroll: 0, grab: None, offset: (0, 0), pin: 0, detached: false }
+        QuietWindow { rect: Rect::default(), content_h: 0, resized: false, scroll: 0, grab: None, offset: (0, 0), pin: 0, detached: false }
     }
 
     /// Its size as a popup window (width, height) at UI scale `s` (row height
@@ -1011,7 +1013,9 @@ impl QuietWindow {
             }
             y += rh;
         }
-        self.content_h = y - b.y + pad;
+        let h = y - b.y + pad;
+        self.resized = h != self.content_h;
+        self.content_h = h;
         ui.c.pop_clip();
         // An open dropdown, over everything in the window.
         ui.blocked = was_blocked;

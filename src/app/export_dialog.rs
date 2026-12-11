@@ -458,6 +458,8 @@ impl ExportDialog {
             let base = stem.split("_Social_").next().or_else(|| stem.split("_Shot_").next()).unwrap_or(&stem);
             let safe: String = sh.name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
             let parent = self.path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+            // ("Social 1" gives "_Social_1", not "_Social_Social_1".)
+            let safe = safe.strip_prefix("Social_").unwrap_or(&safe);
             self.path = parent.join(format!("{base}_Social_{safe}.mp4"));
         }
     }
@@ -497,6 +499,11 @@ impl ExportDialog {
     pub fn popup_size(s: i32) -> (i32, i32, (i32, i32, i32, i32)) {
         let (w, h) = (600 * s, 456 * s);
         (w, h, (0, 0, w - 160 * s, 14 * s + crate::gfx::font::line_height(2 * s) + 10 * s))
+    }
+
+    /// Esc closes it: not while exporting, or while it asks or shows its sound page.
+    pub fn esc_closes(&self) -> bool {
+        !self.is_running() && matches!(self.page, Page::Settings)
     }
 
     pub fn is_running(&self) -> bool {
@@ -796,18 +803,18 @@ impl ExportDialog {
                         self.media = MediaSel::Whole;
                     }
                 }
-                let whole = format!("Whole {}", timecode(ed.content_end(), ed.fps));
+                let whole = format!("Whole {}", timecode(ed.to_play(ed.content_end()), ed.fps));
                 let mut labels: Vec<String> = vec![whole];
-                let mut tips: Vec<String> = vec!["The whole edit from the start to the end of content".into()];
+                let mut tips: Vec<String> = vec!["The whole edit from the start to the end of content, closed areas left out".into()];
                 let mut kinds: Vec<MediaSel> = vec![MediaSel::Whole];
                 if ed.mark_in.is_some() || ed.mark_out.is_some() {
                     let (a, bb) = ed.in_out();
-                    labels.push(format!("In–Out {}", timecode(bb - a, ed.fps)));
+                    labels.push(format!("In–Out {}", timecode(ed.to_play(bb) - ed.to_play(a), ed.fps)));
                     tips.push("Only between the In and Out marks".into());
                     kinds.push(MediaSel::InOut);
                 }
                 for sh in &ed.shots {
-                    labels.push(format!("{} {}", sh.name, timecode(sh.len(), ed.fps)));
+                    labels.push(format!("{} {}", sh.name, timecode(ed.to_play(sh.end) - ed.to_play(sh.start), ed.fps)));
                     tips.push("Export this Social only: vertical + fill, orange and blue keyframes together. Normal Whole / In–Out export never uses blue social keys.".into());
                     kinds.push(MediaSel::Shot(sh.id));
                 }

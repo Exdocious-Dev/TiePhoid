@@ -390,7 +390,7 @@ impl ExportJob {
                 }
                 super::titles::burn_i420(work, cw, ch, ti, t);
             }
-            if self.burn && !super::captions::active_caption_indices(&self.captions, t).is_empty() {
+            if self.burn && !scale_out && !super::captions::active_caption_indices(&self.captions, t).is_empty() {
                 if !drawn {
                     black(work, cw, ch);
                     drawn = true;
@@ -408,9 +408,19 @@ impl ExportJob {
         if scale_out {
             let f = i420_as_frame(&composed, cw, ch);
             draw_fit(&f, &mut out, w, h, true);
+            self.burn_after_fill(&mut out, w, h, t);
             Ok(out)
         } else {
             Ok(composed)
+        }
+    }
+
+    /// Captions on a Social's finished frame: on the wide picture they were
+    /// composed with, the crop would cut their ends off.
+    fn burn_after_fill(&self, out: &mut [u8], w: usize, h: usize, t: f64) {
+        if self.burn {
+            let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
+            super::captions::burn_active_stack(out, w, h, &self.captions, t, &self.cap_style, top);
         }
     }
 
@@ -867,7 +877,7 @@ impl ExportJob {
                                     g.patch(Slot::Out, &pt);
                                 }
                             }
-                            if self.burn {
+                            if self.burn && !scale_out {
                                 let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
                                 for pt in super::captions::active_caption_patches(cw, ch, &self.captions, t, &self.cap_style, top) {
                                     g.patch(Slot::Out, &pt);
@@ -963,7 +973,7 @@ impl ExportJob {
                                 }
                                 super::titles::burn_i420(work, cw, ch, ti, t);
                             }
-                            if self.burn && !super::captions::active_caption_indices(&self.captions, t).is_empty() {
+                            if self.burn && !scale_out && !super::captions::active_caption_indices(&self.captions, t).is_empty() {
                                 if !drawn {
                                     black(work, cw, ch);
                                     drawn = true;
@@ -981,6 +991,7 @@ impl ExportJob {
                     if scale_out {
                         let f = i420_as_frame(&composed, cw, ch);
                         draw_fit(&f, &mut out, w, h, true);
+                        self.burn_after_fill(&mut out, w, h, t);
                     }
                     t_draw += tb.elapsed().as_secs_f64();
                     t_dec += (tb - t0).as_secs_f64();
@@ -1515,6 +1526,13 @@ mod tests {
         job.fill = true;
         job.compose = Some((1280, 720));
         assert_eq!(job.compose, Some((1280, 720)));
+        // A long burned caption fits the vertical frame: nothing at its sides.
+        job.burn = true;
+        job.captions = vec![super::super::captions::Caption { start: 0.0, end: 1.0, text: "Okay, see with that, what are we going to do now then?".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
+        let pic = job.compose_i420_at(0.05).unwrap();
+        let lit: Vec<usize> = (0..1080 * 1920).filter(|&i| pic[i] > 180).map(|i| i % 1080).collect();
+        assert!(!lit.is_empty(), "the caption shows");
+        assert!(lit.iter().all(|&x| (20..1060).contains(&x)), "{:?}..{:?}", lit.iter().min(), lit.iter().max());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

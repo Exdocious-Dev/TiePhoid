@@ -472,6 +472,41 @@ impl Canvas {
         }
     }
 
+    /// `blit_scaled`, but enlarged smoothly (between pixels) instead of in blocks.
+    pub fn blit_smooth(&mut self, dst: Rect, src: &[u32], sw: usize, sh: usize) {
+        // (About the same size: nothing to smooth.)
+        if sw < 2 || sh < 2 || dst.w <= sw as i32 + 2 || src.len() < sw * sh {
+            return self.blit_scaled(dst, src, sw, sh);
+        }
+        let vis = dst.intersect(&self.clip);
+        if vis.is_empty() {
+            return;
+        }
+        // Source position (pixel, 0..256 toward the next) of each column / row.
+        let at = |k: i32, n: i32, s: usize| {
+            let p = ((2 * k as i64 + 1) * s as i64 * 128 / n as i64 - 128).clamp(0, (s as i64 - 1) * 256);
+            let i = ((p >> 8) as usize).min(s - 2);
+            (i, (p - ((i as i64) << 8)) as u32)
+        };
+        // Two channels at a time: f = 0..=256.
+        let mix = |a: u32, b: u32, f: u32| {
+            let g = 256 - f;
+            let rb = ((a & 0xFF00FF) * g + (b & 0xFF00FF) * f + 0x800080) >> 8 & 0xFF00FF;
+            let ag = ((a >> 8) & 0xFF00FF) * g + ((b >> 8) & 0xFF00FF) * f + 0x800080;
+            (ag & 0xFF00FF00) | rb
+        };
+        let cols: Vec<(usize, u32)> = (vis.x..vis.right()).map(|x| at(x - dst.x, dst.w, sw)).collect();
+        let stride = self.w as usize;
+        for y in vis.y..vis.bottom() {
+            let (j, fy) = at(y - dst.y, dst.h, sh);
+            let (r0, r1) = (&src[j * sw..(j + 1) * sw], &src[(j + 1) * sw..(j + 2) * sw]);
+            let start = y as usize * stride + vis.x as usize;
+            for (d, &(i, fx)) in self.px[start..start + cols.len()].iter_mut().zip(&cols) {
+                *d = mix(mix(r0[i], r0[i + 1], fx), mix(r1[i], r1[i + 1], fx), fy);
+            }
+        }
+    }
+
     /// Draw an image (0xFFRRGGBB) scaled into `dst` (nearest neighbour).
     pub fn blit_scaled(&mut self, dst: Rect, src: &[u32], sw: usize, sh: usize) {
         let vis = dst.intersect(&self.clip);
@@ -545,6 +580,27 @@ impl Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pictures made smaller average what they cover (a thin line stays
+    /// visible), made larger they blend between pixels; flat colour stays exact.
+    #[test]
+    fn pictures_scale_smoothly() {
+        use crate::media::video::Image;
+        let line = |x: usize| if x == 3 { 0xFFFF_FFFF } else { 0xFF00_0000u32 };
+        let im = Image { w: 9, h: 6, px: (0..54).map(|i| line(i % 9)).collect() };
+        let small = im.shrunk(3, 2);
+        assert_eq!((small.w, small.h), (3, 2));
+        assert_eq!(small.px[..3], [0xFF00_0000, 0xFF55_5555, 0xFF00_0000], "the line shows, a third as bright");
+        assert_eq!(im.shrunk(50, 50).px, im.px, "never larger");
+        let clear = Image { w: 2, h: 1, px: vec![0xFFFF_0000, 0x0000_00FF] };
+        assert_eq!(clear.shrunk(1, 1).px, [0x80FF_0000], "see-through pixels don't tint it");
+        let mut c = Canvas::new(40, 40);
+        c.blit_smooth(Rect::new(0, 0, 40, 40), &[0xFFFF_FFFF; 16], 4, 4);
+        assert!(c.pixels().iter().all(|&p| p == 0xFFFF_FFFF));
+        c.blit_smooth(Rect::new(0, 0, 40, 40), &[0xFF00_0000, 0xFFFF_FFFF, 0xFF00_0000, 0xFFFF_FFFF], 2, 2);
+        let row: Vec<u32> = (0..40).map(|x| c.pixels()[x] & 255).collect();
+        assert!(row.windows(2).all(|w| w[1] >= w[0] && w[1] - w[0] < 20) && row[0] == 0 && row[39] == 255, "{row:?}");
+    }
 
     /// The border fade: green on the left part of the outline, orange at its
     /// right end, nothing inside; round corners left clear.

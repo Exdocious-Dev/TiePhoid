@@ -5,7 +5,7 @@
 use super::{err, Codec, Container, Demuxer, MediaInfo, Packet, Result, StreamInfo, StreamKind};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 
 // Element IDs (with length marker bits, as written in the file).
@@ -190,6 +190,8 @@ pub struct MkvDemuxer {
     cues: Vec<Cue>,
     cluster_ts: u64,
     queue: VecDeque<Packet>,
+    /// A packet has been read (what goes wrong after that is a damaged patch or a cut-off end).
+    started: bool,
 }
 
 fn codec_from_id(id: &str) -> (Codec, StreamKind) {
@@ -278,6 +280,7 @@ impl MkvDemuxer {
             tracks: HashMap::new(),
             cues: Vec::new(),
             cluster_ts: 0,
+            started: false,
             queue: VecDeque::new(),
         };
 
@@ -646,7 +649,96 @@ impl Demuxer for MkvDemuxer {
         &self.info
     }
 
+    /// A recording cut off part way (a crash, a full disk) plays up to there; a
+    /// damaged patch is passed over to the next cluster.
     fn next_packet(&mut self) -> Result<Option<Packet>> {
+        loop {
+            match self.read_packet() {
+                Ok(p) => {
+                    self.started |= p.is_some();
+                    return Ok(p);
+                }
+                Err(e) if !self.next_cluster()? => return if self.started { Ok(None) } else { Err(e) },
+                Err(_) => {}
+            }
+        }
+    }
+
+    fn seek(&mut self, t: f64) -> Result<()> {
+        self.queue.clear();
+        let ticks = (t.max(0.0) * 1e9 / self.timescale as f64) as u64;
+        let video_track = self
+            .info
+            .streams
+            .iter()
+            .find(|s| s.kind == StreamKind::Video)
+            .map(|s| s.track_id);
+        let mut target = self.first_cluster;
+        if !self.cues.is_empty() {
+            for c in &self.cues {
+                if c.time > ticks {
+                    break;
+                }
+                if video_track.is_none_or(|v| v == c.track) {
+                    target = self.segment_data + c.cluster_pos;
+                }
+            }
+        } else {
+            // No index: walk cluster headers (sized clusters only).
+            let mut pos = self.first_cluster;
+            loop {
+                self.rd.seek(pos)?;
+                // (A cut-off end: the last whole cluster.)
+                let Ok(Some((id, sz))) = self.rd.header() else { break };
+                if id != ID_CLUSTER || sz == UNKNOWN {
+                    break;
+                }
+                let body = self.rd.pos;
+                let mut ts = None;
+                if let Ok(Some((ID_TIMESTAMP, tsz))) = self.rd.header() {
+                    ts = self.rd.uint(tsz).ok();
+                }
+                match ts {
+                    Some(ts) if ts <= ticks => target = pos,
+                    _ => break,
+                }
+                pos = body + sz;
+            }
+        }
+        self.rd.seek(target)?;
+        self.cluster_ts = 0;
+        Ok(())
+    }
+}
+
+impl MkvDemuxer {
+    /// To the next cluster after a place that can't be read; false: there is none.
+    fn next_cluster(&mut self) -> Result<bool> {
+        let mut at = self.rd.pos;
+        self.rd.r.seek(SeekFrom::Start(at))?;
+        let mut last = [0u8; 4];
+        loop {
+            let buf = self.rd.r.fill_buf()?;
+            let n = buf.len();
+            if n == 0 {
+                self.rd.pos = at;
+                return Ok(false);
+            }
+            for (i, &b) in buf.iter().enumerate() {
+                last = [last[1], last[2], last[3], b];
+                if u32::from_be_bytes(last) == ID_CLUSTER {
+                    let p = at + i as u64 - 3;
+                    self.rd.r.seek(SeekFrom::Start(p))?;
+                    self.rd.pos = p;
+                    return Ok(true);
+                }
+            }
+            self.rd.r.consume(n);
+            at += n as u64;
+        }
+    }
+
+    fn read_packet(&mut self) -> Result<Option<Packet>> {
         loop {
             if let Some(p) = self.queue.pop_front() {
                 return Ok(Some(p));
@@ -721,61 +813,59 @@ impl Demuxer for MkvDemuxer {
                         }
                         return err("unknown-size element in cluster");
                     }
+                    if sz > self.rd.len.saturating_sub(self.rd.pos) {
+                        return err("element runs past the end of the file");
+                    }
                     self.rd.skip(sz)?;
                 }
             }
         }
-    }
-
-    fn seek(&mut self, t: f64) -> Result<()> {
-        self.queue.clear();
-        let ticks = (t.max(0.0) * 1e9 / self.timescale as f64) as u64;
-        let video_track = self
-            .info
-            .streams
-            .iter()
-            .find(|s| s.kind == StreamKind::Video)
-            .map(|s| s.track_id);
-        let mut target = self.first_cluster;
-        if !self.cues.is_empty() {
-            for c in &self.cues {
-                if c.time > ticks {
-                    break;
-                }
-                if video_track.is_none_or(|v| v == c.track) {
-                    target = self.segment_data + c.cluster_pos;
-                }
-            }
-        } else {
-            // No index: walk cluster headers (sized clusters only).
-            let mut pos = self.first_cluster;
-            loop {
-                self.rd.seek(pos)?;
-                let Some((id, sz)) = self.rd.header()? else { break };
-                if id != ID_CLUSTER || sz == UNKNOWN {
-                    break;
-                }
-                let body = self.rd.pos;
-                let mut ts = None;
-                if let Some((ID_TIMESTAMP, tsz)) = self.rd.header()? {
-                    ts = Some(self.rd.uint(tsz)?);
-                }
-                match ts {
-                    Some(ts) if ts <= ticks => target = pos,
-                    _ => break,
-                }
-                pos = body + sz;
-            }
-        }
-        self.rd.seek(target)?;
-        self.cluster_ts = 0;
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A recording cut off mid-frame plays up to there; a damaged patch is
+    /// passed over to the next cluster.
+    #[test]
+    fn damaged_files_play_what_is_there() {
+        fn el(id: &[u8], body: &[u8]) -> Vec<u8> {
+            let mut v = id.to_vec();
+            v.extend_from_slice(&(0x0100_0000_0000_0000u64 | body.len() as u64).to_be_bytes());
+            v.extend_from_slice(body);
+            v
+        }
+        let cluster = |ts: u8| {
+            let blocks: Vec<u8> = (0..4u8).flat_map(|k| el(&[0xA3], &[&[0x81, 0, k, 0x80][..], &[7; 50]].concat())).collect();
+            el(&[0x1F, 0x43, 0xB6, 0x75], &[el(&[0xE7], &[ts]), blocks].concat())
+        };
+        let track = [el(&[0xD7], &[1]), el(&[0x83], &[2]), el(&[0x86], b"A_PCM/INT/LIT")].concat();
+        let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &track));
+        let head = [el(&[0x1A, 0x45, 0xDF, 0xA3], &el(&[0x42, 0x82], b"matroska")), vec![0x18, 0x53, 0x80, 0x67, 0x01, 255, 255, 255, 255, 255, 255, 255], tracks].concat();
+        let [a, b, c] = [cluster(10), cluster(20), cluster(30)];
+        let path = std::env::temp_dir().join(format!("tie-mkv-damage-{}.mkv", std::process::id()));
+        let count = |bytes: &[u8]| {
+            std::fs::write(&path, bytes).unwrap();
+            let mut d = MkvDemuxer::open(&path).unwrap();
+            let mut n = 0;
+            while let Some(p) = d.next_packet().unwrap() {
+                n += (p.data.len() == 50) as usize;
+            }
+            assert!(d.seek(0.015).is_ok());
+            n
+        };
+        let whole = [head.clone(), a.clone(), b.clone(), c.clone()].concat();
+        assert_eq!(count(&whole), 12);
+        assert_eq!(count(&whole[..whole.len() - 20]), 11, "cut off in the last block");
+        let mut hole = whole.clone();
+        let at = head.len() + a.len() + 30;
+        hole[at..at + 120].fill(0);
+        let n = count(&hole);
+        assert!((8..12).contains(&n), "{n}");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn xiph_lacing() {

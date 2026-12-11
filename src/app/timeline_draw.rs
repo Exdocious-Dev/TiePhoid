@@ -2281,12 +2281,14 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
     if offline {
         cross_hatch(ui, r, ui.th.offline);
     }
-    if r.w > 16 * s {
+    // (A sliver between two tears has no room for the name: the wider pieces show it.)
+    let seen = ui.c.clip().intersect(&r);
+    if r.w > 16 * s && seen.w >= r.w.min(48 * s) {
         ui.c.push_clip(r);
         // The name follows the view: when the clip starts left of the visible
         // lanes, it sits at their left edge instead of scrolling away.
         let lx = ui.c.clip().x.max(r.x);
-        let vis_w = r.right() - lx;
+        let vis_w = seen.right() - lx;
         // A changed speed or direction shows after the name ("2x", "Freeze", "Reverse").
         let mut tags = Vec::new();
         if c.speed == 0.0 {

@@ -13,6 +13,39 @@ pub struct Image {
     pub px: Vec<u32>,
 }
 
+impl Image {
+    /// A smaller copy, `w` x `h` (each at most this size): every pixel the
+    /// average of the ones it covers, so fine detail (small text) stays whole.
+    pub fn shrunk(&self, w: usize, h: usize) -> Image {
+        let (w, h) = (w.clamp(1, self.w.max(1)), h.clamp(1, self.h.max(1)));
+        if (w, h) == (self.w, self.h) || self.px.len() < self.w * self.h || self.px.is_empty() {
+            return Image { w: self.w, h: self.h, px: self.px.clone() };
+        }
+        let xs: Vec<usize> = (0..=w).map(|x| x * self.w / w).collect();
+        let mut out = Vec::with_capacity(w * h);
+        for y in 0..h {
+            let (y0, y1) = (y * self.h / h, (y + 1) * self.h / h);
+            for x in xs.windows(2) {
+                let mut sum = [0u64; 4];
+                for row in self.px[y0 * self.w..y1 * self.w].chunks_exact(self.w) {
+                    for &p in &row[x[0]..x[1]] {
+                        // (Weighted by its own transparency.)
+                        let a = (p >> 24) as u64;
+                        sum[0] += ((p >> 16) & 255) as u64 * a;
+                        sum[1] += ((p >> 8) & 255) as u64 * a;
+                        sum[2] += (p & 255) as u64 * a;
+                        sum[3] += a;
+                    }
+                }
+                let (a, n) = (sum[3].max(1), ((x[1] - x[0]) * (y1 - y0)) as u64);
+                let c = |v: u64| ((v + a / 2) / a) as u32;
+                out.push((((sum[3] + n / 2) / n) as u32) << 24 | c(sum[0]) << 16 | c(sum[1]) << 8 | c(sum[2]));
+            }
+        }
+        Image { w, h, px: out }
+    }
+}
+
 /// Every key frame of one stream (key frames decode independently).
 pub struct KeyIndex {
     pub codec: Codec,

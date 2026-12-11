@@ -1177,6 +1177,7 @@ mod tests {
 
     /// Hidden WGL + bridge + one Media Foundation frame → NV12 share token + lock.
     #[test]
+    #[ignore = "run alone: it shares the graphics bridge with the other tests (the feature is off)"]
     fn mf_nv12_import_lock() {
         let candidates = [
             std::path::Path::new("../samples/Cinestudy Project 1 Shot 01.mp4"),

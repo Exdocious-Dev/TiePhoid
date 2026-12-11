@@ -1013,7 +1013,11 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             st.busy = true;
             let cursor = st.app.popup_frame(pid, &mut canvas);
+            let resized = st.app.popup_resized(pid);
             st.busy = false;
+            if resized {
+                InvalidateRect(st.hwnd, null(), 0);
+            }
             let bmi = BITMAPINFO {
                 bmiHeader: BITMAPINFOHEADER {
                     biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,

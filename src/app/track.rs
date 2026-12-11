@@ -552,25 +552,40 @@ impl Editor {
         let job = self.tracking.take()?;
         let msg = match res {
             Err(e) => format!("Couldn't track: {e}"),
-            Ok(path) if path.len() < 2 => "Too little of the clip to track".into(),
-            Ok(new) => {
-                let lost = new.iter().filter(|q| q.sure < super::tracker::LOST).count();
-                let full = match self.subjects.iter_mut().find(|s| s.id == job.subject) {
-                    Some(s) => {
-                        s.merge(&new);
-                        s.path.clone()
-                    }
-                    None => new,
-                };
-                let m = self.apply_mode(job.mode, job.clip, &full);
-                if lost > 0 { format!("{m} ({} looks unsure: shown red on the strip; fix them by dragging the subject there)", lost) } else { m }
-            }
+            Ok(new) => self.finish_track(&job, new),
         };
         if let Some(t) = job.then_back {
             let m2 = self.start_subject(t, true);
             return Some(format!("{msg}; {m2}"));
         }
         Some(msg)
+    }
+
+    /// A track's looks into the subject's path; the whole path drives the clip.
+    fn finish_track(&mut self, job: &TrackJob, new: Vec<TrackPt>) -> String {
+        if new.len() < 2 {
+            return "Too little of the clip to track".into();
+        }
+        let lost = new.iter().filter(|q| q.sure < super::tracker::LOST).count();
+        let full = match self.subjects.iter_mut().find(|s| s.id == job.subject) {
+            Some(s) => {
+                s.merge(&new);
+                s.path.clone()
+            }
+            None => new,
+        };
+        let m = self.apply_mode(job.mode, job.clip, &full);
+        if lost > 0 { format!("{m} ({lost} looks unsure: shown red on the strip; fix them by dragging the subject there)") } else { m }
+    }
+
+    /// Stops the running track; what it followed so far is kept.
+    pub fn stop_track(&mut self) -> String {
+        let Some(job) = self.tracking.take() else { return String::new() };
+        let new = job.live.lock().map(|l| l.clone()).unwrap_or_default();
+        if new.len() < 2 {
+            return "Tracking stopped".into();
+        }
+        format!("Stopped. {}", self.finish_track(&job, new))
     }
 
     /// Moves subject `id` to (x, y) at source time `s`: the path's looks
@@ -1123,6 +1138,7 @@ mod tests {
         e.pick_subject(c.id, 2.0, (x2, y2, 60.0 / 640.0, 60.0 / 360.0), false);
         e.program.position = 2.0;
         assert!(e.start_subject_both(2.0).starts_with("Following"));
+        let keep = e.subject_sel;
         let mut msgs = Vec::new();
         while e.tracking.is_some() || msgs.is_empty() {
             if let Some(m) = e.poll_track() {
@@ -1130,6 +1146,16 @@ mod tests {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+        // Stopped part way: what was followed is kept.
+        e.subject_sel = 0;
+        e.pick_subject(c.id, 0.0, (110.0 / 640.0, 130.0 / 360.0, 60.0 / 640.0, 60.0 / 360.0), false);
+        e.start_subject(0.0, false);
+        while e.tracking.as_ref().is_some_and(|j| j.live.lock().unwrap().len() < 5) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        e.stop_track();
+        assert!(e.tracking.is_none() && e.active_subject().unwrap().path.len() >= 5);
+        e.subject_sel = keep;
         let path = e.active_subject().unwrap().path.clone();
         println!("{msgs:?} | {} looks", path.len());
         assert!(path.first().unwrap().t < 0.1 && path.last().unwrap().t > 3.8, "{} {}", path[0].t, path[path.len() - 1].t);

@@ -2066,6 +2066,7 @@ impl Tiephoid {
                 Err(e) => format!("Export failed: {}", e.lines().next().unwrap_or_default()),
             };
             self.export_bg = None;
+            ui.st.animating = true; // (once more: the message and the chime)
         }
         if let Some((frac, index, total)) = self.export_bg.as_ref().map(|b| (b.fraction(), b.index, b.total)) {
             {
@@ -3321,10 +3322,12 @@ impl App for Tiephoid {
     fn on_gpu(&mut self, renderer: Option<String>) {
         self.editor.gpu = renderer.is_some();
         self.editor.video.cpu_rgb = renderer.is_none();
-        self.status = match &renderer {
-            Some(n) => format!("GPU compositing: {n}"),
-            None => "GPU unavailable - using CPU rendering".into(),
-        };
+        // (Started with files: what came of opening them stays readable.)
+        match &renderer {
+            Some(n) if self.home.is_some() => self.status = format!("GPU compositing: {n}"),
+            Some(_) => {}
+            None => self.status = "GPU unavailable - using CPU rendering".into(),
+        }
         self.gpu_name = renderer;
     }
 
@@ -3349,11 +3352,30 @@ impl App for Tiephoid {
         true
     }
 
+    fn popup_resized(&self, id: u64) -> bool {
+        match id {
+            POP_CC => self.cc_win.as_ref().is_none_or(|w| w.resized),
+            POP_QUIET => self.quiet_win.as_ref().is_none_or(|w| w.resized),
+            POP_PREFS => self.prefs_dialog.is_none(),
+            POP_EXPORT => self.export_dialog.is_none(),
+            POP_DESIGNER => self.designer.is_none(),
+            _ => false,
+        }
+    }
+
     fn popup_frame(&mut self, id: u64, canvas: &mut Canvas) -> Cursor {
         let th = crate::ui::theme::current();
         let m = Metrics::new(self.scale);
         canvas.clear(th.menu_bg);
         let (mut inp, mut st) = self.popup_io.remove(&id).unwrap_or_default();
+        // Esc closes the window (or first its open list / the box being typed in).
+        let esc = st.select.is_none() && !st.caret_shown && inp.keys.iter().any(|(k, _)| *k == Key::Escape);
+        if esc && id == POP_EXPORT && self.browser.is_none() && self.export_dialog.as_ref().is_some_and(|d| d.esc_closes()) {
+            self.export_dialog = None;
+        }
+        if esc && id == POP_PREFS && self.prefs_dialog.as_ref().is_some_and(|d| d.capture.is_none()) {
+            self.prefs_dialog = None;
+        }
         st.cursor = Cursor::Arrow;
         st.caret_shown = false;
         st.ring.new_frame();
@@ -4624,9 +4646,15 @@ mod tests {
         app.popup_event(POP_CC, Event::MouseUp { button: crate::platform::MouseButton::Left, x, y });
         app.popup_frame(POP_CC, &mut pc);
         assert!(app.cc_win.is_none(), "x closed the Captions window");
-        // A click in the editor closes the unpinned Quiet times window (dialogs closed first).
-        app.prefs_dialog = None;
-        app.export_dialog = None;
+        // Esc closes the dialogs' windows.
+        for id in [POP_PREFS, POP_EXPORT] {
+            let spec = out.popups.iter().find(|p| p.id == id).unwrap();
+            app.popup_event(id, Event::KeyDown { key: Key::Escape, mods: Default::default() });
+            app.popup_frame(id, &mut Canvas::new(spec.w, spec.h));
+            assert!(app.popup_resized(id), "the main window closes it");
+        }
+        assert!(app.prefs_dialog.is_none() && app.export_dialog.is_none(), "Esc");
+        // A click in the editor closes the unpinned Quiet times window.
         app.on_event(Event::MouseMove { x: 700, y: 500 });
         app.on_event(Event::MouseDown { button: crate::platform::MouseButton::Left, x: 700, y: 500, mods: Default::default() });
         app.frame(&mut c);

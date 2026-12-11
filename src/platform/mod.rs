@@ -248,6 +248,11 @@ pub trait App {
     fn popup_frame(&mut self, _id: u64, _canvas: &mut Canvas) -> Cursor {
         Cursor::Arrow
     }
+    /// Drawing popup `id` found its content needs another size (or closed it): the main
+    /// window's next frame gives it (asked after each `popup_frame`).
+    fn popup_resized(&self, _id: u64) -> bool {
+        false
+    }
 }
 
 /// The user's standard folders, for quick access in file browsers:

@@ -343,7 +343,7 @@ pub fn draw_x10(c: &mut Canvas, x: i32, y: i32, s: &str, s10: i32, color: u32) -
     // The soft dark shadow helps light text on dark or busy backgrounds; under
     // dark text (light theme) it would only thicken the letters.
     let (r8, g8, b8) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
-    let light = r8 * 2126 + g8 * 7152 + b8 * 722 > 128 * 10_000;
+    let light = r8 * 2126 + g8 * 7152 + b8 * 722 > 150 * 10_000;
     for pass in (if light { 0 } else { 1 })..2 {
         for (ch, px) in s.chars().zip(&xs) {
             if ch == ' ' {

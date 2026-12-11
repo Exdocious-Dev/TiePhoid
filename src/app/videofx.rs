@@ -678,7 +678,7 @@ pub fn apply_rgb(fx: &VideoFx, im: &crate::media::video::Image, max_w: usize) ->
     }
     let w = im.w.min(max_w).max(1);
     let h = (im.h * w / im.w.max(1)).max(1);
-    let mut px: Vec<u32> = (0..w * h).map(|i| im.px[((i / w) * im.h / h) * im.w + (i % w) * im.w / w]).collect();
+    let mut px = im.shrunk(w, h).px;
     let scale = w as f32 / 1920.0;
     // Planes for blur / sharpen.
     let mut planes: [Vec<u8>; 3] = std::array::from_fn(|c| px.iter().map(|p| (p >> (16 - 8 * c as u32)) as u8).collect());

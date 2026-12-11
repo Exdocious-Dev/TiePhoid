@@ -1058,7 +1058,9 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
             let ids = if ids.is_empty() { vec![mid] } else { ids };
             ed.media_drag = None;
             let n = append(ed, &ids);
-            out.push(Action::Notify(format!("Added {n} file(s) to the end of the timeline")));
+            if ed.pending_add.is_none() {
+                out.push(Action::Notify(format!("Added {n} file(s) to the end of the timeline")));
+            }
         }
     }
     // A plain click (no drag) on a selected tile in a multi-selection selects just it.
@@ -1951,7 +1953,9 @@ pub fn draw_menus(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
             }
             Some(1) => {
                 let n = append(ed, &ids);
-                out.push(Action::Notify(format!("Added {n} file(s) to the end of the timeline")));
+                if ed.pending_add.is_none() {
+                    out.push(Action::Notify(format!("Added {n} file(s) to the end of the timeline")));
+                }
                 ed.lib.menu = None;
             }
             Some(2) => {

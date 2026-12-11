@@ -453,6 +453,7 @@ impl Tiephoid {
         let res = crate::app::safe_write::read_text_limited(&a.file, crate::app::safe_write::MAX_PROJECT_BYTES).map_err(|e| e.to_string()).and_then(|t| self.editor.load_project_text(&t, a.owner.as_deref()));
         match res {
             Ok(_) => {
+                self.home = None;
                 self.engine = None;
                 self.team.mark_disk(a.owner.as_deref());
                 self.project_path = a.owner.clone();
