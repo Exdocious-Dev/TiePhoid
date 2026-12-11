@@ -6,7 +6,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 1. **Tidying and speed**: VP9 on several cores, quick code clean-ups.
 2. **The last rare H.264 kinds**: lossless 4:2:0 / 4:2:2, 11 to 14-bit, RGB.
-3. **Tracking, finishing touches**: optional Mask.rot for box/ellipse (path masks and titles already turn); decode-ahead if tracking is still decode-bound.
+3. **Tracking, finishing touches**: optional Mask.rot for box/ellipse (path masks and titles already turn).
 4. **Linux**: hardware decoding.
 5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
 
@@ -21,6 +21,8 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Done
 
+- **Ready for Shorts, Reels and TikTok** (v0.3.0): captions and titles in a vertical export stay clear of what the apps
+  draw over the picture; the safe-zone guide shows where.
 - **Auto transitions** per kind of cut, each with its own sound level, random but the same every time
   (seeded per project); razor and split cuts stay plain. Subtle cue sounds: page slide, rub, blow, suck.
 - **Tracking for shorts** (v0.2.1): points and several subjects, Zoom / vertical follow with push-in, Switch here (T),

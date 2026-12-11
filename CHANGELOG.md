@@ -4,6 +4,14 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+## [0.3.0] (pre-release)
+
+- **Changed:** captions in a vertical export are centred in the part Shorts, Reels and TikTok leave free (above their text at the bottom, left of their buttons); long words shrink to fit. The safe-zone guide shows the same area.
+- **Fixed:** titles made for widescreen were cropped at the sides in a vertical (Social) export: they move inside, and shrink only when they must.
+- **Changed:** tracking is faster: pictures are decoded while others are followed, and tracking backwards decodes each stretch once.
+- **Fixed:** seeking in a recording without an index whose clusters have no length read it from the start.
+- **Fixed:** a new title opened out of sight in the Title designer.
+- **Fixed:** the Media Library's item count is hidden where there is no room for it; the Export window says "Fill the frame" instead of "true".
 - **Added:** sound that isn't cut with the video (music, ambience) is drawn where it is heard: torn at each closed area and carried on at its other side. Clicking, dragging, splitting and snapping match.
 - **Fixed:** burned-in captions on a Social (vertical) export ran off both sides of the picture.
 - **Fixed:** a recording cut off part way (a crash, a full disk) or with a damaged patch lost all its sound and picture; everything that can be read now plays.
