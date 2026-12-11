@@ -4,7 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Fixed:** on low audio tracks a clip's volume line ran through its name; it now goes round it (on taller tracks it stays below it).
+- **Fixed:** on low audio tracks a clip's volume line ran through its name; it now goes round it (on taller tracks it stays below it); with the clip starting out of view, the line no longer runs over the track names.
 
 ## [0.3.0] (pre-release)
 

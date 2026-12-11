@@ -2139,13 +2139,17 @@ fn clip_volume(ui: &mut Ui, ed: &mut Editor, ci: usize, cr: Rect, area: Rect, ga
     let mut around: Vec<(i32, i32)> = gaps.to_vec();
     around.extend(names.iter().filter(|n| ly + s >= n.y && ly - s < n.bottom()).map(|n| (n.x - s, n.right() + s)));
     around.sort_unstable();
+    // (Only over the lanes: a clip that starts out of view keeps its line off the track names.)
+    ui.c.push_clip(area);
     for p in pieces_of(cr, &around) {
         ui.c.fill_rect(Rect::new(p.x, ly - if hot { s } else { 0 }, p.w, if hot { 2 * s } else { s }), col);
     }
+    ui.c.pop_clip();
     if hot {
         let g = ed.clips[ci].afx.gain_db;
         let label = if g == 0.0 { "0 dB".to_string() } else { format!("{g:+.1} dB") };
-        let tx = ui.inp.mx.clamp(cr.x + 2 * s, (cr.right() - ui.measure(&label) - 4 * s).max(cr.x + 2 * s));
+        let x0 = cr.x.max(area.x) + 2 * s;
+        let tx = ui.inp.mx.clamp(x0, (cr.right().min(area.right()) - ui.measure(&label) - 4 * s).max(x0));
         let ty = if ly - cr.y > 14 * s { ly - 13 * s } else { ly + 3 * s };
         ui.text(tx, ty, &label, CLIP_TEXT);
         ui.tip(grab, "The clip's volume: drag up or down; double-click for 0 dB");
