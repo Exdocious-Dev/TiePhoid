@@ -4,6 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** sound that isn't cut with the video (music, ambience) is drawn where it is heard: torn at each closed area and carried on at its other side. Clicking, dragging, splitting and snapping match.
+- **Fixed:** volume points, volume zones and placed effects stayed behind when Finish cut the areas before them.
 - **Fixed:** a damaged VP9 video made of tiles could crash the program.
 - **Fixed:** the Linux version builds again.
 - **Fixed:** an export that hits a fault now always says so (it could seem to run forever).

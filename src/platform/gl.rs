@@ -194,7 +194,7 @@ pub fn dx_interop_entry_points(load: &dyn Fn(&str) -> *const c_void) -> bool {
         // Same validity window as win32::init_gpu: wglGetProcAddress returns
         // 0/1/2/3/-1 for missing or core-1.1 stubs.
         let v = p as isize;
-        v > 3 || v < -1
+        !(-1..=3).contains(&v)
     })
 }
 

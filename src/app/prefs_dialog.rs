@@ -1053,7 +1053,7 @@ impl PrefsDialog {
         heading(ui, r, y, &format!("People ({})", self.draft.voice_people.len()));
         ui.text_wrap(
             Rect::new(r.x, *y, r.w - 10 * s, 3 * ui.m.text_h() + 4 * s),
-            "Names for voices you train. Link channel labels (Microphone, Mic 1, …) so different projects feed the same person. One shared personal model for now; Training page comes later.",
+            "Names for voices you train. Link channel labels (Microphone, Mic 1, …) so different projects feed the same person. One shared personal model for now; see the Training page.",
             th.text_faint,
         );
         *y += 3 * ui.m.text_h() + 10 * s;

@@ -153,6 +153,49 @@ pub fn map_to_edit(cuts: &[(f64, f64)], p: f64) -> f64 {
     t
 }
 
+/// Where a track's clips are seen and heard. A track that isn't cut with the
+/// closed areas (independent or locked) runs on through them, so its sound
+/// after a closed area comes that much later on the timeline than its clips'
+/// own times say: clip time is played time there. Empty `cuts`: the two are the same.
+#[derive(Clone, Debug, Default)]
+pub struct Fold {
+    cuts: Vec<(f64, f64)>,
+}
+
+impl Fold {
+    /// Nothing is shifted on this track.
+    pub fn is_plain(&self) -> bool {
+        self.cuts.is_empty()
+    }
+
+    /// A clip's time -> where on the timeline that moment is heard.
+    pub fn edit(&self, t: f64) -> f64 {
+        if self.cuts.is_empty() { t } else { map_to_edit(&self.cuts, t + EPS) - EPS }
+    }
+
+    /// `edit` for a clip's end: one just reaching a closed area ends there,
+    /// not on its far side.
+    pub fn edit_end(&self, t: f64) -> f64 {
+        if self.cuts.is_empty() { t } else { map_to_edit(&self.cuts, t - EPS) + EPS }
+    }
+
+    /// A moment on the timeline -> the clip time heard there.
+    pub fn play(&self, t: f64) -> f64 {
+        if self.cuts.is_empty() { t } else { map_to_play(&self.cuts, t) }
+    }
+
+    /// The closed areas a clip [start, end) is torn over (timeline times).
+    pub fn tears(&self, start: f64, end: f64) -> Vec<(f64, f64)> {
+        let (a, b) = (self.edit(start), self.edit_end(end));
+        self.cuts.iter().copied().filter(|r| r.0 > a + 1e-3 && r.1 < b - 1e-3).collect()
+    }
+
+    /// Timeline time `t` is inside a closed area (the track has nothing there).
+    pub fn in_cut(&self, t: f64) -> bool {
+        self.cuts.iter().any(|r| t > r.0 && t < r.1)
+    }
+}
+
 /// `clips` with `ranges` (merged, in order) taken out of the tracks `cut`
 /// accepts; what follows closes up. Pieces after the first get ids from
 /// `new_id`, and pieces of a linked group after each cut share a new link.
@@ -283,6 +326,17 @@ impl Editor {
     /// Track `t` is cut with flagged areas (follows cuts and isn't locked).
     fn cut_track(&self, t: usize) -> bool {
         self.follows_cuts(t) && !self.tracks.get(t).is_some_and(|t| t.locked)
+    }
+
+    /// Each track's `Fold`.
+    pub fn folds(&self) -> Vec<Fold> {
+        let cuts = self.cut_ranges();
+        (0..self.tracks.len()).map(|t| if cuts.is_empty() || self.cut_track(t) { Fold::default() } else { Fold { cuts: cuts.clone() } }).collect()
+    }
+
+    /// One track's `Fold`.
+    pub fn fold(&self, track: usize) -> Fold {
+        if self.areas.iter().any(|q| q.remove) && !self.cut_track(track) { Fold { cuts: self.cut_ranges() } } else { Fold::default() }
     }
 
     /// Each track's placed effects in played time (closed flags left out, on
@@ -826,18 +880,34 @@ impl Editor {
         }
         self.mark_in = self.mark_in.map(shift);
         self.mark_out = self.mark_out.map(shift);
-        // Level points move with the tracks they're on.
+        // Level points and volume zones are timeline moments on every track (see
+        // `track_mixes`); placed effects move on the tracks that are cut. So it
+        // sounds the same as it did before Finish.
         for (ti, t) in self.tracks.iter_mut().enumerate() {
+            for p in &mut t.levels {
+                p.0 = shift(p.0);
+            }
+            t.levels.dedup_by(|a, b| {
+                // (Several points on one cut: the last one's level holds, as in the preview.)
+                let same = (a.0 - b.0).abs() < 1e-6;
+                if same {
+                    b.1 = a.1;
+                }
+                same
+            });
+            for d in &mut t.ducks {
+                d.start = shift(d.start);
+                d.end = shift(d.end);
+            }
+            t.ducks.retain(|d| d.end - d.start >= 0.05);
             if cut.get(ti).copied().unwrap_or(true) {
-                for p in &mut t.levels {
-                    p.0 = shift(p.0);
+                for g in &mut t.fx {
+                    (g.start, g.end) = (shift(g.start), shift(g.end));
                 }
-                t.levels.dedup_by(|a, b| (a.0 - b.0).abs() < 1e-6);
-                for d in &mut t.ducks {
-                    d.start = shift(d.start);
-                    d.end = shift(d.end);
+                t.fx.retain(|g| g.end - g.start > 0.02);
+                for g in &mut t.fx {
+                    g.tidy();
                 }
-                t.ducks.retain(|d| d.end - d.start >= 0.05);
             }
         }
         for q in &mut self.areas {
@@ -988,6 +1058,52 @@ mod tests {
         e.undo();
         assert_eq!(e.content_end(), 10.0);
         assert_eq!(e.areas.len(), 3);
+    }
+
+    /// Free-running sound is shown where it is heard: torn over a closed area,
+    /// later after it, and nothing of that on tracks that are cut.
+    #[test]
+    fn free_sound_is_torn_where_it_is_heard() {
+        let f = Fold { cuts: vec![(2.0, 3.0), (6.0, 8.0)] };
+        assert_eq!(f.tears(1.0, 4.5), vec![(2.0, 3.0)], "heard up to 5.5");
+        assert_eq!(f.tears(1.0, 6.0).len(), 2);
+        assert!(f.tears(2.0, 4.0).is_empty(), "starts right after the area");
+        assert!(f.tears(0.0, 2.0).is_empty(), "ends right before it");
+        assert!((f.edit(2.0) - 3.0).abs() < 1e-5 && (f.edit_end(2.0) - 2.0).abs() < 1e-5);
+        for t in [0.0, 1.9, 2.5, 7.0] {
+            assert!((f.play(f.edit(t)) - t).abs() < 1e-5);
+        }
+        assert!(f.in_cut(7.0) && !f.in_cut(5.0));
+        // What the fold says is when it is heard: the same as playback.
+        let mut e = Editor::default();
+        let free = e.add_track(super::super::TrackKind::Audio, "Rain");
+        e.tracks[free].follow = super::super::Follow::Never;
+        e.clips = vec![clip(1, free, 4.0, 2.0, 7)];
+        e.areas.push(Area { start: 2.0, end: 3.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        assert_eq!(e.to_play(e.fold(free).edit(4.0)).round(), e.played_clips()[0].start);
+        e.areas[0].remove = false;
+        assert_eq!(e.fold(free).edit(4.0), 4.0, "an open area tears nothing");
+    }
+
+    /// Finish changes nothing that is heard: levels, volume zones and placed
+    /// effects stay with what they were on, on cut tracks and free ones.
+    #[test]
+    fn finish_sounds_like_the_preview() {
+        use crate::app::audio::Duck;
+        let mut e = Editor::default();
+        let free = e.add_track(super::super::TrackKind::Audio, "Rain");
+        e.tracks[free].follow = super::super::Follow::Never;
+        e.clips = vec![clip(1, 0, 0.0, 10.0, 7), clip(2, free, 0.0, 12.0, 8)];
+        for t in [0, free] {
+            e.tracks[t].ducks.push(Duck { start: 5.0, end: 7.0, db: -12.0, fade_in: 0.1, fade_out: 0.1 });
+            e.tracks[t].levels.push((6.0, 0.5));
+            e.tracks[t].fx.push(crate::app::fxregion::FxRegion::new("x", 5.0, 2.0, crate::app::fxregion::RegionFx::Audio(Default::default())));
+        }
+        e.areas.push(Area { start: 2.0, end: 4.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        let of = |e: &Editor| (e.track_mixes(true).iter().map(|m| (m.points.clone(), m.ducks.iter().map(|d| (d.start, d.end)).collect::<Vec<_>>())).collect::<Vec<_>>(), e.played_regions().iter().map(|r| r.iter().map(|g| (g.start, g.end)).collect::<Vec<_>>()).collect::<Vec<_>>());
+        let before = of(&e);
+        e.finish_areas(None);
+        assert_eq!(before, of(&e));
     }
 
     #[test]

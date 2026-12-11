@@ -343,7 +343,7 @@ unsafe fn open_dx_interop(
     let close = load("wglDXCloseDeviceNV");
     let ov = open as isize;
     let cv = close as isize;
-    if !((ov > 3 || ov < -1) && (cv > 3 || cv < -1)) {
+    if (-1..=3).contains(&ov) || (-1..=3).contains(&cv) {
         renderer.dx_interop = false;
         renderer.name = renderer.name.replace("DX interop", "no DX interop");
         return (null_mut(), None);

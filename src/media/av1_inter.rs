@@ -2591,8 +2591,6 @@ unsafe fn block_inter_prediction_avx2(
 /// Scaled (or anisotropically stepped) inter: horizontal gathers eight columns
 /// when every tap window sits inside the plane; vertical 8-tap uses AVX2 across `tmp`.
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
 /// Eight consecutive samples × 8-tap filter → one i32 sum (no round).
 #[target_feature(enable = "avx2")]
 unsafe fn scaled_h_mac8(row: &[u16], base: usize, filter: &[i16; 8]) -> i32 {

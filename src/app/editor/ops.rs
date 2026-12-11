@@ -173,8 +173,10 @@ impl Editor {
         let moving: HashSet<u64> = orig.iter().map(|c| c.id).collect();
         let targets = self.snap_targets(&moving);
         let mut best: Option<f64> = None;
+        let folds = self.folds();
         for c in orig {
-            for edge in [c.start + dt, c.end() + dt] {
+            let f = folds.get(c.track).cloned().unwrap_or_default();
+            for edge in [f.edit(c.start + dt), f.edit_end(c.end() + dt)] {
                 for &t in &targets {
                     let d = t - edge;
                     if d.abs() <= tol && best.is_none_or(|b| d.abs() < b.abs()) {
@@ -187,16 +189,18 @@ impl Editor {
     }
 
     /// Points that clip edges snap to: 0:00, playhead, markers, In / Out and
-    /// the edges of clips not in `skip`.
+    /// the edges of clips not in `skip` (where they are seen: see `Fold`).
     pub fn snap_targets(&self, skip: &HashSet<u64>) -> Vec<f64> {
         let mut v = vec![0.0, self.program.position];
         v.extend(self.markers.iter().map(|m| m.t));
         v.extend(self.beats.iter().copied());
         v.extend(self.mark_in);
         v.extend(self.mark_out);
+        let folds = self.folds();
         for c in self.clips.iter().filter(|c| !skip.contains(&c.id)) {
-            v.push(c.start);
-            v.push(c.end());
+            let f = folds.get(c.track);
+            v.push(f.map_or(c.start, |f| f.edit(c.start)));
+            v.push(f.map_or(c.end(), |f| f.edit_end(c.end())));
         }
         v
     }
@@ -723,7 +727,9 @@ impl Editor {
     /// Cuts the clips under `t` (only those in `only`, if given; never on
     /// locked tracks). Each cut group becomes two linked groups.
     pub fn split_all(&mut self, t: f64, only: Option<&[u64]>) -> bool {
-        if !self.split_all_inner(t, only, true) {
+        // (A free-running track's clips: where they are heard at `t`.)
+        let folds = self.folds();
+        if !self.split_all_by(only, true, |track| folds.get(track).map_or(t, |f| f.play(t))) {
             return false;
         }
         let t = self.snap_frame(t);
@@ -733,7 +739,13 @@ impl Editor {
 
     /// `split_all`, recording its own undo step or not (when part of a bigger edit).
     pub(crate) fn split_all_inner(&mut self, t: f64, only: Option<&[u64]>, record: bool) -> bool {
-        let t = self.snap_frame(t);
+        self.split_all_by(only, record, |_| t)
+    }
+
+    /// `split_all_inner` at each track's own clip time.
+    fn split_all_by(&mut self, only: Option<&[u64]>, record: bool, at: impl Fn(usize) -> f64) -> bool {
+        let times: Vec<f64> = (0..self.tracks.len()).map(|tr| self.snap_frame(at(tr))).collect();
+        let time = |c: &Clip| times.get(c.track).copied().unwrap_or(0.0);
         // Nothing selected: every clip there, except tracks set not to be cut with the media.
         let targeted = |e: &Editor, c: &Clip| {
             !e.is_locked(c) && match only {
@@ -742,7 +754,7 @@ impl Editor {
             }
         };
         let cut_groups: HashSet<u64> =
-            self.clips.iter().filter(|c| targeted(self, c) && c.start < t - EPS && c.end() > t + EPS).map(|c| c.link).collect();
+            self.clips.iter().filter(|c| targeted(self, c) && c.start < time(c) - EPS && c.end() > time(c) + EPS).map(|c| c.link).collect();
         if cut_groups.is_empty() {
             return false;
         }
@@ -763,6 +775,7 @@ impl Editor {
                 continue;
             }
             let nl = new_link[&c.link];
+            let t = time(&c);
             if c.start >= t - EPS {
                 self.clips[i].link = nl;
             } else if c.end() > t + EPS {

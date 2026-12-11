@@ -464,9 +464,7 @@ unsafe fn gl_upload_from_mf(
         if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
             eprintln!("dxgl: UV plane empty (y_mean={y_mean}); neutral chroma");
         }
-        for b in &mut uvbuf {
-            *b = 128;
-        }
+        uvbuf.fill(128);
     } else if std::env::var_os("TIEPHOID_DXGL_TRACE").is_some() {
         let uv_mean = uv_sum / uvbuf.len().max(1) as u64;
         eprintln!("dxgl: y_mean={y_mean} uv_mean={uv_mean}");
@@ -568,6 +566,8 @@ struct InteropFns {
 }
 
 impl InteropFns {
+    // (Each field's type says what its pointer is.)
+    #[allow(clippy::missing_transmute_annotations)]
     unsafe fn load(load: &dyn Fn(&str) -> *const c_void) -> Self {
         Self {
             register: std::mem::transmute(load("wglDXRegisterObjectNV")),

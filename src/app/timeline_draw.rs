@@ -46,9 +46,10 @@ fn snap_time(ed: &Editor, t: f64, pxps: f64, px: f64) -> f64 {
     };
     check(0.0);
     check(ed.program.position);
+    let folds = ed.folds();
     for c in &ed.clips {
-        check(c.start);
-        check(c.end());
+        check(folds[c.track].edit(c.start));
+        check(folds[c.track].edit_end(c.end()));
     }
     best
 }
@@ -646,6 +647,10 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         ui.st.animating = true; // (a render came in, or is coming: draw again)
     }
     let mixes = std::sync::Arc::new(ed.track_mixes(false));
+    // Free-running tracks (not cut with the closed areas) are drawn where they
+    // are heard: later after each closed area, and torn over it.
+    let folds = ed.folds();
+    let heard_mixes = if folds.iter().any(|f| !f.is_plain()) { std::sync::Arc::new(ed.track_mixes(true)) } else { mixes.clone() };
     let sel = ed.selected.clone();
     let paths: std::collections::HashMap<u64, std::path::PathBuf> = ed.media.iter().map(|m| (m.id, m.info.path.clone())).collect();
     // What lies over clips (transition blocks spanning a cut, keyframes, tags)
@@ -653,7 +658,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
     let mut over: Vec<(Clip, Rect, Rect)> = Vec::new();
     // Volume lines are hit-tested last (lowest priority): fades, ducks, levels
     // and other overlays on the clip take the click when they overlap.
-    let mut vol_hits: Vec<(usize, Rect, Rect)> = Vec::new();
+    let mut vol_hits: Vec<(usize, Rect, Rect, Vec<(i32, i32)>)> = Vec::new();
     ed.tidy_compounds();
     for ci in 0..ed.clips.len() {
         let c = ed.clips[ci].clone();
@@ -662,8 +667,10 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
             continue;
         }
         let Some((lr, sec)) = geo.row(c.track) else { continue };
-        let x0 = t2x(c.start);
-        let x1 = t2x(c.end());
+        let fold = &folds[c.track];
+        let (x0, x1) = (t2x(fold.edit(c.start)), t2x(fold.edit_end(c.end())));
+        let seen_x = &t2x;
+        let x2t = |x: i32| fold.play(x2t(x));
         if x1 < lanes.x || x0 > lanes.right() || lr.bottom() < sec.y || lr.y > sec.bottom() {
             continue;
         }
@@ -697,7 +704,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
                 }
                 None => None,
             };
-            Some(WaveFx { rendered, mixes: mixes.clone() })
+            Some(WaveFx { rendered, mixes: if fold.is_plain() { mixes.clone() } else { heard_mixes.clone() } })
         } else {
             None
         };
@@ -705,20 +712,31 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         let tr = &ed.tracks[c.track];
         ui.c.push_clip(sec);
         let offline = ed.is_offline(c.media);
-        draw_clip(ui, &c, cr, sel.contains(&c.id), tr.enabled, tr.color, audio, &x2t, &strip, offline, wave.as_ref());
+        // The closed areas it is torn over, left to right, on screen.
+        let gaps: Vec<(i32, i32)> = fold.tears(c.start, c.end()).into_iter().map(|(a, b)| (seen_x(a), seen_x(b))).filter(|g| g.1 - g.0 >= 2).collect();
+        for piece in pieces_of(cr, &gaps) {
+            ui.c.push_clip(piece);
+            draw_clip(ui, &c, cr, sel.contains(&c.id), tr.enabled, tr.color, audio, &x2t, &strip, offline, wave.as_ref());
+            ui.c.pop_clip();
+        }
+        for &(a, b) in &gaps {
+            draw_tear(ui, cr, a, b, &c, tr.color, tr.enabled);
+            ui.tip(Rect::new(a, cr.y, b - a, cr.h).intersect(&sec).intersect(&lanes), "This track isn't cut with the area: it carries on unbroken on the other side of it");
+        }
         if offline {
             let p = paths.get(&c.media).map(|p| p.display().to_string()).unwrap_or_default();
             ui.tip(cr.intersect(&sec), &format!("Media offline: the file is missing, so this clip doesn't play.
 {p}
 Put the file back, or use Replace media."));
         }
-        vol_hits.push((ci, cr, sec.intersect(&lanes)));
+        vol_hits.push((ci, cr, sec.intersect(&lanes), gaps));
         ui.c.pop_clip();
         over.push((c, cr, sec));
     }
     for (c, cr, sec) in &over {
         ui.c.push_clip(*sec);
-        clip_marks(ui, ed, c, *cr, &t2x);
+        let fold = &folds[c.track];
+        clip_marks(ui, ed, c, *cr, &|t| t2x(fold.edit(t)));
         ui.c.pop_clip();
     }
     // Closed compound clips: one block each on their top clip's track.
@@ -728,7 +746,8 @@ Put the file back, or use Replace media."));
         }
         let Some((tr, a, b, _)) = ed.compound_span(k) else { continue };
         let Some((lr, sec)) = geo.row(tr) else { continue };
-        let cr = Rect::new(t2x(a), lr.y + 2 * s, (t2x(b) - t2x(a)).max(2), lr.h - 4 * s);
+        let (xa, xb) = (t2x(folds[tr].edit(a)), t2x(folds[tr].edit_end(b)));
+        let cr = Rect::new(xa, lr.y + 2 * s, (xb - xa).max(2), lr.h - 4 * s);
         if cr.right() < lanes.x || cr.x > lanes.right() {
             continue;
         }
@@ -987,6 +1006,10 @@ Put the file back, or use Replace media."));
     // ---- an effect / transition dragged from the Effects panel
     if let Some((fid, _, true)) = ed.fx_drag.clone() {
         if over_lanes {
+            let fold = track_at(my).and_then(|t| ed.folds().get(t).cloned()).unwrap_or_default();
+            let (raw_t2x, raw_x2t) = (&t2x, &x2t);
+            let t2x = |t: f64| raw_t2x(fold.edit(t));
+            let x2t = |x: i32| fold.play(raw_x2t(x));
             let under = track_at(my).and_then(|tr| ed.clips.iter().find(|c| c.track == tr && x2t(mx) >= c.start && x2t(mx) < c.end()).cloned());
             if let Some(c) = &under {
                 if let Some((lr, _)) = geo.row(c.track) {
@@ -1164,8 +1187,8 @@ Put the file back, or use Replace media."));
     let level_rclick = draw_fx_regions(ui, ed, lanes, &geo, &t2x, &x2t) || level_rclick;
     draw_fade_bumpers(ui, ed, lanes, &geo, &t2x, &x2t);
     // Volume line after overlays so fade handles (and ducks / levels) always win.
-    for (ci, cr, area) in vol_hits {
-        clip_volume(ui, ed, ci, cr, area);
+    for (ci, cr, area, gaps) in vol_hits {
+        clip_volume(ui, ed, ci, cr, area, &gaps);
     }
     // ---- Titles bar (banner under Areas): like Areas / Captions — not a video track.
     // Click selects, drag moves, edges trim, double-click opens the Title designer,
@@ -1323,13 +1346,20 @@ Put the file back, or use Replace media."));
                 continue;
             }
             if let Some((ktr, a, b, top)) = ed.compound_span(k) {
-                if ktr == tr && mx >= t2x(a) && mx < t2x(b).max(t2x(a) + 2) {
+                let (xa, xb) = (t2x(folds[tr].edit(a)), t2x(folds[tr].edit_end(b)));
+                if ktr == tr && mx >= xa && mx < xb.max(xa + 2) {
                     return Some((top, None));
                 }
             }
         }
-        let c = ed.clips.iter().rev().find(|c| c.track == tr && mx >= t2x(c.start) && mx < t2x(c.end()).max(t2x(c.start) + 2) && ed.closed_compound_of(c.id).is_none())?;
-        let (x0, x1) = (t2x(c.start), t2x(c.end()));
+        let fold = folds.get(tr)?;
+        // (A torn clip isn't there inside the closed area.)
+        if fold.in_cut(x2t(mx)) {
+            return None;
+        }
+        let span = |c: &Clip| (t2x(fold.edit(c.start)), t2x(fold.edit_end(c.end())));
+        let c = ed.clips.iter().rev().find(|c| c.track == tr && mx >= span(c).0 && mx < span(c).1.max(span(c).0 + 2) && ed.closed_compound_of(c.id).is_none())?;
+        let (x0, x1) = span(c);
         let zone = edge_px.min((x1 - x0) / 3);
         let edge = if mx - x0 < zone {
             Some(Edge::Left)
@@ -1367,7 +1397,7 @@ Put the file back, or use Replace media."));
             if lr.cy() < sec.y || lr.cy() >= sec.bottom() {
                 continue;
             }
-            let (xa, xb) = (t2x(a), t2x(b));
+            let (xa, xb) = (t2x(folds[track].edit_end(a)), t2x(folds[track].edit(b)));
             let size = (10 * s).min((xb - xa) - 4 * s).min(lr.h - 6 * s);
             if size < 6 * s {
                 continue;
@@ -1392,6 +1422,8 @@ Put the file back, or use Replace media."));
     // A transition's mark on a clip (the row's height): its own menu.
     let tr_hit = track_at(my).and_then(|tr| {
         geo.row(tr)?;
+        let fold = folds.get(tr)?;
+        let t2x = |t: f64| t2x(fold.edit(t));
         let half = 0.5 / ed.fps.max(1.0);
         ed.clips.iter().filter(|c| c.track == tr && c.kind == TrackKind::Video).find_map(|c| {
             if let Some(t) = &c.tin {
@@ -1441,12 +1473,13 @@ Put the file back, or use Replace media."));
             let snapped = |ed: &Editor, x: i32| if mods.shift { x2t(x).max(0.0) } else { snap_time(ed, x2t(x).max(0.0), pxps, ed.view.snap_px * s as f64) };
             if pressed && ed.tool == Tool::Area {
                 // Alt+click a keyframe diamond: remove that one (same as Keyframe tool).
-                let t = x2t(mx).max(0.0);
+                let fold = track_at(my).and_then(|t| folds.get(t).cloned()).unwrap_or_default();
+                let t = fold.play(x2t(mx).max(0.0));
                 let hit = track_at(my).and_then(|tr| ed.clips.iter().position(|c| c.track == tr && t >= c.start && t < c.end()));
                 if let Some(ci) = hit {
                     let c = ed.clips[ci].clone();
-                    let near_s = c.social_keys.iter().position(|k| (t2x(c.t_at(k.src)) - mx).abs() <= 5 * s);
-                    let near = c.keys.iter().position(|k| (t2x(c.t_at(k.src)) - mx).abs() <= 5 * s);
+                    let near_s = c.social_keys.iter().position(|k| (t2x(fold.edit(c.t_at(k.src))) - mx).abs() <= 5 * s);
+                    let near = c.keys.iter().position(|k| (t2x(fold.edit(c.t_at(k.src))) - mx).abs() <= 5 * s);
                     if mods.alt {
                         if let Some(i) = near_s {
                             if ed.remove_key_at(c.id, true, c.social_keys[i].src) {
@@ -1597,6 +1630,10 @@ Put the file back, or use Replace media."));
         }
         Tool::Speed => {
             // Drag across a clip: a speed ramp there; a click: one around it, or a point on its ramp.
+            let fold = ed.speed_clip.and_then(|id| ed.clip(id)).map(|c| c.track).filter(|_| ed.area_new.is_some()).or_else(|| track_at(my)).and_then(|t| folds.get(t).cloned()).unwrap_or_default();
+            let (raw_t2x, raw_x2t) = (&t2x, &x2t);
+            let t2x = |t: f64| raw_t2x(fold.edit(t));
+            let x2t = |x: i32| fold.play(raw_x2t(x));
             let under = |ed: &Editor, t: f64| -> Option<u64> {
                 let tr = track_at(my)?;
                 ed.clips.iter().find(|c| c.track == tr && t >= c.start && t < c.end() && c.speed > 0.0).map(|c| c.id)
@@ -1638,12 +1675,13 @@ Put the file back, or use Replace media."));
             // Click a clip: orange (normal) key; diamond: go there (Alt: remove).
             // Blue social diamonds: go there / Alt removes from the social lane only.
             if pressed {
-                let t = x2t(mx).max(0.0);
+                let fold = track_at(my).and_then(|t| folds.get(t).cloned()).unwrap_or_default();
+                let t = fold.play(x2t(mx).max(0.0));
                 let hit = track_at(my).and_then(|tr| ed.clips.iter().position(|c| c.track == tr && t >= c.start && t < c.end()));
                 if let Some(ci) = hit {
                     let c = ed.clips[ci].clone();
-                    let near_s = c.social_keys.iter().position(|k| (t2x(c.t_at(k.src)) - mx).abs() <= 5 * s);
-                    let near = c.keys.iter().position(|k| (t2x(c.t_at(k.src)) - mx).abs() <= 5 * s);
+                    let near_s = c.social_keys.iter().position(|k| (t2x(fold.edit(c.t_at(k.src))) - mx).abs() <= 5 * s);
+                    let near = c.keys.iter().position(|k| (t2x(fold.edit(c.t_at(k.src))) - mx).abs() <= 5 * s);
                     let half = 0.5 / ed.fps.max(1.0);
                     if let Some(i) = near_s {
                         if mods.alt {
@@ -1787,7 +1825,9 @@ Put the file back, or use Replace media."));
                     for c in &ed.clips {
                         let Some((lr, sec)) = geo.row(c.track) else { continue };
                         let lr = lr.intersect(&sec);
-                        let cr = Rect::new(t2x(c.start), lr.y, (t2x(c.end()) - t2x(c.start)).max(1), lr.h);
+                        let f = &folds[c.track];
+                        let (xa, xb) = (t2x(f.edit(c.start)), t2x(f.edit_end(c.end())));
+                        let cr = Rect::new(xa, lr.y, (xb - xa).max(1), lr.h);
                         if cr.intersect(&br).w > 0 && cr.intersect(&br).h > 0 && !sel.contains(&c.id) {
                             sel.push(c.id);
                         }
@@ -1801,7 +1841,9 @@ Put the file back, or use Replace media."));
                 kind => {
                     let started = d.moved || (mx - d.start.0).abs() >= 3 || (my - d.start.1).abs() >= 3;
                     if started {
-                        let dt = x2t(mx) - x2t(d.start.0);
+                        // (On a free-running track: in its clips' own time.)
+                        let fold = d.start_track.and_then(|t| folds.get(t).cloned()).unwrap_or_default();
+                        let dt = fold.play(x2t(mx)) - fold.play(x2t(d.start.0));
                         // (The row under the pointer as the timeline was at the press:
                         // a video track the move's placement added shows rows below
                         // it one further down; that track itself stands for Titles,
@@ -1999,7 +2041,55 @@ const CLIP_TEXT: u32 = rgb(0xf2, 0xf5, 0xf2);
 /// dB, bottom to top (0 dB about two thirds up). Drag it up or down to change
 /// the clip's level (one undo step, half-dB steps, a catch at 0 dB);
 /// double-click puts it back to 0 dB.
-fn clip_volume(ui: &mut Ui, ed: &mut Editor, ci: usize, cr: Rect, area: Rect) {
+/// `cr` without the stretches `gaps` (left to right).
+fn pieces_of(cr: Rect, gaps: &[(i32, i32)]) -> Vec<Rect> {
+    let mut out = Vec::with_capacity(gaps.len() + 1);
+    let mut x = cr.x;
+    for &(a, b) in gaps {
+        out.push(Rect::new(x, cr.y, (a - x).max(0), cr.h));
+        x = b;
+    }
+    out.push(Rect::new(x, cr.y, (cr.right() - x).max(0), cr.h));
+    out.retain(|r| r.w > 0);
+    out
+}
+
+/// A clip torn over the closed area at [xa, xb): ragged edges reaching into
+/// the area from both sides, in the clip's colour.
+fn draw_tear(ui: &mut Ui, cr: Rect, xa: i32, xb: i32, c: &Clip, color: u32, enabled: bool) {
+    // How far each tooth reaches (in tenths of the longest), one row of them per side.
+    const TEETH: [[i32; 7]; 2] = [[10, 5, 8, 4, 9, 6, 7], [6, 9, 4, 10, 5, 8, 7]];
+    let s = ui.s();
+    let reach = (13 * s).min((xb - xa) / 3);
+    if reach < 2 || xb < ui.c.clip().x || xa > ui.c.clip().right() {
+        return;
+    }
+    let body = with_alpha(crate::gfx::mix(color, rgb(0, 0, 0), if c.kind == TrackKind::Audio { 150 } else { 90 }), if enabled { 235 } else { 110 });
+    let edge = with_alpha(ui.th.clip_ink, if enabled { 220 } else { 110 });
+    let half = (4 * s).max(2);
+    for (side, teeth) in TEETH.iter().enumerate() {
+        let mut prev = None;
+        for y in cr.y..cr.bottom() {
+            // Out over half a tooth's height, back over the other.
+            let k = y - cr.y;
+            let up = k % (2 * half);
+            let up = if up < half { up } else { 2 * half - up };
+            let d = reach * teeth[(k / (2 * half)) as usize % teeth.len()] * up / (10 * half);
+            let p = prev.unwrap_or(d);
+            let (lo, hi) = (d.min(p), d.max(p) + s.max(1));
+            if side == 0 {
+                ui.c.fill_rect(Rect::new(xa, y, d, 1), body);
+                ui.c.fill_rect(Rect::new(xa + lo, y, hi - lo, 1), edge);
+            } else {
+                ui.c.fill_rect(Rect::new(xb - d, y, d, 1), body);
+                ui.c.fill_rect(Rect::new(xb - hi, y, hi - lo, 1), edge);
+            }
+            prev = Some(d);
+        }
+    }
+}
+
+fn clip_volume(ui: &mut Ui, ed: &mut Editor, ci: usize, cr: Rect, area: Rect, gaps: &[(i32, i32)]) {
     const LO: f32 = -30.0;
     const HI: f32 = 12.0;
     let s = ui.s();
@@ -2040,7 +2130,9 @@ fn clip_volume(ui: &mut Ui, ed: &mut Editor, ci: usize, cr: Rect, area: Rect) {
     }
     let ly = y_of(ed.clips[ci].afx.gain_db);
     let col = with_alpha(CLIP_TEXT, if hot { 240 } else { 150 });
-    ui.c.fill_rect(Rect::new(cr.x, ly - if hot { s } else { 0 }, cr.w, if hot { 2 * s } else { s }), col);
+    for p in pieces_of(cr, gaps) {
+        ui.c.fill_rect(Rect::new(p.x, ly - if hot { s } else { 0 }, p.w, if hot { 2 * s } else { s }), col);
+    }
     if hot {
         let g = ed.clips[ci].afx.gain_db;
         let label = if g == 0.0 { "0 dB".to_string() } else { format!("{g:+.1} dB") };
@@ -2368,6 +2460,10 @@ fn draw_fx_regions(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &d
         if band.h <= 8 * s {
             continue;
         }
+        let fold = ed.fold(ti);
+        let (raw_t2x, raw_x2t) = (t2x, x2t);
+        let t2x = |t: f64| raw_t2x(fold.edit(t));
+        let x2t = |x: i32| fold.play(raw_x2t(x));
         let bh = (crate::gfx::font::line_height(s) + 4 * s).min(lr.h / 2).max(8 * s);
         let regions = ed.tracks[ti].fx.clone();
         for g in &regions {
@@ -2499,13 +2595,17 @@ fn draw_fade_bumpers(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: 
     if !ui.inp.down[0] {
         ed.fade_drag = None;
     }
+    let folds = ed.folds();
     let ids: Vec<u64> = ed.clips.iter().filter(|c| c.kind == TrackKind::Audio).map(|c| c.id).collect();
     for cid in ids {
         let Some(ci) = ed.clips.iter().position(|c| c.id == cid) else { continue };
         let c = ed.clips[ci].clone();
         let Some((lr, sec)) = geo.row(c.track) else { continue };
         let band = lr.intersect(&sec).intersect(&lanes);
-        let (x0, x1) = (t2x(c.start), t2x(c.end()));
+        let Some(fold) = folds.get(c.track) else { continue };
+        let (x0, x1) = (t2x(fold.edit(c.start)), t2x(fold.edit_end(c.end())));
+        let t2x = |t: f64| t2x(fold.edit(t));
+        let x2t = |x: i32| fold.play(x2t(x));
         if band.h < 12 * s || x1 - x0 < 24 * s || x1 < lanes.x || x0 > lanes.right() {
             continue;
         }
@@ -2937,6 +3037,9 @@ fn transition_marks(ui: &mut Ui, ed: &mut Editor, geo: &Geo, lanes: Rect, t2x: &
         if band.h < 8 * s {
             continue;
         }
+        let fold = ed.fold(c.track);
+        let t2x = |t: f64| t2x(fold.edit(t));
+        let x2t = |x: i32| fold.play(x2t(x));
         for at_start in [true, false] {
             let Some(t) = (if at_start { c.tin.clone() } else { c.tout.clone() }) else { continue };
             let joined = at_start && ed.clips.iter().any(|p| p.track == c.track && p.id != c.id && (p.end() - c.start).abs() < half);
@@ -3109,7 +3212,10 @@ fn draw_speed_zones(ui: &mut Ui, ed: &mut Editor, lanes: Rect, geo: &Geo, t2x: &
     for id in ids {
         let Some(c) = ed.clip(id).cloned() else { continue };
         let Some((lr, sec)) = geo.row(c.track) else { continue };
-        let (x0, x1) = (t2x(c.start), t2x(c.end()));
+        let fold = ed.fold(c.track);
+        let (x0, x1) = (t2x(fold.edit(c.start)), t2x(fold.edit_end(c.end())));
+        let t2x = |t: f64| t2x(fold.edit(t));
+        let x2t = |x: i32| fold.play(x2t(x));
         let area = Rect::new(x0, lr.y, (x1 - x0).max(1), lr.h).intersect(&sec).intersect(&lanes);
         if area.w <= 0 || area.h <= 12 * s {
             continue;

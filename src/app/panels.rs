@@ -216,8 +216,6 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
     };
     let cap_lines = if !active_caps.is_empty() {
         active_caps.len().min(4) as i32
-    } else if next_cap.is_some() {
-        1
     } else if program && ed.cap_show && !ed.captions.is_empty() && !full {
         1
     } else {

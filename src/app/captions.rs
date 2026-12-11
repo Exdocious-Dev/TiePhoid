@@ -944,7 +944,7 @@ pub fn active_caption_patches(w: usize, h: usize, caps: &[Caption], t: f64, st: 
             if secondary {
                 // Soften overlapping speakers so the active (primary) line stays dominant.
                 for px in &mut p.px {
-                    let a = (*px >> 24) as u32;
+                    let a = *px >> 24;
                     let na = ((a * 200) / 255).min(255);
                     *px = (*px & 0x00FF_FFFF) | (na << 24);
                 }

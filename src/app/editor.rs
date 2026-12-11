@@ -2263,8 +2263,13 @@ impl Editor {
             return false;
         }
 
-        // Onto a clip: its nearer edge (Alt already cut there; Ctrl chose free tracks).
+        // Only onto free-running tracks (music, ambience): heard at the moment it
+        // was put on, also after closed areas.
         let mut at = at0;
+        if targets.iter().all(|t| !self.follows_cuts(*t)) {
+            at = targets.first().map_or(at0, |t| self.snap_frame(self.fold(*t).play(at0)));
+        }
+        // Onto a clip: its nearer edge (Alt already cut there; Ctrl chose free tracks).
         if !place.new_track {
             if let Some(c) = targets.iter().find_map(|t| self.clips.iter().find(|c| c.track == *t && at > c.start + 1e-6 && at < c.end() - 1e-6)) {
                 at = if at - c.start < c.end() - at { c.start } else { c.end() };
@@ -2639,13 +2644,18 @@ impl Editor {
 
     /// Split the clip group under `clip` at time `t`.
     pub fn split_at(&mut self, clip: u64, t: f64) -> bool {
-        let t = self.snap_frame(t);
+        // (`t` is a timeline moment: a free-running track's clips are cut where they are heard then.)
+        let folds = self.folds();
+        let time = |e: &Editor, track: usize| e.snap_frame(folds.get(track).map_or(t, |f| f.play(t)));
         let group = self.group_of(clip);
         let targets: Vec<u64> = group
             .into_iter()
             .filter(|id| {
                 self.clip(*id)
-                    .map(|c| t > c.start + 1e-6 && t < c.end() - 1e-6 && !self.tracks[c.track].locked)
+                    .map(|c| {
+                        let t = time(self, c.track);
+                        t > c.start + 1e-6 && t < c.end() - 1e-6 && !self.tracks[c.track].locked
+                    })
                     .unwrap_or(false)
             })
             .collect();
@@ -2661,6 +2671,7 @@ impl Editor {
         let mut social_pairs: Vec<(u64, u64, Vec<super::compose::XfKey>)> = Vec::new();
         for id in targets {
             let nid = self.new_id();
+            let Some(t) = self.clip(id).map(|c| time(self, c.track)) else { continue };
             if let Some(c) = self.clips.iter_mut().find(|c| c.id == id) {
                 // S6: remember the full blue list before the cut (clone would
                 // also copy it; we re-apply so a later orange-key trim cannot
@@ -2761,7 +2772,9 @@ impl Editor {
                     d.orig.iter().map(|c| c.end()).fold(0.0, f64::max)
                 };
                 let skip: HashSet<u64> = d.orig.iter().map(|c| c.id).collect();
-                let dt = self.snap_point(at + dt, &skip, snap_tol) - at;
+                let f = d.orig.first().map(|c| self.fold(c.track)).unwrap_or_default();
+                let seen = if *edge == Edge::Left { f.edit(at + dt) } else { f.edit_end(at + dt) };
+                let dt = f.play(self.snap_point(seen, &skip, snap_tol)) - at;
                 self.apply_trim(&d.orig, *edge, self.snap_frame(dt))
             }
             DragKind::Ripple(edge) => self.apply_ripple_trim(&d.all, &d.orig, *edge, dt),

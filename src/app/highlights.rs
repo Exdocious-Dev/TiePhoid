@@ -168,7 +168,7 @@ impl Editor {
     /// Moves everything from `at` on later by `d` (clips crossing it are split first).
     pub fn open_gap(&mut self, at: f64, d: f64) {
         let all: Vec<u64> = self.clips.iter().map(|c| c.id).collect();
-        self.split_all(at, Some(&all));
+        self.split_all_inner(at, Some(&all), true);
         let mv = |t: &mut f64| {
             if *t >= at - 1e-9 {
                 *t += d;

@@ -4840,6 +4840,24 @@ mod tests {
                     app.editor.program.position = c.start + 3.0;
                 }
             }
+            // TIEPHOID_SHOT_TORN=1: two closed areas, and music that isn't cut with them.
+            if std::env::var_os("TIEPHOID_SHOT_TORN").is_some() {
+                use crate::app::editor::{areas::MarkKind, Follow, TrackKind};
+                let ed = &mut app.editor;
+                let m = crate::app::editor::tests_support::add(ed, 1, 9.0);
+                let tr = ed.add_track(TrackKind::Audio, "Rain");
+                ed.tracks[tr].follow = Follow::Never;
+                if let Some(mut c) = ed.clips.iter().find(|c| c.kind == TrackKind::Audio).cloned() {
+                    (c.id, c.link, c.track, c.start, c.dur, c.media, c.label) = (ed.new_id(), ed.new_id(), tr, 0.5, 9.0, m, "Rain.wav".into());
+                    ed.clips.push(c);
+                }
+                ed.view.row_scale = 1.4;
+                ed.vscroll[1] = 10_000;
+                ed.add_area(2.5, 4.0, MarkKind::Cut, "", true);
+                ed.add_area(6.0, 6.8, MarkKind::Quiet, "", true);
+                ed.selected.clear();
+                ed.zoom = 95.0;
+            }
             // TIEPHOID_SHOT_SPEED=1: the first video clip with a speed zone (fast,
             // a step into slow motion, back to normal), selected (the Inspector's rows).
             if std::env::var_os("TIEPHOID_SHOT_SPEED").is_some() {
