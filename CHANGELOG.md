@@ -4,6 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** on low audio tracks a clip's volume line ran through its name; it now goes round it (on taller tracks it stays below it).
+
 ## [0.3.0] (pre-release)
 
 - **Changed:** captions in a vertical export are centred in the part Shorts, Reels and TikTok leave free (above their text at the bottom, left of their buttons); long words shrink to fit. The safe-zone guide shows the same area.

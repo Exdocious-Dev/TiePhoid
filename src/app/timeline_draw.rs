@@ -658,7 +658,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
     let mut over: Vec<(Clip, Rect, Rect)> = Vec::new();
     // Volume lines are hit-tested last (lowest priority): fades, ducks, levels
     // and other overlays on the clip take the click when they overlap.
-    let mut vol_hits: Vec<(usize, Rect, Rect, Vec<(i32, i32)>)> = Vec::new();
+    let mut vol_hits: Vec<(usize, Rect, Rect, Vec<(i32, i32)>, Vec<Rect>)> = Vec::new();
     ed.tidy_compounds();
     for ci in 0..ed.clips.len() {
         let c = ed.clips[ci].clone();
@@ -714,9 +714,10 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         let offline = ed.is_offline(c.media);
         // The closed areas it is torn over, left to right, on screen.
         let gaps: Vec<(i32, i32)> = fold.tears(c.start, c.end()).into_iter().map(|(a, b)| (seen_x(a), seen_x(b))).filter(|g| g.1 - g.0 >= 2).collect();
+        let mut names = Vec::new();
         for piece in pieces_of(cr, &gaps) {
             ui.c.push_clip(piece);
-            draw_clip(ui, &c, cr, sel.contains(&c.id), tr.enabled, tr.color, audio, &x2t, &strip, offline, wave.as_ref());
+            names.extend(draw_clip(ui, &c, cr, sel.contains(&c.id), tr.enabled, tr.color, audio, &x2t, &strip, offline, wave.as_ref()));
             ui.c.pop_clip();
         }
         for &(a, b) in &gaps {
@@ -729,7 +730,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
 {p}
 Put the file back, or use Replace media."));
         }
-        vol_hits.push((ci, cr, sec.intersect(&lanes), gaps));
+        vol_hits.push((ci, cr, sec.intersect(&lanes), gaps, names));
         ui.c.pop_clip();
         over.push((c, cr, sec));
     }
@@ -1187,8 +1188,8 @@ Put the file back, or use Replace media."));
     let level_rclick = draw_fx_regions(ui, ed, lanes, &geo, &t2x, &x2t) || level_rclick;
     draw_fade_bumpers(ui, ed, lanes, &geo, &t2x, &x2t);
     // Volume line after overlays so fade handles (and ducks / levels) always win.
-    for (ci, cr, area, gaps) in vol_hits {
-        clip_volume(ui, ed, ci, cr, area, &gaps);
+    for (ci, cr, area, gaps, names) in vol_hits {
+        clip_volume(ui, ed, ci, cr, area, &gaps, &names);
     }
     // ---- Titles bar (banner under Areas): like Areas / Captions — not a video track.
     // Click selects, drag moves, edges trim, double-click opens the Title designer,
@@ -2089,7 +2090,9 @@ fn draw_tear(ui: &mut Ui, cr: Rect, xa: i32, xb: i32, c: &Clip, color: u32, enab
     }
 }
 
-fn clip_volume(ui: &mut Ui, ed: &mut Editor, ci: usize, cr: Rect, area: Rect, gaps: &[(i32, i32)]) {
+/// `names`: where the clip's name tabs are drawn; the line never crosses them.
+#[allow(clippy::too_many_arguments)]
+fn clip_volume(ui: &mut Ui, ed: &mut Editor, ci: usize, cr: Rect, area: Rect, gaps: &[(i32, i32)], names: &[Rect]) {
     const LO: f32 = -30.0;
     const HI: f32 = 12.0;
     let s = ui.s();
@@ -2097,8 +2100,11 @@ fn clip_volume(ui: &mut Ui, ed: &mut Editor, ci: usize, cr: Rect, area: Rect, ga
     if c.kind != TrackKind::Audio || ed.tool != Tool::Select || cr.h < 16 * s || cr.w < 10 * s || ed.is_locked(&c) {
         return;
     }
-    // Leave the clip name band free so the volume line does not cover the label.
-    let label_band = (ui.m.text_h() + 4 * s).min(cr.h / 3).max(3 * s);
+    // The line moves below the clip's name. A low track has no room for that:
+    // there the line goes round the name (not through it).
+    let below = names.iter().map(|n| n.bottom() + s).max().unwrap_or(cr.y + 3 * s);
+    let roomy = cr.bottom() - 3 * s - below >= 10 * s;
+    let label_band = if roomy { below - cr.y } else { 3 * s };
     let (top, span) = (cr.y + label_band, (cr.h - label_band - 3 * s).max(1));
     let y_of = |db: f32| top + span - (((db.clamp(LO, HI) - LO) / (HI - LO)) * span as f32).round() as i32;
     let db_of = |y: i32| LO + (top + span - y).clamp(0, span) as f32 / span as f32 * (HI - LO);
@@ -2130,7 +2136,10 @@ fn clip_volume(ui: &mut Ui, ed: &mut Editor, ci: usize, cr: Rect, area: Rect, ga
     }
     let ly = y_of(ed.clips[ci].afx.gain_db);
     let col = with_alpha(CLIP_TEXT, if hot { 240 } else { 150 });
-    for p in pieces_of(cr, gaps) {
+    let mut around: Vec<(i32, i32)> = gaps.to_vec();
+    around.extend(names.iter().filter(|n| ly + s >= n.y && ly - s < n.bottom()).map(|n| (n.x - s, n.right() + s)));
+    around.sort_unstable();
+    for p in pieces_of(cr, &around) {
         ui.c.fill_rect(Rect::new(p.x, ly - if hot { s } else { 0 }, p.w, if hot { 2 * s } else { s }), col);
     }
     if hot {
@@ -2171,7 +2180,9 @@ impl WaveFx {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, color: u32, audio: Option<&AudioState>, x2t: &dyn Fn(i32) -> f64, strip: &[(Rect, std::sync::Arc<crate::media::video::Image>)], offline: bool, wave: Option<&WaveFx>) {
+/// Returns where an audio clip's name tab went (the volume line keeps off it).
+fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, color: u32, audio: Option<&AudioState>, x2t: &dyn Fn(i32) -> f64, strip: &[(Rect, std::sync::Arc<crate::media::video::Image>)], offline: bool, wave: Option<&WaveFx>) -> Option<Rect> {
+    let mut name_tab = None;
     use crate::gfx::mix;
     let s = ui.s();
     // Clip body: the track colour, darkened so content (waveform, label) pops.
@@ -2310,6 +2321,7 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
             let tw = (ui.measure(&name) + 8 * s).min(vis_w - 4 * s);
             let tab = Rect::new(lx + 3 * s, r.y + 4 * s, tw, font::CAP_H * s + 6 * s);
             ui.c.fill_round_rect(tab, 2 * s, with_alpha(0, 150));
+            name_tab = Some(tab.intersect(&ui.c.clip()));
             // (Longer than the clip: shortened with "...", the whole name in its tip.)
             ui.text_left(tab.shrink_xy(4 * s, 0), &name, CLIP_TEXT);
         } else {
@@ -2322,6 +2334,7 @@ fn draw_clip(ui: &mut Ui, c: &Clip, r: Rect, selected: bool, enabled: bool, colo
     } else {
         ui.c.stroke_rect(r, 1, with_alpha(rgb(0, 0, 0), 120));
     }
+    name_tab
 }
 
 /// Red cross-hatching over `r` (missing media), on a dark wash so it reads on

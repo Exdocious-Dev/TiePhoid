@@ -4829,6 +4829,10 @@ mod tests {
             } else {
                 app.home = None;
             }
+            // TIEPHOID_SHOT_ROWS=0.5: track rows at that size (Preferences' row size).
+            if let Some(v) = std::env::var("TIEPHOID_SHOT_ROWS").ok().and_then(|v| v.parse().ok()) {
+                app.editor.view.row_scale = v;
+            }
             // TIEPHOID_SHOT_CONFLICT=1: a save finding someone else's newer save (mergeable).
             if std::env::var_os("TIEPHOID_SHOT_CONFLICT").is_some() {
                 app.ask = Some(Ask::Conflict { path: PathBuf::from("S1E003 - Getting happy.tieproj"), by: Some(("Sam".into(), 0)), then: None, merged: Ok(String::new()) });
