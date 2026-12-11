@@ -1118,9 +1118,20 @@ impl Tiephoid {
                 }
                 continue;
             }
+            // Typing in a text box (its caret showed last frame): its keys don't work the editor.
+            if self.ui.caret_shown && !matches!(k, Key::F(_)) && !(m.ctrl && matches!(k, Key::Char('s' | 'S'))) {
+                continue;
+            }
             // Everything else goes through the key map (Preferences > Keyboard).
             if let Some(cmd) = self.prefs.keys.lookup(k, m) {
-                self.run_command(cmd, actions);
+                // The start screen covers the editor: only what is about projects and the program.
+                let here = matches!(
+                    cmd,
+                    Cmd::NewProject | Cmd::OpenProject | Cmd::Save | Cmd::SaveAs | Cmd::Preferences | Cmd::Quit | Cmd::ScaleUp | Cmd::ScaleDown | Cmd::About | Cmd::Shortcuts
+                );
+                if self.home.is_none() || (here && self.home.as_ref().is_some_and(|h| h.form.is_none())) {
+                    self.run_command(cmd, actions);
+                }
             }
         }
     }
@@ -4184,6 +4195,7 @@ mod tests {
     fn rebound_shortcut_runs_its_command() {
         use crate::platform::{Key, Mods};
         let mut app = Tiephoid::new(Vec::new());
+        app.home = None;
         app.prefs = Prefs::default();
         let a = crate::app::editor::tests_support::add(&mut app.editor, 1, 10.0);
         app.editor.insert_media(a, 0.0, None);
@@ -4492,6 +4504,13 @@ mod tests {
     fn new_episode_opens_saved_in_its_office() {
         let mut app = Tiephoid::new(Vec::new());
         assert!(app.home.is_some(), "home screen at start-up");
+        // Keys there (an office's name being typed) don't work the editor behind it.
+        app.editor.tool = crate::app::editor::Tool::Select;
+        for k in ['e', 'm', 's', 'c'] {
+            app.on_event(Event::KeyDown { key: Key::Char(k), mods: Default::default() });
+        }
+        app.frame(&mut Canvas::new(1440, 860));
+        assert!(app.editor.tool == crate::app::editor::Tool::Select && app.editor.markers.is_empty());
         let o = office::Office { name: "Flow Test".into(), audio_tracks: vec![("Mic".into(), true, true)], ..Default::default() };
         office::save(&o).unwrap();
         let ep = office::EpisodeInfo { office: o.name.clone(), season: 1, episode: 1, title: "First".into() };

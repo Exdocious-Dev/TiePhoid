@@ -11,6 +11,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Fixed:** stopping a track part way threw it away; what was followed so far is kept.
 - **Fixed:** recovering unsaved work after a crash left the start screen up, as if nothing had come back.
 - **Fixed:** clips with effects or transitions looked rough in the preview (small text lost pixels).
+- **Fixed:** keys typed on the start screen (an office's name) or in a text box could work the editor behind it: switch tools, split, change the project.
 - **Fixed:** Esc closes the Export and Preferences windows.
 - **Fixed:** the Quiet times window grows to show its results; the chime and message at the end of a hidden export come at once.
 - **Fixed:** the Export window's Range shows the length that is exported (closed areas left out).
