@@ -203,6 +203,12 @@ impl Designer {
         (w, h, (0, 0, w - 170 * s, 30 * s))
     }
 
+    /// A new window starts where the title is in view.
+    pub fn at_start(mut self) -> Designer {
+        self.t = self.design.shows_at();
+        self
+    }
+
     pub fn new(target: Option<usize>, design: Design) -> Designer {
         let mut d = Designer {
             target,

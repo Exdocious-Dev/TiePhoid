@@ -387,6 +387,196 @@ pub fn render(d: &Design, t: f64, w: i32, h: i32) -> Vec<Patch> {
     d.layers.iter().filter_map(|l| render_layer(l, t, w, h)).collect()
 }
 
+/// What Shorts, Reels and TikTok draw over a vertical video (the name and text
+/// at the bottom, the buttons at the right, the tabs at the top), as shares of
+/// the frame: left, top, right, bottom. Nothing to read belongs under it.
+pub const SOCIAL_EDGES: [f32; 4] = [60.0 / 1080.0, 250.0 / 1920.0, 180.0 / 1080.0, 480.0 / 1920.0];
+
+/// A frame as tall as phone videos are (9:16, or near it).
+pub fn is_vertical(w: usize, h: usize) -> bool {
+    h * 2 >= w * 3
+}
+
+/// Where text stays readable in a w x h frame: (left, top, right, bottom).
+pub fn text_area(w: usize, h: usize) -> (f32, f32, f32, f32) {
+    let e = if is_vertical(w, h) { SOCIAL_EDGES } else { [0.05; 4] };
+    let (w, h) = (w as f32, h as f32);
+    (w * e[0], h * e[1], w * (1.0 - e[2]), h * (1.0 - e[3]))
+}
+
+/// How a layer made for one frame shape is drawn in another.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LayerFit {
+    /// Fills the frame (a full-frame picture): its middle shows.
+    Cover,
+    /// A bar from side to side: `scale` of the size, moved down by `dy` frame heights.
+    Bar { scale: f32, dy: f32 },
+    /// `scale` of the size, moved by (dx, dy) frame widths / heights.
+    Group { scale: f32, dx: f32, dy: f32 },
+}
+
+/// A title made for a `seq`-shaped frame placed in an `out`-shaped one (a
+/// widescreen title in a vertical Social): layers that touch stay together,
+/// shrink only as far as needed and move inside the part that stays readable.
+/// Found once per title, so its own movement (flying in, rolling) stays.
+pub struct TitleFit {
+    layers: Vec<LayerFit>,
+    /// Layers with many keyframes (following a subject) are placed afresh at each time.
+    moving: bool,
+    aspect: f32,
+}
+
+impl TitleFit {
+    /// None: the shapes are the same, nothing to fit.
+    pub fn new(d: &Design, len: f64, seq: (usize, usize), out: (usize, usize)) -> Option<TitleFit> {
+        let aspect = seq.0.max(1) as f32 / seq.1.max(1) as f32;
+        let oa = out.0.max(1) as f32 / out.1.max(1) as f32;
+        if (aspect / oa - 1.0).abs() < 0.02 {
+            return None;
+        }
+        let times: Vec<f64> = [0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8, 0.1, 0.9].iter().map(|k| k * len).collect();
+        let moving = d.layers.iter().any(|l| l.keys.len() > 8);
+        Some(TitleFit { layers: fit_layers(d, &times, aspect, out), moving, aspect })
+    }
+
+    /// Every layer of `d` at `t`, for a w x h frame of `out`'s shape, bottom first.
+    pub fn render(&self, d: &Design, t: f64, w: i32, h: i32) -> Vec<Patch> {
+        let fresh;
+        let fits = if self.moving {
+            fresh = fit_layers(d, &[t], self.aspect, (w.max(1) as usize, h.max(1) as usize));
+            &fresh
+        } else {
+            &self.layers
+        };
+        let (fw, fh) = (w as f32, h as f32);
+        d.layers
+            .iter()
+            .zip(fits)
+            .filter_map(|(l, fit)| {
+                let k = match *fit {
+                    // (As big as covers the frame.)
+                    LayerFit::Cover => (fw / (fh * self.aspect)).max(1.0),
+                    LayerFit::Bar { scale, .. } | LayerFit::Group { scale, .. } => scale,
+                };
+                let (vw, vh) = (fh * self.aspect * k, fh * k);
+                let mut p = render_layer(l, t, vw.round() as i32, vh.round() as i32)?;
+                let (dx, dy) = match *fit {
+                    LayerFit::Cover => ((fw - vw) / 2.0, (fh - vh) / 2.0),
+                    LayerFit::Bar { dy, .. } => {
+                        if (p.w as f32) < fw {
+                            p = stretch_patch(&p, fw / p.w.max(1) as f32, 1.0)?;
+                        }
+                        ((fw - vw) / 2.0, dy * fh)
+                    }
+                    LayerFit::Group { dx, dy, .. } => (dx * fw, dy * fh),
+                };
+                p.x += dx.round() as i32;
+                p.y += dy.round() as i32;
+                Some(p)
+            })
+            .collect()
+    }
+}
+
+/// How each layer goes into an `out`-shaped frame, going by where it is at
+/// the first of `times` it is in view.
+fn fit_layers(d: &Design, times: &[f64], aspect: f32, out: (usize, usize)) -> Vec<LayerFit> {
+    // Measured small: 360 high.
+    let fh = 360.0f32;
+    let fw = fh * out.0 as f32 / out.1 as f32;
+    let (vw, vh) = (fh * aspect, fh);
+    // Each layer's box (left, top, right, bottom) where it rests.
+    let boxes: Vec<Option<[f32; 4]>> = d
+        .layers
+        .iter()
+        .map(|l| {
+            let mut got: Option<[f32; 4]> = None;
+            for &t in times {
+                if l.state(t).opacity < 0.05 {
+                    continue;
+                }
+                let Some(p) = render_layer(l, t, vw as i32, vh as i32) else { continue };
+                let (hw, hh) = (p.w as f32 / 2.0, p.h as f32 / 2.0);
+                let (cx, cy) = (p.x as f32 + hw, p.y as f32 + hh);
+                if !(0.0..=vw).contains(&cx) || !(0.0..=vh).contains(&cy) {
+                    continue;
+                }
+                got = Some(match got {
+                    None => [cx - hw, cy - hh, cx + hw, cy + hh],
+                    // (Growing as it shows: room for its biggest.)
+                    Some(b) => {
+                        let (bx, by) = ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0);
+                        let (hw, hh) = (hw.max((b[2] - b[0]) / 2.0), hh.max((b[3] - b[1]) / 2.0));
+                        [bx - hw, by - hh, bx + hw, by + hh]
+                    }
+                });
+            }
+            got
+        })
+        .collect();
+    let wide = |b: &[f32; 4]| b[2] - b[0] >= vw * 0.9;
+    let full = |b: &[f32; 4]| wide(b) && b[3] - b[1] >= vh * 0.9;
+    let picture = |i: usize| matches!(d.layers[i].content, Content::Picture { .. });
+    // Layers that touch (or nearly) form a group.
+    let n = boxes.len();
+    let mut group: Vec<usize> = (0..n).collect();
+    let near = vh * 0.03;
+    for i in 0..n {
+        for j in 0..i {
+            let (Some(a), Some(b)) = (&boxes[i], &boxes[j]) else { continue };
+            if (picture(i) && full(a)) || (picture(j) && full(b)) {
+                continue;
+            }
+            if a[0] < b[2] + near && b[0] < a[2] + near && a[1] < b[3] + near && b[1] < a[3] + near {
+                let (from, to) = (group[i], group[j]);
+                for g in group.iter_mut().filter(|g| **g == from) {
+                    *g = to;
+                }
+            }
+        }
+    }
+    let (x0, y0, x1, y1) = text_area(out.0, out.1);
+    let k = fh / out.1 as f32;
+    let (x0, y0, x1, y1) = (x0 * k, y0 * k, x1 * k, y1 * k);
+    let inside = |v: f32, half: f32, a: f32, b: f32| if half * 2.0 >= b - a { (a + b) / 2.0 } else { v.clamp(a + half, b - half) };
+    (0..n)
+        .map(|i| {
+            let Some(own) = &boxes[i] else { return LayerFit::Group { scale: 1.0, dx: (fw - vw) / 2.0 / fw, dy: 0.0 } };
+            if picture(i) && full(own) {
+                return LayerFit::Cover;
+            }
+            let bar = picture(i) && wide(own);
+            // The group's box, without the bars that go from side to side.
+            let mut g: Option<[f32; 4]> = None;
+            for j in (0..n).filter(|&j| group[j] == group[i]) {
+                let Some(b) = &boxes[j] else { continue };
+                if picture(j) && wide(b) {
+                    continue;
+                }
+                g = Some(g.map_or(*b, |g| [g[0].min(b[0]), g[1].min(b[1]), g[2].max(b[2]), g[3].max(b[3])]));
+            }
+            let alone = g.is_none();
+            let g = g.unwrap_or(*own);
+            let (gw, gh) = ((g[2] - g[0]).max(1.0), (g[3] - g[1]).max(1.0));
+            let (cx, cy) = ((g[0] + g[2]) / 2.0, (g[1] + g[3]) / 2.0);
+            // (A roll taller than the picture keeps rolling: only its width is fitted.)
+            let tall = gh > vh;
+            let mut scale = if alone { 1.0 } else { ((x1 - x0) / gw).min(1.0) };
+            if !tall {
+                scale = scale.min((y1 - y0) / gh);
+            }
+            let tx = inside(x0 + cx / vw * (x1 - x0), gw * scale / 2.0, x0, x1);
+            let ty = if tall { cy } else { inside(cy, gh * scale / 2.0, y0, y1) };
+            let dy = (ty - cy * scale) / fh;
+            if bar {
+                LayerFit::Bar { scale, dy }
+            } else {
+                LayerFit::Group { scale, dx: (tx - cx * scale) / fw, dy }
+            }
+        })
+        .collect()
+}
+
 fn over(dst: &mut u32, col: u32, a: f32) {
     if a <= 0.0 {
         return;
@@ -745,13 +935,6 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32) -> Option<Patch> {
     }
 }
 
-/// Draws a design over a planar 4:2:0 frame (exports).
-pub fn burn_i420(buf: &mut [u8], w: usize, h: usize, d: &Design, t: f64) {
-    for p in render(d, t, w as i32, h as i32) {
-        blend_patch_i420(buf, w, h, &p);
-    }
-}
-
 /// Blends a rendered patch into a planar 4:2:0 frame.
 pub fn blend_patch_i420(buf: &mut [u8], w: usize, h: usize, p: &Patch) {
     let ysz = w * h;
@@ -822,6 +1005,19 @@ fn unesc(s: &str) -> String {
 }
 
 impl Design {
+    /// The first moment all of it is in view (a title that flies in starts outside the frame).
+    pub fn shows_at(&self) -> f64 {
+        let mut times: Vec<f64> = self.layers.iter().flat_map(|l| l.keys.iter().map(|k| k.t)).chain([0.0]).filter(|t| *t <= self.len).collect();
+        times.sort_by(f64::total_cmp);
+        let seen = |t: f64| {
+            self.layers.iter().all(|l| {
+                let k = l.state(t);
+                k.opacity > 0.5 && k.scale > 0.4 && (0.0..=1.0).contains(&k.x) && (0.0..=1.0).contains(&k.y)
+            })
+        };
+        times.into_iter().find(|&t| seen(t)).unwrap_or(0.0)
+    }
+
     /// A credits roll fitted to its words: the first text layer starts just
     /// below the frame and leaves over the top at `roll` frame heights a
     /// second; the length is however long that takes. Nothing changes when
@@ -1397,7 +1593,7 @@ Right", 0.1, 0xFFFF_FFFF);
         // Renders into a frame: something over the middle at 1 s, nothing at the very start corner.
         let (w, h) = (320usize, 180usize);
         let mut f = vec![60u8; w * h * 3 / 2];
-        burn_i420(&mut f, w, h, d, 1.0);
+        render(d, 1.0, w as i32, h as i32).iter().for_each(|p| blend_patch_i420(&mut f, w, h, p));
         let mid = &f[(h / 2 - 8) * w..(h / 2 + 8) * w];
         assert!(mid.iter().any(|v| *v > 180), "white letters drawn");
         assert_eq!(f[0], 60);

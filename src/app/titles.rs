@@ -44,11 +44,6 @@ pub fn draw_ui(ui: &mut crate::ui::Ui, frame: crate::gfx::Rect, t: &Title, now: 
     super::design::draw_canvas(ui.c, frame, &t.design, now - t.start);
 }
 
-/// Draws a title into a planar 4:2:0 frame (exports).
-pub fn burn_i420(buf: &mut [u8], w: usize, h: usize, t: &Title, now: f64) {
-    super::design::burn_i420(buf, w, h, &t.design, now - t.start);
-}
-
 impl Editor {
     /// Titles in played time (closed flags left out), for preview and export.
     pub fn played_titles(&self) -> Vec<Title> {

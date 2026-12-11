@@ -3306,11 +3306,10 @@ fn draw_safe_zone(ui: &mut Ui, frame: Rect) {
     let th = ui.th;
     let s = ui.s();
     let (fw, fh) = (frame.w as f32, frame.h as f32);
-    // Fractions of 1080×1920: top bar, bottom captions, right buttons, dashed safe rect.
-    let top = (250.0 / 1920.0 * fh).round() as i32;
-    let bot = (420.0 / 1920.0 * fh).round() as i32;
-    let right = (180.0 / 1080.0 * fw).round() as i32;
-    let safe_x = (60.0 / 1080.0 * fw).round() as i32;
+    // Top bar, bottom captions, right buttons, dashed safe rect (where captions and Social titles go).
+    let [l, t, r, b] = super::design::SOCIAL_EDGES;
+    let (safe_x, right) = ((l * fw).round() as i32, (r * fw).round() as i32);
+    let (top, bot) = ((t * fh).round() as i32, (b * fh).round() as i32);
     let safe_y = top;
     let safe_w = frame.w - safe_x - right;
     let safe_h = frame.h - top - bot;

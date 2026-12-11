@@ -85,6 +85,10 @@ pub struct ExportJob {
     cap_style: super::captions::CaptionStyle,
     /// Titles in exported time (always drawn: they're part of the picture).
     titles: Vec<super::titles::Title>,
+    /// The sequence's size (what the titles were made for).
+    seq: (usize, usize),
+    /// How each title goes into a picture of another shape.
+    fits: std::sync::OnceLock<Vec<Option<super::design::TitleFit>>>,
     /// Markers in played time (a YouTube chapter list goes beside the video).
     markers: Vec<(f64, String)>,
     /// Per track: fader, pan and level points (in exported time).
@@ -195,6 +199,8 @@ impl ExportJob {
             compose: None,
             cap_style: ed.cap_style.clone(),
             titles: ed.played_titles(),
+            seq: (ed.width.max(2) as usize, ed.height.max(2) as usize),
+            fits: Default::default(),
             markers: ed.played_markers(),
             clips,
             // Placed effects in exported time, like the clips.
@@ -255,6 +261,8 @@ impl ExportJob {
             compose: None,
             cap_style: ed.cap_style.clone(),
             titles: ed.played_titles(),
+            seq: (ed.width.max(2) as usize, ed.height.max(2) as usize),
+            fits: Default::default(),
             markers: Vec::new(),
             clips,
             tracks: ed.tracks.iter().cloned().zip(ed.played_regions()).map(|(mut tr, fx)| {
@@ -383,12 +391,12 @@ impl ExportJob {
                     super::videofx::apply_i420(gfx, work, cw, ch);
                 }
             }
-            for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
+            if !scale_out && self.titles_show(t) {
                 if !drawn {
                     black(work, cw, ch);
                     drawn = true;
                 }
-                super::titles::burn_i420(work, cw, ch, ti, t);
+                self.burn_titles(work, cw, ch, t);
             }
             if self.burn && !scale_out && !super::captions::active_caption_indices(&self.captions, t).is_empty() {
                 if !drawn {
@@ -415,9 +423,37 @@ impl ExportJob {
         }
     }
 
-    /// Captions on a Social's finished frame: on the wide picture they were
-    /// composed with, the crop would cut their ends off.
+    fn titles_show(&self, t: f64) -> bool {
+        self.titles.iter().any(|x| t >= x.start && t < x.end)
+    }
+
+    /// The titles at `t` drawn for a w x h picture, bottom first.
+    fn title_patches(&self, t: f64, w: usize, h: usize) -> Vec<super::design::Patch> {
+        if !self.titles_show(t) {
+            return Vec::new();
+        }
+        let fits = self.fits.get_or_init(|| self.titles.iter().map(|x| super::design::TitleFit::new(&x.design, x.end - x.start, self.seq, (w, h))).collect());
+        self.titles
+            .iter()
+            .zip(fits)
+            .filter(|(x, _)| t >= x.start && t < x.end)
+            .flat_map(|(x, fit)| match fit {
+                Some(f) => f.render(&x.design, t - x.start, w as i32, h as i32),
+                None => super::design::render(&x.design, t - x.start, w as i32, h as i32),
+            })
+            .collect()
+    }
+
+    fn burn_titles(&self, buf: &mut [u8], w: usize, h: usize, t: f64) {
+        for p in self.title_patches(t, w, h) {
+            super::design::blend_patch_i420(buf, w, h, &p);
+        }
+    }
+
+    /// Titles and captions on a Social's finished frame: on the wide picture
+    /// they were composed with, the crop would cut their ends off.
     fn burn_after_fill(&self, out: &mut [u8], w: usize, h: usize, t: f64) {
+        self.burn_titles(out, w, h, t);
         if self.burn {
             let top = self.titles.iter().any(|x| t >= x.start && t < x.end && x.at_bottom(t));
             super::captions::burn_active_stack(out, w, h, &self.captions, t, &self.cap_style, top);
@@ -872,8 +908,8 @@ impl ExportJob {
                             for (_, gfx) in &pending {
                                 g.fx(gfx, Slot::Out);
                             }
-                            for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
-                                for pt in super::design::render(&ti.design, t - ti.start, cw as i32, ch as i32) {
+                            if !scale_out {
+                                for pt in self.title_patches(t, cw, ch) {
                                     g.patch(Slot::Out, &pt);
                                 }
                             }
@@ -966,12 +1002,12 @@ impl ExportJob {
                                     super::videofx::apply_i420(gfx, work, cw, ch);
                                 }
                             }
-                            for ti in self.titles.iter().filter(|x| t >= x.start && t < x.end) {
+                            if !scale_out && self.titles_show(t) {
                                 if !drawn {
                                     black(work, cw, ch);
                                     drawn = true;
                                 }
-                                super::titles::burn_i420(work, cw, ch, ti, t);
+                                self.burn_titles(work, cw, ch, t);
                             }
                             if self.burn && !scale_out && !super::captions::active_caption_indices(&self.captions, t).is_empty() {
                                 if !drawn {
@@ -1212,6 +1248,13 @@ pub(crate) fn draw_fit(f: &Frame, out: &mut [u8], w: usize, h: usize, fill: bool
 pub struct FrameReader(Reader);
 
 impl FrameReader {
+    /// The next picture is found afresh (decoding on from there, going forwards).
+    pub fn restart(&mut self) {
+        let r = &mut self.0;
+        (r.cur, r.next, r.eof) = (None, None, false);
+        r.back.clear();
+    }
+
     pub fn open(path: &std::path::Path, stream: usize, codec: Codec) -> Result<FrameReader, String> {
         Ok(FrameReader(Reader::open(path, stream, codec)?))
     }
@@ -1530,9 +1573,40 @@ mod tests {
         job.burn = true;
         job.captions = vec![super::super::captions::Caption { start: 0.0, end: 1.0, text: "Okay, see with that, what are we going to do now then?".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
         let pic = job.compose_i420_at(0.05).unwrap();
-        let lit: Vec<usize> = (0..1080 * 1920).filter(|&i| pic[i] > 180).map(|i| i % 1080).collect();
-        assert!(!lit.is_empty(), "the caption shows");
-        assert!(lit.iter().all(|&x| (20..1060).contains(&x)), "{:?}..{:?}", lit.iter().min(), lit.iter().max());
+        // It stays clear of what the apps draw over it, in the middle of what is left.
+        let clear = |pic: &[u8], what: &str| {
+            let lit: Vec<(usize, usize)> = (0..1080 * 1920).filter(|&i| pic[i] > 150).map(|i| (i % 1080, i / 1080)).collect();
+            assert!(!lit.is_empty(), "{what} shows");
+            let (x0, x1) = (lit.iter().map(|p| p.0).min().unwrap(), lit.iter().map(|p| p.0).max().unwrap());
+            let (y0, y1) = (lit.iter().map(|p| p.1).min().unwrap(), lit.iter().map(|p| p.1).max().unwrap());
+            assert!(x0 >= 60 && x1 < 900 && y0 >= 250 && y1 < 1440, "{what}: {x0}..{x1} x {y0}..{y1}");
+            (x0, x1)
+        };
+        let (x0, x1) = clear(&pic, "the caption");
+        assert!(((x0 + x1) as i32 / 2 - 480).abs() < 12, "centred: {x0}..{x1}");
+        // A word wider than the frame, and every ready-made look.
+        job.captions[0].text = "Supercalifragilisticexpialidocious".into();
+        for (name, st) in super::super::captions::style_presets() {
+            job.cap_style = st;
+            clear(&job.compose_i420_at(0.05).unwrap(), name);
+            job.captions[0].top = true;
+            clear(&job.compose_i420_at(0.05).unwrap(), name);
+            job.captions[0].top = false;
+        }
+        // Titles made for the wide frame: whole, and clear too.
+        job.burn = false;
+        for d in super::super::design::builtin_presets() {
+            let len = d.len;
+            job.titles = vec![super::super::titles::Title { start: 0.0, end: len, design: d.clone() }];
+            job.fits = Default::default();
+            clear(&job.compose_i420_at(len / 2.0).unwrap(), &d.name);
+        }
+        // A widescreen export draws them just as before.
+        let mut wide = ExportJob::from_editor(&ed, dir.join("y.mp4"), (0.0, 0.1), 1280, 720, Quality::Small).unwrap();
+        let d = super::super::design::builtin_presets()[1].clone();
+        wide.titles = vec![super::super::titles::Title { start: 0.0, end: d.len, design: d.clone() }];
+        let (a, b) = (wide.title_patches(2.0, 1280, 720), super::super::design::render(&d, 2.0, 1280, 720));
+        assert!(a.len() == b.len() && a.iter().zip(&b).all(|(p, q)| (p.x, p.y, p.w, p.h) == (q.x, q.y, q.w, q.h)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

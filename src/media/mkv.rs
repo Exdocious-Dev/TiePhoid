@@ -674,7 +674,9 @@ impl Demuxer for MkvDemuxer {
             .find(|s| s.kind == StreamKind::Video)
             .map(|s| s.track_id);
         let mut target = self.first_cluster;
-        if !self.cues.is_empty() {
+        if self.cues.is_empty() {
+            target = self.seek_unindexed(t, ticks)?;
+        } else {
             for c in &self.cues {
                 if c.time > ticks {
                     break;
@@ -683,35 +685,119 @@ impl Demuxer for MkvDemuxer {
                     target = self.segment_data + c.cluster_pos;
                 }
             }
-        } else {
-            // No index: walk cluster headers (sized clusters only).
-            let mut pos = self.first_cluster;
-            loop {
-                self.rd.seek(pos)?;
-                // (A cut-off end: the last whole cluster.)
-                let Ok(Some((id, sz))) = self.rd.header() else { break };
-                if id != ID_CLUSTER || sz == UNKNOWN {
-                    break;
-                }
-                let body = self.rd.pos;
-                let mut ts = None;
-                if let Ok(Some((ID_TIMESTAMP, tsz))) = self.rd.header() {
-                    ts = self.rd.uint(tsz).ok();
-                }
-                match ts {
-                    Some(ts) if ts <= ticks => target = pos,
-                    _ => break,
-                }
-                pos = body + sz;
-            }
         }
-        self.rd.seek(target)?;
-        self.cluster_ts = 0;
-        Ok(())
+        self.go(target)
     }
 }
 
 impl MkvDemuxer {
+    /// Reading goes on at `pos` (moved there for real: after a failed read the
+    /// file may not be where `rd.pos` says).
+    fn go(&mut self, pos: u64) -> Result<()> {
+        self.rd.r.seek(SeekFrom::Start(pos))?;
+        self.rd.pos = pos;
+        self.queue.clear();
+        self.cluster_ts = 0;
+        Ok(())
+    }
+
+    /// No index: the cluster to read from for `t` (`ticks`), early enough to
+    /// hold a key frame of the video at or before it.
+    fn seek_unindexed(&mut self, t: f64, ticks: u64) -> Result<u64> {
+        // (Past the end: from its end.)
+        let end = self.info.duration;
+        let (t, ticks) = if end > 0.0 && t > end { (end, (end * 1e9 / self.timescale.max(1) as f64) as u64) } else { (t, ticks) };
+        let video = self.info.streams.iter().find(|s| s.kind == StreamKind::Video).map(|s| s.index);
+        let sec = (1e9 / self.timescale.max(1) as f64) as u64;
+        let mut target = self.cluster_before(ticks)?;
+        let Some(video) = video else { return Ok(target) };
+        for back in [0, 4, 12, 40] {
+            if back > 0 {
+                target = self.cluster_before(ticks.saturating_sub(back * sec))?;
+            }
+            self.go(target)?;
+            while let Ok(Some(p)) = self.read_packet() {
+                if p.stream != video {
+                    continue;
+                }
+                if p.key && p.pts <= t + 1e-3 {
+                    return Ok(target);
+                }
+                if p.pts > t + 1.0 {
+                    break;
+                }
+            }
+            if target == self.first_cluster {
+                break;
+            }
+        }
+        Ok(target)
+    }
+
+    /// The last cluster starting at or before `ticks` (the first, when none
+    /// does): from header to header, or, in a recording whose clusters don't
+    /// say how long they are, by halving the file.
+    fn cluster_before(&mut self, ticks: u64) -> Result<u64> {
+        let mut target = self.first_cluster;
+        let mut pos = self.first_cluster;
+        loop {
+            self.go(pos)?;
+            // (A cut-off end: the last whole cluster.)
+            let Ok(Some((id, sz))) = self.rd.header() else { return Ok(target) };
+            if id != ID_CLUSTER {
+                return Ok(target);
+            }
+            let body = self.rd.pos;
+            let mut ts = None;
+            if let Ok(Some((ID_TIMESTAMP, tsz))) = self.rd.header() {
+                ts = self.rd.uint(tsz).ok();
+            }
+            match ts {
+                Some(ts) if ts <= ticks => target = pos,
+                _ => return Ok(target),
+            }
+            if sz == UNKNOWN {
+                break;
+            }
+            pos = body.saturating_add(sz);
+        }
+        let (mut lo, mut hi) = (target, self.rd.len);
+        while hi - lo > 1 << 20 {
+            let mid = lo + (hi - lo) / 2;
+            match self.cluster_from(mid)? {
+                Some((p, ts)) if ts <= ticks => lo = p,
+                _ => hi = mid,
+            }
+        }
+        while let Some((p, ts)) = self.cluster_from(lo + 4)? {
+            if ts > ticks {
+                break;
+            }
+            lo = p;
+        }
+        Ok(lo)
+    }
+
+    /// The first cluster at or after byte `at`: where it starts, and its time.
+    fn cluster_from(&mut self, mut at: u64) -> Result<Option<(u64, u64)>> {
+        loop {
+            self.rd.pos = at;
+            if !self.next_cluster()? {
+                return Ok(None);
+            }
+            let p = self.rd.pos;
+            // (The same four bytes inside a picture are not followed by a time.)
+            if let Ok(Some(_)) = self.rd.header() {
+                if let Ok(Some((ID_TIMESTAMP, n @ 1..=8))) = self.rd.header() {
+                    if let Ok(ts) = self.rd.uint(n) {
+                        return Ok(Some((p, ts)));
+                    }
+                }
+            }
+            at = p + 4;
+        }
+    }
+
     /// To the next cluster after a place that can't be read; false: there is none.
     fn next_cluster(&mut self) -> Result<bool> {
         let mut at = self.rd.pos;
@@ -864,6 +950,33 @@ mod tests {
         hole[at..at + 120].fill(0);
         let n = count(&hole);
         assert!((8..12).contains(&n), "{n}");
+        // Clusters that don't say how long they are (a live recording): still
+        // found by time, back to one that holds a key frame.
+        let track = [el(&[0xD7], &[1]), el(&[0x83], &[1]), el(&[0x86], b"V_MPEG4/ISO/AVC")].concat();
+        let tracks = el(&[0x16, 0x54, 0xAE, 0x6B], &el(&[0xAE], &track));
+        let mut file = [el(&[0x1A, 0x45, 0xDF, 0xA3], &el(&[0x42, 0x82], b"matroska")), vec![0x18, 0x53, 0x80, 0x67, 0x01, 255, 255, 255, 255, 255, 255, 255], tracks].concat();
+        for n in 0..40u32 {
+            file.extend([0x1F, 0x43, 0xB6, 0x75, 0x01, 255, 255, 255, 255, 255, 255, 255]);
+            file.extend(el(&[0xE7], &(n * 1000).to_be_bytes()));
+            for k in 0..4u32 {
+                let key = if n % 4 == 0 && k == 0 { 0x80 } else { 0 };
+                file.extend(el(&[0xA3], &[&[0x81][..], &((k * 250) as u16).to_be_bytes()[..], &[key], &vec![7; 30_000][..]].concat()));
+            }
+        }
+        std::fs::write(&path, &file).unwrap();
+        let mut d = MkvDemuxer::open(&path).unwrap();
+        for t in [0.0f64, 3.9, 4.0, 18.3, 27.75, 39.9, 100.0] {
+            d.seek(t).unwrap();
+            let mut first = None;
+            while let Some(p) = d.next_packet().unwrap() {
+                if p.key {
+                    first = Some(p.pts);
+                    break;
+                }
+            }
+            let (f, t) = (first.unwrap(), t.min(39.75));
+            assert!(f <= t && t - f < 17.0 && (t < 16.0 || f > 0.0), "{t}: {f}");
+        }
         let _ = std::fs::remove_file(&path);
     }
 

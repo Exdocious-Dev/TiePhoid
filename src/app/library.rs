@@ -650,7 +650,10 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
     let n_items = shown_ids.len();
     let cnt = format!("{n_items} item{}", if n_items == 1 { "" } else { "s" });
-    ui.text_right(Rect::new(cx, bar.y, tg.x - cx - 8 * s, bar.h), &cnt, th.text_faint);
+    let room = Rect::new(cx, bar.y, tg.x - cx - 8 * s, bar.h);
+    if ui.measure(&cnt) <= room.w {
+        ui.text_right(room, &cnt, th.text_faint);
+    }
 
     // ---- filter + remove row
     let (frow, rest) = rest.take_top(rh + pad);

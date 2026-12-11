@@ -226,6 +226,45 @@ impl Drop for TrackJob {
     }
 }
 
+/// What a tracker is sent: a look's time and its picture.
+type Look = Result<(f64, Luma), String>;
+
+/// Decodes the pictures at `times` and sends each as it comes. Going back, a
+/// stretch at a time is decoded forwards and handed over from its end (each
+/// key frame is then decoded from once, not for every half second).
+fn track_pictures(path: &std::path::Path, v: &crate::media::StreamInfo, times: &[f64], backwards: bool, stop: &AtomicBool, tx: &std::sync::mpsc::SyncSender<Look>) -> Result<(), String> {
+    let mut r = super::export::FrameReader::open(path, v.index, v.codec)?;
+    if !backwards {
+        for &s in times {
+            let Some(f) = r.frame_at(s)? else { break };
+            let img = Luma::of(f);
+            if stop.load(Ordering::Relaxed) || tx.send(Ok((s, img))).is_err() {
+                break;
+            }
+        }
+        return Ok(());
+    }
+    // As many pictures at once as fit in about 200 MB.
+    let one = (v.width.max(1) as usize) * (v.height.max(1) as usize);
+    for part in times.chunks((200_000_000 / one).clamp(2, 60)) {
+        r.restart();
+        let mut held = Vec::with_capacity(part.len());
+        for &s in part.iter().rev() {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let Some(f) = r.frame_at(s)? else { break };
+            held.push((s, Luma::of(f)));
+        }
+        while let Some(p) = held.pop() {
+            if tx.send(Ok(p)).is_err() {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The video clip under overlay `o` at `t`: the top one on a track below its own.
 fn under(ed: &Editor, o: &Clip, t: f64) -> Option<Clip> {
     ed.clips.iter().filter(|c| c.kind == TrackKind::Video && c.track > o.track && c.start <= t && t < c.end() && c.speed > 0.0 && !c.reverse).min_by_key(|c| c.track).cloned()
@@ -497,7 +536,6 @@ impl Editor {
         let (d, cc, lv) = (done.clone(), cancel.clone(), live.clone());
         let started = std::thread::Builder::new().name("tiephoid-track".into()).spawn(move || {
             let res = (|| {
-                let mut r = super::export::FrameReader::open(&path, v.index, v.codec)?;
                 // The looks' times, in the order they are followed.
                 let mut times = Vec::new();
                 let mut s = from;
@@ -510,12 +548,20 @@ impl Editor {
                 }
                 let mut tracker: Option<Tracker> = None;
                 let mut out = Vec::with_capacity(times.len());
-                for &s in &times {
+                // Decoding goes on while the pictures already there are followed.
+                let (ptx, prx) = std::sync::mpsc::sync_channel::<Look>(4);
+                let stop = cc.clone();
+                let pics = std::thread::Builder::new().name("tiephoid-track-pics".into()).spawn(move || {
+                    if let Err(e) = track_pictures(&path, &v, &times, backwards, &stop, &ptx) {
+                        let _ = ptx.send(Err(e));
+                    }
+                });
+                pics.map_err(|e| e.to_string())?;
+                for got in prx {
                     if cc.load(Ordering::Relaxed) {
                         return Err("stopped".to_string());
                     }
-                    let Some(f) = r.frame_at(s)? else { break };
-                    let img = Luma::of(f);
+                    let (s, img) = got?;
                     let p = match tracker.as_mut() {
                         Some(tr) => tr.step(&img, s),
                         None => {
@@ -1162,6 +1208,39 @@ mod tests {
         for q in &path {
             let (tx, ty) = ((110.0 + 90.0 * q.t) / 640.0, (130.0 + 25.0 * q.t) / 360.0);
             assert!((q.x as f64 - tx).abs() < 0.01 && (q.y as f64 - ty).abs() < 0.015, "{q:?} vs {tx:.3} {ty:.3}");
+        }
+    }
+
+    /// TIEPHOID_TRACK_BENCH=<file>: how long decoding and following take
+    /// (4 s from 10 s in, a box in the middle), with and without the card.
+    #[test]
+    fn track_bench() {
+        let Ok(p) = std::env::var("TIEPHOID_TRACK_BENCH") else { return };
+        let info = crate::media::probe(std::path::Path::new(&p)).unwrap();
+        let v = info.video().unwrap().clone();
+        for hw in [true, false] {
+            crate::platform::hwdec::set_enabled(hw);
+            let mut r = crate::app::export::FrameReader::open(std::path::Path::new(&p), v.index, v.codec).unwrap();
+            let (mut dec, mut fol, mut n) = (0.0, 0.0, 0);
+            let mut tr: Option<Tracker> = None;
+            let mut s = 10.0;
+            while s < 14.0 {
+                let t0 = std::time::Instant::now();
+                let Some(f) = r.frame_at(s).unwrap() else { break };
+                let img = Luma::of(f);
+                dec += t0.elapsed().as_secs_f64();
+                let t0 = std::time::Instant::now();
+                match tr.as_mut() {
+                    Some(t) => {
+                        t.step(&img, s);
+                    }
+                    None => tr = Some(Tracker::new(&img, (0.5, 0.5), (0.1, 0.15), 16, false, false)),
+                }
+                fol += t0.elapsed().as_secs_f64();
+                n += 1;
+                s += 1.0 / RATE;
+            }
+            println!("hw {hw}: {n} looks, decode {:.1} ms each, follow {:.1} ms each", dec * 1000.0 / n as f64, fol * 1000.0 / n as f64);
         }
     }
 

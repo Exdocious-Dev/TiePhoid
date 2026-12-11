@@ -717,7 +717,7 @@ impl ExportDialog {
                 let r = form.label(ui, y, rh, "Cropped");
                 let mut fill = self.fill;
                 ui.tip(r, "On: the picture fills the frame, its sides (or top and bottom) cropped. Off: the whole picture, with black bars.");
-                if ui.checkbox(id("exp-fill"), r, if fill { "true" } else { "false" }, &mut fill) {
+                if ui.checkbox(id("exp-fill"), r, "Fill the frame, edges cropped", &mut fill) {
                     self.fill = fill;
                 }
                 y += step;

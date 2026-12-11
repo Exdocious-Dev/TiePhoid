@@ -881,10 +881,10 @@ impl CaptionStyle {
     }
 }
 
-/// Wraps caption text to lines that fit 86% of the width at this style (by
+/// Wraps caption text to lines that fit `room` pixels at this style (by
 /// character count estimate), and no longer than the style's maximum.
-fn wrap_for(text: &str, w: usize, h: usize, st: &CaptionStyle) -> String {
-    let fits = ((w as f32 * 0.86) / (st.size * h as f32 * 0.55)).max(8.0) as usize;
+fn wrap_for(text: &str, room: f32, h: usize, st: &CaptionStyle) -> String {
+    let fits = (room / (st.size * h as f32 * 0.55)).max(8.0) as usize;
     let per_line = if st.max_chars > 0 { fits.min(st.max_chars as usize + 1) } else { fits };
     let mut lines: Vec<String> = Vec::new();
     for word in text.split_whitespace() {
@@ -957,23 +957,43 @@ pub fn active_caption_patches(w: usize, h: usize, caps: &[Caption], t: f64, st: 
 
 /// A caption drawn for a w x h frame at time `t`: its box, its letters and
 /// (karaoke) the part already spoken in the karaoke colour, as patches in drawing order.
+/// In a vertical frame it is centred in the part Shorts, Reels and TikTok leave
+/// free: clear of the text at their bottom and the buttons at their right.
 pub fn caption_patches(w: usize, h: usize, c: &Caption, t: f64, st: &CaptionStyle, top: bool) -> Vec<super::design::Patch> {
     let text = c.text.trim();
     if text.is_empty() || w < 32 || h < 32 {
         return Vec::new();
     }
-    let wrapped = wrap_for(text, w, h, st);
+    let vertical = super::design::is_vertical(w, h);
+    let (x0, y0, x1, y1) = super::design::text_area(w, h);
+    let box_pad = |st: &CaptionStyle| if st.bg != 0 { (st.size * h as f32 * 0.15 * st.pad) as i32 } else { 0 };
+    let pad = box_pad(st);
+    let room = if vertical { x1 - x0 - 2.0 * pad as f32 } else { w as f32 * 0.86 };
+    let wrapped = wrap_for(text, room, h, st);
     let color = if c.color != 0 { c.color } else { st.color };
     let Some(mut p) = super::design::render_layer(&st.layer(&wrapped, color), 0.0, w as i32, h as i32) else { return Vec::new() };
+    // A long word or a wide font: smaller, so all of it shows.
+    let most = if vertical { room } else { w as f32 * 0.96 };
+    let smaller;
+    let mut st = st;
+    let k = (most / p.w as f32).min((y1 - y0) / p.h as f32);
+    if k < 1.0 {
+        smaller = CaptionStyle { size: st.size * k, ..st.clone() };
+        st = &smaller;
+        let Some(q) = super::design::render_layer(&st.layer(&wrapped, color), 0.0, w as i32, h as i32) else { return Vec::new() };
+        p = q;
+    }
+    let pad = box_pad(st);
     let margin = (h as f32 * st.margin) as i32;
-    let y = if top || st.top || c.top { margin } else { h as i32 - margin - p.h };
+    let (above, below) = if vertical { (margin.max(y0 as i32 + pad / 2 + 1), margin.max(h as i32 - y1 as i32 + pad / 2 + 1)) } else { (margin, margin) };
+    let y = if top || st.top || c.top { above } else { h as i32 - below - p.h };
     let dy = y - p.y;
     p.y = y;
+    let dx = if vertical { ((x0 + x1 - w as f32) / 2.0) as i32 } else { 0 };
+    p.x += dx;
     let mut out = Vec::new();
     // The box behind, padded.
     if st.bg != 0 {
-        let em = st.size * h as f32;
-        let pad = (em * 0.15 * st.pad) as i32;
         let (bx, by, bw, bh) = (p.x - pad, p.y - pad / 2, p.w + 2 * pad, p.h + pad);
         let a = st.bg >> 24;
         if bw > 0 && bh > 0 {
@@ -986,6 +1006,7 @@ pub fn caption_patches(w: usize, h: usize, c: &Caption, t: f64, st: &CaptionStyl
         let total: usize = wrapped.chars().filter(|ch| *ch != '\n').count().max(1);
         let mut spoken = (total as f64 * f).round() as usize;
         if let Some(mut hp) = super::design::render_layer(&st.layer(&wrapped, st.karaoke), 0.0, w as i32, h as i32) {
+            hp.x += dx;
             hp.y += dy;
             let lines: Vec<&str> = wrapped.split('\n').collect();
             let lh = hp.h as f32 / lines.len().max(1) as f32;

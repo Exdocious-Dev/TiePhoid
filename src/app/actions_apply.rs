@@ -540,7 +540,7 @@ impl Tiephoid {
                 self.status = if n > 0 { format!("Highlight placed at {} ({n} clip(s))", self.editor.timecode(t)) } else { "That highlight is gone".into() };
             }
             Action::EditTitle(d) => {
-                self.designer = Some(designer::Designer::new(None, *d));
+                self.designer = Some(designer::Designer::new(None, *d).at_start());
                 self.editor.title_menu = None;
             }
             Action::OpenTitleDesigner(target) => {
@@ -556,7 +556,7 @@ impl Tiephoid {
                     self.raise_popup(POP_DESIGNER);
                 } else {
                     let keep = self.designer.as_ref().is_some_and(|d| d.on_top);
-                    let mut d = designer::Designer::new(target, design.unwrap_or_else(|| design::builtin_presets()[0].clone()));
+                    let mut d = designer::Designer::new(target, design.unwrap_or_else(|| design::builtin_presets()[0].clone())).at_start();
                     d.on_top = keep;
                     d.follows = follows;
                     self.designer = Some(d);
