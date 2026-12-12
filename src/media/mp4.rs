@@ -727,6 +727,7 @@ impl Demuxer for Mp4Demuxer {
                 dur,
                 key: smp.key,
                 data,
+                pos: Some(smp.offset),
             }));
         }
     }

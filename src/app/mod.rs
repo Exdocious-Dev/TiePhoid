@@ -473,6 +473,7 @@ impl Tiephoid {
         // uses the files; a picked height uses proxies when Preferences allow.
         ed.proxy_hw = p.hw_encode;
         ed.proxy_cap_gb = p.proxy_cap_gb;
+        crate::media::scancache::set_cap_bytes((p.cache_cap_gb as f64 * 1e9) as u64);
         if ed.preview_size == 0 {
             ed.video.use_proxies = false;
         } else {

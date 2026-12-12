@@ -544,6 +544,8 @@ pub struct Prefs {
     pub use_proxies: bool,
     /// Soft ceiling for all proxies on this PC (gigabytes). Generation stops before this or when the drive is nearly full.
     pub proxy_cap_gb: f32,
+    /// What reading media files found out, kept so they open quickly again (gigabytes).
+    pub cache_cap_gb: f32,
     // Quiet times (the active settings) and smooth cuts
     pub quiet_threshold: f32,
     pub quiet_keep: f64,
@@ -638,6 +640,7 @@ impl Default for Prefs {
             gpu_effects: true,
             use_proxies: true,
             proxy_cap_gb: 20.0,
+            cache_cap_gb: 2.0,
             quiet_threshold: -42.0,
             quiet_keep: 0.6,
             quiet_min_speech: 0.25,
@@ -826,6 +829,7 @@ impl Prefs {
                 "performance.gpu_draw" => p.gpu_draw = b(v),
                 "performance.gpu_effects" => p.gpu_effects = b(v),
                 "performance.use_proxies" => p.use_proxies = b(v),
+                "performance.cache_cap_gb" => p.cache_cap_gb = v.parse::<f32>().ok().filter(|x| (0.25..=100.0).contains(x)).unwrap_or(p.cache_cap_gb),
                 "performance.proxy_cap_gb" => p.proxy_cap_gb = v.parse::<f32>().ok().filter(|x| (1.0..=500.0).contains(x)).unwrap_or(p.proxy_cap_gb),
                 "quiet.threshold_db" => p.quiet_threshold = v.parse::<f32>().ok().filter(|x| (-90.0..=0.0).contains(x)).unwrap_or(p.quiet_threshold),
                 "quiet.keep_around" => p.quiet_keep = v.parse::<f64>().ok().filter(|x| (0.0..=5.0).contains(x)).unwrap_or(p.quiet_keep),
@@ -951,6 +955,7 @@ impl Prefs {
         kv("performance.gpu_effects", self.gpu_effects.to_string());
         kv("performance.use_proxies", self.use_proxies.to_string());
         kv("performance.proxy_cap_gb", format!("{:.0}", self.proxy_cap_gb));
+        kv("performance.cache_cap_gb", format!("{}", self.cache_cap_gb));
         kv("quiet.threshold_db", self.quiet_threshold.to_string());
         kv("quiet.keep_around", self.quiet_keep.to_string());
         kv("quiet.min_speech", self.quiet_min_speech.to_string());

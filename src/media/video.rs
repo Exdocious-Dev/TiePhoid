@@ -60,17 +60,28 @@ pub struct KeyIndex {
     /// Nominal frame rate (0 if unknown).
     pub fps: f64,
     pub times: Vec<f64>,
+    /// Each key frame's packet, where it can't be read from the file again
+    /// (empty where `offsets` says where it is).
     pub data: Vec<Vec<u8>>,
     /// The file (codecs only the graphics card decodes, like HEVC, read it there).
     pub path: std::path::PathBuf,
-    /// Proxy files: where each frame's data is in the file (read when needed,
-    /// not kept in `data`).
+    /// Where each frame's data is in the file (read when needed, not kept in
+    /// `data`; a length of 0: it is in `data`).
     pub offsets: Vec<(u64, u32)>,
     /// The picture has its own transparency (decoded by Tiephoid, which reads it).
     pub alpha: bool,
 }
 
 impl KeyIndex {
+    /// Key frame `i`'s packet: kept, or read from the file.
+    pub fn key_data(&self, i: usize) -> Result<std::borrow::Cow<'_, [u8]>> {
+        if let Some(d) = self.data.get(i).filter(|d| !d.is_empty()) {
+            return Ok(std::borrow::Cow::Borrowed(d));
+        }
+        let (o, l) = self.offsets.get(i).copied().filter(|x| x.1 > 0).ok_or_else(|| super::MediaError("no such key frame".into()))?;
+        super::scancache::read_at(&self.path, o, l).map(std::borrow::Cow::Owned).map_err(|e| super::MediaError(format!("{}: {e}", self.path.display())))
+    }
+
     /// Index of the last key frame at or before `t`.
     pub fn key_at(&self, t: f64) -> Option<usize> {
         if self.times.is_empty() {
@@ -87,13 +98,66 @@ pub fn build_key_index(path: &Path, stream: usize) -> Result<KeyIndex> {
     }
     let mut dmx = super::open(path)?;
     let mut idx = empty_index(dmx.info(), stream)?;
+    // Read before (and the file unchanged): where the key frames are.
+    let what = format!("keys{stream}");
+    if let Some((times, offsets)) = super::scancache::load(path, &what).and_then(|b| read_keys(&b)) {
+        (idx.times, idx.offsets) = (times, offsets);
+        return Ok(idx);
+    }
+    // Where the file says where a packet is, it is read from there when needed (not kept).
     while let Some(p) = dmx.next_packet()? {
         if p.stream == stream && p.key {
             idx.times.push(p.pts.max(0.0));
-            idx.data.push(p.data);
+            match p.pos {
+                Some(o) if !p.data.is_empty() => {
+                    idx.offsets.push((o, p.data.len() as u32));
+                    idx.data.push(Vec::new());
+                }
+                _ => {
+                    idx.offsets.push((0, 0));
+                    idx.data.push(p.data);
+                }
+            }
         }
     }
+    if idx.data.iter().all(|d| d.is_empty()) {
+        idx.data.clear();
+        if !idx.times.is_empty() {
+            super::scancache::store(path, &what, &keys_body(&idx.times, &idx.offsets));
+        }
+    } else {
+        idx.offsets.clear();
+    }
     Ok(idx)
+}
+
+/// Key frame times and places, as kept on disk.
+fn keys_body(times: &[f64], offsets: &[(u64, u32)]) -> Vec<u8> {
+    let mut w = super::scancache::W::new();
+    w.u(times.len() as u64);
+    let mut next = 0u64;
+    for (t, &(o, l)) in times.iter().zip(offsets) {
+        w.f(*t);
+        w.i(o as i64 - next as i64);
+        w.u(l as u64);
+        next = o + l as u64;
+    }
+    w.0
+}
+
+fn read_keys(b: &[u8]) -> Option<(Vec<f64>, Vec<(u64, u32)>)> {
+    let mut r = super::scancache::R::new(b);
+    let n = r.u()? as usize;
+    let (mut times, mut offsets) = (Vec::with_capacity(n.min(1 << 20)), Vec::with_capacity(n.min(1 << 20)));
+    let mut next = 0i64;
+    for _ in 0..n {
+        times.push(r.f()?);
+        let o = next.checked_add(r.i()?)?;
+        let l = u32::try_from(r.u()?).ok().filter(|l| *l > 0)?;
+        offsets.push((u64::try_from(o).ok()?, l));
+        next = o + l as i64;
+    }
+    (r.done() && n > 0).then_some((times, offsets))
 }
 
 /// One picture for a thumbnail: the key frame at (or after) `t`, found by
@@ -296,7 +360,8 @@ fn hevc_key(idx: &KeyIndex, i: usize) -> Result<Frame> {
         d.decode_nal(n).map_err(super::MediaError)?;
     }
     let mut pic = None;
-    for n in super::hevc::split_nals(&idx.data[i], nal_len) {
+    let data = idx.key_data(i)?;
+    for n in super::hevc::split_nals(&data, nal_len) {
         if let Some(p) = d.decode_nal(n).map_err(super::MediaError)? {
             pic = Some(p);
         }
@@ -337,7 +402,7 @@ fn vp9_color(info: &super::MediaInfo, stream: usize, height: u32) -> ColorParams
 /// VP9 key frame `i` with Tiephoid's own decoder.
 fn vp9_key(idx: &KeyIndex, i: usize) -> Result<Frame> {
     let mut d = super::vp9::Vp9Decoder::new();
-    let frames = d.decode(&idx.data[i]).map_err(super::MediaError)?;
+    let frames = d.decode(&idx.key_data(i)?).map_err(super::MediaError)?;
     match frames.into_iter().next() {
         Some(f) => Ok(f),
         // A key frame that is shown later: the graphics card's decoder handles that.
@@ -386,7 +451,7 @@ pub fn decode_key(idx: &KeyIndex, i: usize) -> Result<VideoFrame> {
     let frame = match idx.codec {
         Codec::H264 => {
             let mut d = super::h264::H264Decoder::new(&idx.extradata).map_err(super::MediaError)?;
-            d.decode_key(&idx.data[i]).map_err(super::MediaError)?
+            d.decode_key(&idx.key_data(i)?).map_err(super::MediaError)?
         }
         // HEVC: Tiephoid's own decoder (the key frame's packet alone is a whole picture).
         Codec::Hevc => hevc_key(idx, i)?,
@@ -397,7 +462,7 @@ pub fn decode_key(idx: &KeyIndex, i: usize) -> Result<VideoFrame> {
         _ => {
             let seq = idx.seq.clone().ok_or_else(|| super::MediaError("missing sequence header".into()))?;
             let mut d = Av1Decoder::new(seq);
-            let frames = d.decode_tu(&idx.data[i]).map_err(super::MediaError)?;
+            let frames = d.decode_tu(&idx.key_data(i)?).map_err(super::MediaError)?;
             match frames.last() {
                 Some(f) => (**f).clone(),
                 None => return err("key frame produced no picture"),

@@ -544,7 +544,8 @@ impl MkvDemuxer {
         t as f64 * self.timescale as f64 / 1e9
     }
 
-    fn parse_block(&mut self, data: Vec<u8>, simple: bool, key_hint: bool, block_dur: Option<u64>) {
+    /// A block read from byte `at` of the file.
+    fn parse_block(&mut self, data: Vec<u8>, at: u64, simple: bool, key_hint: bool, block_dur: Option<u64>) {
         let Some((track, n)) = vint(&data) else { return };
         let Some(tm) = self.tracks.get(&track) else { return };
         if data.len() < n + 3 {
@@ -581,6 +582,7 @@ impl MkvDemuxer {
                 pts: base + i as f64 * dur,
                 dur,
                 key: key && i == 0,
+                pos: Some(at + (f.as_ptr() as usize - data.as_ptr() as usize) as u64),
                 data: f.to_vec(),
             });
         }
@@ -835,8 +837,9 @@ impl MkvDemuxer {
                 ID_CLUSTER => {}
                 ID_TIMESTAMP => self.cluster_ts = self.rd.uint(sz)?,
                 ID_SIMPLEBLOCK => {
+                    let at = self.rd.pos;
                     let d = self.rd.bytes(sz)?;
-                    self.parse_block(d, true, false, None);
+                    self.parse_block(d, at, true, false, None);
                 }
                 ID_BLOCKGROUP => {
                     if sz == UNKNOWN {
@@ -844,11 +847,15 @@ impl MkvDemuxer {
                     }
                     let end = self.rd.pos + sz;
                     let (mut block, mut dur, mut has_ref) = (None, None, false);
+                    let mut block_at = 0;
                     let mut alpha = None;
                     while self.rd.pos < end {
                         let Some((cid, csz)) = self.rd.header()? else { break };
                         match cid {
-                            ID_BLOCK => block = Some(self.rd.bytes(csz)?),
+                            ID_BLOCK => {
+                                block_at = self.rd.pos;
+                                block = Some(self.rd.bytes(csz)?);
+                            }
                             // BlockAdditions > BlockMore: BlockAddID (default 1), BlockAdditional.
                             ID_BLOCKADDITIONS => {
                                 let ae = self.rd.pos + csz;
@@ -883,7 +890,7 @@ impl MkvDemuxer {
                     }
                     if let Some(b) = block {
                         let before = self.queue.len();
-                        self.parse_block(b, false, !has_ref, dur);
+                        self.parse_block(b, block_at, false, !has_ref, dur);
                         // (The addition belongs to the block's frame; laced blocks carry none.)
                         if self.queue.len() == before + 1 {
                             if let Some(p) = self.queue.back_mut() {

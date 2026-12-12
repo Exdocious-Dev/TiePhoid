@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** a media cache: what opening a video finds (its key frames, its sound's overview and packet places) is kept on disk, so opening it again is near instant (a 3-hour 11 GB recording: 21 s, now 0.03 s). Key frames and compressed sound are read from the file when needed instead of held in memory (about 1.7 GB less for that recording). Limit (default 2 GB) and Clear in Preferences > Performance.
 - **Fixed:** on low audio tracks a clip's volume line ran through its name; it now goes round it (on taller tracks it stays below it); with the clip starting out of view, the line no longer runs over the track names.
 
 ## [0.3.0] (pre-release)

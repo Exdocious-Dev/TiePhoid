@@ -1,12 +1,14 @@
 //! Audio for one stream: timeline-aligned stereo samples (frame 0 is
 //! presentation time 0 of the file) plus a peak overview for waveforms.
 //!
-//! Long recordings are not kept decoded: the compressed AAC packets stay in
-//! memory (about a tenth of the size) and are decoded on demand in chunks of
+//! Long recordings are not kept decoded: the compressed AAC packets are read
+//! from the file when needed (or stay in memory, where the container doesn't
+//! say where each is), and are decoded on demand in chunks of
 //! CHUNK packets, with a small cache. AAC-LC frames only depend on the frame
 //! before them (the MDCT overlap), so a chunk decodes from one packet earlier
 //! and drops that packet's output. The overview (peaks) is built once, split
-//! across all CPU cores.
+//! across all CPU cores, and kept on disk with the packets' places
+//! (scancache): opening the file again reads none of it.
 
 use super::aac::AacDecoder;
 use super::{err, AudioSpecificConfig, Codec, Result};
@@ -39,12 +41,18 @@ enum Store {
 
 struct Packets {
     asc: AudioSpecificConfig,
-    data: Vec<u8>,
-    /// Byte offset of each packet in `data` (plus one past the end).
-    offsets: Vec<usize>,
+    bytes: Bytes,
     /// Output frame of each packet's first sample (contiguous placement).
     starts: Vec<i64>,
     cache: Mutex<Cache>,
+}
+
+/// Where the packets' bytes are.
+enum Bytes {
+    /// In memory: packet k is data[offsets[k]..offsets[k + 1]].
+    Memory { data: Vec<u8>, offsets: Vec<usize> },
+    /// In the file: packet k is `spots[k]` (place, length), read when needed.
+    File { path: std::path::PathBuf, spots: Vec<(u64, u32)>, file: Mutex<Option<std::fs::File>> },
 }
 
 #[derive(Default)]
@@ -62,6 +70,12 @@ impl Pcm {
 
     pub fn frames(&self) -> usize {
         self.frames
+    }
+
+    /// Its packets are read from the file when needed (not held in memory).
+    #[cfg(test)]
+    pub fn reads_from_file(&self) -> bool {
+        matches!(&self.store, Store::Packets(p) if matches!(p.bytes, Bytes::File { .. }))
     }
 
     pub fn duration(&self) -> f64 {
@@ -122,8 +136,22 @@ impl Pcm {
 }
 
 impl Packets {
-    fn packet(&self, k: usize) -> &[u8] {
-        &self.data[self.offsets[k]..self.offsets[k + 1]]
+    /// Packet k (empty where it can't be read: decoded as silence).
+    fn packet(&self, k: usize) -> std::borrow::Cow<'_, [u8]> {
+        match &self.bytes {
+            Bytes::Memory { data, offsets } => std::borrow::Cow::Borrowed(&data[offsets[k]..offsets[k + 1]]),
+            Bytes::File { path, spots, file } => {
+                use std::io::{Read, Seek, SeekFrom};
+                let (o, l) = spots[k];
+                let mut f = file.lock().unwrap_or_else(|p| p.into_inner());
+                if f.is_none() {
+                    *f = std::fs::File::open(path).ok();
+                }
+                let mut b = vec![0u8; l as usize];
+                let ok = f.as_mut().is_some_and(|f| f.seek(SeekFrom::Start(o)).is_ok() && f.read_exact(&mut b).is_ok());
+                std::borrow::Cow::Owned(if ok { b } else { Vec::new() })
+            }
+        }
     }
 
     /// Decoded chunk `c` (interleaved stereo i16), from the cache if there.
@@ -160,11 +188,11 @@ fn decode_range(p: &Packets, first: usize, last: usize, mut each: impl FnMut(i64
     let ch = dec.channels.max(1);
     let mut frame = Vec::with_capacity(1024 * ch);
     if first > 0 {
-        let _ = dec.decode(p.packet(first - 1), &mut frame); // priming only: its output is dropped anyway
+        let _ = dec.decode(&p.packet(first - 1), &mut frame); // priming only: its output is dropped anyway
     }
     for k in first..last {
         frame.clear();
-        if dec.decode(p.packet(k), &mut frame).is_err() {
+        if dec.decode(&p.packet(k), &mut frame).is_err() {
             frame.clear();
             frame.resize(1024 * ch, 0.0); // a corrupt frame becomes silence
         }
@@ -204,6 +232,8 @@ struct Gather {
     offsets: Vec<usize>,
     starts: Vec<i64>,
     next_pos: Option<i64>,
+    /// Where each packet is in the file, while every one says.
+    spots: Option<Vec<(u64, u32)>>,
 }
 
 /// Decode several audio streams of one file, reading the file only once
@@ -293,7 +323,15 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
         match AacDecoder::new(&asc) {
             Ok(dec) => {
                 let frame_len = asc.frame_length.max(1) as i64;
-                gathers.push((i, Gather { stream, rate: dec.sample_rate, asc, frame_len, data: Vec::new(), offsets: vec![0], starts: Vec::new(), next_pos: None }));
+                // Read before (and the file unchanged): its overview and where its packets are.
+                if dec.sample_rate == out_rate {
+                    if let Some(p) = super::scancache::load(path, &format!("aac{stream}")).and_then(|b| read_kept(&b, path, &asc, out_rate)) {
+                        progress[i].store(1000, Ordering::Relaxed);
+                        results[i] = Some(Ok(p));
+                        continue;
+                    }
+                }
+                gathers.push((i, Gather { stream, rate: dec.sample_rate, asc, frame_len, data: Vec::new(), offsets: vec![0], starts: Vec::new(), next_pos: None, spots: Some(Vec::new()) }));
             }
             Err(e) => results[i] = Some(Err(e)),
         }
@@ -320,6 +358,10 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
             let pos = *g.next_pos.get_or_insert((p.pts * g.rate as f64).round() as i64);
             g.next_pos = Some(pos + g.frame_len);
             g.starts.push(pos);
+            match (p.pos, g.spots.as_mut()) {
+                (Some(o), Some(s)) if !p.data.is_empty() => s.push((o, p.data.len() as u32)),
+                _ => g.spots = None,
+            }
             g.data.extend_from_slice(&p.data);
             g.offsets.push(g.data.len());
             progress[*i].store(((p.pts / duration).clamp(0.0, 1.0) * 500.0) as u32, Ordering::Relaxed);
@@ -330,11 +372,68 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
         results[i] = Some(if g.starts.is_empty() {
             err("no audio packets")
         } else {
-            let packets = Packets { asc: g.asc, data: g.data, offsets: g.offsets, starts: g.starts, cache: Mutex::new(Cache::default()) };
-            finish_stream(packets, g.rate, g.frame_len, out_rate, progress[i], cancel)
+            let packets = Packets { asc: g.asc, bytes: Bytes::Memory { data: g.data, offsets: g.offsets }, starts: g.starts, cache: Mutex::new(Cache::default()) };
+            finish_stream(packets, g.rate, g.frame_len, out_rate, progress[i], cancel).map(|mut pcm| {
+                // Every packet's place known: kept on disk, and read from the file from now on.
+                if let (Store::Packets(p), Some(spots)) = (&mut pcm.store, g.spots) {
+                    if spots.len() == p.starts.len() {
+                        super::scancache::store(path, &format!("aac{}", g.stream), &kept_body(pcm.rate, g.frame_len, pcm.frames, &pcm.peaks, &p.starts, &spots));
+                        p.bytes = Bytes::File { path: path.to_path_buf(), spots, file: Mutex::new(None) };
+                    }
+                }
+                pcm
+            })
         });
     }
     results.into_iter().map(|r| r.unwrap_or_else(|| err("not decoded"))).collect()
+}
+
+/// A stream's overview and its packets' places, as kept on disk.
+fn kept_body(rate: u32, frame_len: i64, frames: usize, peaks: &[u8], starts: &[i64], spots: &[(u64, u32)]) -> Vec<u8> {
+    let mut w = super::scancache::W::new();
+    w.u(rate as u64);
+    w.u(frame_len as u64);
+    w.u(frames as u64);
+    w.bytes(peaks);
+    w.u(starts.len() as u64);
+    let (mut next_start, mut next_pos) = (starts.first().copied().unwrap_or(0), 0u64);
+    w.i(next_start);
+    for (&s, &(o, l)) in starts.iter().zip(spots) {
+        // (Mostly 0 and small: one byte each.)
+        w.i(s - next_start);
+        w.i(o as i64 - next_pos as i64);
+        w.u(l as u64);
+        (next_start, next_pos) = (s + frame_len, o + l as u64);
+    }
+    w.0
+}
+
+/// A stream kept on disk, its packets read from `path` when needed.
+fn read_kept(b: &[u8], path: &Path, asc: &AudioSpecificConfig, out_rate: u32) -> Option<Pcm> {
+    let mut r = super::scancache::R::new(b);
+    let rate = r.u()? as u32;
+    let frame_len = r.u()? as i64;
+    let frames = r.u()? as usize;
+    let peaks = r.bytes()?.to_vec();
+    let n = r.u()? as usize;
+    if rate != out_rate || n == 0 || frame_len <= 0 || peaks.len() != frames.div_ceil(PEAK_BLOCK) {
+        return None;
+    }
+    let (mut starts, mut spots) = (Vec::with_capacity(n.min(1 << 24)), Vec::with_capacity(n.min(1 << 24)));
+    let (mut next_start, mut next_pos) = (r.i()?, 0i64);
+    for _ in 0..n {
+        let s = next_start.checked_add(r.i()?)?;
+        let o = next_pos.checked_add(r.i()?)?;
+        let l = u32::try_from(r.u()?).ok()?;
+        starts.push(s);
+        spots.push((u64::try_from(o).ok()?, l));
+        (next_start, next_pos) = (s + frame_len, o + l as i64);
+    }
+    if !r.done() {
+        return None;
+    }
+    let packets = Packets { asc: asc.clone(), bytes: Bytes::File { path: path.to_path_buf(), spots, file: Mutex::new(None) }, starts, cache: Mutex::new(Cache::default()) };
+    Some(Pcm { rate, peaks, frames, store: Store::Packets(packets) })
 }
 
 /// After demuxing: the waveform overview (or a resampled copy in memory).
@@ -742,7 +841,7 @@ mod tests {
         let pcm = decode_stream(path, stream, 48000, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
         println!("overview of {:.0} s in {:?}", pcm.duration(), t0.elapsed());
         let Store::Packets(p) = &pcm.store else { panic!("expected streaming store") };
-        println!("compressed in memory: {:.1} MB (decoded would be {:.1} MB)", p.data.len() as f64 / 1e6, pcm.frames() as f64 * 4.0 / 1e6);
+        println!("compressed in memory: {:.1} MB (decoded would be {:.1} MB)", match &p.bytes { Bytes::Memory { data, .. } => data.len(), Bytes::File { .. } => 0 } as f64 / 1e6, pcm.frames() as f64 * 4.0 / 1e6);
         // reference: everything decoded in one go (first 60 s)
         let last = p.starts.partition_point(|s| *s < 60 * 48000).min(p.starts.len());
         let (start, reference) = decode_range(p, 0, last, |_, l, r| (l, r));

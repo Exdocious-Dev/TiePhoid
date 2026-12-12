@@ -286,6 +286,7 @@ impl PrefsDialog {
                 p.gpu_effects = d.gpu_effects;
                 p.use_proxies = d.use_proxies;
                 p.proxy_cap_gb = d.proxy_cap_gb;
+                p.cache_cap_gb = d.cache_cap_gb;
             }
             QUIET_PAGE => {
                 (p.quiet_threshold, p.quiet_keep, p.quiet_min_speech, p.quiet_min_quiet) = (d.quiet_threshold, d.quiet_keep, d.quiet_min_speech, d.quiet_min_quiet);
@@ -651,6 +652,29 @@ impl PrefsDialog {
         }
         if ui.button(id("p-proxy-del"), cr, "Delete all") && n > 0 {
             self.proxies_cleared = true; // the app asks first
+        }
+        heading(ui, r, y, "Media cache");
+        if let Some(v) = slider_row(
+            ui,
+            r,
+            y,
+            "Media cache limit",
+            "Opening a video the first time reads all of it (a long recording is many gigabytes) to find its key frames and draw its sound. What that finds is kept here, so opening it again is quick. The entries used longest ago go first when it is full. Default 2 GB.",
+            "p-cachecap",
+            p.cache_cap_gb,
+            0.5,
+            20.0,
+            0.5,
+            "GB",
+        ) {
+            p.cache_cap_gb = v;
+        }
+        let (n, bytes) = crate::media::scancache::usage();
+        let s = ui.s();
+        let line = format!("Media cache: {n} entries, {:.0} MB of {:.1} GB", bytes as f64 / 1e6, p.cache_cap_gb);
+        let cr = row_rects(ui, r, y, &line, "Clearing it is safe: each file is read again the next time it is opened.", 100 * s);
+        if ui.button(id("p-cache-clear"), cr, "Clear") && n > 0 {
+            crate::media::scancache::clear();
         }
         // What this PC has.
         let th = ui.th;

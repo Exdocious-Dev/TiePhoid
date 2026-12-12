@@ -38,6 +38,7 @@ pub mod mp3;
 pub mod png;
 pub mod png_enc;
 pub mod pool;
+pub mod scancache;
 pub mod vorbis;
 pub mod jpeg;
 pub mod jpeg_enc;
@@ -437,6 +438,9 @@ pub struct Packet {
     pub dur: f64,
     pub key: bool,
     pub data: Vec<u8>,
+    /// Where `data` is in the file, as it is there (Matroska, MP4): it can be
+    /// read again from there later instead of being kept.
+    pub pos: Option<u64>,
 }
 
 /// Something a demuxer can read: a file, or bytes in memory.
