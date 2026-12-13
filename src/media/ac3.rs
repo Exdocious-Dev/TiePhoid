@@ -1129,6 +1129,62 @@ pub fn frame_kind(d: &[u8]) -> (bool, usize) {
     }
 }
 
+/// The sync frames in a packet of a video file's AC-3 / E-AC-3 stream that
+/// are decoded (E-AC-3: independent substream 0 only): (start, length,
+/// sample frames).
+fn packet_frames(d: &[u8]) -> Vec<(usize, usize, usize)> {
+    let mut v = Vec::new();
+    let mut i = 0;
+    while i + 7 <= d.len() {
+        if d[i] != 0x0B || d[i + 1] != 0x77 {
+            i += 1;
+            continue;
+        }
+        let e = d[i + 5] >> 3 > 10;
+        let Some((len, decode_it)) = (if e { eac3::frame_info(&d[i..]) } else { frame_bytes(d[i + 4] >> 6, d[i + 4] & 63).map(|l| (l, true)) }) else {
+            i += 1;
+            continue;
+        };
+        if i + len > d.len() {
+            break;
+        }
+        if decode_it {
+            let blocks = if e && d[i + 4] >> 6 != 3 { [1, 2, 3, 6][((d[i + 4] >> 4) & 3) as usize] } else { 6 };
+            v.push((i, len, 256 * blocks));
+        }
+        i += len.max(1);
+    }
+    v
+}
+
+/// The sample frames a packet holds (see `packet_frames`).
+pub fn packet_samples(d: &[u8]) -> usize {
+    packet_frames(d).iter().map(|f| f.2).sum()
+}
+
+impl Ac3Decoder {
+    /// Every frame of a packet, interleaved samples (WAV order) appended to
+    /// `out`, silence for one that fails. The channel count, or the first
+    /// error (ENHANCED_COUPLING among them).
+    pub fn decode_packet(&mut self, d: &[u8], out: &mut Vec<f32>) -> Result<u16, String> {
+        let mut ch: Option<u16> = None;
+        let mut failed = None;
+        for (i, len, n) in packet_frames(d) {
+            let before = out.len();
+            match self.decode_frame(&d[i..i + len], out) {
+                Ok((_, c)) => ch = Some(c),
+                Err(e) if e == ENHANCED_COUPLING => return Err(e),
+                Err(e) => {
+                    out.truncate(before);
+                    out.resize(before + n * ch.unwrap_or(2) as usize, 0.0);
+                    failed = Some(e);
+                }
+            }
+        }
+        ch.ok_or_else(|| failed.unwrap_or_else(|| "no AC-3 frames".into()))
+    }
+}
+
 /// Decodes a whole AC-3 or E-AC-3 elementary stream (sync frames back to back, any
 /// junk between them skipped). Returns (rate, channels, interleaved samples).
 pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>), String> {

@@ -36,15 +36,145 @@ enum Store {
     /// Fully decoded interleaved stereo (short streams / resampled audio).
     Memory(Vec<i16>),
     /// Compressed packets, decoded on demand.
-    Packets(Packets),
+    Packets(Box<Packets>),
 }
 
 struct Packets {
-    asc: AudioSpecificConfig,
+    kind: Kind,
     bytes: Bytes,
     /// Output frame of each packet's first sample (contiguous placement).
     starts: Vec<i64>,
     cache: Mutex<Cache>,
+    /// AC-3: a frame used enhanced coupling (the stream goes to another decoder).
+    enhanced: AtomicBool,
+}
+
+/// A stream Tiephoid decodes a packet at a time (its packets read when
+/// needed): the codec and what it needs to start.
+#[derive(Clone)]
+enum Kind {
+    Aac(AudioSpecificConfig),
+    Opus(super::opus::Head),
+    /// Identification and setup headers.
+    Vorbis(Arc<(Vec<u8>, Vec<u8>)>),
+    /// AC-3 and E-AC-3.
+    Ac3,
+    /// MPEG audio Layer III / II.
+    Mp3,
+}
+
+impl Kind {
+    /// The stream's kind, if it can be decoded a packet at a time.
+    fn of(st: &super::StreamInfo) -> Option<Kind> {
+        match st.codec {
+            Codec::Aac => st.aac.clone().map(Kind::Aac),
+            Codec::Opus => super::opus::parse_head(&st.extradata).map(Kind::Opus),
+            Codec::Vorbis => {
+                let h = super::vorbis::split_xiph(&st.extradata)?;
+                // (Floor 0 streams don't open: they go to Windows' decoder.)
+                super::vorbis::Decoder::new(h[0], h[2]).ok()?;
+                Some(Kind::Vorbis(Arc::new((h[0].to_vec(), h[2].to_vec()))))
+            }
+            Codec::Ac3 | Codec::Eac3 => Some(Kind::Ac3),
+            Codec::Mp3 => Some(Kind::Mp3),
+            _ => None,
+        }
+    }
+
+    /// Its entries' name in the media cache.
+    fn name(&self) -> &'static str {
+        match self {
+            Kind::Aac(_) => "aac",
+            Kind::Opus(_) => "opus",
+            Kind::Vorbis(_) => "vorbis",
+            Kind::Ac3 => "ac3",
+            Kind::Mp3 => "mp3",
+        }
+    }
+
+    /// The usual samples per packet.
+    fn nominal(&self) -> i64 {
+        match self {
+            Kind::Aac(a) => a.frame_length.max(1) as i64,
+            Kind::Opus(_) => 960,
+            Kind::Vorbis(_) => 1024,
+            Kind::Ac3 => 1536,
+            Kind::Mp3 => 1152,
+        }
+    }
+}
+
+/// A decoder for one of the kinds, giving stereo.
+enum Dec {
+    Aac(Box<AacDecoder>),
+    Opus(Box<super::opus::Stream>, usize),
+    Vorbis(Box<super::vorbis::Decoder>),
+    Ac3(Box<super::ac3::Ac3Decoder>),
+    Mp3(Box<super::mp3::FrameDecoder>),
+}
+
+impl Dec {
+    fn new(k: &Kind) -> Option<Dec> {
+        Some(match k {
+            Kind::Aac(a) => Dec::Aac(Box::new(AacDecoder::new(a).ok()?)),
+            Kind::Opus(h) => Dec::Opus(Box::new(super::opus::Stream::new(h)), h.channels),
+            Kind::Vorbis(h) => Dec::Vorbis(Box::new(super::vorbis::Decoder::new(&h.0, &h.1).ok()?)),
+            Kind::Ac3 => Dec::Ac3(Box::default()),
+            Kind::Mp3 => Dec::Mp3(Box::default()),
+        })
+    }
+
+    /// One packet, its samples appended to `st` as stereo (`raw` is scratch).
+    /// Err(true): AC-3 enhanced coupling.
+    fn decode(&mut self, pkt: &[u8], raw: &mut Vec<f32>, st: &mut Vec<f32>) -> std::result::Result<(), bool> {
+        raw.clear();
+        let push = |st: &mut Vec<f32>, (l, r): (f32, f32)| {
+            st.push(l);
+            st.push(r);
+        };
+        match self {
+            Dec::Aac(d) => {
+                d.decode(pkt, raw).map_err(|_| false)?;
+                raw.chunks_exact(d.channels.max(1)).for_each(|f| push(st, downmix(f)));
+            }
+            Dec::Opus(d, ch) => {
+                d.decode(pkt, raw).map_err(|_| false)?;
+                raw.chunks_exact((*ch).max(1)).for_each(|f| push(st, fold(f)));
+            }
+            Dec::Vorbis(d) => {
+                d.decode(pkt, raw).map_err(|_| false)?;
+                // Vorbis' channel order to WAV's (L R C LFE Ls Rs).
+                let order: &[usize] = match d.channels {
+                    3 => &[0, 2, 1],
+                    5 => &[0, 2, 1, 3, 4],
+                    6 => &[0, 2, 1, 5, 3, 4],
+                    _ => &[],
+                };
+                let mut w = [0f32; 8];
+                for f in raw.chunks_exact(d.channels.max(1)) {
+                    if order.is_empty() || f.len() > 8 {
+                        push(st, fold(f));
+                    } else {
+                        for (j, &i) in order.iter().enumerate() {
+                            w[j] = f[i];
+                        }
+                        push(st, fold(&w[..f.len()]));
+                    }
+                }
+            }
+            Dec::Ac3(d) => {
+                let ch = d.decode_packet(pkt, raw).map_err(|e| e == super::ac3::ENHANCED_COUPLING)?;
+                raw.chunks_exact(ch.max(1) as usize).for_each(|f| push(st, fold(f)));
+            }
+            Dec::Mp3(d) => {
+                if !d.decode_packet(pkt, raw) {
+                    return Err(false);
+                }
+                raw.chunks_exact(d.channels.max(1)).for_each(|f| push(st, fold(f)));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Where the packets' bytes are.
@@ -70,6 +200,18 @@ impl Pcm {
 
     pub fn frames(&self) -> usize {
         self.frames
+    }
+
+    /// Bytes it holds in memory (decoded samples or compressed packets).
+    #[cfg(test)]
+    pub fn held_bytes(&self) -> usize {
+        match &self.store {
+            Store::Memory(d) => d.len() * 2,
+            Store::Packets(p) => match &p.bytes {
+                Bytes::Memory { data, .. } => data.len(),
+                Bytes::File { spots, .. } => spots.len() * 12,
+            },
+        }
     }
 
     /// Its packets are read from the file when needed (not held in memory).
@@ -154,6 +296,39 @@ impl Packets {
         }
     }
 
+    /// Packet k's length in bytes.
+    fn len(&self, k: usize) -> usize {
+        match &self.bytes {
+            Bytes::Memory { offsets, .. } => offsets[k + 1] - offsets[k],
+            Bytes::File { spots, .. } => spots[k].1 as usize,
+        }
+    }
+
+    /// The first packet decoded (output dropped) before packet `first`, so
+    /// that it comes out as in one decode of the whole stream: the packet
+    /// before (the overlap of the transforms); MP3 enough before for its
+    /// bit reservoir (up to 511 bytes back); Opus 0.5 s (RFC 7845's 80 ms
+    /// pre-roll settles it to within 35 dB, 0.5 s to the very sample).
+    fn prime_from(&self, first: usize) -> usize {
+        let mut j = first.saturating_sub(1);
+        match self.kind {
+            Kind::Mp3 => {
+                let mut bytes = 0;
+                while j > 0 && first - j < 16 && (bytes < 1024 || first - j < 2) {
+                    bytes += self.len(j);
+                    j -= 1;
+                }
+            }
+            Kind::Opus(_) => {
+                while j > 0 && first - j < 64 && self.starts[first] - self.starts[j] < 24000 {
+                    j -= 1;
+                }
+            }
+            _ => {}
+        }
+        j
+    }
+
     /// Decoded chunk `c` (interleaved stereo i16), from the cache if there.
     fn chunk(&self, c: usize) -> Arc<Vec<i16>> {
         if let Some(v) = self.cache.lock().unwrap_or_else(|p| p.into_inner()).chunks.get(&c) {
@@ -178,35 +353,39 @@ fn to_i16(v: f32) -> i16 {
     (v.clamp(-1.0, 1.0) * 32767.0).round() as i16
 }
 
-/// Decode packets [first, last) (priming with the packet before `first`).
-/// Returns the frame position of `first` and its samples as interleaved
-/// stereo i16; `each` sees every output frame (frame index, l, r).
+/// Decode packets [first, last) (primed with the packets before `first`, see
+/// `prime_from`). Returns the frame position of `first` and its samples as
+/// interleaved stereo i16; `each` sees every output frame (frame index, l, r).
 fn decode_range(p: &Packets, first: usize, last: usize, mut each: impl FnMut(i64, i16, i16) -> (i16, i16)) -> (i64, Vec<i16>) {
     let start = p.starts[first];
-    let mut out = Vec::with_capacity((last - first) * 1024 * 2);
-    let Ok(mut dec) = AacDecoder::new(&p.asc) else { return (start, out) };
-    let ch = dec.channels.max(1);
-    let mut frame = Vec::with_capacity(1024 * ch);
-    if first > 0 {
-        let _ = dec.decode(&p.packet(first - 1), &mut frame); // priming only: its output is dropped anyway
+    let mut out = Vec::with_capacity((last - first) * p.kind.nominal() as usize * 2);
+    let Some(mut dec) = Dec::new(&p.kind) else { return (start, out) };
+    let (mut raw, mut st) = (Vec::new(), Vec::new());
+    for k in p.prime_from(first)..first {
+        st.clear();
+        let _ = dec.decode(&p.packet(k), &mut raw, &mut st); // priming only: its output is dropped
     }
     for k in first..last {
-        frame.clear();
-        if dec.decode(&p.packet(k), &mut frame).is_err() {
-            frame.clear();
-            frame.resize(1024 * ch, 0.0); // a corrupt frame becomes silence
+        st.clear();
+        if let Err(enhanced) = dec.decode(&p.packet(k), &mut raw, &mut st) {
+            if enhanced {
+                p.enhanced.store(true, Ordering::Relaxed);
+            }
+            // A corrupt packet becomes silence.
+            let n = if k + 1 < p.starts.len() { p.starts[k + 1] - p.starts[k] } else { p.kind.nominal() };
+            st.clear();
+            st.resize(n.max(0) as usize * 2, 0.0);
         }
         // Keep the contiguous layout: packet k starts at starts[k].
         let at = p.starts[k] - start;
-        let need = (at as usize + frame.len() / ch) * 2;
+        let need = (at as usize + st.len() / 2) * 2;
         if out.len() < at as usize * 2 {
             out.resize(at as usize * 2, 0);
         }
         out.truncate(at as usize * 2);
         out.reserve(need.saturating_sub(out.len()));
-        for i in 0..frame.len() / ch {
-            let (l, r) = downmix(&frame[i * ch..i * ch + ch]);
-            let (l, r) = each(p.starts[k] + i as i64, to_i16(l), to_i16(r));
+        for (i, f) in st.as_chunks::<2>().0.iter().enumerate() {
+            let (l, r) = each(p.starts[k] + i as i64, to_i16(f[0]), to_i16(f[1]));
             out.push(l);
             out.push(r);
         }
@@ -225,8 +404,19 @@ pub fn decode_stream(path: &Path, stream: usize, out_rate: u32, progress: &Atomi
 /// One audio stream being gathered from the file.
 struct Gather {
     stream: usize,
-    asc: AudioSpecificConfig,
+    kind: Kind,
+    /// 0 until the first packet says (AC-3, MP3).
     rate: u32,
+    /// Samples taken off the start (Opus pre-skip).
+    skip: i64,
+    /// Vorbis: a decoder that reads packets' block sizes, and the last size.
+    vorbis: Option<(super::vorbis::Decoder, Option<usize>)>,
+    /// The last packet's samples.
+    last_len: i64,
+    /// Can't be decoded a packet at a time after all (an MP3 with a gapless
+    /// tag frame): the whole-stream decoder instead.
+    whole: bool,
+    /// The usual samples per packet (AAC: every packet's).
     frame_len: i64,
     data: Vec<u8>,
     offsets: Vec<usize>,
@@ -265,14 +455,6 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 continue;
             }
         };
-        if st.codec == Codec::Mp3 {
-            // MPEG Layer III: Tiephoid's own decoder on the stream's packets
-            // (Layer II and the like fall through to Windows').
-            if let Some(p) = own_mp3(path, stream, out_rate, progress[i]) {
-                results[i] = Some(Ok(p));
-                continue;
-            }
-        }
         if st.codec == Codec::Pcm && st.codec_tag.starts_with("lpcm") {
             // LPCM from a transport stream (16-bit samples by then): no decoding needed.
             if let Some(p) = own_lpcm(path, stream, st.sample_rate, st.channels, out_rate, progress[i]) {
@@ -280,61 +462,38 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 continue;
             }
         }
-        if st.codec == Codec::Ac3 || st.codec == Codec::Eac3 {
-            // AC-3 and E-AC-3 (camera files, broadcasts, DVDs, streaming downloads): Tiephoid's own decoder.
-            match own_ac3(path, stream, out_rate, progress[i]) {
-                Ok(p) => {
-                    results[i] = Some(Ok(p));
-                    continue;
-                }
-                // Enhanced coupling: Windows' decoder if it can, else the notice for the user.
-                Err(e) if e == super::ac3::ENHANCED_COUPLING => {
-                    let nth = info.streams.iter().filter(|s| s.kind == super::StreamKind::Audio && s.index < stream).count();
-                    results[i] = Some(decode_with_os(path, nth, st.codec, out_rate, progress[i]).map_err(|_| super::MediaError(e)));
-                    continue;
-                }
-                Err(_) => {}
-            }
-        }
-        if st.codec == Codec::Opus {
-            // Opus (WebM / MKV / MP4): Tiephoid's own decoder.
-            if let Some(p) = own_opus(path, stream, &st.extradata, out_rate, progress[i]) {
-                results[i] = Some(Ok(p));
-                continue;
-            }
-        }
-        if st.codec == Codec::Vorbis {
-            // Vorbis (WebM / MKV): Tiephoid's own decoder (floor 0 streams fall through to Windows').
-            if let Some(p) = own_vorbis(path, stream, &st.extradata, out_rate, progress[i]) {
-                results[i] = Some(Ok(p));
-                continue;
-            }
-        }
-        if st.codec != Codec::Aac {
-            // No decoder of our own: Windows' (it reads the file itself).
-            let nth = info.streams.iter().filter(|s| s.kind == super::StreamKind::Audio && s.index < stream).count();
-            results[i] = Some(decode_with_os(path, nth, st.codec, out_rate, progress[i]));
-            continue;
-        }
-        let Some(asc) = st.aac.clone() else {
-            results[i] = Some(err("missing AAC config"));
+        // Decoded a packet at a time, its packets read from the file when needed
+        // (transport streams may split AC-3 / MP3 frames across packets: those
+        // are decoded whole).
+        let kind = Kind::of(st).filter(|k| info.container != super::Container::Ts || matches!(k, Kind::Aac(_)));
+        let Some(kind) = kind else {
+            results[i] = Some(decode_whole(path, &info, stream, out_rate, progress[i]));
             continue;
         };
-        match AacDecoder::new(&asc) {
-            Ok(dec) => {
-                let frame_len = asc.frame_length.max(1) as i64;
-                // Read before (and the file unchanged): its overview and where its packets are.
-                if dec.sample_rate == out_rate {
-                    if let Some(p) = super::scancache::load(path, &format!("aac{stream}")).and_then(|b| read_kept(&b, path, &asc, out_rate)) {
-                        progress[i].store(1000, Ordering::Relaxed);
-                        results[i] = Some(Ok(p));
-                        continue;
-                    }
+        let rate = match &kind {
+            Kind::Aac(a) => match AacDecoder::new(a) {
+                Ok(d) => d.sample_rate,
+                Err(e) => {
+                    results[i] = Some(Err(e));
+                    continue;
                 }
-                gathers.push((i, Gather { stream, rate: dec.sample_rate, asc, frame_len, data: Vec::new(), offsets: vec![0], starts: Vec::new(), next_pos: None, spots: Some(Vec::new()) }));
+            },
+            Kind::Opus(_) => 48000,
+            Kind::Vorbis(h) => super::vorbis::Decoder::new(&h.0, &h.1).map(|d| d.rate).unwrap_or(0),
+            Kind::Ac3 | Kind::Mp3 => 0,
+        };
+        // Read before (and the file unchanged): its overview and where its packets are.
+        if rate == 0 || rate == out_rate {
+            if let Some(p) = super::scancache::load(path, &format!("{}{stream}", kind.name())).and_then(|b| read_kept(&b, path, &kind, out_rate)) {
+                progress[i].store(1000, Ordering::Relaxed);
+                results[i] = Some(Ok(p));
+                continue;
             }
-            Err(e) => results[i] = Some(Err(e)),
         }
+        let skip = if let Kind::Opus(h) = &kind { h.pre_skip as i64 } else { 0 };
+        let vorbis = if let Kind::Vorbis(h) = &kind { super::vorbis::Decoder::new(&h.0, &h.1).ok().map(|d| (d, None)) } else { None };
+        let frame_len = kind.nominal();
+        gathers.push((i, Gather { stream, kind, rate, skip, vorbis, last_len: frame_len, whole: false, frame_len, data: Vec::new(), offsets: vec![0], starts: Vec::new(), next_pos: None, spots: Some(Vec::new()) }));
     }
 
     // 1. Demux once: keep each stream's packets, placed contiguously from its first timestamp.
@@ -377,8 +536,38 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 }
             }
             let Some((i, g)) = gathers.iter_mut().find(|(_, g)| g.stream == p.stream) else { continue };
-            let pos = *g.next_pos.get_or_insert((p.pts * g.rate as f64).round() as i64);
-            g.next_pos = Some(pos + g.frame_len);
+            // The samples it holds, from its headers alone.
+            let len = match &g.kind {
+                Kind::Aac(_) => g.frame_len,
+                Kind::Opus(_) => super::opus::packet_samples(&p.data) as i64,
+                Kind::Vorbis(_) => match g.vorbis.as_mut() {
+                    Some((d, last)) => match d.block_size(&p.data) {
+                        Some(n) => (last.replace(n).map_or(0, |l| l / 4 + n / 4)) as i64,
+                        None => 0,
+                    },
+                    None => 0,
+                },
+                Kind::Ac3 => {
+                    if g.rate == 0 {
+                        g.rate = super::ac3::probe(&p.data).map_or(0, |x| x.0);
+                    }
+                    super::ac3::packet_samples(&p.data) as i64
+                }
+                Kind::Mp3 => {
+                    let (n, tag, rate) = super::mp3::packet_samples(&p.data);
+                    g.whole |= tag && g.starts.is_empty();
+                    if g.rate == 0 {
+                        g.rate = rate;
+                    }
+                    n as i64
+                }
+            };
+            if g.rate == 0 {
+                continue; // (nothing to place it by yet)
+            }
+            let pos = *g.next_pos.get_or_insert((p.pts * g.rate as f64).round() as i64 - g.skip);
+            g.next_pos = Some(pos + len);
+            g.last_len = len;
             g.starts.push(pos);
             match (p.pos, g.spots.as_mut()) {
                 (Some(o), Some(s)) if !p.data.is_empty() => s.push((o, p.data.len() as u32)),
@@ -399,20 +588,30 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
     }
     drop(reading);
     for (i, g) in gathers {
-        results[i] = Some(if g.starts.is_empty() {
+        if g.whole {
+            results[i] = Some(decode_whole(path, &info, g.stream, out_rate, progress[i]));
+            continue;
+        }
+        let name = g.kind.name();
+        let r = if g.starts.is_empty() {
             err("no audio packets")
         } else {
-            let packets = Packets { asc: g.asc, bytes: Bytes::Memory { data: g.data, offsets: g.offsets }, starts: g.starts, cache: Mutex::new(Cache::default()) };
-            finish_stream(packets, g.rate, g.frame_len, out_rate, progress[i], cancel).map(|mut pcm| {
+            let packets = Packets { kind: g.kind, bytes: Bytes::Memory { data: g.data, offsets: g.offsets }, starts: g.starts, cache: Mutex::new(Cache::default()), enhanced: AtomicBool::new(false) };
+            finish_stream(packets, g.rate, g.last_len, out_rate, progress[i], cancel).map(|mut pcm| {
                 // Every packet's place known: kept on disk, and read from the file from now on.
                 if let (Store::Packets(p), Some(spots)) = (&mut pcm.store, g.spots) {
                     if spots.len() == p.starts.len() {
-                        super::scancache::store(path, &format!("aac{}", g.stream), &kept_body(pcm.rate, g.frame_len, pcm.frames, &pcm.peaks, &p.starts, &spots));
+                        super::scancache::store(path, &format!("{name}{}", g.stream), &kept_body(pcm.rate, g.frame_len, pcm.frames, &pcm.peaks, &p.starts, &spots));
                         p.bytes = Bytes::File { path: path.to_path_buf(), spots, file: Mutex::new(None) };
                     }
                 }
                 pcm
             })
+        };
+        // AC-3 with enhanced coupling: Windows' decoder (or the notice).
+        results[i] = Some(match r {
+            Err(e) if e.0 == super::ac3::ENHANCED_COUPLING => decode_whole(path, &info, g.stream, out_rate, progress[i]),
+            r => r,
         });
     }
     results.into_iter().map(|r| r.unwrap_or_else(|| err("not decoded"))).collect()
@@ -439,7 +638,7 @@ fn kept_body(rate: u32, frame_len: i64, frames: usize, peaks: &[u8], starts: &[i
 }
 
 /// A stream kept on disk, its packets read from `path` when needed.
-fn read_kept(b: &[u8], path: &Path, asc: &AudioSpecificConfig, out_rate: u32) -> Option<Pcm> {
+fn read_kept(b: &[u8], path: &Path, kind: &Kind, out_rate: u32) -> Option<Pcm> {
     let mut r = super::scancache::R::new(b);
     let rate = r.u()? as u32;
     let frame_len = r.u()? as i64;
@@ -462,17 +661,28 @@ fn read_kept(b: &[u8], path: &Path, asc: &AudioSpecificConfig, out_rate: u32) ->
     if !r.done() {
         return None;
     }
-    let packets = Packets { asc: asc.clone(), bytes: Bytes::File { path: path.to_path_buf(), spots, file: Mutex::new(None) }, starts, cache: Mutex::new(Cache::default()) };
-    Some(Pcm { rate, peaks, frames, store: Store::Packets(packets) })
+    let packets = Packets { kind: kind.clone(), bytes: Bytes::File { path: path.to_path_buf(), spots, file: Mutex::new(None) }, starts, cache: Mutex::new(Cache::default()), enhanced: AtomicBool::new(false) };
+    Some(Pcm { rate, peaks, frames, store: Store::Packets(Box::new(packets)) })
 }
 
 /// After demuxing: the waveform overview (or a resampled copy in memory).
-fn finish_stream(packets: Packets, rate: u32, frame_len: i64, out_rate: u32, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Pcm> {
-    let frames = (packets.starts.last().copied().unwrap_or(0) + frame_len).max(0) as usize;
+fn finish_stream(packets: Packets, rate: u32, last_len: i64, out_rate: u32, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Pcm> {
+    let pcm = finish_overview(packets, rate, last_len, out_rate, progress, cancel)?;
+    match &pcm.store {
+        Store::Packets(p) if p.enhanced.load(Ordering::Relaxed) => Err(super::MediaError(super::ac3::ENHANCED_COUPLING.into())),
+        _ => Ok(pcm),
+    }
+}
+
+fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, progress: &AtomicU32, cancel: &AtomicBool) -> Result<Pcm> {
+    let frames = (packets.starts.last().copied().unwrap_or(0) + last_len).max(0) as usize;
 
     if rate != out_rate {
         // Rare: decode everything, resample, keep in memory.
         let (start, s) = decode_range(&packets, 0, packets.starts.len(), |_, l, r| (l, r));
+        if packets.enhanced.load(Ordering::Relaxed) {
+            return Err(super::MediaError(super::ac3::ENHANCED_COUPLING.into()));
+        }
         let mut f: Vec<f32> = vec![0.0; (start.max(0) as usize) * 2];
         let skip = ((-start).max(0) as usize) * 2;
         f.extend(s.iter().skip(skip).map(|v| *v as f32 / 32767.0));
@@ -539,7 +749,31 @@ fn finish_stream(packets: Packets, rate: u32, frame_len: i64, out_rate: u32, pro
         }
     }
     progress.store(1000, Ordering::Relaxed);
-    Ok(Pcm { rate, peaks, frames, store: Store::Packets(packets) })
+    Ok(Pcm { rate, peaks, frames, store: Store::Packets(Box::new(packets)) })
+}
+
+/// A stream of a video file decoded whole (kept in memory): transport
+/// streams' AC-3 / MP3, MP3 with a gapless tag frame, AC-3 with enhanced
+/// coupling, and codecs Tiephoid has no decoder of its own for (Windows').
+fn decode_whole(path: &Path, info: &super::MediaInfo, stream: usize, out_rate: u32, progress: &AtomicU32) -> Result<Pcm> {
+    let Some(st) = info.streams.get(stream) else { return err("no such stream") };
+    let nth = info.streams.iter().filter(|s| s.kind == super::StreamKind::Audio && s.index < stream).count();
+    match st.codec {
+        Codec::Aac => err("missing AAC config"),
+        // MPEG Layer III / II (anything else falls through to Windows').
+        Codec::Mp3 => own_mp3(path, stream, out_rate, progress).map_or_else(|| decode_with_os(path, nth, st.codec, out_rate, progress), Ok),
+        Codec::Ac3 | Codec::Eac3 => match own_ac3(path, stream, out_rate, progress) {
+            Ok(p) => Ok(p),
+            // Enhanced coupling: Windows' decoder if it can, else the notice for the user.
+            Err(e) if e == super::ac3::ENHANCED_COUPLING => decode_with_os(path, nth, st.codec, out_rate, progress).map_err(|_| super::MediaError(e)),
+            Err(_) => decode_with_os(path, nth, st.codec, out_rate, progress),
+        },
+        Codec::Opus => own_opus(path, stream, &st.extradata, out_rate, progress).map_or_else(|| decode_with_os(path, nth, st.codec, out_rate, progress), Ok),
+        // (Floor 0 streams fall through to Windows'.)
+        Codec::Vorbis => own_vorbis(path, stream, &st.extradata, out_rate, progress).map_or_else(|| decode_with_os(path, nth, st.codec, out_rate, progress), Ok),
+        // No decoder of our own: Windows' (it reads the file itself).
+        c => decode_with_os(path, nth, c, out_rate, progress),
+    }
 }
 
 /// An audio-only file, decoded fully: stereo at `out_rate`, kept in memory.
@@ -665,16 +899,7 @@ fn stereo_pcm(rate: u32, ch: u16, s: &[f32], out_rate: u32, progress: &AtomicU32
     let ch = ch.max(1) as usize;
     let mut st: Vec<f32> = Vec::with_capacity(s.len() / ch * 2);
     for f in s.chunks_exact(ch) {
-        // WAV / OS channel order: L, R, C, LFE, Ls, Rs -> fold to stereo
-        let (l, r) = match ch {
-            1 => (f[0], f[0]),
-            2 => (f[0], f[1]),
-            _ => {
-                let c = f.get(2).copied().unwrap_or(0.0) * 0.707;
-                let (ls, rs) = (f.get(4).copied().unwrap_or(0.0), f.get(5).copied().unwrap_or(0.0));
-                ((f[0] + c + 0.707 * ls) * 0.5, (f[1] + c + 0.707 * rs) * 0.5)
-            }
-        };
+        let (l, r) = fold(f);
         st.push(l);
         st.push(r);
     }
@@ -683,6 +908,20 @@ fn stereo_pcm(rate: u32, ch: u16, s: &[f32], out_rate: u32, progress: &AtomicU32
     let peaks = peaks_of(&d);
     progress.store(1000, Ordering::Relaxed);
     Pcm { rate: out_rate, peaks, frames: d.len() / 2, store: Store::Memory(d) }
+}
+
+/// One frame in WAV / OS channel order (L, R, C, LFE, Ls, Rs) folded to stereo.
+fn fold(f: &[f32]) -> (f32, f32) {
+    match f.len() {
+        0 => (0.0, 0.0),
+        1 => (f[0], f[0]),
+        2 => (f[0], f[1]),
+        _ => {
+            let c = f.get(2).copied().unwrap_or(0.0) * 0.707;
+            let (ls, rs) = (f.get(4).copied().unwrap_or(0.0), f.get(5).copied().unwrap_or(0.0));
+            ((f[0] + c + 0.707 * ls) * 0.5, (f[1] + c + 0.707 * rs) * 0.5)
+        }
+    }
 }
 
 fn peaks_of(data: &[i16]) -> Vec<u8> {
@@ -857,6 +1096,64 @@ mod tests {
             err = err.max((y[i * 2] as f64 - want).abs()).max((y[i * 2 + 1] as f64 + want).abs());
         }
         assert!(err < 2e-3, "max error {err}");
+    }
+
+    /// Opus, Vorbis, AC-3, E-AC-3 and MP3 in a video file are decoded a
+    /// packet at a time (read from the file when needed, kept in the media
+    /// cache) and sound as one decode of the whole stream: the same samples
+    /// (AC-3 within its random dither), and the same opened again.
+    #[test]
+    fn packet_at_a_time_matches_the_whole_stream() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codecs");
+        for (name, min_db) in [("long_opus.mkv", 120.0), ("long_vorbis.mkv", 120.0), ("long_ac3.mkv", 65.0), ("long_eac3.mkv", 65.0), ("long_mp3.mkv", 120.0)] {
+            let path = dir.join(name);
+            let info = super::super::probe(&path).unwrap();
+            let s = info.streams.iter().find(|s| s.kind == super::super::StreamKind::Audio).unwrap().index;
+            let read = |p: &Pcm| {
+                let mut v = vec![0i16; (p.frames() + 2000) * 2];
+                p.read(-1000, &mut v);
+                v
+            };
+            let whole = decode_whole(&path, &info, s, 48000, &AtomicU32::new(0)).unwrap();
+            let first = decode_stream(&path, s, 48000, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+            let again = decode_stream(&path, s, 48000, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+            assert!(first.reads_from_file() && again.reads_from_file(), "{name}: not read from the file");
+            assert_eq!((again.frames(), &again.peaks), (first.frames(), &first.peaks), "{name}: opened again");
+            assert_eq!(read(&again), read(&first), "{name}: opened again");
+            let (a, b) = (read(&whole), read(&first));
+            assert!(whole.frames().abs_diff(first.frames()) <= 1152, "{name}: {} frames, whole {}", first.frames(), whole.frames());
+            let (mut sig, mut err) = (0f64, 0f64);
+            for (x, y) in a.iter().zip(&b) {
+                sig += (*x as f64).powi(2);
+                err += (*x as f64 - *y as f64).powi(2);
+            }
+            let db = 10.0 * (sig / err.max(1e-9)).log10();
+            println!("{name}: {db:.1} dB, {} frames", first.frames());
+            assert!(db >= min_db, "{name}: {db:.1} dB from the whole stream's decode");
+        }
+    }
+
+    /// TIEPHOID_STREAM_BENCH=<file>: its first sound stream decoded whole
+    /// (as before) and a packet at a time (first open, again).
+    #[test]
+    fn packet_at_a_time_bench() {
+        let Ok(f) = std::env::var("TIEPHOID_STREAM_BENCH") else { return };
+        let path = std::path::Path::new(&f);
+        let info = super::super::probe(path).unwrap();
+        let s = info.streams.iter().find(|s| s.kind == super::super::StreamKind::Audio).unwrap().index;
+        let t = std::time::Instant::now();
+        let w = decode_whole(path, &info, s, 48000, &AtomicU32::new(0)).unwrap();
+        println!("whole: {:?}, {:.1} MB held", t.elapsed(), w.held_bytes() as f64 / 1e6);
+        drop(w);
+        for round in ["first", "again"] {
+            let t = std::time::Instant::now();
+            let p = decode_stream(path, s, 48000, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+            println!("{round}: {:?}, {:.2} MB held", t.elapsed(), p.held_bytes() as f64 / 1e6);
+            let t = std::time::Instant::now();
+            let mut out = vec![0i16; 48000 * 2];
+            p.read(600 * 48000, &mut out);
+            println!("  one second from the middle: {:?}", t.elapsed());
+        }
     }
 
     #[test]

@@ -23,6 +23,10 @@ ffmpeg $A -c:a ac3 ac3.mkv;  ffmpeg $A -c:a eac3 eac3.mkv
 # picture and sound together (the media cache's one-read test):
 ffmpeg $V2 $A2 -c:v libx264 -g 10 -pix_fmt yuv420p -c:a aac -b:a 64k av_aac.mp4   (and av_aac.mkv)
 #   V2/A2 = V/A above with d=2
+# 4 s two-tone sweeps in MKV (packet-at-a-time decoding across chunk boundaries):
+#   A3='-f lavfi -i aevalsrc=0.4*sin(2*PI*(200+300*t)*t)|0.4*sin(2*PI*(900-100*t)*t):s=48000:d=4'
+#   long_opus.mkv libopus 32k, long_vorbis.mkv libvorbis -q:a 0, long_ac3.mkv ac3 96k,
+#   long_eac3.mkv eac3 96k, long_mp3.mkv libmp3lame 64k
 # references: ffmpeg -i <file> -f s16le -ac 2 -ar 48000 <file>.ref.s16
 # video hashes: FNV-1a 64 over ffmpeg -i <file> -f rawvideo -pix_fmt yuv420p -
 ```

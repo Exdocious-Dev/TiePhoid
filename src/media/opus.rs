@@ -2127,6 +2127,7 @@ fn smooth_fade(in1: &[f32], in2: &[f32], out: &mut [f32], overlap: usize, ch: us
 }
 
 /// The Opus head of Ogg / Matroska (RFC 7845 5.1): channels, pre-skip, output gain (Q7.8 dB), mapping family.
+#[derive(Clone)]
 pub struct Head {
     pub channels: usize,
     pub pre_skip: usize,
@@ -2165,21 +2166,64 @@ pub fn parse_head(d: &[u8]) -> Option<Head> {
 /// pre-skip removed and output gain applied.
 pub fn decode_packets<'a>(head: &Head, packets: impl Iterator<Item = &'a [u8]>, total: Option<u64>) -> Result<(u32, u16, Vec<f32>), String> {
     let nch = head.channels;
-    // One decoder per stream (coupled ones stereo).
-    let mut decs: Vec<Decoder> = (0..head.streams).map(|s| Decoder::new(if s < head.coupled { 2 } else { 1 })).collect();
+    let mut st = Stream::new(head);
     let mut out: Vec<f32> = Vec::new();
-    let mut buf = Vec::new();
     for p in packets {
+        st.decode(p, &mut out)?;
+    }
+    // The last granule position: the stream's true length (end padding off).
+    if let Some(g) = total {
+        let keep = (g as usize * nch).min(out.len());
+        out.truncate(keep);
+    }
+    let skip = (head.pre_skip * nch).min(out.len());
+    out.drain(..skip);
+    Ok((48000, nch as u16, out))
+}
+
+/// The samples one packet holds (per channel, at 48 kHz), from its TOC
+/// alone (a multistream packet's first stream says it for all).
+pub fn packet_samples(p: &[u8]) -> usize {
+    let Some(&toc) = p.first() else { return 0 };
+    let frames = match toc & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => p.get(1).map_or(0, |c| (c & 63) as usize),
+    };
+    frames * frame_samples(toc)
+}
+
+/// One Opus stream (every elementary stream of it) decoded a packet at a
+/// time: interleaved samples in the head's channel count (WAV order for
+/// 5.1 / 7.1), output gain applied. Pre-skip is left to the caller.
+pub struct Stream {
+    head: Head,
+    decs: Vec<Decoder>,
+    buf: Vec<f32>,
+    per: Vec<Vec<f32>>,
+}
+
+impl Stream {
+    pub fn new(head: &Head) -> Stream {
+        // One decoder per stream (coupled ones stereo).
+        let decs = (0..head.streams).map(|s| Decoder::new(if s < head.coupled { 2 } else { 1 })).collect();
+        Stream { head: head.clone(), decs, buf: Vec::new(), per: Vec::new() }
+    }
+
+    /// Appends the packet's samples to `out`; the samples per channel.
+    pub fn decode(&mut self, p: &[u8], out: &mut Vec<f32>) -> Result<usize, String> {
+        let head = &self.head;
+        let nch = head.channels;
         // Multistream: all but the last stream are self-delimited (Appendix B).
         let mut rest = p;
-        let mut per: Vec<Vec<f32>> = Vec::with_capacity(decs.len());
+        self.per.clear();
         let mut n = 0;
-        for (s, dec) in decs.iter_mut().enumerate() {
+        for (s, dec) in self.decs.iter_mut().enumerate() {
             let packet: &[u8] = if s + 1 < head.streams { let (a, b) = split_self_delimited(rest).ok_or("bad multistream packet")?; rest = b; a } else { rest };
-            buf.clear();
-            let k = dec.decode(packet, &mut buf)?;
+            self.buf.clear();
+            let k = dec.decode(packet, &mut self.buf)?;
             n = k;
-            per.push(buf.clone());
+            self.per.push(self.buf.clone());
         }
         let at = out.len();
         out.resize(at + n * nch, 0.0);
@@ -2189,40 +2233,31 @@ pub fn decode_packets<'a>(head: &Head, packets: impl Iterator<Item = &'a [u8]>, 
                 continue;
             }
             let (s, sub, sch) = if m < 2 * head.coupled { (m / 2, m % 2, 2) } else { (m - head.coupled, 0, 1) };
-            if let Some(src) = per.get(s) {
+            if let Some(src) = self.per.get(s) {
                 for i in 0..n {
                     out[at + i * nch + c] = src.get(i * sch + sub).copied().unwrap_or(0.0);
                 }
             }
         }
-    }
-    // The last granule position: the stream's true length (end padding off).
-    if let Some(g) = total {
-        let keep = (g as usize * nch).min(out.len());
-        out.truncate(keep);
-    }
-    let skip = (head.pre_skip * nch).min(out.len());
-    out.drain(..skip);
-    if head.gain_db != 0.0 {
-        let g = 10f32.powf(head.gain_db / 20.0);
-        for v in &mut out {
-            *v *= g;
-        }
-    }
-    // Vorbis channel order (family 1) to WAV order for 5.1 / 7.1.
-    let out = if head.family == 1 && (nch == 6 || nch == 8) {
-        let order: &[usize] = if nch == 6 { &[0, 2, 1, 5, 3, 4] } else { &[0, 2, 1, 7, 5, 6, 3, 4] };
-        let mut o = vec![0f32; out.len()];
-        for (f, src) in o.chunks_exact_mut(nch).zip(out.chunks_exact(nch)) {
-            for (wav, &vorbis) in order.iter().enumerate() {
-                f[wav] = src[vorbis];
+        if head.gain_db != 0.0 {
+            let g = 10f32.powf(head.gain_db / 20.0);
+            for v in &mut out[at..] {
+                *v *= g;
             }
         }
-        o
-    } else {
-        out
-    };
-    Ok((48000, nch as u16, out))
+        // Vorbis channel order (family 1) to WAV order for 5.1 / 7.1.
+        if head.family == 1 && (nch == 6 || nch == 8) {
+            let order: &[usize] = if nch == 6 { &[0, 2, 1, 5, 3, 4] } else { &[0, 2, 1, 7, 5, 6, 3, 4] };
+            let mut f = vec![0f32; nch];
+            for src in out[at..].chunks_exact_mut(nch) {
+                for (wav, &vorbis) in order.iter().enumerate() {
+                    f[wav] = src[vorbis];
+                }
+                src.copy_from_slice(&f);
+            }
+        }
+        Ok(n)
+    }
 }
 
 /// A whole Ogg Opus file (RFC 7845): (48000, channels, samples).

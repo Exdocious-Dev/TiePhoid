@@ -645,6 +645,18 @@ impl Decoder {
         Ok(Decoder { channels, rate, bs: [b0, b1], books, floors, residues, maps, modes, imdct: [Imdct::new(b0), Imdct::new(b1)], prev: None })
     }
 
+    /// The block size of an audio packet (None for any other), from its mode
+    /// alone. A packet completes a quarter of the last block's size plus a
+    /// quarter of its own (nothing for the first).
+    pub fn block_size(&self, packet: &[u8]) -> Option<usize> {
+        let mut b = Bits::new(packet);
+        if packet.is_empty() || b.flag() {
+            return None;
+        }
+        let mode = &self.modes[(b.read(ilog(self.modes.len() as u32 - 1)) as usize).min(self.modes.len() - 1)];
+        Some(self.bs[mode.long as usize])
+    }
+
     /// One audio packet: the samples it completes, interleaved (none for the first).
     pub fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> R<()> {
         let mut b = Bits::new(packet);

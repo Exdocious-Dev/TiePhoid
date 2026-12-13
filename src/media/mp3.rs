@@ -313,49 +313,61 @@ struct Channel {
     voff: usize,
 }
 
-/// Decode a whole MP3 file: (sample rate, channels, interleaved samples in -1..1).
-/// Gapless trimming from a LAME Info / Xing header is applied as ffmpeg does.
-pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
-    let tb = tables();
-    let mut p = 0;
-    if d.len() > 10 && &d[0..3] == b"ID3" {
-        let size = ((d[6] as usize & 0x7F) << 21) | ((d[7] as usize & 0x7F) << 14) | ((d[8] as usize & 0x7F) << 7) | (d[9] as usize & 0x7F);
-        p = 10 + size + if d[5] & 0x10 != 0 { 10 } else { 0 };
+/// MPEG audio (Layer III and II) decoded a frame at a time: the bit
+/// reservoir and the filter banks carry over from one frame to the next.
+pub struct FrameDecoder {
+    chans: Vec<Channel>,
+    reservoir: Vec<u8>,
+    /// The first frame's rate and channels (frames that differ are skipped).
+    pub rate: u32,
+    pub channels: usize,
+}
+
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self::new()
     }
-    let mut out: Vec<f32> = Vec::new();
-    let mut chans: Vec<Channel> = (0..2).map(|_| Channel { overlap: [[0.0; 18]; 32], v: [0.0; 1024], voff: 0 }).collect();
-    let mut reservoir: Vec<u8> = Vec::with_capacity(8192);
-    let (mut rate, mut nch) = (0u32, 0usize);
-    let mut gapless: Option<(usize, usize)> = None;
-    let mut first = true;
-    while p + 4 <= d.len() {
-        let Some(h) = header(&d[p..]) else {
-            p += 1;
-            continue;
-        };
-        if p + h.len > d.len() {
-            break;
+}
+
+impl FrameDecoder {
+    pub fn new() -> FrameDecoder {
+        FrameDecoder { chans: (0..2).map(|_| Channel { overlap: [[0.0; 18]; 32], v: [0.0; 1024], voff: 0 }).collect(), reservoir: Vec::with_capacity(8192), rate: 0, channels: 0 }
+    }
+
+    /// Every whole frame in `d` (a packet of a video file's MP3 stream),
+    /// interleaved samples appended to `out`. False if `d` held none.
+    pub fn decode_packet(&mut self, d: &[u8], out: &mut Vec<f32>) -> bool {
+        let mut p = 0;
+        let mut any = false;
+        while p + 4 <= d.len() {
+            let Some(h) = header(&d[p..]) else {
+                p += 1;
+                continue;
+            };
+            if p + h.len > d.len() {
+                break;
+            }
+            let ch = if h.mode == 3 { 1 } else { 2 };
+            if self.rate == 0 {
+                (self.rate, self.channels) = (h.rate, ch);
+            }
+            if h.rate == self.rate && ch == self.channels {
+                self.frame(&d[p..p + h.len], &h, out);
+                any = true;
+            }
+            p += h.len;
         }
-        // Require the next frame to line up too (avoids false syncs), except at the end.
-        if p + h.len + 4 <= d.len() && header(&d[p + h.len..]).is_none() && first {
-            p += 1;
-            continue;
+        any
+    }
+
+    fn frame(&mut self, frame: &[u8], h: &Header, out: &mut Vec<f32>) {
+        let tb = tables();
+        let h = *h;
+        if h.layer == 2 {
+            layer2(frame, &h, &mut self.chans, out, tb);
+            return;
         }
         let ch = if h.mode == 3 { 1 } else { 2 };
-        if rate == 0 {
-            rate = h.rate;
-            nch = ch;
-        }
-        let frame = &d[p..p + h.len];
-        p += h.len;
-        if h.rate != rate || ch != nch {
-            continue; // stream changes are not supported: skip such frames
-        }
-        if h.layer == 2 {
-            first = false;
-            layer2(frame, &h, &mut chans, &mut out, tb);
-            continue;
-        }
         let side_len = match (h.mpeg1, ch) {
             (true, 1) => 17,
             (true, _) => 32,
@@ -364,15 +376,7 @@ pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
         };
         let si_start = 4 + if h.crc { 2 } else { 0 };
         if frame.len() < si_start + side_len {
-            continue;
-        }
-        if first {
-            first = false;
-            let tag = &frame[si_start + side_len..(si_start + side_len + 4).min(frame.len())];
-            if tag == b"Xing" || tag == b"Info" {
-                gapless = lame_gapless(frame, si_start + side_len);
-                continue;
-            }
+            return;
         }
         let mut br = BitReader::new(&frame[si_start..si_start + side_len]);
         let ngr = if h.mpeg1 { 2 } else { 1 };
@@ -418,17 +422,17 @@ pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
             }
         }
         let main = &frame[si_start + side_len..];
-        if main_begin > reservoir.len() {
-            reservoir.extend_from_slice(main);
-            // Missing reservoir (stream start / damage): output silence for the frame.
+        if main_begin > self.reservoir.len() {
+            self.reservoir.extend_from_slice(main);
+            // Missing self.reservoir (stream start / damage): output silence for the frame.
             out.extend(std::iter::repeat_n(0.0, 576 * ngr * ch));
-            continue;
+            return;
         }
-        let start = reservoir.len() - main_begin;
-        reservoir.extend_from_slice(main);
-        let data = reservoir[start..].to_vec();
-        if reservoir.len() > 4096 {
-            reservoir.drain(..reservoir.len() - 4096);
+        let start = self.reservoir.len() - main_begin;
+        self.reservoir.extend_from_slice(main);
+        let data = self.reservoir[start..].to_vec();
+        if self.reservoir.len() > 4096 {
+            self.reservoir.drain(..self.reservoir.len() - 4096);
         }
         let mut br = BitReader::new(&data);
         let mut sf_prev = [[0u8; 22]; 2];
@@ -465,8 +469,8 @@ pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
             let mut pcm = [[0f32; 576]; 2];
             for c in 0..ch {
                 let gi = gr[g][c];
-                hybrid(&gi, h.sr_index, &mut xr[c], &mut chans[c], tb);
-                synthesis(&xr[c], &mut chans[c], &mut pcm[c], tb);
+                hybrid(&gi, h.sr_index, &mut xr[c], &mut self.chans[c], tb);
+                synthesis(&xr[c], &mut self.chans[c], &mut pcm[c], tb);
             }
             for i in 0..576 {
                 for c in pcm.iter().take(ch) {
@@ -474,6 +478,101 @@ pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
                 }
             }
         }
+    }
+}
+
+/// The samples per channel the whole frames in `d` hold, whether the first
+/// is a Xing / Info tag frame (gapless information, no sound), and the
+/// first frame's sample rate (0 without a frame).
+pub fn packet_samples(d: &[u8]) -> (usize, bool, u32) {
+    let (mut p, mut n, mut tag, mut rate) = (0, 0, false, 0);
+    while p + 4 <= d.len() {
+        let Some(h) = header(&d[p..]) else {
+            p += 1;
+            continue;
+        };
+        if p + h.len > d.len() {
+            break;
+        }
+        if rate == 0 {
+            rate = h.rate;
+        }
+        if n == 0 && h.layer == 3 {
+            let side = match (h.mpeg1, h.mode == 3) {
+                (true, true) => 17,
+                (true, false) => 32,
+                (false, true) => 9,
+                (false, false) => 17,
+            };
+            let x = p + 4 + if h.crc { 2 } else { 0 } + side;
+            tag = matches!(d.get(x..x + 4), Some(b"Xing") | Some(b"Info"));
+        }
+        n += if h.mpeg1 || h.layer == 2 { 1152 } else { 576 };
+        p += h.len;
+    }
+    (n, tag, rate)
+}
+
+/// Decode a whole MP3 file: (sample rate, channels, interleaved samples in -1..1).
+/// Gapless trimming from a LAME Info / Xing header is applied as ffmpeg does.
+pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
+    let mut p = 0;
+    if d.len() > 10 && &d[0..3] == b"ID3" {
+        let size = ((d[6] as usize & 0x7F) << 21) | ((d[7] as usize & 0x7F) << 14) | ((d[8] as usize & 0x7F) << 7) | (d[9] as usize & 0x7F);
+        p = 10 + size + if d[5] & 0x10 != 0 { 10 } else { 0 };
+    }
+    let mut out: Vec<f32> = Vec::new();
+    let mut fd = FrameDecoder::new();
+    let (mut rate, mut nch) = (0u32, 0usize);
+    let mut gapless: Option<(usize, usize)> = None;
+    let mut first = true;
+    while p + 4 <= d.len() {
+        let Some(h) = header(&d[p..]) else {
+            p += 1;
+            continue;
+        };
+        if p + h.len > d.len() {
+            break;
+        }
+        // Require the next frame to line up too (avoids false syncs), except at the end.
+        if p + h.len + 4 <= d.len() && header(&d[p + h.len..]).is_none() && first {
+            p += 1;
+            continue;
+        }
+        let ch = if h.mode == 3 { 1 } else { 2 };
+        if rate == 0 {
+            rate = h.rate;
+            nch = ch;
+        }
+        let frame = &d[p..p + h.len];
+        p += h.len;
+        if h.rate != rate || ch != nch {
+            continue; // stream changes are not supported: skip such frames
+        }
+        if h.layer == 2 {
+            first = false;
+            fd.frame(frame, &h, &mut out);
+            continue;
+        }
+        let side_len = match (h.mpeg1, ch) {
+            (true, 1) => 17,
+            (true, _) => 32,
+            (false, 1) => 9,
+            (false, _) => 17,
+        };
+        let si_start = 4 + if h.crc { 2 } else { 0 };
+        if frame.len() < si_start + side_len {
+            continue;
+        }
+        if first {
+            first = false;
+            let tag = &frame[si_start + side_len..(si_start + side_len + 4).min(frame.len())];
+            if tag == b"Xing" || tag == b"Info" {
+                gapless = lame_gapless(frame, si_start + side_len);
+                continue;
+            }
+        }
+        fd.frame(frame, &h, &mut out);
     }
     if rate == 0 {
         return err("no MPEG audio frames found");
