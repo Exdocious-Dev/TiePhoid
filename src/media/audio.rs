@@ -338,6 +338,16 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
     }
 
     // 1. Demux once: keep each stream's packets, placed contiguously from its first timestamp.
+    //    The video's key frames are noted on the way (and kept), so showing
+    //    the picture need not read the file again.
+    let mut keys: Vec<(usize, Vec<f64>, Vec<(u64, u32)>)> = Vec::new();
+    let mut reading = None;
+    if !gathers.is_empty() && !super::tiepx::is_proxy(path) {
+        keys = info.streams.iter().filter(|s| s.kind == super::StreamKind::Video && super::scancache::load(path, &format!("keys{}", s.index)).is_none()).map(|s| (s.index, Vec::new(), Vec::new())).collect();
+        if !keys.is_empty() {
+            reading = Some(super::scancache::reading(path));
+        }
+    }
     if !gathers.is_empty() {
         loop {
             if cancel.load(Ordering::Relaxed) {
@@ -354,6 +364,18 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                     break;
                 }
             };
+            if p.key {
+                if let Some(k) = keys.iter_mut().find(|k| k.0 == p.stream) {
+                    match p.pos {
+                        Some(o) if !p.data.is_empty() => {
+                            k.1.push(p.pts.max(0.0));
+                            k.2.push((o, p.data.len() as u32));
+                        }
+                        // Not every place known: the picture's own pass finds them.
+                        _ => keys.retain(|k| k.0 != p.stream),
+                    }
+                }
+            }
             let Some((i, g)) = gathers.iter_mut().find(|(_, g)| g.stream == p.stream) else { continue };
             let pos = *g.next_pos.get_or_insert((p.pts * g.rate as f64).round() as i64);
             g.next_pos = Some(pos + g.frame_len);
@@ -368,6 +390,14 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
         }
     }
     drop(dmx);
+    if !gathers.is_empty() {
+        for (stream, times, offsets) in &keys {
+            if !times.is_empty() {
+                super::scancache::store(path, &format!("keys{stream}"), &super::video::keys_body(times, offsets));
+            }
+        }
+    }
+    drop(reading);
     for (i, g) in gathers {
         results[i] = Some(if g.starts.is_empty() {
             err("no audio packets")

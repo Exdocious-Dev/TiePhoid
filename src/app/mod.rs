@@ -3563,6 +3563,46 @@ mod tests {
         }
     }
 
+    /// Working in the editor (looking around, playing, seeking, zooming,
+    /// scrolling) writes nothing to the disk: files are written only when
+    /// something is saved (and autosave only when something changed).
+    #[test]
+    fn working_writes_nothing_to_the_disk() {
+        use crate::platform::{Key, Mods};
+        let mut app = Tiephoid::new(Vec::new());
+        app.home = None;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codecs/av_aac.mp4");
+        let info = crate::media::probe(&path).unwrap();
+        let en = crate::app::editor::default_enabled_with(&info, false);
+        let m = app.editor.add_media(info, en);
+        for _ in 0..3 {
+            let at = app.editor.content_end();
+            app.editor.insert_media(m, at, None);
+        }
+        app.on_event(Event::Resize);
+        let mut c = Canvas::new(1440, 860);
+        let before = safe_write::WRITES.with(|w| w.get());
+        let none = Mods::default();
+        for round in 0..400 {
+            app.editor.program.playing = (round / 50) % 2 == 1;
+            let ev = match round % 25 {
+                3 => Some(Event::KeyDown { key: Key::Right, mods: none }),
+                7 => Some(Event::KeyDown { key: Key::Home, mods: none }),
+                11 => Some(Event::KeyDown { key: Key::End, mods: none }),
+                13 => Some(Event::MouseMove { x: 400 + round % 600, y: 650 }),
+                15 => Some(Event::Wheel { delta: 1.0, horizontal: false, mods: Mods { ctrl: true, ..none } }),
+                17 => Some(Event::Wheel { delta: -1.0, horizontal: true, mods: none }),
+                19 => Some(Event::Wheel { delta: -1.0, horizontal: false, mods: Mods { ctrl: true, ..none } }),
+                _ => None,
+            };
+            if let Some(ev) = ev {
+                let _ = app.on_event(ev);
+            }
+            app.frame(&mut c);
+        }
+        assert_eq!(safe_write::WRITES.with(|w| w.get()) - before, 0, "files written while working");
+    }
+
     /// UI screenshot with real media: TIEPHOID_SHOT=out.rgba TIEPHOID_SHOT_MEDIA="a|b" cargo test --release shot_with_media -- --ignored
     #[test]
     #[ignore]

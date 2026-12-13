@@ -587,13 +587,18 @@ fn reopen(path: &std::path::Path, idx: &KeyIndex, cancel: &Arc<std::sync::atomic
 }
 
 /// A player problem, kept in player.log in the settings folder (for finding
-/// playback faults that leave no other trace).
+/// playback faults that leave no other trace). At most 256 KB: a fault that
+/// repeats starts it over (the previous one kept as player.log.old).
 fn log_player(path: &std::path::Path, what: &str) {
     #[cfg(not(test))]
     if let Some(dir) = super::prefs::config_dir() {
         use std::io::Write;
         let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("player.log")) {
+        let log = dir.join("player.log");
+        if std::fs::metadata(&log).is_ok_and(|m| m.len() > 256 << 10) {
+            let _ = std::fs::rename(&log, dir.join("player.log.old"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
             let _ = writeln!(f, "{secs} {}: {what}", path.display());
         }
     }

@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** a video's first open reads the file once instead of twice (the sound's pass also finds the key frames); on a long recording not yet in memory that saves a second read of the whole file. Working in the editor writes nothing to the disk (checked by a test); player.log stays under 256 KB.
 - **Added:** a media cache: what opening a video finds (its key frames, its sound's overview and packet places) is kept on disk, so opening it again is near instant (a 3-hour 11 GB recording: 21 s, now 0.03 s). Key frames and compressed sound are read from the file when needed instead of held in memory (about 1.7 GB less for that recording). Limit (default 2 GB) and Clear in Preferences > Performance.
 - **Fixed:** on low audio tracks a clip's volume line ran through its name; it now goes round it (on taller tracks it stays below it); with the clip starting out of view, the line no longer runs over the track names.
 

@@ -20,6 +20,9 @@ A="-f lavfi -i sine=f=440:r=48000:d=0.2,aformat=channel_layouts=stereo"
 ffmpeg $A -c:a aac -b:a 128k aac.m4a;  ffmpeg $A -c:a libmp3lame -b:a 128k mp3.mp3;  ffmpeg $A -c:a flac flac.flac
 ffmpeg $A -c:a libopus -b:a 96k opus.webm;  ffmpeg $A -c:a libvorbis vorbis.webm
 ffmpeg $A -c:a ac3 ac3.mkv;  ffmpeg $A -c:a eac3 eac3.mkv
+# picture and sound together (the media cache's one-read test):
+ffmpeg $V2 $A2 -c:v libx264 -g 10 -pix_fmt yuv420p -c:a aac -b:a 64k av_aac.mp4   (and av_aac.mkv)
+#   V2/A2 = V/A above with d=2
 # references: ffmpeg -i <file> -f s16le -ac 2 -ar 48000 <file>.ref.s16
 # video hashes: FNV-1a 64 over ffmpeg -i <file> -f rawvideo -pix_fmt yuv420p -
 ```

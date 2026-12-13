@@ -64,7 +64,15 @@ fn temp_name(path: &Path) -> std::io::Result<PathBuf> {
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Files this thread has written (the test that nothing is written while working).
+    pub static WRITES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn write_staged(path: &Path, data: &[u8], fail: Option<FailAt>) -> std::io::Result<()> {
+    #[cfg(test)]
+    WRITES.with(|w| w.set(w.get() + 1));
     let tmp = temp_name(path)?;
     let injected = |at: FailAt| -> std::io::Result<()> {
         if fail == Some(at) {

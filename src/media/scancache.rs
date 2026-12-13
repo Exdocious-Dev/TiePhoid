@@ -24,6 +24,39 @@ pub fn set_cap_bytes(b: u64) {
     CAP.store(b.max(16 << 20), Ordering::Relaxed);
 }
 
+/// Files being read right now by a pass that keeps their key frames too.
+static READING: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+static READ_DONE: std::sync::Condvar = std::sync::Condvar::new();
+
+/// While held, `path` is being read through by a pass that keeps what it
+/// finds (key frames included); others wait for it rather than read it too.
+pub struct Reading(PathBuf);
+
+pub fn reading(path: &Path) -> Reading {
+    let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    READING.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
+    Reading(p)
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        let mut v = READING.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(i) = v.iter().position(|p| *p == self.0) {
+            v.swap_remove(i);
+        }
+        READ_DONE.notify_all();
+    }
+}
+
+/// Waits while another pass is reading `path` (what it keeps is then here).
+pub fn wait_for_reading(path: &Path) {
+    let p = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut v = READING.lock().unwrap_or_else(|e| e.into_inner());
+    while v.contains(&p) {
+        v = READ_DONE.wait(v).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
 /// Where the entries live: a Cache folder in Tiephoid's local data (beside
 /// the program for a portable copy). Tests use a folder of their own.
 pub fn dir() -> Option<PathBuf> {
@@ -311,6 +344,21 @@ mod tests {
         }
         assert_eq!(usage().0, 5);
         clear();
+        // One read for both: the sound's pass keeps the key frames, exactly
+        // as the picture's own pass finds them.
+        for name in ["av_aac.mp4", "av_aac.mkv"] {
+            let f = fx.join(name);
+            let info = crate::media::probe(&f).unwrap();
+            let (v, a) = (info.video().unwrap().index, info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Audio).unwrap().index);
+            let own = crate::media::video::build_key_index(&f, v).unwrap();
+            clear();
+            let pcm = crate::media::audio::decode_stream(&f, a, 48000, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+            assert!(pcm.reads_from_file() && load(&f, &format!("keys{v}")).is_some(), "{name}: kept by the sound's pass");
+            let kept = crate::media::video::build_key_index(&f, v).unwrap();
+            assert!(own.times.len() >= 5, "{name}: {} keys", own.times.len());
+            assert_eq!((&own.times, &own.offsets), (&kept.times, &kept.offsets), "{name}");
+            clear();
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -323,19 +371,33 @@ mod tests {
         let f = Path::new(&file);
         let d = std::env::temp_dir().join(format!("tiephoid-test-cache-bench-{}", std::process::id()));
         TEST_DIR.with(|t| *t.borrow_mut() = Some(d.clone()));
+        let t = std::time::Instant::now();
         let info = crate::media::probe(f).unwrap();
+        println!("probe (what import waits for): {:?}", t.elapsed());
         let v = info.video().unwrap().index;
         let audio: Vec<usize> = info.streams.iter().filter(|s| s.kind == crate::media::StreamKind::Audio).map(|s| s.index).collect();
         let prog: Vec<AtomicU32> = audio.iter().map(|_| AtomicU32::new(0)).collect();
         let prog: Vec<&AtomicU32> = prog.iter().collect();
+        // As the app does it: the sound is asked for on import, the picture
+        // a moment later, each on its own thread.
         for round in ["first", "again"] {
             let t = std::time::Instant::now();
-            let k = crate::media::video::build_key_index(f, v).unwrap();
-            let tk = t.elapsed();
-            let t = std::time::Instant::now();
-            let a = crate::media::audio::decode_streams(f, &audio, 48000, &prog, &AtomicBool::new(false));
+            let dir = d.clone();
+            let (audio, prog) = (audio.clone(), &prog);
+            let (k, a, tk, ta) = std::thread::scope(|sc| {
+                let snd = sc.spawn(move || {
+                    TEST_DIR.with(|t| *t.borrow_mut() = Some(dir));
+                    let a = crate::media::audio::decode_streams(f, &audio, 48000, prog, &AtomicBool::new(false));
+                    (a, t.elapsed())
+                });
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                let k = crate::media::video::build_key_index(f, v).unwrap();
+                let tk = t.elapsed();
+                let (a, ta) = snd.join().unwrap();
+                (k, a, tk, ta)
+            });
             let held: usize = k.data.iter().map(|x| x.len()).sum();
-            println!("{round}: key frames {tk:?} ({} keys, {:.1} MB held), {} sound streams {:?}, from file {:?}", k.times.len(), held as f64 / 1e6, a.len(), t.elapsed(), a.iter().map(|p| p.as_ref().map(|p| p.reads_from_file()).unwrap_or(false)).collect::<Vec<_>>());
+            println!("{round}: key frames ready after {tk:?} ({} keys, {:.1} MB held), {} sound streams after {ta:?}, from file {:?}", k.times.len(), held as f64 / 1e6, a.len(), a.iter().map(|p| p.as_ref().map(|p| p.reads_from_file()).unwrap_or(false)).collect::<Vec<_>>());
         }
         let (n, b) = usage();
         println!("kept: {n} entries, {:.2} MB", b as f64 / 1e6);

@@ -98,7 +98,9 @@ pub fn build_key_index(path: &Path, stream: usize) -> Result<KeyIndex> {
     }
     let mut dmx = super::open(path)?;
     let mut idx = empty_index(dmx.info(), stream)?;
-    // Read before (and the file unchanged): where the key frames are.
+    // Read before (and the file unchanged): where the key frames are. The
+    // sound's pass over the file (started on import) finds them too.
+    super::scancache::wait_for_reading(path);
     let what = format!("keys{stream}");
     if let Some((times, offsets)) = super::scancache::load(path, &what).and_then(|b| read_keys(&b)) {
         (idx.times, idx.offsets) = (times, offsets);
@@ -132,7 +134,7 @@ pub fn build_key_index(path: &Path, stream: usize) -> Result<KeyIndex> {
 }
 
 /// Key frame times and places, as kept on disk.
-fn keys_body(times: &[f64], offsets: &[(u64, u32)]) -> Vec<u8> {
+pub(super) fn keys_body(times: &[f64], offsets: &[(u64, u32)]) -> Vec<u8> {
     let mut w = super::scancache::W::new();
     w.u(times.len() as u64);
     let mut next = 0u64;
