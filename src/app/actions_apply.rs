@@ -81,6 +81,17 @@ impl Tiephoid {
                 self.browser = Some(b);
             }
             Action::UseFiles(paths) => self.import_paths(&paths, None),
+            Action::UseFilesAt(paths, x, y) => self.import_paths(&paths, Some((x, y))),
+            Action::UseFilesAtEnd(paths) => {
+                self.import_paths(&paths, None);
+                let ids: Vec<u64> = paths.iter().filter_map(|p| self.editor.media.iter().find(|m| m.info.path == *p).map(|m| m.id)).collect();
+                if !ids.is_empty() {
+                    let n = super::library::append(&mut self.editor, &ids);
+                    if self.editor.pending_add.is_none() {
+                        self.status = format!("Put {n} file(s) at the end of the timeline");
+                    }
+                }
+            }
             Action::FollowUnder => {
                 self.menu.close();
                 let ed = &self.editor;

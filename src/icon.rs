@@ -96,7 +96,7 @@ fn icon_sample(x: f32, y: f32, n: f32) -> ([f32; 3], f32) {
 
 /// Tiephoid's own file types: each one's icon is the Tiephoid tile with a
 /// picture of what the file holds beside it.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[cfg_attr(not(test), allow(dead_code))]
 pub enum FileArt {
     /// .tieproj: a small timeline (an editor in miniature).

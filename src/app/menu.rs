@@ -40,6 +40,10 @@ pub enum Action {
     LibraryAdd(super::libstore::Scope),
     /// Library files brought into the project.
     UseFiles(Vec<std::path::PathBuf>),
+    /// Library files dropped on the timeline at (x, y): imported and placed there.
+    UseFilesAt(Vec<std::path::PathBuf>, i32, i32),
+    /// Library files imported and put at the end of the timeline.
+    UseFilesAtEnd(Vec<std::path::PathBuf>),
     /// Find moved files: pick one missing file where it is now; the others are looked for near it.
     RelinkMedia,
     /// The selected clips (and the titles over them) saved as a template.

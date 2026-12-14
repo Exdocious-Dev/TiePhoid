@@ -153,6 +153,12 @@ pub fn set_root(dir: &str) {
     }
 }
 
+/// The offices folder was chosen (Preferences, TIEPHOID_OFFICES_DIR; tests'
+/// own), not the default Documents\Tiephoid\Offices.
+pub fn root_chosen() -> bool {
+    cfg!(test) || std::env::var_os("TIEPHOID_OFFICES_DIR").is_some() || CHOSEN_ROOT.read().ok().is_some_and(|g| g.is_some())
+}
+
 /// Where offices live: the folder chosen in Preferences (on a shared drive a
 /// team works in the same offices), else Documents\Tiephoid\Offices; a temp
 /// folder in tests; TIEPHOID_OFFICES_DIR overrides both.

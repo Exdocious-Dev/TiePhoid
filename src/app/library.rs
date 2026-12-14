@@ -239,7 +239,7 @@ impl PosterCache {
 
 /// A thumbnail for a file of `dur` seconds: a little way in, and further in
 /// when that picture is black (recordings often start on a black screen).
-fn poster(path: &Path, stream: usize, dur: f64) -> Option<Image> {
+pub(super) fn poster(path: &Path, stream: usize, dur: f64) -> Option<Image> {
     let bright = |img: &Image| {
         let n = img.px.len().max(1) as u64;
         let sum: u64 = img.px.iter().map(|p| ((p >> 16 & 255) + (p >> 8 & 255) + (p & 255)) as u64).sum();
@@ -328,11 +328,8 @@ pub struct LibState {
     /// The Library view (instead of the project's media), and which library.
     pub shelf: bool,
     pub scope: Option<super::libstore::Scope>,
-    shelf_scroll: i32,
-    /// An entry's notes being typed: (its id, the box).
-    notes_edit: Option<(String, TextField)>,
-    /// The library as read (folder, when, entries, removals): read again every few seconds.
-    pub(crate) shelf_cache: Option<(std::path::PathBuf, Instant, Vec<super::libstore::Item>, Vec<super::libstore::Removed>)>,
+    /// The Library view's tiles, menu, drag and Info dialog.
+    pub shelf_ui: super::shelf::ShelfState,
 }
 
 // ---------------------------------------------------------------------------
@@ -559,7 +556,7 @@ pub fn remove_from_library(ed: &mut Editor, ids: &[u64]) -> usize {
 }
 
 /// Put media at the end of the timeline, one after another.
-fn append(ed: &mut Editor, ids: &[u64]) -> usize {
+pub(super) fn append(ed: &mut Editor, ids: &[u64]) -> usize {
     // Positions worked out now: files may wait in the audio track picker.
     let mut at = ed.content_end().max(ed.add_queue.iter().map(|q| q.1).fold(0.0, f64::max));
     let mut n = 0;
@@ -645,7 +642,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         cx += w + 4 * s;
     }
     if ed.lib.shelf {
-        shelf_view(ui, ed, rest, out);
+        super::shelf::view(ui, ed, rest, out);
         return;
     }
     let n_items = shown_ids.len();
@@ -1124,161 +1121,6 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
 }
 
-/// The image area of a tile / row: video thumbnail, or a note and waveform for audio.
-/// The Library view: Global / Local, Add files..., and the entries (who added
-/// them and when, their notes; Use brings one into the project).
-fn shelf_view(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
-    use super::libstore::{self, Scope};
-    let th = ui.th;
-    let s = ui.s();
-    let pad = ui.m.pad;
-    let rh = ui.m.row_h;
-    let inner = r.shrink_xy(pad, pad / 2);
-    let project = ed.project_file.clone();
-    let scope = ed.lib.scope.unwrap_or(if project.as_deref().and_then(super::office::office_dir_of).is_some() { Scope::Local } else { Scope::Global });
-    let (mut x, mut y) = (inner.x, inner.y);
-    let local_name = if project.as_deref().and_then(super::office::office_dir_of).is_some() { "Local (this office)" } else { "Local (this project)" };
-    for (k, sc, label, tip) in [(0usize, Scope::Global, "Global", "Kept for every project and office (in the work folder, outside any office)"), (1, Scope::Local, local_name, "Kept with this office, or with this project when it isn't in an office")] {
-        let w = super::timeline_popups::chip_w(ui, label);
-        // (On the next line when the panel is narrow.)
-        if x + w > inner.right() && x > inner.x {
-            x = inner.x;
-            y += rh + 4 * s;
-        }
-        let cr = Rect::new(x, y, w, rh);
-        ui.tip(cr, tip);
-        if super::timeline_popups::chip(ui, id_n("lib-scope", k), cr, label, scope == sc) {
-            ed.lib.scope = Some(sc);
-            ed.lib.shelf_cache = None;
-        }
-        x += w + 4 * s;
-    }
-    let dir = libstore::dir_of(scope, project.as_deref());
-    let aw = ui.measure("Add files...") + 20 * s;
-    // Beside the switch when there is room, else on its own line.
-    if x + aw > inner.right() {
-        y += rh + 4 * s;
-    }
-    let ar = Rect::new(inner.right() - aw, y, aw, rh);
-    ui.tip(ar, "Add files to this library: music, sounds, pictures and titles are copied in; videos are referenced where they are");
-    if dir.is_some() && ui.button(id("lib-add"), ar, "Add files...") {
-        out.push(Action::LibraryAdd(scope));
-    }
-    let mut y = y + rh + 6 * s;
-    let Some(dir) = dir else {
-        ui.text_wrap(Rect::new(inner.x, y, inner.w, 3 * rh), "Save the project first: its local library is kept beside it (or in its office).", th.text_faint);
-        return;
-    };
-    ui.text_left(Rect::new(inner.x, y, inner.w, rh), &dir.display().to_string(), th.text_faint);
-    y += rh + 4 * s;
-    // The entries (read again every few seconds: others may add to a shared one).
-    let stale = ed.lib.shelf_cache.as_ref().is_none_or(|(d, t, _, _)| *d != dir || t.elapsed().as_secs() >= 3);
-    if stale {
-        let (items, removed) = libstore::list(scope, &dir);
-        ed.lib.shelf_cache = Some((dir.clone(), Instant::now(), items, removed));
-    }
-    let (items, removed) = ed.lib.shelf_cache.as_ref().map(|c| (c.2.clone(), c.3.clone())).unwrap_or_default();
-    let list = Rect::new(inner.x, y, inner.w, inner.bottom() - y);
-    ui.c.fill_round_rect(list, 4 * s, th.panel_alt);
-    let row_h = rh * 2 + 6 * s;
-    let extra = if removed.is_empty() { 0 } else { (removed.len().min(5) as i32 + 1) * rh };
-    let view = ui.vscroll(id("lib-shelf-bar"), list.shrink(3 * s), &mut ed.lib.shelf_scroll, items.len() as i32 * row_h + extra + 4 * s, row_h);
-    ui.c.push_clip(view);
-    if items.is_empty() {
-        ui.text_center(Rect::new(view.x, view.y, view.w, 3 * rh), "Nothing here yet: Add files..., or import music (it asks)", th.text_faint);
-    }
-    let user = ed.user_name.clone();
-    let mut action: Option<(u8, usize)> = None;
-    for (i, it) in items.iter().enumerate() {
-        let rr = Rect::new(view.x, view.y + i as i32 * row_h - ed.lib.shelf_scroll, view.w, row_h);
-        if rr.bottom() < view.y || rr.y > view.bottom() {
-            continue;
-        }
-        ui.c.hline(rr.x + 4 * s, rr.right() - 4 * s, rr.bottom() - 1, 1, th.border);
-        let bw = 52 * s;
-        let use_r = Rect::new(rr.right() - 2 * bw - 10 * s, rr.y + 4 * s, bw, rh);
-        let rm_r = Rect::new(rr.right() - bw - 4 * s, rr.y + 4 * s, bw, rh);
-        ui.text_left(Rect::new(rr.x + 6 * s, rr.y + 4 * s, use_r.x - rr.x - 10 * s, rh), &it.name, th.text);
-        let when = super::project_ops::ago(it.at);
-        let how = if it.copied { "copied in" } else { "where it is" };
-        ui.text_left(Rect::new(rr.x + 6 * s, rr.y + rh + 4 * s, rr.w * 2 / 5, rh), &format!("{} - {how} - {} {when}", it.kind, if it.by.is_empty() { "added".to_string() } else { format!("{} added it", it.by) }), th.text_faint);
-        ui.tip(use_r, "Bring it into this project");
-        if ui.button(id_n("lib-use", i), use_r, "Use") {
-            action = Some((0, i));
-        }
-        ui.tip(rm_r, "Take it out of the library (who and when is kept; a copied file stays on disk)");
-        if ui.button(id_n("lib-rm", i), rm_r, "x") {
-            action = Some((1, i));
-        }
-        // Notes (e.g. where it came from): click to type.
-        let nr = Rect::new(rr.x + rr.w * 2 / 5 + 10 * s, rr.y + rh + 4 * s, rr.w * 3 / 5 - 16 * s, rh - 2 * s);
-        let editing = ed.lib.notes_edit.as_ref().is_some_and(|(id, _)| *id == it.id);
-        if editing {
-            let mut done = None;
-            if let Some((_, f)) = ed.lib.notes_edit.as_mut() {
-                f.focused = true;
-                let ev = f.ui(ui, nr, "Where it came from...");
-                if ev.enter || !f.focused {
-                    done = Some(f.text.clone());
-                }
-            }
-            if let Some(t) = done {
-                ed.lib.notes_edit = None;
-                if t != it.notes {
-                    let _ = libstore::set_notes(scope, &dir, &it.id, &t, &user);
-                    ed.lib.shelf_cache = None;
-                }
-            }
-        } else {
-            let b = ui.behave(id_n("lib-note", i), nr);
-            if b.hovered {
-                ui.c.fill_round_rect(nr, 3 * s, th.button_hover);
-            }
-            let shown = if it.notes.is_empty() { "Notes: where it came from..." } else { it.notes.as_str() };
-            ui.text_left(nr.shrink_xy(4 * s, 0), shown, if it.notes.is_empty() { th.text_faint } else { th.text_dim });
-            ui.tip(nr, "Notes on this file, e.g. where it came from (for copyright questions later): click to type");
-            if b.clicked {
-                let mut f = TextField::default();
-                f.set(&it.notes);
-                ed.lib.notes_edit = Some((it.id.clone(), f));
-            }
-        }
-    }
-    if !removed.is_empty() {
-        let mut ry = view.y + items.len() as i32 * row_h - ed.lib.shelf_scroll + 4 * s;
-        ui.text_left(Rect::new(view.x + 6 * s, ry, view.w, rh), "Taken out:", th.text_faint);
-        ry += rh;
-        let mut back = None;
-        for (k, rmv) in removed.iter().rev().take(5).enumerate() {
-            let bl = "Put back";
-            let bw = ui.measure(bl) + 16 * s;
-            let br = Rect::new(view.right() - bw - 4 * s, ry + 1, bw, rh - 2);
-            ui.text_left(Rect::new(view.x + 12 * s, ry, br.x - view.x - 16 * s, rh), &format!("{} - by {} {}", rmv.name, if rmv.by.is_empty() { "someone" } else { &rmv.by }, super::project_ops::ago(rmv.at)), th.text_faint);
-            ui.tip(br, "Put it back in the library (taking out only recorded it as removed)");
-            if ui.button(id_n("lib-back", k), br, bl) {
-                back = Some(rmv.clone());
-            }
-            ry += rh;
-        }
-        if let Some(r) = back {
-            if libstore::put_back(scope, &dir, &r.id, &user).is_ok() {
-                ed.lib.shelf_cache = None;
-                out.push(Action::Notify(format!("{} put back in the library", r.name)));
-            }
-        }
-    }
-    ui.c.pop_clip();
-    match action {
-        Some((0, i)) => out.push(Action::UseFiles(vec![items[i].path(&dir)])),
-        Some((1, i))
-            if libstore::remove(scope, &dir, &items[i].id, &user).is_ok() => {
-                ed.lib.shelf_cache = None;
-                out.push(Action::Notify(format!("{} taken out of the library (Put back, under Taken out, returns it)", items[i].name)));
-            }
-        _ => {}
-    }
-}
-
 /// A tile's picture, with a star when it is a favourite.
 fn draw_picture(ui: &mut Ui, ed: &mut Editor, m: &MediaItem, img: Rect) {
     draw_picture_only(ui, ed, m, img);
@@ -1343,7 +1185,7 @@ Put the file back, or use Replace media."));
 }
 
 /// A large red X over the middle of a picture: its file is missing.
-fn offline_x(ui: &mut Ui, img: Rect) {
+pub(super) fn offline_x(ui: &mut Ui, img: Rect) {
     let s = ui.s();
     let col = ui.th.offline;
     ui.c.push_clip(img);
@@ -1360,8 +1202,8 @@ fn offline_x(ui: &mut Ui, img: Rect) {
 }
 
 /// Tile size limits for Ctrl+wheel (steps of a fifth).
-const MIN_ZOOM: i32 = -2;
-const MAX_ZOOM: i32 = 6;
+pub(super) const MIN_ZOOM: i32 = -2;
+pub(super) const MAX_ZOOM: i32 = 6;
 
 /// A highlight's tile / row: its first picture with a gold frame, its name.
 fn draw_highlight(ui: &mut Ui, ed: &mut Editor, h: &super::highlights::Highlight, r: Rect, list: bool, hovered: bool) {
@@ -1397,7 +1239,7 @@ fn draw_highlight(ui: &mut Ui, ed: &mut Editor, h: &super::highlights::Highlight
 }
 
 /// Duration badge in the bottom-right corner of the picture.
-fn duration_badge(ui: &mut Ui, img: Rect, secs: f64) {
+pub(super) fn duration_badge(ui: &mut Ui, img: Rect, secs: f64) {
     let s = ui.s();
     if secs <= 0.0 {
         return;
@@ -1782,6 +1624,7 @@ mod tests {
 /// The Media Library's right-click menus (a file's, a highlight's), drawn
 /// over everything after the panels.
 pub fn draw_menus(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
+    super::shelf::draw_menu(ui, ed, out);
     if ed.lib.menu.is_none() && ed.lib.hl_menu.is_none() {
         return;
     }
@@ -2001,7 +1844,7 @@ pub fn draw_menus(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
 /// The Media Library's right-click menu (files and highlights alike) at
 /// (px, py), kept inside `view`; `danger` is drawn red. The item clicked, and
 /// where the menu is.
-fn lib_menu(ui: &mut Ui, px: i32, py: i32, entries: &[String], danger: Option<usize>, key: &str) -> (Option<usize>, Rect) {
+pub(super) fn lib_menu(ui: &mut Ui, px: i32, py: i32, entries: &[String], danger: Option<usize>, key: &str) -> (Option<usize>, Rect) {
     let th = ui.th;
     let s = ui.s();
     let rh = ui.m.row_h;

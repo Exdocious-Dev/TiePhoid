@@ -962,6 +962,21 @@ Put the file back, or use Replace media."));
             }
         }
     }
+    // ---- a file dragged from the Global / Local library: imported and placed where it is dropped
+    if let Some(fd) = ed.lib.shelf_ui.drag.clone() {
+        if fd.active && over_lanes {
+            let t = if ui.inp.mods.shift { x2t(mx).max(0.0) } else { snap_time(ed, x2t(mx).max(0.0), pxps, ed.view.snap_px * s as f64) };
+            let x0 = t2x(t);
+            ui.c.push_clip(lanes);
+            ui.c.fill_rect(Rect::new(x0, lanes.y, (t2x(t + fd.dur) - x0).max(2), lanes.h), with_alpha(th.accent, 45));
+            ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.accent_hover);
+            ui.c.pop_clip();
+            if ui.inp.released[0] {
+                out.push(Action::UseFilesAt(fd.paths.clone(), mx, my));
+                ed.lib.shelf_ui.drag = None;
+            }
+        }
+    }
     // ---- a title dragged from the Titles panel (the media rules: Shift free, Ctrl exact, Alt room)
     if let Some((d, _, true)) = ed.title_new_drag.clone() {
         if over_lanes {

@@ -1,8 +1,8 @@
 //! Libraries: things kept for re-use across projects (theme songs, music,
 //! sounds, pictures, titles).
 //!
-//! * Global: in the work folder (the offices folder), outside any office:
-//!   `<offices folder>/Library`. On a shared folder each person's additions,
+//! * Global: Documents\Tiephoid\Library, or `<offices folder>/Library` when
+//!   an offices folder is chosen (a team's on a server). On a shared folder each person's additions,
 //!   removals and notes go in their own file (`entries/<name>.tielib`), and
 //!   everyone reads them all: the list shows who added what and when.
 //! * Local: inside the office (`<office>/Library/library.tielibl`), or beside
@@ -10,8 +10,9 @@
 //!
 //! Small things (pictures, sounds, music, titles) are copied in (`files/`), so
 //! the library still works when the original moves; big media (video) is only
-//! referenced where it is. Each entry has a notes field (e.g. where it came
-//! from, for copyright questions).
+//! referenced where it is. Each entry has its information (`Info`): where it
+//! came from, its copyright / licence, the credit line, the uses allowed and
+//! notes.
 
 use std::path::{Path, PathBuf};
 
@@ -34,7 +35,36 @@ pub struct Item {
     pub stored: String,
     pub by: String,
     pub at: u64,
+    pub info: Info,
+}
+
+/// What people write about an entry (for copyright questions later).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Info {
+    /// Where it came from (a shop, a site, a link, who made it).
+    pub source: String,
+    /// The copyright notice / licence clause.
+    pub licence: String,
+    /// What to put in a video's credits.
+    pub credit: String,
+    /// Uses allowed, and until when.
+    pub uses: String,
     pub notes: String,
+}
+
+impl Info {
+    /// The fields with their record keys and names, in order.
+    pub fn fields(&self) -> [(&'static str, &'static str, &String); 5] {
+        [("source", "Source", &self.source), ("licence", "Copyright & licence", &self.licence), ("credit", "Credit line", &self.credit), ("uses", "Allowed uses / expires", &self.uses), ("notes", "Notes", &self.notes)]
+    }
+
+    pub fn fields_mut(&mut self) -> [&mut String; 5] {
+        [&mut self.source, &mut self.licence, &mut self.credit, &mut self.uses, &mut self.notes]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.fields().iter().all(|f| f.2.trim().is_empty())
+    }
 }
 
 impl Item {
@@ -72,9 +102,25 @@ pub fn is_music(p: &Path) -> bool {
     matches!(kind_of(p), "music" | "sound")
 }
 
-/// The global library's folder.
+/// The global library's folder: Documents\Tiephoid\Library, or the chosen
+/// offices folder's Library (a team's server). The first call moves one from
+/// before 2026-12-14 (Documents\Tiephoid\Offices\Library) up.
 pub fn global_dir() -> Option<PathBuf> {
-    super::office::root().map(|r| r.join("Library"))
+    let root = super::office::root()?;
+    if super::office::root_chosen() {
+        return Some(root.join("Library"));
+    }
+    let new = root.parent()?.join("Library");
+    static MOVED: std::sync::Once = std::sync::Once::new();
+    MOVED.call_once(|| move_old_library(&root.join("Library"), &new));
+    Some(new)
+}
+
+/// An earlier library folder to its new place (when there isn't one there yet).
+fn move_old_library(old: &Path, new: &Path) {
+    if old.is_dir() && !new.exists() {
+        let _ = std::fs::rename(old, new); // (else it stays where it was, still on disk)
+    }
 }
 
 /// The local library's folder for a project: its office's, else beside the
@@ -155,7 +201,8 @@ pub struct Removed {
 pub fn list(scope: Scope, dir: &Path) -> (Vec<Item>, Vec<Removed>) {
     let mut items: Vec<Item> = Vec::new();
     let mut removes: Vec<(String, String, u64)> = Vec::new();
-    let mut notes: Vec<(String, String, u64)> = Vec::new();
+    // Notes (older records) and information, applied in time order.
+    let mut infos: Vec<(String, Option<Info>, String, u64)> = Vec::new();
     let mut backs: Vec<(String, u64)> = Vec::new();
     for f in record_files(scope, dir) {
         let Ok(text) = super::safe_write::read_text_limited(&f, 16 << 20) else { continue };
@@ -166,19 +213,28 @@ pub fn list(scope: Scope, dir: &Path) -> (Vec<Item>, Vec<Removed>) {
             let get = |k: &str| fields.iter().find(|(a, _)| *a == k).map(|(_, v)| unesc(v)).unwrap_or_default();
             let at = get("at").parse().unwrap_or(0);
             match rec {
-                "add" => items.push(Item { id: get("id"), name: get("name"), kind: get("kind"), copied: get("copied") == "1", stored: get("file"), by: get("by"), at, notes: get("notes") }),
+                "add" => items.push(Item { id: get("id"), name: get("name"), kind: get("kind"), copied: get("copied") == "1", stored: get("file"), by: get("by"), at, info: Info::default() }),
                 "remove" => removes.push((get("id"), get("by"), at)),
-                "notes" => notes.push((get("id"), get("text"), at)),
+                "notes" => infos.push((get("id"), None, get("text"), at)),
+                "info" => {
+                    let mut i = Info::default();
+                    for (f, k) in i.fields_mut().into_iter().zip(["source", "licence", "credit", "uses", "notes"]) {
+                        *f = get(k);
+                    }
+                    infos.push((get("id"), Some(i), String::new(), at));
+                }
                 "putback" => backs.push((get("id"), at)),
                 _ => {}
             }
         }
     }
-    // The newest note of each entry.
-    notes.sort_by_key(|n| n.2);
-    for (id, text, _) in notes {
+    infos.sort_by_key(|n| n.3);
+    for (id, info, text, _) in infos {
         if let Some(i) = items.iter_mut().find(|i| i.id == id) {
-            i.notes = text;
+            match info {
+                Some(info) => i.info = info,
+                None => i.info.notes = text,
+            }
         }
     }
     // An entry is out when its latest removal is newer than its latest putting back.
@@ -239,7 +295,7 @@ pub fn add(scope: Scope, dir: &Path, file: &Path, copy: bool, user: &str) -> Res
     };
     let at = now();
     let id = format!("{}-{at}-{}", super::office::safe_name(user), name.len() ^ (at as usize & 0xFFFF));
-    let item = Item { id, name, kind: kind_of(file).into(), copied: copy, stored, by: user.to_string(), at, notes: String::new() };
+    let item = Item { id, name, kind: kind_of(file).into(), copied: copy, stored, by: user.to_string(), at, info: Info::default() };
     append(
         scope,
         dir,
@@ -259,9 +315,20 @@ pub fn put_back(scope: Scope, dir: &Path, id: &str, user: &str) -> Result<(), St
     append(scope, dir, user, format!("putback	id={}	by={}	at={}", esc(id), esc(user), now()))
 }
 
-/// An entry's notes (e.g. where it came from).
+/// An entry's notes alone (as written before there was `Info`).
+#[cfg(test)]
 pub fn set_notes(scope: Scope, dir: &Path, id: &str, text: &str, user: &str) -> Result<(), String> {
     append(scope, dir, user, format!("notes\tid={}\ttext={}\tby={}\tat={}", esc(id), esc(text), esc(user), now()))
+}
+
+/// An entry's information (all of it: the newest written wins).
+pub fn set_info(scope: Scope, dir: &Path, id: &str, info: &Info, user: &str) -> Result<(), String> {
+    let mut line = format!("info\tid={}", esc(id));
+    for (k, _, v) in info.fields() {
+        line += &format!("\t{k}={}", esc(v));
+    }
+    line += &format!("\tby={}\tat={}", esc(user), now());
+    append(scope, dir, user, line)
 }
 
 #[cfg(test)]
@@ -292,7 +359,13 @@ mod tests {
         set_notes(Scope::Local, &lib, &a.id, "From the free music archive, CC0", "Sam").unwrap();
         let (items, _) = list(Scope::Local, &lib);
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].notes, "From the free music archive, CC0");
+        assert_eq!(items[0].info.notes, "From the free music archive, CC0");
+        // The information, every field (tabs and new lines too); a later
+        // note alone changes only the notes.
+        let info = Info { source: "freemusic.example/theme".into(), licence: "CC BY 4.0\nAttribution required".into(), credit: "Theme by Sam\tR.".into(), uses: "Any, no end".into(), notes: "Loud intro".into() };
+        // (In the same second as the note: the order written decides.)
+        set_info(Scope::Local, &lib, &a.id, &info, "Sam").unwrap();
+        assert_eq!(list(Scope::Local, &lib).0[0].info, info);
         remove(Scope::Local, &lib, &b.id, "Alex").unwrap();
         let (items, removed) = list(Scope::Local, &lib);
         assert_eq!(items.len(), 1);
@@ -301,6 +374,25 @@ mod tests {
         put_back(Scope::Local, &lib, &b.id, "Sam").unwrap();
         let (items, removed) = list(Scope::Local, &lib);
         assert_eq!((items.len(), removed.len()), (2, 0));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A library from before (in the offices folder) moves to its new place,
+    /// entries and copied files with it; one already there is left alone.
+    #[test]
+    fn an_earlier_global_library_moves_up() {
+        let d = tmp("move");
+        let (old, new) = (d.join("Offices").join("Library"), d.join("Library"));
+        let song = d.join("a.mp3");
+        std::fs::write(&song, b"x").unwrap();
+        add(Scope::Global, &old, &song, true, "Sam").unwrap();
+        move_old_library(&old, &new);
+        assert!(!old.exists());
+        let (items, _) = list(Scope::Global, &new);
+        assert!(items.len() == 1 && items[0].path(&new).is_file());
+        std::fs::create_dir_all(&old).unwrap();
+        move_old_library(&old, &new);
+        assert!(old.is_dir() && list(Scope::Global, &new).0.len() == 1, "nothing replaced");
         let _ = std::fs::remove_dir_all(&d);
     }
 

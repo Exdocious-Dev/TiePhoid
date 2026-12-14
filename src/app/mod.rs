@@ -53,6 +53,7 @@ pub mod install_dialog;
 pub mod libstore;
 pub mod merge;
 pub mod team;
+pub mod shelf;
 pub mod team_dialog;
 pub mod templates;
 pub mod safe_write;
@@ -1086,7 +1087,7 @@ impl Tiephoid {
                 }
                 continue;
             }
-            if self.install_dialog.is_some() || self.lib_prompt.is_some() || self.team_dialog.is_some() {
+            if self.install_dialog.is_some() || self.lib_prompt.is_some() || self.team_dialog.is_some() || self.editor.lib.shelf_ui.info.is_some() {
                 continue; // the Install dialog / library question reads its own keys
             }
             if self.ws_prompt.is_some() {
@@ -1238,6 +1239,7 @@ impl Tiephoid {
             || self.install_dialog.is_some()
             || self.lib_prompt.is_some()
             || self.team_dialog.is_some()
+            || self.editor.lib.shelf_ui.info.is_some()
             || self.browser.is_some()
             || (self.export_dialog.is_some() && !self.pop_windows)
             || (self.prefs_dialog.is_some() && !self.pop_windows)
@@ -1415,6 +1417,30 @@ impl Tiephoid {
                     ui.icon(Rect::new(g.x + 4 * s, g.y, g.h, g.h).shrink(4 * s), Icon::Film, th.text);
                     ui.text_left(Rect::new(g.x + g.h + 2 * s, g.y, g.w - g.h, g.h), &name, th.text);
                 }
+            }
+        }
+
+        // --- a file dragged from the Global / Local library -----------------------
+        if let Some(mut fd) = self.editor.lib.shelf_ui.drag.clone() {
+            let (mx, my) = (self.input.mx, self.input.my);
+            if !fd.active && self.input.down[0] {
+                let (dx, dy) = (mx - fd.start.0, my - fd.start.1);
+                fd.active = dx * dx + dy * dy > (6 * s) * (6 * s);
+            }
+            if !self.input.down[0] || self.input.released[0] {
+                // Dropped elsewhere (the timeline takes it when it accepts it).
+                self.editor.lib.shelf_ui.drag = None;
+            } else {
+                if fd.active {
+                    ui.st.cursor = Cursor::Move;
+                    let w = ui.measure(&fd.name) + 34 * s;
+                    let g = Rect::new(mx + 12 * s, my + 10 * s, w, m.tab_h);
+                    ui.c.fill_round_rect(Rect::new(g.x + 2 * s, g.y + 2 * s, g.w, g.h), 3 * s, with_alpha(0, 100));
+                    ui.c.fill_round_rect(g, 3 * s, with_alpha(th.accent, 235));
+                    ui.icon(Rect::new(g.x + 4 * s, g.y, g.h, g.h).shrink(4 * s), Icon::Wave, th.text);
+                    ui.text_left(Rect::new(g.x + g.h + 2 * s, g.y, g.w - g.h, g.h), &fd.name, th.on_accent);
+                }
+                self.editor.lib.shelf_ui.drag = Some(fd);
             }
         }
 
@@ -1808,7 +1834,7 @@ impl Tiephoid {
                             self.status = msg;
                             self.ws_prompt = None;
                             self.tpl_prompt = None;
-                            self.editor.lib.shelf_cache = None;
+                            self.editor.lib.shelf_ui.cache = None;
                         }
                         Err(e) => *err = e,
                     }
@@ -1847,6 +1873,15 @@ impl Tiephoid {
             ui.blocked = was;
         } else if self.team_dialog.is_some() {
             self.team_dialog = None; // the episode was closed
+        }
+        // A library entry's Info and notes.
+        if self.editor.lib.shelf_ui.info.is_some() {
+            let was = ui.blocked;
+            ui.blocked = false;
+            if let Some(msg) = shelf::draw_info(&mut ui, &mut self.editor) {
+                self.status = msg;
+            }
+            ui.blocked = was;
         }
         // Music just imported: keep any of it in a library?
         if self.lib_prompt.is_some() {
@@ -2192,6 +2227,7 @@ impl Tiephoid {
                 || self.editor.audio.loading()
                 || self.editor.video.busy()
                 || self.editor.lib.posters.busy()
+                || self.editor.lib.shelf_ui.looks.busy()
                 || meters_live
                 || self.export_dialog.is_some()
                 || self.export_bg.is_some()
@@ -3988,6 +4024,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A library file goes straight onto the timeline: dropped there (imported,
+    /// then placed where it was dropped) or put at the end from its menu.
+    #[test]
+    fn library_files_go_straight_onto_the_timeline() {
+        let dir = scratch("lib-use");
+        let wav = dir.join("Bell.wav");
+        crate::app::speech_prep::write_wav_mono_16k(&wav, &vec![0.1; 16000]).unwrap();
+        let mut app = app_with_edit();
+        app.apply(Action::UseFilesAt(vec![wav.clone()], 300, 400));
+        let id = app.editor.media.iter().find(|m| m.info.path == wav).map(|m| m.id).expect("imported");
+        assert_eq!(app.editor.dropped.clone(), Some((vec![id], 300, 400)), "placed by the timeline at the drop");
+        app.editor.dropped = None;
+        assert!(!app.editor.clips.iter().any(|c| c.media == id));
+        app.apply(Action::UseFilesAtEnd(vec![wav.clone()]));
+        let end = app.editor.clips.iter().filter(|c| c.media != id).map(|c| c.end()).fold(0.0, f64::max);
+        let c = app.editor.clips.iter().find(|c| c.media == id).expect("put on the timeline");
+        assert!((c.start - end).abs() < 1e-6, "at the end: {} vs {end}", c.start);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The Colour tab keeps its picture in view: the settings scroll in a box
     /// of their own, and the panel itself doesn't scroll (the picture with it).
     #[test]
@@ -5036,10 +5092,57 @@ mod tests {
                 d.set_page(page);
                 app.prefs_dialog = Some(d);
             }
+            // TIEPHOID_SHOT_SHELF=1: the Global library with a sound, a picture, a
+            // title and a missing video (=info: with the Info dialog open).
+            let shelf = std::env::var("TIEPHOID_SHOT_SHELF").ok();
+            if shelf.is_some() {
+                let src = scratch("shot-shelf");
+                if let Some(g) = libstore::global_dir() {
+                    let _ = std::fs::remove_dir_all(&g);
+                }
+                let wav = src.join("Morning bells.wav");
+                let pcm: Vec<f32> = (0..48000).map(|i| (i as f32 * 0.05).sin() * (1.0 - i as f32 / 48000.0) * 0.8).collect();
+                crate::app::speech_prep::write_wav_mono_16k(&wav, &pcm).unwrap();
+                let png = src.join("Sunset.png");
+                let px: Vec<u32> = (0..320 * 180).map(|i| { let (x, y) = (i % 320, i / 320); 0xFF00_0000 | ((255 - y) << 16) | ((120 + x / 4) << 8) | (60 + y / 2) }).collect();
+                std::fs::write(&png, crate::media::png_enc::encode_rgba(&px, 320, 180)).unwrap();
+                let title = src.join("Opening.tietitle");
+                std::fs::write(&title, "x").unwrap();
+                let video = src.join("Interview.mp4");
+                let g = libstore::global_dir().unwrap();
+                for f in [&wav, &png, &title] {
+                    libstore::add(libstore::Scope::Global, &g, f, true, "Sam").unwrap();
+                }
+                std::fs::write(&video, "x").unwrap();
+                let v = libstore::add(libstore::Scope::Global, &g, &video, false, "Sam").unwrap();
+                let _ = std::fs::remove_file(&video);
+                let (items, _) = libstore::list(libstore::Scope::Global, &g);
+                let info = libstore::Info { source: "Recorded at the harbour".into(), licence: "CC0 1.0: no rights reserved
+No credit needed".into(), credit: "Bells: Sam".into(), uses: "Anywhere, no end date".into(), notes: String::new() };
+                libstore::set_info(libstore::Scope::Global, &g, &items[0].id, &info, "Sam").unwrap();
+                let _ = v;
+                app.dock.show(crate::app::panels::PanelId::MediaLibrary);
+                app.editor.lib.shelf = true;
+                app.editor.lib.scope = Some(libstore::Scope::Global);
+                if shelf.as_deref() == Some("info") {
+                    let (items, _) = libstore::list(libstore::Scope::Global, &g);
+                    app.editor.lib.shelf_ui.info = Some(shelf::InfoDialog::new(items[0].clone(), libstore::Scope::Global, g.clone(), 3.0));
+                }
+            }
             app.on_event(Event::Resize);
             let mut c = Canvas::new(1440, 860);
             app.frame(&mut c);
             app.frame(&mut c);
+            if shelf.is_some() {
+                for _ in 0..200 {
+                    if !app.editor.lib.shelf_ui.looks.busy() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                app.frame(&mut c);
+                app.frame(&mut c);
+            }
             let raw: Vec<u8> = c.pixels().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
             std::fs::write(path, raw).unwrap();
             app.export_dialog = None;
