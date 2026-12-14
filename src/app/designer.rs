@@ -1042,16 +1042,27 @@ impl Designer {
             }
             let (Some(a), Some(pc), Some(c)) = (shown.layers[j].anchor, rect_of(p), rect_of(j)) else { continue };
             let gap = a.gap * frame.h as f32 * ks.get(j).copied().unwrap_or(1.0);
-            let (spot, rest, own) = design::anchor_guide(pc, c, &a, gap);
+            let (_, rest, own) = design::anchor_guide(pc, c, &a, gap);
+            // The anchor point as it holds the layer: the gap in from the
+            // parent's edge (outside: out from it), where the layer's point sits.
+            let spot = own;
             let (dx, dy) = (c[0] - rest[0], c[1] - rest[1]);
             let now = (own.0 + dx, own.1 + dy);
             let col = if strong { th.orange } else { with_alpha(th.orange, 130) };
             if strong {
-                // The parent's anchor points (outside: only its edges).
+                // Where the gap puts the anchor points: a dotted box the gap in
+                // from the parent's edges (outside: out from them), its points on it.
+                if gap >= 1.0 {
+                    let g = if a.outside { -gap } else { gap };
+                    let r = Rect::new(frame.x + (pc[0] + g).round() as i32, frame.y + (pc[1] + g).round() as i32, (pc[2] - 2.0 * g).round() as i32, (pc[3] - 2.0 * g).round() as i32);
+                    dashed_rect(ui, r, 2 * s, with_alpha(th.orange, 110));
+                }
+                // The parent's anchor points (outside: only its edges), each
+                // where a layer anchored to it would have its own point.
                 for k in (0..9u8).filter(|k| !a.outside || *k != 4) {
-                    let q = (pc[0] + pc[2] * (k % 3) as f32 / 2.0, pc[1] + pc[3] * (k / 3) as f32 / 2.0);
-                    let (x, y) = at(q);
-                    ui.c.fill_rect(Rect::new(x - s, y - s, 2 * s + 1, 2 * s + 1), with_alpha(th.orange, 150));
+                    let ak = design::Anchor { point: k, ..a };
+                    let (x, y) = at(design::anchor_guide(pc, c, &ak, gap).2);
+                    ui.c.fill_rect(Rect::new(x - s, y - s, 2 * s + 1, 2 * s + 1), with_alpha(th.orange, 170));
                 }
             }
             let moved = dx.abs() >= 1.0 || dy.abs() >= 1.0;
