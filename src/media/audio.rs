@@ -47,28 +47,43 @@ impl SpeechSum {
         SpeechSum { hp: crate::app::audiofx::Biquad::new(true, 200.0, r), lp: crate::app::audiofx::Biquad::new(false, 3800.0, r), b0, sums: Vec::new() }
     }
 
-    #[inline]
-    fn add(&mut self, f: i64, l: i16, r: i16) {
-        let m = (l as f32 + r as f32) * (0.5 / 32768.0);
-        let v = self.lp.run(self.hp.run(m)) as f64;
-        if f < 0 {
-            return;
+    /// Interleaved stereo frames `d`, the first being frame `f0`.
+    fn add_block(&mut self, f0: i64, d: &[i16]) {
+        let fr = d.as_chunks::<2>().0;
+        let (mut hp, mut lp) = (self.hp, self.lp);
+        let mut i = 0;
+        while i < fr.len() {
+            // Up to the end of this block (or to frame 0, before the stream).
+            let at = f0 + i as i64;
+            let (end, slot) = if at < 0 {
+                (((i as i64 - at) as usize).min(fr.len()), None)
+            } else {
+                let b = at as usize / SPEECH_BLOCK;
+                ((i + SPEECH_BLOCK - at as usize % SPEECH_BLOCK).min(fr.len()), b.checked_sub(self.b0))
+            };
+            let mut e = 0f64;
+            for x in &fr[i..end] {
+                let m = (x[0] as f32 + x[1] as f32) * (0.5 / 32768.0);
+                let v = lp.run(hp.run(m)) as f64;
+                e += v * v;
+            }
+            if let Some(b) = slot {
+                if self.sums.len() <= b {
+                    self.sums.resize(b + 1, (0.0, 0));
+                }
+                self.sums[b].0 += e;
+                self.sums[b].1 += (end - i) as u32;
+            }
+            i = end;
         }
-        let Some(b) = (f as usize / SPEECH_BLOCK).checked_sub(self.b0) else { return };
-        if self.sums.len() <= b {
-            self.sums.resize(b + 1, (0.0, 0));
-        }
-        self.sums[b].0 += v * v;
-        self.sums[b].1 += 1;
+        (self.hp, self.lp) = (hp, lp);
     }
 }
 
 /// K-weighted 100 ms steps of interleaved stereo samples held in memory.
 fn loud_of(d: &[i16], rate: u32) -> Vec<f32> {
     let mut k = super::loudness::KSum::new(rate, 0);
-    for (i, f) in d.as_chunks::<2>().0.iter().enumerate() {
-        k.add(i as i64, f[0], f[1]);
-    }
+    k.add_block(0, d);
     let step = super::loudness::step_frames(rate) as f64;
     k.sums.iter().map(|e| (e / step) as f32).collect()
 }
@@ -76,9 +91,7 @@ fn loud_of(d: &[i16], rate: u32) -> Vec<f32> {
 /// Speech levels of interleaved stereo samples held in memory.
 fn speech_of(d: &[i16], rate: u32) -> Vec<u8> {
     let mut s = SpeechSum::new(rate, 0);
-    for (i, f) in d.as_chunks::<2>().0.iter().enumerate() {
-        s.add(i as i64, f[0], f[1]);
-    }
+    s.add_block(0, d);
     s.sums.iter().map(|(e, n)| speech_code(e / (*n).max(1) as f64)).collect()
 }
 /// AAC packets per decoded chunk (1024 frames each: ~1.4 s at 48 kHz).
@@ -406,7 +419,7 @@ impl Packets {
         }
         let first = c * CHUNK;
         let last = ((c + 1) * CHUNK).min(self.starts.len());
-        let v = Arc::new(decode_range(self, first, last, |_, l, r| (l, r)).1);
+        let v = Arc::new(decode_range(self, first, last, true, |_, _| {}).1);
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
         cache.chunks.insert(c, v.clone());
         cache.order.retain(|x| *x != c);
@@ -425,12 +438,13 @@ fn to_i16(v: f32) -> i16 {
 
 /// Decode packets [first, last) (primed with the packets before `first`, see
 /// `prime_from`). Returns the frame position of `first` and its samples as
-/// interleaved stereo i16; `each` sees every output frame (frame index, l, r).
-fn decode_range(p: &Packets, first: usize, last: usize, mut each: impl FnMut(i64, i16, i16) -> (i16, i16)) -> (i64, Vec<i16>) {
+/// interleaved stereo i16 (none unless `keep`); `each` sees every packet's
+/// samples (its first frame, interleaved stereo).
+fn decode_range(p: &Packets, first: usize, last: usize, keep: bool, mut each: impl FnMut(i64, &[i16])) -> (i64, Vec<i16>) {
     let start = p.starts[first];
-    let mut out = Vec::with_capacity((last - first) * p.kind.nominal() as usize * 2);
+    let mut out = Vec::with_capacity(if keep { (last - first) * p.kind.nominal() as usize * 2 } else { 0 });
     let Some(mut dec) = Dec::new(&p.kind) else { return (start, out) };
-    let (mut raw, mut st) = (Vec::new(), Vec::new());
+    let (mut raw, mut st, mut pk) = (Vec::new(), Vec::new(), Vec::new());
     for k in p.prime_from(first)..first {
         st.clear();
         let _ = dec.decode(&p.packet(k), &mut raw, &mut st); // priming only: its output is dropped
@@ -446,6 +460,12 @@ fn decode_range(p: &Packets, first: usize, last: usize, mut each: impl FnMut(i64
             st.clear();
             st.resize(n.max(0) as usize * 2, 0.0);
         }
+        pk.clear();
+        pk.extend(st.iter().map(|v| to_i16(*v)));
+        each(p.starts[k], &pk);
+        if !keep {
+            continue;
+        }
         // Keep the contiguous layout: packet k starts at starts[k].
         let at = p.starts[k] - start;
         let need = (at as usize + st.len() / 2) * 2;
@@ -454,11 +474,7 @@ fn decode_range(p: &Packets, first: usize, last: usize, mut each: impl FnMut(i64
         }
         out.truncate(at as usize * 2);
         out.reserve(need.saturating_sub(out.len()));
-        for (i, f) in st.as_chunks::<2>().0.iter().enumerate() {
-            let (l, r) = each(p.starts[k] + i as i64, to_i16(f[0]), to_i16(f[1]));
-            out.push(l);
-            out.push(r);
-        }
+        out.extend_from_slice(&pk);
     }
     (start, out)
 }
@@ -755,7 +771,7 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
 
     if rate != out_rate {
         // Rare: decode everything, resample, keep in memory.
-        let (start, s) = decode_range(&packets, 0, packets.starts.len(), |_, l, r| (l, r));
+        let (start, s) = decode_range(&packets, 0, packets.starts.len(), true, |_, _| {});
         if packets.enhanced.load(Ordering::Relaxed) {
             return Err(super::MediaError(super::ac3::ENHANCED_COUPLING.into()));
         }
@@ -795,19 +811,21 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
                             break;
                         }
                         let e = (k + CHUNK).min(last);
-                        decode_range(packets, k, e, |f, l, r| {
-                            if f >= 0 {
-                                let b = f as usize / PEAK_BLOCK - b0;
-                                if local.len() <= b {
-                                    local.resize(b + 1, 0);
+                        decode_range(packets, k, e, false, |f0, d| {
+                            for (i, x) in d.as_chunks::<2>().0.iter().enumerate() {
+                                let f = f0 + i as i64;
+                                if f >= 0 {
+                                    let b = f as usize / PEAK_BLOCK - b0;
+                                    if local.len() <= b {
+                                        local.resize(b + 1, 0);
+                                    }
+                                    let m = x[0].unsigned_abs().max(x[1].unsigned_abs()) as u32;
+                                    let v = ((m * 255 + 16383) / 32767).min(255) as u8;
+                                    local[b] = local[b].max(v);
                                 }
-                                let m = l.unsigned_abs().max(r.unsigned_abs()) as u32;
-                                let v = ((m * 255 + 16383) / 32767).min(255) as u8;
-                                local[b] = local[b].max(v);
                             }
-                            speech.add(f, l, r);
-                            loud.add(f, l, r);
-                            (l, r)
+                            speech.add_block(f0, d);
+                            loud.add_block(f0, d);
                         });
                         let total = done.fetch_add(e - k, Ordering::Relaxed) + (e - k);
                         progress.store(500 + (total.min(n) * 500 / n) as u32, Ordering::Relaxed);
@@ -1281,7 +1299,7 @@ mod tests {
         println!("compressed in memory: {:.1} MB (decoded would be {:.1} MB)", match &p.bytes { Bytes::Memory { data, .. } => data.len(), Bytes::File { .. } => 0 } as f64 / 1e6, pcm.frames() as f64 * 4.0 / 1e6);
         // reference: everything decoded in one go (first 60 s)
         let last = p.starts.partition_point(|s| *s < 60 * 48000).min(p.starts.len());
-        let (start, reference) = decode_range(p, 0, last, |_, l, r| (l, r));
+        let (start, reference) = decode_range(p, 0, last, true, |_, _| {});
         let ref_at = |f: i64| -> (i16, i16) {
             let i = (f - start) as usize * 2;
             (reference.get(i).copied().unwrap_or(0), reference.get(i + 1).copied().unwrap_or(0))

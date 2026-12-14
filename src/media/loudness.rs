@@ -71,28 +71,44 @@ impl KSum {
         KSum { f: [ch, ch], step: step_frames(rate), s0, sums: Vec::new() }
     }
 
-    #[inline]
-    pub fn add(&mut self, frame: i64, l: i16, r: i16) {
-        let mut e = 0.0f32;
-        for (fl, x) in self.f.iter_mut().zip([l, r]) {
-            let mut v = x as f32 / 32768.0;
-            for q in fl.iter_mut() {
-                let y = q[0] * v + q[5];
-                q[5] = q[1] * v - q[3] * y + q[6];
-                q[6] = q[2] * v - q[4] * y;
-                v = y;
+    /// Interleaved stereo frames `d`, the first being frame `f0`.
+    pub fn add_block(&mut self, f0: i64, d: &[i16]) {
+        let fr = d.as_chunks::<2>().0;
+        let mut f = self.f;
+        let mut i = 0;
+        while i < fr.len() {
+            // Up to the end of this step (or to frame 0, before the stream).
+            let at = f0 + i as i64;
+            let (end, slot) = if at < 0 {
+                (((i as i64 - at) as usize).min(fr.len()), None)
+            } else {
+                let s = at as usize / self.step;
+                ((i + self.step - at as usize % self.step).min(fr.len()), s.checked_sub(self.s0))
+            };
+            let mut e = 0f64;
+            for x in &fr[i..end] {
+                let mut sum = 0f32;
+                for (fl, x) in f.iter_mut().zip([x[0], x[1]]) {
+                    let mut v = x as f32 / 32768.0;
+                    for q in fl.iter_mut() {
+                        let y = q[0] * v + q[5];
+                        q[5] = q[1] * v - q[3] * y + q[6];
+                        q[6] = q[2] * v - q[4] * y;
+                        v = y;
+                    }
+                    sum += v * v;
+                }
+                e += sum as f64;
             }
-            e += v * v;
+            if let Some(s) = slot {
+                if self.sums.len() <= s {
+                    self.sums.resize(s + 1, 0.0);
+                }
+                self.sums[s] += e;
+            }
+            i = end;
         }
-        let e = e as f64;
-        if frame < 0 {
-            return;
-        }
-        let Some(s) = (frame as usize / self.step).checked_sub(self.s0) else { return };
-        if self.sums.len() <= s {
-            self.sums.resize(s + 1, 0.0);
-        }
-        self.sums[s] += e;
+        self.f = f;
     }
 }
 

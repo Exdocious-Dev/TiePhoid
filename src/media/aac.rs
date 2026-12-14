@@ -22,7 +22,12 @@ const INTENSITY_HCB: u8 = 15;
 /// child < 0 is a leaf encoding symbol `-(child + 1)`.
 struct Tree {
     nodes: Vec<[i32; 2]>,
+    /// The first FAST bits looked up at once: (symbol, length) for codes
+    /// that short; (node reached, 0) to go on bit by bit; (-1, 0) invalid.
+    fast: Vec<(i32, u8)>,
 }
+
+const FAST: u32 = 9;
 
 impl Tree {
     fn build(codes: &[u32], lens: &[u8]) -> Tree {
@@ -42,13 +47,38 @@ impl Tree {
                 }
             }
         }
-        Tree { nodes }
+        let fast = (0..1u32 << FAST)
+            .map(|p| {
+                let mut node = 0usize;
+                for i in 0..FAST {
+                    let next = nodes[node][((p >> (FAST - 1 - i)) & 1) as usize];
+                    if next < 0 {
+                        return (-next - 1, (i + 1) as u8);
+                    }
+                    if next == 0 {
+                        return (-1, 0);
+                    }
+                    node = next as usize;
+                }
+                (node as i32, 0)
+            })
+            .collect();
+        Tree { nodes, fast }
     }
 
     #[inline]
     fn decode(&self, r: &mut BitReader) -> Result<usize> {
-        let mut node = 0usize;
-        for _ in 0..32 {
+        let (v, len) = self.fast[r.peek(FAST) as usize];
+        if len > 0 {
+            r.skip(len as usize);
+            return Ok(v as usize);
+        }
+        if v < 0 {
+            return err("invalid Huffman code");
+        }
+        r.skip(FAST as usize);
+        let mut node = v as usize;
+        for _ in FAST..32 {
             let next = self.nodes[node][r.bit() as usize];
             if next < 0 {
                 return Ok((-next - 1) as usize);

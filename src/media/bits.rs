@@ -34,14 +34,27 @@ impl<'a> BitReader<'a> {
         v as u32
     }
 
+    /// The next `n` bits (n <= 32) without reading them; zeros past the end.
+    #[inline]
+    pub fn peek(&self, n: u32) -> u32 {
+        if n == 0 {
+            return 0;
+        }
+        let byte = self.pos >> 3;
+        let w = match self.data.get(byte..byte + 8) {
+            Some(b) => u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+            None => (0..8).fold(0u64, |w, i| (w << 8) | self.data.get(byte + i).copied().unwrap_or(0) as u64),
+        };
+        // At least 57 bits are left after the first (pos & 7).
+        ((w << (self.pos & 7)) >> (64 - n)) as u32
+    }
+
     /// f(n): read `n` bits (n <= 32) as an unsigned integer.
     #[inline]
     pub fn f(&mut self, n: u32) -> u32 {
-        let mut v: u64 = 0;
-        for _ in 0..n {
-            v = (v << 1) | self.bit() as u64;
-        }
-        v as u32
+        let v = self.peek(n);
+        self.pos += n as usize;
+        v
     }
 
     pub fn flag(&mut self) -> bool {
