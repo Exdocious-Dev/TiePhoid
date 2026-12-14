@@ -100,6 +100,8 @@ struct Tables {
     kbd_long: Vec<f32>,
     kbd_short: Vec<f32>,
     pow43: Vec<f32>,
+    /// The scalefactor gain 2^((sf - 100) / 4) for sf 0..=255.
+    gain: Vec<f32>,
 }
 
 fn bessel_i0(x: f64) -> f64 {
@@ -158,6 +160,7 @@ impl Tables {
             kbd_long: kbd(2048, 4.0),
             kbd_short: kbd(256, 6.0),
             pow43: (0..8192).map(|i| (i as f64).powf(4.0 / 3.0) as f32).collect(),
+            gain: (0..256).map(|s| 2f32.powf(0.25 * (s - 100) as f32)).collect(),
         }
     }
 }
@@ -591,12 +594,15 @@ impl AacDecoder {
                             c.spec[off + k] *= scale;
                         }
                     } else if cb != ZERO_HCB && cb < NOISE_HCB {
-                        let gain = 2f32.powf(0.25 * (c.sf[g][sfb] - 100) as f32);
-                        for k in lo..hi {
-                            let v = q[off + k];
+                        let gain = tb.gain[c.sf[g][sfb] as usize];
+                        for (o, &v) in c.spec[off + lo..off + hi].iter_mut().zip(&q[off + lo..off + hi]) {
                             let a = v.unsigned_abs() as usize;
-                            let m = if a < 8192 { tb.pow43[a] } else { (a as f32).powf(4.0 / 3.0) };
-                            c.spec[off + k] = if v < 0 { -m * gain } else { m * gain };
+                            let m = match tb.pow43.get(a) {
+                                Some(m) => *m,
+                                None => (a as f32).powf(4.0 / 3.0),
+                            };
+                            // the sign set from v's without a branch (signs are random)
+                            *o = f32::from_bits((m * gain).to_bits() | (v as u32 & 0x8000_0000));
                         }
                     }
                 }

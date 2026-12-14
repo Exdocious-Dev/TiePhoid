@@ -4,7 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Changed:** AAC sound decodes about a third faster (its inverse transform uses wide vector arithmetic where the processor has it), with the same output to the last bit.
+- **Changed:** AAC sound decodes about 40% faster (its inverse transform uses wide vector arithmetic where the processor has it; scaling without per-band powers or branches), with the same output to the last bit.
 - **Changed:** the first open of a long recording is quicker (a 3-hour file with five sound tracks: 21.5 s to 18 s): faster AAC unpacking (Huffman codes looked up 9 bits at a time, bit fields read at once) and the waveform's measuring done a packet at a time.
 - **Changed:** evening out loudness no longer decodes the clips again: their loudness steps are measured once when a file is first opened (and kept in the media cache). A 3-hour voice track: 21 s before, under a millisecond now, the same result.
 - **Changed:** finding quiet times no longer decodes the voice tracks again or reads the files: the speech levels are measured once with the waveform when a file is first opened (and kept in the media cache). 20 minutes of a voice track: 2.5 s of decoding and file reading before, under a millisecond now.
