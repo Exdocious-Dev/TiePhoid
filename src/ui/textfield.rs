@@ -28,6 +28,41 @@ pub struct TextField {
     pub top: usize,
     /// Hidden typing (a pass phrase): every character shows as a star.
     pub masked: bool,
+    /// An `area`'s lines lined up as they will look (by line: 0 left, 1
+    /// centre, 2 right, 3 justified; lines past the end: left). Empty: all left.
+    pub line_align: Vec<u8>,
+}
+
+/// Where each character of line `ls..le` starts, and the line's end, from
+/// the box's left edge: lined up by `align` (0 left, 1 centre, 2 right, 3
+/// spread to the width, unless it is the `last` line) in `w` pixels.
+fn line_xs(chars: &[char], ls: usize, le: usize, align: u8, last: bool, w: i32, s: i32) -> Vec<i32> {
+    let mut xs = Vec::with_capacity(le - ls + 1);
+    let mut buf = String::new();
+    xs.push(0);
+    for c in &chars[ls..le] {
+        buf.push(*c);
+        xs.push(font::measure(&buf, s));
+    }
+    let free = (w - xs.last().copied().unwrap_or(0) - 2 * s).max(0);
+    match align {
+        1 => xs.iter_mut().for_each(|x| *x += free / 2),
+        2 => xs.iter_mut().for_each(|x| *x += free),
+        3 if !last => {
+            let spaces = chars[ls..le].iter().filter(|c| **c == ' ').count() as i32;
+            if spaces > 0 {
+                let mut seen = 0;
+                for (k, x) in xs.iter_mut().enumerate() {
+                    *x += free * seen / spaces;
+                    if k < le - ls && chars[ls + k] == ' ' {
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    xs
 }
 
 impl TextField {
@@ -389,15 +424,19 @@ impl TextField {
                 starts.push(i + 1);
             }
         }
-        let width = |a: usize, b: usize, ui: &Ui| -> i32 { ui.measure(&chars[a..b].iter().collect::<String>()) };
+        let aligns = self.line_align.clone();
+        let xs_of = |chars: &[char], starts: &[usize], li: usize| -> Vec<i32> {
+            let ls = starts[li];
+            let le = starts.get(li + 1).map_or(chars.len(), |n| n - 1);
+            line_xs(chars, ls, le, aligns.get(li).copied().unwrap_or(0), li + 1 == starts.len(), inner.w, s)
+        };
         // Mouse: the line under the pointer, then the nearest caret place on it.
         if self.focused {
             let (mx, my) = (ui.inp.mx, ui.inp.my);
-            let pos_at = |ui: &Ui, top: usize| -> usize {
+            let pos_at = |_ui: &Ui, top: usize| -> usize {
                 let li = (top + ((my - inner.y).max(0) / lh) as usize).min(starts.len() - 1);
-                let ls = starts[li];
-                let le = starts.get(li + 1).map_or(chars.len(), |n| n - 1);
-                (ls..=le).min_by_key(|p| (width(ls, *p, ui) - (mx - inner.x)).abs()).unwrap_or(ls)
+                let xs = xs_of(&chars, &starts, li);
+                starts[li] + (0..xs.len()).min_by_key(|k| (xs[*k] - (mx - inner.x)).abs()).unwrap_or(0)
             };
             if ui.inp.pressed[0] && hovered {
                 let i = pos_at(ui, self.top);
@@ -455,6 +494,13 @@ impl TextField {
         ui.c.fill_round_rect(r, 4 * s, th.panel_alt);
         ui.outline(r, 4 * s, self.focused || hovered);
         ui.c.push_clip(inner);
+        // Lined-up lines: faint guides at the edges and the middle.
+        if self.line_align.iter().any(|a| *a > 0) {
+            let g = with_alpha(th.text_faint, 40);
+            for x in [inner.x, inner.x + inner.w / 2, inner.right() - 1] {
+                ui.c.fill_rect(Rect::new(x, inner.y, 1, inner.h), g);
+            }
+        }
         if chars.is_empty() && !self.focused {
             ui.text(inner.x, inner.y + s, hint, th.text_faint);
         }
@@ -463,19 +509,28 @@ impl TextField {
             let ls = starts[li];
             let le = starts.get(li + 1).map_or(chars.len(), |n| n - 1);
             let y = inner.y + (li - self.top) as i32 * lh;
-            let wd = |a: usize, b: usize| font::measure(&chars[a..b].iter().collect::<String>(), s);
+            let xs = xs_of(&chars, &starts, li);
+            let wd = |p: usize| xs[(p - ls).min(xs.len() - 1)];
             if let (true, Some((a, b))) = (self.focused, sel) {
                 let (sa, sb) = (a.max(ls), b.min(le));
                 if sa < sb || (a <= le && b > le) {
-                    let xa = wd(ls, sa.min(le));
-                    let xb = if b > le { wd(ls, le) + 4 * s } else { wd(ls, sb) };
+                    let xa = wd(sa.min(le));
+                    let xb = if b > le { wd(le) + 4 * s } else { wd(sb) };
                     ui.c.fill_rect(Rect::new(inner.x + xa, y, (xb - xa).max(0), lh), with_alpha(th.accent, 140));
                 }
             }
-            let line: String = chars[ls..le].iter().collect();
-            ui.text(inner.x, y + s, &line, th.text);
+            // Word by word (justified lines spread their spaces).
+            let mut k = ls;
+            while k < le {
+                let e = (k..le).find(|&j| chars[j] == ' ').unwrap_or(le);
+                if e > k {
+                    let word: String = chars[k..e].iter().collect();
+                    ui.text(inner.x + wd(k), y + s, &word, th.text);
+                }
+                k = e + 1;
+            }
             if self.focused && self.caret >= ls && self.caret <= le && caret_on(ui) {
-                let cx = wd(ls, self.caret);
+                let cx = wd(self.caret);
                 ui.c.fill_rect(Rect::new(inner.x + cx, y, s + s / 2, lh), th.text);
             }
         }
@@ -528,6 +583,25 @@ impl TextField {
 
 #[cfg(test)]
 mod tests {
+    /// The text box shows a line as it will be lined up: centred, right, and
+    /// justified (spread to both edges, except the last line).
+    #[test]
+    fn lines_are_shown_lined_up() {
+        let chars: Vec<char> = "ab cd ef".chars().collect();
+        let (w, s) = (400, 1);
+        let left = super::line_xs(&chars, 0, chars.len(), 0, false, w, s);
+        let end = *left.last().unwrap();
+        assert_eq!(left[0], 0);
+        let right = super::line_xs(&chars, 0, chars.len(), 2, false, w, s);
+        assert_eq!(*right.last().unwrap(), w - 2 * s, "right: ends at the edge");
+        let mid = super::line_xs(&chars, 0, chars.len(), 1, false, w, s);
+        assert_eq!(mid[0], (w - end - 2 * s) / 2, "centred");
+        let just = super::line_xs(&chars, 0, chars.len(), 3, false, w, s);
+        assert!(just[0] == 0 && *just.last().unwrap() == w - 2 * s, "justified: edge to edge {just:?}");
+        assert!(just.windows(2).all(|p| p[0] <= p[1]), "in order");
+        assert_eq!(super::line_xs(&chars, 0, chars.len(), 3, true, w, s), left, "the last line stays left");
+    }
+
     use super::*;
     use crate::platform::Mods;
 

@@ -3857,7 +3857,12 @@ mod tests {
         }
         // TIEPHOID_SHOT_DESIGNER=1: the Title designer (TIEPHOID_SHOT_ALT=1: Alt held).
         if std::env::var("TIEPHOID_SHOT_DESIGNER").is_ok() {
-            app.designer = Some(designer::Designer::new(None, design::builtin_presets()[1].clone()));
+            // =card: the Name card preset (a box with words placed in it), its name selected.
+            if std::env::var("TIEPHOID_SHOT_DESIGNER").as_deref() == Ok("card") {
+                app.designer = Some(designer::Designer::new(None, design::name_card()).at_start().shot_select(1));
+            } else {
+                app.designer = Some(designer::Designer::new(None, design::builtin_presets()[1].clone()));
+            }
             if std::env::var("TIEPHOID_SHOT_WORD").is_ok() {
                 if let Some(d) = app.designer.as_mut() {
                     d.shot_word();
