@@ -118,7 +118,8 @@ pub enum Action {
     /// Deletes an autosave file (crash-recovery data).
     DeleteAutosave(std::path::PathBuf),
     /// Deletes a custom title preset file.
-    DeleteTitlePreset(std::path::PathBuf),
+    /// A custom title's file; false: asks first.
+    DeleteTitlePreset(std::path::PathBuf, bool),
     /// Deletes a Quiet times preset of the user's own.
     DeleteQuietPreset(String),
     /// Deletes every proxy file on this PC.

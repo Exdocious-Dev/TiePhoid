@@ -1605,6 +1605,12 @@ impl Tiephoid {
             timeline_popups::draw_cuts_dropdown(&mut ui, &mut self.editor, &mut actions);
             ui.blocked = was;
         }
+        if self.editor.titles_menu.is_some() {
+            let was = ui.blocked;
+            ui.blocked = false;
+            titles_tab::draw_menu(&mut ui, &mut self.editor, &mut actions);
+            ui.blocked = was;
+        }
         if self.editor.lib.menu.is_some() || self.editor.lib.hl_menu.is_some() || self.editor.lib.shelf_ui.menu_open() {
             let was = ui.blocked;
             ui.blocked = false;
@@ -2515,8 +2521,7 @@ impl Tiephoid {
             }
             designer::DesignerUi::Notify(m) => self.status = m,
             designer::DesignerUi::Delete(p) => {
-                let what = format!("the title preset {}", design::file_name(&p.to_string_lossy()));
-                self.ask = Some(project_ops::Ask::Delete { what, then: Box::new(Action::DeleteTitlePreset(p)) });
+                self.apply(Action::DeleteTitlePreset(p, false));
             }
             designer::DesignerUi::PickPicture | designer::DesignerUi::PickSound => {
                 let kind = if matches!(res, designer::DesignerUi::PickSound) { "sound" } else { "png" };
@@ -3858,10 +3863,28 @@ mod tests {
         // TIEPHOID_SHOT_DESIGNER=1: the Title designer (TIEPHOID_SHOT_ALT=1: Alt held).
         if std::env::var("TIEPHOID_SHOT_DESIGNER").is_ok() {
             // =card: the Name card preset (a box with words placed in it), its name selected.
-            if std::env::var("TIEPHOID_SHOT_DESIGNER").as_deref() == Ok("card") {
+            // =<file>.tietitle: that title, its first text layer selected, at 3 s.
+            let which = std::env::var("TIEPHOID_SHOT_DESIGNER").unwrap_or_default();
+            if which.ends_with(".tietitle") {
+                let d = design::Design::from_text(&std::fs::read_to_string(&which).unwrap()).unwrap();
+                let first_text = d.layers.iter().position(|l| matches!(l.content, design::Content::Text { .. })).unwrap_or(0);
+                let mut dz = designer::Designer::new(None, d).shot_select(first_text);
+                dz.seek(3.0);
+                app.designer = Some(dz);
+            } else if which == "checklist" {
+                let d = design::checklist();
+                let first = d.layers.iter().position(|l| matches!(l.content, design::Content::Check { .. })).unwrap_or(0);
+                let mut dz = designer::Designer::new(None, d).shot_select(first);
+                dz.seek(3.4);
+                app.designer = Some(dz);
+            } else if which == "card" {
                 app.designer = Some(designer::Designer::new(None, design::name_card()).at_start().shot_select(1));
             } else {
                 app.designer = Some(designer::Designer::new(None, design::builtin_presets()[1].clone()));
+            }
+            // TIEPHOID_SHOT_SEL=<n>: layer n selected.
+            if let (Ok(n), Some(dz)) = (std::env::var("TIEPHOID_SHOT_SEL"), app.designer.take()) {
+                app.designer = Some(dz.shot_select(n.parse().unwrap_or(0)));
             }
             if std::env::var("TIEPHOID_SHOT_WORD").is_ok() {
                 if let Some(d) = app.designer.as_mut() {
@@ -4633,7 +4656,7 @@ mod tests {
         let p = prefs::config_dir().unwrap().join("ask-delete-test.tietitle");
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(&p, "x").unwrap();
-        app.apply(Action::ConfirmDelete("the test preset".into(), Box::new(Action::DeleteTitlePreset(p.clone()))));
+        app.apply(Action::ConfirmDelete("the test preset".into(), Box::new(Action::DeleteTitlePreset(p.clone(), true))));
         let q = app.ask.take().expect("asked");
         app.answer(q.clone(), 1);
         assert!(p.exists(), "Cancel keeps it");

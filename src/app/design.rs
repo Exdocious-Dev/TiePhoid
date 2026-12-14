@@ -131,6 +131,22 @@ pub enum Content {
         /// Sized to what is placed inside it, `pad` (a share of the frame height) all round.
         fit: bool,
         pad: f32,
+        /// (Not fitting:) what is placed inside it is made smaller when it
+        /// would stick out, to fit within `pad` of its edges.
+        squeeze: bool,
+    },
+    /// A tick box: empty, crossed (not done) or ticked (done), changing at
+    /// set times (a checklist of goals in a video).
+    Check {
+        /// Its side, a share of the frame height, at scale 1.
+        size: f32,
+        /// The box's fill and edge, the tick's and the cross's colours (0xAARRGGBB).
+        fill: u32,
+        edge: u32,
+        tick: u32,
+        cross: u32,
+        /// From each time on (sorted): 0 empty, 1 crossed, 2 ticked. Empty before the first.
+        marks: Vec<(f64, u8)>,
     },
     Picture {
         path: String,
@@ -363,16 +379,33 @@ impl Layer {
     }
 
     /// A box layer (a panel), `w` x `h` frame heights.
+    /// A tick box `size` (a share of the frame height) square, empty.
+    pub fn check(name: &str, size: f32) -> Layer {
+        let mut l = Layer::text(name, "", 0.1, 0);
+        l.content = Content::Check { size, fill: 0x9010_1418, edge: 0xFFFF_FFFF, tick: 0xFF39_E66A, cross: 0xFFFF_4A4A, marks: Vec::new() };
+        l
+    }
+
     pub fn shape(name: &str, w: f32, h: f32, fill: u32) -> Layer {
         let mut l = Layer::text(name, "", 0.1, 0);
-        l.content = Content::Shape { w, h, fill, outline: 0, outline_w: 0.004, round: 0.15, fit: false, pad: 0.02 };
+        l.content = Content::Shape { w, h, fill, outline: 0, outline_w: 0.004, round: 0.15, fit: false, pad: 0.02, squeeze: false };
         l
     }
 
     /// What it is called in lists: its label, else its words or picture.
+    /// The name typed for it (empty: none, or the automatic names older
+    /// versions gave: "Text", "Picture", "Box").
+    pub fn own_name(&self) -> &str {
+        let generic = matches!((self.name.trim(), &self.content), ("Text", Content::Text { .. }) | ("Picture", Content::Picture { .. }) | ("Box", Content::Shape { .. }) | ("Tick box", Content::Check { .. }));
+        if generic {
+            ""
+        } else {
+            &self.name
+        }
+    }
+
     pub fn label(&self) -> String {
-        let generic = matches!((self.name.trim(), &self.content), ("Text", Content::Text { .. }) | ("Picture", Content::Picture { .. }) | ("Box", Content::Shape { .. }));
-        if !self.name.trim().is_empty() && !generic {
+        if !self.own_name().is_empty() {
             return self.name.clone();
         }
         match &self.content {
@@ -382,6 +415,7 @@ impl Layer {
             }
             Content::Picture { path, .. } => file_name(path),
             Content::Shape { .. } => "Box".into(),
+            Content::Check { .. } => "Tick box".into(),
         }
     }
 
@@ -505,15 +539,71 @@ pub fn render_all(d: &Design, t: f64, w: i32, h: i32) -> Vec<Option<Placed>> {
         op[i] = st[i].opacity * po;
         hid[i] = d.layers[i].hidden || ph;
     }
+    // Boxes that squeeze what is in them: laid out, then again with what
+    // sticks out made smaller (a box inside another settles in a few goes).
+    let mut ks = vec![1.0f32; n];
+    let squeezers: Vec<usize> = order.iter().copied().filter(|&i| !hid[i] && matches!(d.layers[i].content, Content::Shape { fit: false, squeeze: true, .. })).collect();
+    for _ in 0..3 {
+        let mut out = lay_out(d, &par, &order, &st, &op, &hid, &ks, w, h);
+        let mut again = false;
+        for &i in &squeezers {
+            let (Some((_, c)), Content::Shape { pad, .. }) = (&out[i], &d.layers[i].content) else { continue };
+            let pad = pad * h as f32 * ks[i];
+            let Some(u) = union_within(d, &par, &out, i) else { continue };
+            let k = ((c[2] - 2.0 * pad).max(1.0) / u[2].max(1.0)).min((c[3] - 2.0 * pad).max(1.0) / u[3].max(1.0));
+            if k < 0.995 {
+                for j in (0..n).filter(|&j| d.is_within(j, i, &par)) {
+                    ks[j] *= k;
+                }
+                again = true;
+            }
+        }
+        if !again {
+            for i in 0..n {
+                if hid[i] || op[i] <= 0.003 {
+                    out[i] = None;
+                }
+            }
+            return out;
+        }
+    }
+    let mut out = lay_out(d, &par, &order, &st, &op, &hid, &ks, w, h);
+    for i in 0..n {
+        if hid[i] || op[i] <= 0.003 {
+            out[i] = None;
+        }
+    }
+    out
+}
+
+/// The box round the cores of everything placed in layer `i` (x, y, w, h).
+fn union_within(d: &Design, par: &[Option<usize>], out: &[Option<Placed>], i: usize) -> Option<[f32; 4]> {
+    let mut u: Option<[f32; 4]> = None;
+    for j in (0..out.len()).filter(|&j| j != i && d.is_within(j, i, par)) {
+        if let Some((_, c)) = &out[j] {
+            u = Some(u.map_or(*c, |u| {
+                let (x0, y0) = (u[0].min(c[0]), u[1].min(c[1]));
+                [x0, y0, (u[0] + u[2]).max(c[0] + c[2]) - x0, (u[1] + u[3]).max(c[1] + c[3]) - y0]
+            }));
+        }
+    }
+    u
+}
+
+/// Every layer drawn and placed, each `ks` times its size (squeezed into a box).
+#[allow(clippy::too_many_arguments)]
+fn lay_out(d: &Design, par: &[Option<usize>], order: &[usize], st: &[Key], op: &[f32], hid: &[bool], ks: &[f32], w: i32, h: i32) -> Vec<Option<Placed>> {
+    let n = d.layers.len();
     let fh = h as f32;
     // Drawn even when faded out (kept nearly clear): children need its box.
     let draw = |i: usize, size: Option<(f32, f32)>| {
         let mut k = st[i];
         k.opacity = op[i].max(0.004);
+        k.scale *= ks[i];
         render_placed(&d.layers[i], k, w, h, size)
     };
     let fit_pad = |i: usize| match d.layers[i].content {
-        Content::Shape { fit: true, pad, .. } => Some(pad * fh),
+        Content::Shape { fit: true, pad, .. } => Some(pad * fh * ks[i]),
         _ => None,
     };
     let mut out: Vec<Option<Placed>> = (0..n).map(|i| if hid[i] || fit_pad(i).is_some() { None } else { draw(i, None) }).collect();
@@ -525,42 +615,30 @@ pub fn render_all(d: &Design, t: f64, w: i32, h: i32) -> Vec<Option<Placed>> {
         for &i in &fits {
             out[i] = draw(i, Some(size[i]));
         }
-        place_children(d, &par, &order, &st, &mut out, w, h);
+        place_children(d, par, order, st, ks, &mut out, w, h);
         if round == 3 {
             break;
         }
         for &i in &fits {
             let pad = fit_pad(i).unwrap_or(0.0);
-            let mut u: Option<[f32; 4]> = None;
-            for j in (0..n).filter(|&j| j != i && d.is_within(j, i, &par)) {
-                if let Some((_, c)) = &out[j] {
-                    u = Some(u.map_or(*c, |u| {
-                        let (x0, y0) = (u[0].min(c[0]), u[1].min(c[1]));
-                        [x0, y0, (u[0] + u[2]).max(c[0] + c[2]) - x0, (u[1] + u[3]).max(c[1] + c[3]) - y0]
-                    }));
-                }
-            }
+            let u = union_within(d, par, &out, i);
             size[i] = u.map_or((2.0 * pad, 2.0 * pad), |u| (u[2] + 2.0 * pad, u[3] + 2.0 * pad));
-        }
-    }
-    for i in 0..n {
-        if hid[i] || op[i] <= 0.003 {
-            out[i] = None;
         }
     }
     out
 }
 
 /// Moves each layer placed by a parent to its place (parents first).
-fn place_children(d: &Design, par: &[Option<usize>], order: &[usize], st: &[Key], out: &mut [Option<Placed>], w: i32, h: i32) {
+#[allow(clippy::too_many_arguments)]
+fn place_children(d: &Design, par: &[Option<usize>], order: &[usize], st: &[Key], ks: &[f32], out: &mut [Option<Placed>], w: i32, h: i32) {
     let (fw, fh) = (w as f32, h as f32);
     for &i in order {
         let (Some(p), Some(a)) = (par[i], d.layers[i].anchor) else { continue };
         let Some(pc) = out[p].as_ref().map(|x| x.1) else { continue };
         let Some((patch, c)) = out[i].as_mut() else { continue };
-        let (tx, ty) = anchor_place(pc, c[2], c[3], a.point, a.outside, a.gap * fh);
+        let (tx, ty) = anchor_place(pc, c[2], c[3], a.point, a.outside, a.gap * fh * ks[i]);
         // Its keyframes nudge it from there.
-        let (dx, dy) = ((tx + st[i].x * fw - c[0]).round(), (ty + st[i].y * fh - c[1]).round());
+        let (dx, dy) = ((tx + st[i].x * fw * ks[i] - c[0]).round(), (ty + st[i].y * fh * ks[i] - c[1]).round());
         patch.x += dx as i32;
         patch.y += dy as i32;
         c[0] += dx;
@@ -826,6 +904,61 @@ fn render_placed(l: &Layer, st: Key, w: i32, h: i32, size: Option<(f32, f32)>) -
     Some((p, core))
 }
 
+/// A tick box's mark at `t` (0 empty, 1 crossed, 2 ticked) and how long it
+/// has shown (seconds; long ago before the first change).
+pub fn mark_at(marks: &[(f64, u8)], t: f64) -> (u8, f64) {
+    match marks.iter().rev().find(|m| m.0 <= t + 1e-9) {
+        Some(&(at, m)) => (m, t - at),
+        None => (0, 1e9),
+    }
+}
+
+/// A tick box `side` pixels square: a rounded box (fill, edge) and its mark
+/// (`ink`), which pops in over a fifth of a second after it changes.
+fn check_pixels(side: i32, fill: u32, edge: u32, ink: u32, mark: u8, since: f64, op: f32) -> Vec<u32> {
+    let s = side as f32;
+    let ew = (s * 0.09).max(1.0);
+    let mut px = shape_pixels(side, side, fill, edge, ew, 0.22, op);
+    if mark == 0 {
+        return px;
+    }
+    // Popping in: from small and faint to a touch past full size, then settling.
+    let p = (since / 0.2).clamp(0.0, 1.0) as f32;
+    // (Ease out with a little overshoot: 0 at the start, about 1.1 past the
+    // middle, 1 at the end.)
+    let back = 1.0 + 2.70158 * (p - 1.0).powi(3) + 1.70158 * (p - 1.0).powi(2);
+    let grow = 0.3 + 0.7 * back;
+    let fade = (p * 2.5).min(1.0);
+    let c = s / 2.0;
+    let at = |u: f32, v: f32| (c + (u - 0.5) * s * grow, c + (v - 0.5) * s * grow);
+    let segs: Vec<((f32, f32), (f32, f32))> = if mark == 2 {
+        vec![(at(0.24, 0.53), at(0.43, 0.72)), (at(0.43, 0.72), at(0.78, 0.30))]
+    } else {
+        vec![(at(0.29, 0.29), at(0.71, 0.71)), (at(0.71, 0.29), at(0.29, 0.71))]
+    };
+    let half = s * 0.065 * grow;
+    for y in 0..side {
+        for x in 0..side {
+            let q = (x as f32 + 0.5, y as f32 + 0.5);
+            let d = segs.iter().map(|&(a, b)| seg_dist(q, a, b)).fold(f32::MAX, f32::min) - half;
+            let a = cover(d);
+            if a > 0.0 {
+                over(&mut px[(y * side + x) as usize], ink | 0xFF00_0000, a * (ink >> 24) as f32 / 255.0 * op * fade);
+            }
+        }
+    }
+    px
+}
+
+/// Distance from `p` to the segment `a`-`b`.
+fn seg_dist(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = (dx * dx + dy * dy).max(1e-6);
+    let k = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
+    let (ex, ey) = (p.0 - a.0 - k * dx, p.1 - a.1 - k * dy);
+    (ex * ex + ey * ey).sqrt()
+}
+
 /// Coverage of a pixel at distance `d` from an edge (inside negative).
 fn cover(d: f32) -> f32 {
     (0.5 - d).clamp(0.0, 1.0)
@@ -969,6 +1102,16 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32, size: Option<(f32, f32)>) 
             let fill = if st.color != 0 { st.color } else { *fill };
             let px = shape_pixels(bw, bh, fill, *outline, outline_w * h as f32, *round, st.opacity);
             Some((Patch { x: (cx - bw as f32 / 2.0).round() as i32, y: (cy - bh as f32 / 2.0).round() as i32, w: bw, h: bh, px }, [0.0, 0.0, bw as f32, bh as f32]))
+        }
+        Content::Check { size, fill, edge, tick, cross, marks } => {
+            let side = (size * h as f32 * st.scale).max(2.0);
+            let bw = side.round() as i32;
+            if bw as i64 * bw as i64 > 40_000_000 {
+                return None;
+            }
+            let (mark, since) = mark_at(marks, st.t);
+            let px = check_pixels(bw, *fill, *edge, if mark == 2 { *tick } else { *cross }, mark, since, st.opacity);
+            Some((Patch { x: (cx - bw as f32 / 2.0).round() as i32, y: (cy - bw as f32 / 2.0).round() as i32, w: bw, h: bw, px }, [0.0, 0.0, bw as f32, bw as f32]))
         }
         Content::Picture { path, size, tint, flip, .. } => {
             let img = picture(path)?;
@@ -1321,6 +1464,56 @@ impl Design {
             .collect()
     }
 
+    /// Puts the layers in their order: each one right after what places it
+    /// (drawn behind what it holds, and above it in the list), keeping the
+    /// order among layers at the same level. Whether anything moved.
+    pub fn tidy(&mut self) -> bool {
+        let order = self.walk(false);
+        if order.iter().enumerate().all(|(k, &i)| k == i) {
+            return false;
+        }
+        let mut old: Vec<Option<Layer>> = std::mem::take(&mut self.layers).into_iter().map(Some).collect();
+        self.layers = order.iter().filter_map(|&i| old[i].take()).collect();
+        true
+    }
+
+    /// The layer list's order: the front one at the top, each layer followed
+    /// by what it holds (indented under it).
+    pub fn list_order(&self) -> Vec<usize> {
+        self.walk(true)
+    }
+
+    /// Every layer once: each followed by what it holds; at each level in
+    /// their order (`front_first`: the other way round).
+    fn walk(&self, front_first: bool) -> Vec<usize> {
+        let par = self.parents();
+        let n = self.layers.len();
+        let mut kids: Vec<Vec<usize>> = vec![Vec::new(); n];
+        let mut roots = Vec::new();
+        for (i, p) in par.iter().enumerate() {
+            match p {
+                Some(p) => kids[*p].push(i),
+                None => roots.push(i),
+            }
+        }
+        if front_first {
+            roots.reverse();
+            kids.iter_mut().for_each(|k| k.reverse());
+        }
+        let mut order = Vec::with_capacity(n);
+        let mut seen = vec![false; n];
+        let mut stack: Vec<usize> = roots.into_iter().rev().collect();
+        while let Some(i) = stack.pop() {
+            if std::mem::replace(&mut seen[i], true) {
+                continue;
+            }
+            order.push(i);
+            stack.extend(kids[i].iter().rev());
+        }
+        order.extend((0..n).filter(|&i| !seen[i]));
+        order
+    }
+
     /// How many parents up a layer has.
     pub fn depth(&self, i: usize, par: &[Option<usize>]) -> usize {
         let mut d = 0;
@@ -1412,10 +1605,18 @@ impl Design {
                     }
                     o += &format!("words={}\nfont={}\nsize={size}\ncolor={color:08X}\noutline={outline:08X} {outline_w}\nshadow={}\ninner={}\nbox={boxed:08X}\nbold={}\nalign={align}\n", esc(text), esc(font), shadow.to_text(), inner.to_text(), *bold as u8);
                 }
-                Content::Shape { w, h, fill, outline, outline_w, round, fit, pad } => {
+                Content::Shape { w, h, fill, outline, outline_w, round, fit, pad, squeeze } => {
                     o += &format!("shape={}\nbox_size={w} {h}\nfill={fill:08X}\nedge={outline:08X} {outline_w}\nround={round}\n", esc(&l.name));
                     if *fit {
                         o += &format!("fit={pad}\n");
+                    } else if *squeeze {
+                        o += &format!("squeeze={pad}\n");
+                    }
+                }
+                Content::Check { size, fill, edge, tick, cross, marks } => {
+                    o += &format!("check={}\ncheck_size={size}\ncheck_colors={fill:08X} {edge:08X} {tick:08X} {cross:08X}\n", esc(&l.name));
+                    if !marks.is_empty() {
+                        o += &format!("marks={}\n", marks.iter().map(|(t, m)| format!("{t}:{m}")).collect::<Vec<_>>().join(","));
                     }
                 }
                 Content::Picture { path, size, tint, flip, stretch } => {
@@ -1487,6 +1688,11 @@ impl Design {
                     l.keys.clear();
                     d.layers.push(l);
                 }
+                ("check", _) => {
+                    let mut l = Layer::check(&unesc(v), 0.05);
+                    l.keys.clear();
+                    d.layers.push(l);
+                }
                 ("id", Some(l)) => l.id = v.parse().unwrap_or(0),
                 ("hidden", Some(l)) => l.hidden = v == "1",
                 ("locked", Some(l)) => l.locked = v == "1",
@@ -1534,7 +1740,27 @@ impl Design {
                         "align" => *align = v.parse().unwrap_or(1u8).min(3),
                         _ => {}
                     },
-                    Content::Shape { w, h, fill, outline, outline_w, round, fit, pad } => match k {
+                    Content::Check { size, fill, edge, tick, cross, marks } => match k {
+                        "check_size" => *size = v.parse().unwrap_or(0.05f32).clamp(0.002, 2.0),
+                        "check_colors" => {
+                            let c: Vec<u32> = v.split(' ').filter_map(|x| u32::from_str_radix(x, 16).ok()).collect();
+                            if let [a, b, c, e] = c[..] {
+                                (*fill, *edge, *tick, *cross) = (a, b, c, e);
+                            }
+                        }
+                        "marks" => {
+                            *marks = v
+                                .split(',')
+                                .filter_map(|m| {
+                                    let (t, s) = m.split_once(':')?;
+                                    Some((t.parse::<f64>().ok()?.max(0.0), s.parse::<u8>().ok()?.min(2)))
+                                })
+                                .collect();
+                            marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        }
+                        _ => {}
+                    },
+                    Content::Shape { w, h, fill, outline, outline_w, round, fit, pad, squeeze } => match k {
                         "box_size" => {
                             let (a, b) = v.split_once(' ').unwrap_or((v, v));
                             *w = a.parse().unwrap_or(0.4f32).clamp(0.002, 4.0);
@@ -1549,6 +1775,10 @@ impl Design {
                         "round" => *round = v.parse().unwrap_or(0.0f32).clamp(0.0, 0.5),
                         "fit" => {
                             *fit = true;
+                            *pad = v.parse().unwrap_or(0.02f32).clamp(0.0, 1.0);
+                        }
+                        "squeeze" => {
+                            *squeeze = true;
                             *pad = v.parse().unwrap_or(0.02f32).clamp(0.0, 1.0);
                         }
                         _ => {}
@@ -1572,6 +1802,7 @@ impl Design {
             l.keys.sort_by(|a, b| a.t.total_cmp(&b.t));
         }
         d.give_ids();
+        d.tidy();
         Some(d)
     }
 }
@@ -1695,6 +1926,7 @@ pub fn builtin_presets() -> Vec<Design> {
             layers: vec![text("@yourname", 0.04, 0xFFFF_FFFF, 0, 0x9000_0000, vec![key(0.0, 0.88, 0.08, 1.0, 0.0, Ease::Linear), key(0.4, 0.88, 0.08, 1.0, 1.0, Ease::Linear), key(3.6, 0.88, 0.08, 1.0, 1.0, Ease::Linear), key(4.0, 0.88, 0.08, 1.0, 0.0, Ease::Linear)])],
         },
         name_card(),
+        checklist(),
     ];
     for d in &mut all {
         d.give_ids();
@@ -1704,6 +1936,68 @@ pub fn builtin_presets() -> Vec<Design> {
 
 /// A name card: a rounded box that fits its words, the name in it and the
 /// role under the name, placed by the box (they slide in and fade with it).
+/// A checklist of goals: a box with a heading and three tick boxes with
+/// their words beside them (each row placed under the one before); the first
+/// is ticked, the second crossed, as the title plays.
+pub fn checklist() -> Design {
+    let at = |x: f32, y: f32| vec![Key { x, y, ..Key::default() }];
+    let mut card = Layer::shape("Card", 0.4, 0.3, 0xD80A_120E);
+    card.id = 1;
+    if let Content::Shape { outline, outline_w, round, fit, pad, .. } = &mut card.content {
+        *outline = 0xFF39_FF6A;
+        *outline_w = 0.003;
+        *round = 0.12;
+        *fit = true;
+        *pad = 0.03;
+    }
+    card.keys = vec![
+        Key { t: 0.0, x: -0.2, y: 0.32, ease: Ease::Out, ..Key::default() },
+        Key { t: 0.6, x: 0.2, y: 0.32, ..Key::default() },
+        Key { t: 5.4, x: 0.2, y: 0.32, ..Key::default() },
+        Key { t: 6.0, x: 0.2, y: 0.32, opacity: 0.0, ..Key::default() },
+    ];
+    let text = |id: u32, name: &str, words: &str, size: f32, to: u32, point: u8, outside: bool, gap: f32| {
+        let mut l = Layer::text(name, words, size, 0xFFFF_FFFF);
+        l.id = id;
+        l.anchor = Some(Anchor { to, point, outside, gap });
+        l.keys = at(0.0, 0.0);
+        if let Content::Text { align, shadow, bold, .. } = &mut l.content {
+            *align = 0;
+            shadow.on = false;
+            *bold = id == 2;
+        }
+        l
+    };
+    let check = |id: u32, to: u32, inside: bool, marks: Vec<(f64, u8)>| {
+        let mut l = Layer::check(&format!("Tick {}", (id - 1) / 2), 0.052);
+        l.id = id;
+        l.anchor = Some(Anchor { to, point: 6, outside: !inside, gap: 0.018 });
+        l.keys = at(0.0, 0.0);
+        if let Content::Check { marks: m, .. } = &mut l.content {
+            *m = marks;
+        }
+        l
+    };
+    // (In this order the list reads: tick 1, goal 1, tick 2, goal 2...)
+    let layers = vec![
+        card,
+        text(2, "Heading", "Goals", 0.065, 1, 0, false, 0.0),
+        check(3, 2, false, vec![(1.6, 2)]),
+        check(5, 3, false, vec![(3.0, 1)]),
+        check(7, 5, false, Vec::new()),
+        text(8, "Goal 3", "Find the secret room", 0.045, 7, 5, true, 0.018),
+        text(6, "Goal 2", "No deaths", 0.045, 5, 5, true, 0.018),
+        text(4, "Goal 1", "Beat the first boss", 0.045, 3, 5, true, 0.018),
+    ];
+    let mut d = Design { name: "Checklist".into(), len: 6.0, roll: 0.0, sounds: Vec::new(), layers };
+    // (The heading sits inside the card, at its top-left.)
+    if let Some(a) = d.layers[1].anchor.as_mut() {
+        a.gap = 0.0;
+    }
+    d.tidy();
+    d
+}
+
 pub fn name_card() -> Design {
     let key = |t: f64, x: f32, y: f32, opacity: f32, ease: Ease| Key { t, x, y, scale: 1.0, opacity, rot: 0.0, ease, color: 0, sx: 1.0, sy: 1.0 };
     let mut card = Layer::shape("Card", 0.5, 0.15, 0xE00A_120E);
@@ -1933,6 +2227,86 @@ mod tests {
         assert!(just[0].1 > left[0].1 + 50, "the first line spread out: {left:?} {just:?}");
         assert!((just[0].0 - left[0].0).abs() <= 2 && (just[0].1 - just[1].1).abs() <= 6, "edge to edge: {just:?}");
         assert_eq!(just[2], left[2], "the last line stays left");
+    }
+
+    /// A layer always comes right after what places it (behind what it holds,
+    /// above it in the list), whatever order a file has them in; the list shows
+    /// the front at the top with what each layer holds under it.
+    #[test]
+    fn layers_are_kept_in_their_tree_order() {
+        let src = "TIETITLE 1\nname=t\nlen=4\ntext=\nwords=Inside\nid=1\nanchor=2 4 in 0.02\nkey=0 0 0 1 1 linear 0 00000000 1 1\ntext=\nwords=On top\nid=3\nkey=0 0.5 0.2 1 1 linear 0 00000000 1 1\nshape=Panel\nbox_size=0.6 0.16\nid=2\nkey=0 0.5 0.5 1 1 linear 0 00000000 1 1\n";
+        let d = Design::from_text(src).unwrap();
+        let ids: Vec<u32> = d.layers.iter().map(|l| l.id).collect();
+        assert_eq!(ids, vec![3, 2, 1], "the box right before what is in it");
+        assert_eq!(d.list_order(), vec![1, 2, 0], "the box at the top, its text under it, then the one behind");
+        let c = checklist();
+        let names: Vec<String> = c.list_order().iter().map(|&i| c.layers[i].label()).collect();
+        assert_eq!(names, ["Card", "Heading", "Tick 1", "Goal 1", "Tick 2", "Goal 2", "Tick 3", "Goal 3"]);
+        let mut again = c.clone();
+        assert!(!again.tidy(), "already in order");
+    }
+
+    /// Tick boxes: empty before their first change, then what each change
+    /// says; drawn with a green tick or a red cross; saved and read back.
+    #[test]
+    fn tick_boxes_change_at_their_times() {
+        assert_eq!(mark_at(&[(1.0, 2), (2.0, 1)], 0.5).0, 0);
+        assert_eq!(mark_at(&[(1.0, 2), (2.0, 1)], 1.5), (2, 0.5));
+        assert_eq!(mark_at(&[(1.0, 2), (2.0, 1)], 9.0).0, 1);
+        let mut l = Layer::check("", 0.2);
+        if let Content::Check { marks, .. } = &mut l.content {
+            *marks = vec![(1.0, 2), (2.0, 1)];
+        }
+        l.keys = vec![Key { x: 0.5, y: 0.5, ..Key::default() }];
+        let ink = |t: f64| {
+            let p = render_layer(&l, t, 640, 360).unwrap();
+            let green = p.px.iter().filter(|&&c| (c >> 24) > 200 && (c >> 8 & 255) > 180 && (c >> 16 & 255) < 120).count();
+            let red = p.px.iter().filter(|&&c| (c >> 24) > 200 && (c >> 16 & 255) > 200 && (c >> 8 & 255) < 120).count();
+            (green, red)
+        };
+        assert_eq!(ink(0.5), (0, 0), "empty");
+        let (g, r) = ink(1.5);
+        assert!(g > 50 && r == 0, "ticked: {g} {r}");
+        let (g, r) = ink(2.5);
+        assert!(r > 50 && g == 0, "crossed: {g} {r}");
+        // Just after a change it is still popping in: less of it.
+        assert!(ink(1.03).0 < ink(1.5).0, "pops in");
+        let d = Design { name: "t".into(), len: 3.0, roll: 0.0, sounds: Vec::new(), layers: vec![l] };
+        assert_eq!(Design::from_text(&d.to_text()).unwrap(), {
+            let mut d = d.clone();
+            d.give_ids();
+            d
+        });
+    }
+
+    /// A box that squeezes what is in it: words too wide for it are made
+    /// smaller to fit inside its padding; a box that doesn't leaves them.
+    #[test]
+    fn a_squeezing_box_makes_what_is_in_it_fit() {
+        let mut d = Design { name: "t".into(), len: 3.0, roll: 0.0, sounds: Vec::new(), layers: Vec::new() };
+        let mut b = Layer::shape("", 0.3, 0.1, 0xFF00_0000);
+        b.id = 1;
+        b.keys = vec![Key { x: 0.5, y: 0.5, ..Key::default() }];
+        let mut t = Layer::text("", "A long line of words in a small box", 0.08, 0xFFFF_FFFF);
+        t.id = 2;
+        t.anchor = Some(Anchor { to: 1, point: 4, outside: false, gap: 0.0 });
+        t.keys = vec![Key { x: 0.0, y: 0.0, ..Key::default() }];
+        d.layers = vec![b, t];
+        let (w, h) = (1280, 720);
+        let loose = render_all(&d, 0.0, w, h)[1].as_ref().unwrap().1;
+        assert!(loose[2] > 0.3 * h as f32, "too wide for the box: {loose:?}");
+        if let Content::Shape { squeeze, pad, .. } = &mut d.layers[0].content {
+            *squeeze = true;
+            *pad = 0.01;
+        }
+        let all = render_all(&d, 0.0, w, h);
+        let (bx, tx) = (all[0].as_ref().unwrap().1, all[1].as_ref().unwrap().1);
+        let pad = 0.01 * h as f32;
+        assert!(tx[0] >= bx[0] + pad - 2.0 && tx[0] + tx[2] <= bx[0] + bx[2] - pad + 2.0, "inside across: {bx:?} {tx:?}");
+        assert!(tx[1] >= bx[1] + pad - 2.0 && tx[1] + tx[3] <= bx[1] + bx[3] - pad + 2.0, "inside down: {bx:?} {tx:?}");
+        assert!(((tx[0] + tx[2] / 2.0) - (bx[0] + bx[2] / 2.0)).abs() < 2.0, "still in the middle");
+        let back = Design::from_text(&d.to_text()).unwrap();
+        assert!(matches!(back.layers[0].content, Content::Shape { squeeze: true, fit: false, .. }), "saved");
     }
 
     /// A layer is called by its label; without one (or with the old automatic

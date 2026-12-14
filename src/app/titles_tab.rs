@@ -13,11 +13,11 @@ use crate::ui::{id, id_n, Ui};
 
 /// The presets: (your custom titles, the built-in ones: ready-made for videos
 /// first). Custom ones are read from disk at most every few seconds (not every frame).
-fn presets() -> (Vec<Design>, Vec<Design>) {
+fn presets() -> (Vec<(std::path::PathBuf, Design)>, Vec<Design>) {
     use std::cell::RefCell;
     use std::time::{Duration, Instant};
     thread_local! {
-        static CACHE: RefCell<Option<(Instant, Vec<Design>, Vec<Design>)>> = const { RefCell::new(None) };
+        static CACHE: RefCell<Option<(Instant, Vec<(std::path::PathBuf, Design)>, Vec<Design>)>> = const { RefCell::new(None) };
     }
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
@@ -26,7 +26,7 @@ fn presets() -> (Vec<Design>, Vec<Design>) {
                 return (mine.clone(), built.clone());
             }
         }
-        let mine: Vec<Design> = design::saved_presets().into_iter().map(|(_, d)| d).collect();
+        let mine = design::saved_presets();
         let mut built = design::template_presets();
         built.extend(design::builtin_presets());
         *c = Some((Instant::now(), mine.clone(), built.clone()));
@@ -69,6 +69,8 @@ pub fn titles_tab(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) 
     ui.vscroll(id("tt-bar"), list_full, &mut ed.titles_scroll, content, 40 * s);
     ui.c.push_clip(list);
     let mut yy = list.y - ed.titles_scroll;
+    let mine_paths: Vec<std::path::PathBuf> = mine.iter().map(|(p, _)| p.clone()).collect();
+    let mine: Vec<Design> = mine.into_iter().map(|(_, d)| d).collect();
     for (sec, (label, items)) in [("Custom", &mine), ("Built in", &built)].into_iter().enumerate() {
         let hr = Rect::new(list.x + pad, yy, list.w - 2 * pad, head_h);
         ui.text_left(hr, &format!("{label} ({})", items.len()), th.text_dim);
@@ -96,8 +98,13 @@ pub fn titles_tab(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) 
             if b.held && ui.inp.pressed[0] {
                 ed.title_new_drag = Some((Box::new(d.clone()), (ui.inp.mx, ui.inp.my), false));
             }
+            // Right-click: Edit, and Delete for your own.
+            if ui.hover(tr) && ui.inp.pressed[1] {
+                let path = if sec == 0 { mine_paths.get(i).cloned() } else { None };
+                ed.titles_menu = Some((ui.inp.mx, ui.inp.my, path, Box::new(d.clone()), true));
+            }
             let name = if d.name.is_empty() { format!("Title {}", i + 1) } else { d.name.clone() };
-            ui.tip(pic, &format!("{name} ({:.1} s): drag it onto the timeline. Shift: place freely; Ctrl: exactly there, nothing moves; Alt: make room", d.len));
+            ui.tip(pic, &format!("{name} ({:.1} s): drag it onto the timeline. Shift: place freely; Ctrl: exactly there, nothing moves; Alt: make room. Right-click: edit{}", d.len, if sec == 0 { " or delete it" } else { "" }));
             let ew = ui.measure("Edit") + 12 * s;
             let row = Rect::new(tr.x + 4 * s, pic.bottom() + 3 * s, tr.w - ew - 10 * s, rh);
             ui.c.push_clip(row);
@@ -114,8 +121,89 @@ pub fn titles_tab(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) 
     ui.c.pop_clip();
 }
 
+/// A title tile's right-click menu: Edit in the Title designer, and for your
+/// own, Delete (asks first).
+pub fn draw_menu(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
+    let Some((px, py, path, d, fresh)) = ed.titles_menu.take() else { return };
+    let mut entries = vec!["Edit in the Title designer...".to_string()];
+    if path.is_some() {
+        entries.push("Delete...".into());
+    }
+    let danger = path.as_ref().map(|_| 1);
+    let (choice, mr) = super::library::lib_menu(ui, px, py, &entries, danger, "tt-menu");
+    match choice {
+        Some(0) => out.push(Action::EditTitle(d)),
+        Some(_) => {
+            if let Some(p) = path {
+                out.push(Action::DeleteTitlePreset(p, false));
+            }
+        }
+        None => {
+            let (mx, my) = ui.mouse();
+            let away = (ui.inp.pressed[0] || ui.inp.pressed[1]) && !mr.contains(mx, my) && !fresh;
+            if !away && !ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape) {
+                ed.titles_menu = Some((px, py, path, d, false));
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A custom title's tile: right-click opens its menu, and Delete in it
+    /// asks to delete that title's file (a built-in one has no Delete).
+    #[test]
+    fn custom_titles_have_a_right_click_menu_with_delete() {
+        use crate::gfx::{Canvas, Rect};
+        use crate::ui::{theme::DARK, Input, Metrics, Ui, UiState};
+        let mut d = super::design::builtin_presets()[0].clone();
+        d.name = "Menu test title".into();
+        let path = super::design::save_preset(&d, "Menu test title").unwrap();
+        let mut ed = super::Editor::default();
+        let (mut st, mut inp) = (UiState::default(), Input { inside: true, ..Default::default() });
+        let mut c = Canvas::new(400, 900);
+        let mut out = Vec::new();
+        let mut frame = |ed: &mut super::Editor, st: &mut UiState, inp: &mut Input, out: &mut Vec<super::Action>| {
+            // (As the app does: with a menu open, the panel under it takes no clicks.)
+            let mut ui = Ui { c: &mut c, inp, st, th: &DARK, m: Metrics::new(1), blocked: ed.menu_open() };
+            super::titles_tab(&mut ui, ed, Rect::new(0, 0, 400, 900), out);
+            ui.blocked = false;
+            super::draw_menu(&mut ui, ed, out);
+            inp.end_frame();
+        };
+        frame(&mut ed, &mut st, &mut inp, &mut out);
+        let mut at = None;
+        'scan: for y in (60..400).step_by(8) {
+            for x in (20..380).step_by(40) {
+                (inp.mx, inp.my) = (x, y);
+                inp.pressed[1] = true;
+                frame(&mut ed, &mut st, &mut inp, &mut out);
+                if let Some((_, _, p, _, _)) = &ed.titles_menu {
+                    if p.as_deref() == Some(path.as_path()) {
+                        at = Some((x, y));
+                        break 'scan;
+                    }
+                    ed.titles_menu = None;
+                }
+            }
+        }
+        let (x, y) = at.expect("right-clicking the custom title opens its menu");
+        // Its second entry: Delete...
+        let rh = Metrics::new(1).row_h;
+        // (The menu stays inside the window: pushed left near its right edge.)
+        (inp.mx, inp.my) = (x.min(150) + 10, y + 4 + rh + rh / 2);
+        frame(&mut ed, &mut st, &mut inp, &mut out);
+        inp.pressed[0] = true;
+        inp.down[0] = true;
+        frame(&mut ed, &mut st, &mut inp, &mut out);
+        inp.down[0] = false;
+        inp.released[0] = true;
+        frame(&mut ed, &mut st, &mut inp, &mut out);
+        let _ = std::fs::remove_file(&path);
+        assert!(out.iter().any(|a| matches!(a, super::Action::DeleteTitlePreset(p, false) if *p == path)), "Delete asks to delete it: {out:?}");
+        assert!(ed.titles_menu.is_none(), "and the menu closed");
+    }
+
     #[test]
     fn presets_include_the_built_in_ones_and_drop_with_the_media_rules() {
         use crate::app::editor::Place;

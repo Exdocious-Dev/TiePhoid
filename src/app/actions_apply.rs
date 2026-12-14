@@ -474,7 +474,11 @@ impl Tiephoid {
                     self.status = format!("Deleted the autosave of {}", a.title());
                 }
             }
-            Action::DeleteTitlePreset(p) => {
+            Action::DeleteTitlePreset(p, false) => {
+                let what = format!("the custom title {}", design::file_name(&p.to_string_lossy()));
+                self.ask = Some(project_ops::Ask::Delete { what, then: Box::new(Action::DeleteTitlePreset(p, true)) });
+            }
+            Action::DeleteTitlePreset(p, true) => {
                 self.status = match std::fs::remove_file(&p) {
                     Ok(()) => format!("Deleted the preset {}", design::file_name(&p.to_string_lossy())),
                     Err(e) => format!("Couldn't delete the preset: {e}"),

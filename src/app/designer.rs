@@ -116,6 +116,10 @@ pub struct Designer {
     /// The presets' scroll, and their little pictures (by name and size).
     preset_scroll: i32,
     thumbs: std::collections::HashMap<(String, i32), Vec<u32>>,
+    /// A custom title card's right-click menu: where, its file, the title, opened this frame.
+    card_menu: Option<(i32, i32, std::path::PathBuf, Box<Design>, bool)>,
+    /// A message for the status bar.
+    note: Option<String>,
 }
 
 /// A drag on the stage: mouse and layer state at the press.
@@ -262,11 +266,29 @@ impl Designer {
             closed: [5u8, 6].into_iter().collect(),
             preset_scroll: 0,
             thumbs: std::collections::HashMap::new(),
+            card_menu: None,
+            note: None,
         };
         d.design.give_ids();
         d.name.set(&d.design.name);
+        d.retidy();
         d.load_text();
         d
+    }
+
+    /// Keeps the layers in their order (each right after what places it); the
+    /// selection and a dragged row stay on the same layers.
+    fn retidy(&mut self) {
+        let id_at = |d: &Design, i: Option<usize>| i.and_then(|i| d.layers.get(i)).map(|l| l.id);
+        let (sel, drag) = (id_at(&self.design, Some(self.sel)), id_at(&self.design, self.layer_drag));
+        if !self.design.tidy() {
+            return;
+        }
+        if let Some(i) = sel.and_then(|id| self.design.index_of(id)) {
+            self.sel = i;
+        }
+        self.layer_drag = drag.and_then(|id| self.design.index_of(id));
+        self.draft = None;
     }
 
     pub fn typing(&self) -> bool {
@@ -280,6 +302,12 @@ impl Designer {
 
     pub fn is_playing(&self) -> bool {
         self.playing.is_some()
+    }
+
+    /// Screenshots: the playhead at `t`.
+    #[cfg(test)]
+    pub fn seek(&mut self, t: f64) {
+        self.t = t;
     }
 
     /// Screenshots: layer `i` selected.
@@ -383,6 +411,7 @@ impl Designer {
                 }
             }
         }
+        self.retidy();
         let before = self.design.clone();
         // The colour wheel is on top: under it, nothing else takes the mouse.
         let was_blocked = ui.blocked;
@@ -498,6 +527,9 @@ impl Designer {
                     continue;
                 }
                 let (open, gone) = self.preset_card(ui, id_n("ds-mine", i), cr, d, Some(id_n("ds-mine-x", i)));
+                if ui.hover(cr) && ui.inp.pressed[1] {
+                    self.card_menu = Some((ui.inp.mx, ui.inp.my, p.clone(), Box::new(d.clone()), true));
+                }
                 if open {
                     load = Some(d.clone());
                 }
@@ -508,16 +540,7 @@ impl Designer {
         }
         ui.c.pop_clip();
         if let Some(d) = load {
-            // A preset brings its look and animation; the length stays if editing a title.
-            let len = self.design.len;
-            self.design = d;
-            if self.target.is_some() {
-                self.design.len = len;
-            }
-            self.sel = 0;
-            self.draft = None;
-            self.name.set(&self.design.name);
-            self.load_text();
+            self.load_preset(d);
         }
         if let Some(p) = del {
             res = DesignerUi::Delete(p); // the app asks first
@@ -568,7 +591,9 @@ impl Designer {
         ui.c.stroke_rect(safe, 1, with_alpha(0xFF_FFFF, 40));
         // The selected layer's box and handles; hook points (Alt shows them).
         let sel_box = patches.iter().find(|(i, _, _)| *i == self.sel && self.chosen).map(|(_, _, c)| *c);
-        let others: Vec<(f32, f32, f32, f32)> = patches.iter().filter(|(i, _, _)| *i != self.sel).map(|(_, _, c)| *c).collect();
+        // (Not what the selected layer holds: that moves with it, and hooking
+        // onto it while dragging made the layer jump back and forth.)
+        let others: Vec<(f32, f32, f32, f32)> = patches.iter().filter(|(i, _, _)| *i != self.sel && !(self.chosen && shown.is_within(*i, self.sel, &parents))).map(|(_, _, c)| *c).collect();
         let to_rect = |c: (f32, f32, f32, f32)| Rect::new(frame.x + c.0.round() as i32, frame.y + c.1.round() as i32, c.2.round() as i32, c.3.round() as i32);
         // The selected layer's parent (what it is placed by): outlined, with its name.
         if let (true, Some(p)) = (self.chosen, parents.get(self.sel).copied().flatten()) {
@@ -878,6 +903,25 @@ impl Designer {
         }
         self.draw_wheel(ui);
         self.wheel_fresh = false;
+        // A custom title card's right-click menu: start from it, or delete it.
+        if let Some((px, py, p, d, fresh)) = self.card_menu.take() {
+            let entries = ["Start from it".to_string(), "Delete...".to_string()];
+            let (choice, mr) = super::library::lib_menu(ui, px, py, &entries, Some(1), "ds-card-menu");
+            match choice {
+                Some(0) => self.load_preset(*d),
+                Some(_) => res = DesignerUi::Delete(p),
+                None => {
+                    let (mx, my) = ui.mouse();
+                    let away = (ui.inp.pressed[0] || ui.inp.pressed[1]) && !mr.contains(mx, my) && !fresh;
+                    if !away && !ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape) {
+                        self.card_menu = Some((px, py, p, d, false));
+                    }
+                }
+            }
+        }
+        if let (Some(m), DesignerUi::None) = (self.note.take(), &res) {
+            res = DesignerUi::Notify(m);
+        }
         // A change: one undo step for the whole drag / burst of typing (kept
         // once the mouse is up and nothing changed for a moment).
         if self.design != before {
@@ -891,6 +935,21 @@ impl Designer {
             }
         }
         res
+    }
+
+    /// Starts from preset `d`: its look and animation (the length stays when
+    /// editing a title on the timeline).
+    fn load_preset(&mut self, d: Design) {
+        let len = self.design.len;
+        self.design = d;
+        self.design.give_ids();
+        if self.target.is_some() {
+            self.design.len = len;
+        }
+        self.sel = 0;
+        self.draft = None;
+        self.name.set(&self.design.name);
+        self.load_text();
     }
 
     /// A preset's card: its picture (made once) and name. (Opened, delete
@@ -916,7 +975,7 @@ impl Designer {
         let mut gone = false;
         if let (Some(xid), true) = (del, b.hovered || ui.hover(r)) {
             let xr = Rect::new(img.right() - 20 * s, img.y + 3 * s, 17 * s, 17 * s);
-            ui.tip(xr, "Delete this preset of yours (asks first)");
+            ui.tip(xr, "Delete this title of yours (asks first; right-click works too)");
             if ui.button(xid, xr, "x") {
                 gone = true;
             }
@@ -1036,17 +1095,34 @@ impl Designer {
         self.load_text();
     }
 
-    /// Adds a box (a panel) behind the selected layer, in the lower part of the frame.
+    /// Adds a tick box at the top of the list, clear of the others, selected.
+    fn add_check(&mut self) {
+        let mut l = Layer::check("", 0.05);
+        let taken: Vec<(f32, f32)> = self.design.layers.iter().map(|o| o.state(self.t)).map(|k| (k.x, k.y)).collect();
+        let y = [0.5f32, 0.62, 0.38, 0.74, 0.26, 0.86, 0.14].into_iter().find(|y| !taken.iter().any(|(tx, ty)| (tx - 0.3).abs() < 0.05 && (ty - y).abs() < 0.06)).unwrap_or(0.5);
+        for k in &mut l.keys {
+            k.x = 0.3;
+            k.y = y;
+        }
+        self.design.layers.push(l);
+        self.design.give_ids();
+        self.sel = self.design.layers.len() - 1;
+        self.chosen = true;
+        self.draft = None;
+        self.load_text();
+    }
+
+    /// Adds a box (a panel) at the top of the list, in the lower part of the
+    /// frame (then a layer under it can be placed in it).
     fn add_box(&mut self) {
         let mut l = Layer::shape("", 0.6, 0.16, 0xD00A_120E);
         for k in &mut l.keys {
             k.x = 0.5;
             k.y = 0.78;
         }
-        let at = if self.chosen { self.sel.min(self.design.layers.len()) } else { 0 };
-        self.design.layers.insert(at, l);
+        self.design.layers.push(l);
         self.design.give_ids();
-        self.sel = at;
+        self.sel = self.design.layers.len() - 1;
         self.chosen = true;
         self.draft = None;
         self.load_text();
@@ -1109,7 +1185,12 @@ impl Designer {
         // Adding: text, a box, a picture (on the header's right).
         {
             let mut x = head.right();
-            for (k, label, tip) in [(2usize, "+ Picture", "A PNG or JPEG picture (logo, sticker, photo...); PNG transparency is kept"), (1, "+ Box", "A box: a panel to put text and pictures in (they can be placed inside it and follow it)"), (0, "+ Text", "Words (a new text layer)")] {
+            for (k, label, tip) in [
+                (2usize, "+ Picture", "A PNG or JPEG picture (logo, sticker, photo...); PNG transparency is kept"),
+                (3, "+ Tick", "A tick box: empty, a cross or a tick, changing as the title plays (a checklist of goals)"),
+                (1, "+ Box", "A box: a panel to put text and pictures in (they can be placed inside it and follow it)"),
+                (0, "+ Text", "Words (a new text layer)"),
+            ] {
                 let w = chip_w(ui, label);
                 x -= w;
                 let cr = Rect::new(x, head.y, w, rh);
@@ -1119,6 +1200,7 @@ impl Designer {
                     match k {
                         0 => self.add_text(),
                         1 => self.add_box(),
+                        3 => self.add_check(),
                         _ => *res = DesignerUi::PickPicture,
                     }
                 }
@@ -1126,6 +1208,7 @@ impl Designer {
         }
         let n = self.design.layers.len();
         let par = self.design.parents();
+        let rows_order = self.design.list_order();
         let shown_rows = (n as i32).clamp(3, 7);
         let list = Rect::new(r.x, head.bottom() + 4 * s, r.w, shown_rows * rh + 4 * s);
         ui.c.fill_round_rect(list, 4 * s, th.panel_alt);
@@ -1139,7 +1222,7 @@ impl Designer {
         let grip_w = 14 * s;
         let ib = rh - 4 * s;
         let mut toggle: Option<(usize, bool)> = None;
-        for (row_i, i) in (0..n).rev().enumerate() {
+        for (row_i, &i) in rows_order.iter().enumerate() {
             let rr = Rect::new(view.x, view.y + row_i as i32 * rh - self.layer_scroll, view.w, rh);
             if rr.bottom() < view.y || rr.y > view.bottom() {
                 continue;
@@ -1155,7 +1238,7 @@ impl Designer {
             // Grip: drag up or down to another level.
             let gr = Rect::new(rr.x, rr.y, grip_w, rh);
             let gb = ui.behave(id_n("ds-grip", i), gr);
-            ui.tip(gr, "Drag up or down to put this layer in front of or behind the others");
+            ui.tip(gr, "Drag up or down to put this layer in front of or behind the others at its level (what it holds goes with it)");
             if gb.hovered || self.layer_drag == Some(i) {
                 ui.st.cursor = crate::platform::Cursor::ResizeV;
             }
@@ -1217,22 +1300,25 @@ impl Designer {
                 }
             }
         }
-        // The dragged row follows the mouse: it moves to the level under it.
-        if let Some(i) = self.layer_drag {
+        // The dragged row follows the mouse: over another layer at its level
+        // (held by the same one), it goes in front of or behind it.
+        if let Some(i) = self.layer_drag.filter(|&i| i < n) {
             let row = ((ui.inp.my - view.y + self.layer_scroll).max(0) / rh.max(1)) as usize;
-            let target = n.saturating_sub(1).saturating_sub(row.min(n.saturating_sub(1)));
-            if target != i && i < n {
+            let j = rows_order[row.min(n - 1)];
+            let (ri, rj) = (rows_order.iter().position(|&k| k == i).unwrap_or(0), row.min(n - 1));
+            if j != i && par[j] == par[i] {
+                let (moved, over) = (self.design.layers[i].id, self.design.layers[j].id);
+                let sel_id = self.design.layers.get(self.sel).map(|l| l.id);
                 let l = self.design.layers.remove(i);
-                self.design.layers.insert(target, l);
-                // The selection stays on the same layer.
-                if self.sel == i {
-                    self.sel = target;
-                } else if i < self.sel && target >= self.sel {
-                    self.sel -= 1;
-                } else if i > self.sel && target <= self.sel {
-                    self.sel += 1;
+                let at = self.design.index_of(over).unwrap_or(0);
+                // Up the list: in front of it (after it); down: behind it.
+                self.design.layers.insert(if rj < ri { at + 1 } else { at }, l);
+                self.design.tidy();
+                self.layer_drag = self.design.index_of(moved);
+                if let Some(k) = sel_id.and_then(|id| self.design.index_of(id)) {
+                    self.sel = k;
                 }
-                self.layer_drag = Some(target);
+                self.draft = None;
             }
         }
         if let Some(i) = pick {
@@ -1276,6 +1362,7 @@ impl Designer {
             let cr = Rect::new(r.x, y, dr.x - r.x - 4 * s, rh);
             ui.c.push_clip(cr);
             ui.text_left(cr, &format!("{n} layer{}, the top one in front", if n == 1 { "" } else { "s" }), th.text_faint);
+            ui.tip(cr, "The top of the list is in front. A layer placed in another sits under it, indented, and in front of it; a layer can only go in one above it in the list.");
             ui.c.pop_clip();
         }
         y += rh + 8 * s;
@@ -1325,8 +1412,9 @@ impl Designer {
         y = ny;
         if open {
             // Its label (empty: named after its words or picture).
-            if self.label_for != Some(sel) || (!self.label.focused && self.label.text != self.design.layers[sel].name) {
-                self.label.set(&self.design.layers[sel].name);
+            let own = self.design.layers[sel].own_name().to_string();
+            if self.label_for != Some(sel) || (!self.label.focused && self.label.text != own) {
+                self.label.set(&own);
                 self.label_for = Some(sel);
             }
             ui.text_left(Rect::new(r.x, y, lw, rh), "Label", th.text_dim);
@@ -1338,7 +1426,7 @@ impl Designer {
             };
             ui.tip(fr, "Its name in the lists (empty: named after its words or picture). Double-click a layer in the list to type here.");
             self.label.ui(ui, fr, &auto);
-            if self.label.text != self.design.layers[sel].name {
+            if self.label.text != own {
                 self.design.layers[sel].name = self.label.text.clone();
             }
             y += rh + 6 * s;
@@ -1372,8 +1460,8 @@ impl Designer {
             }
             let par = self.design.parents();
             if let (Some(a), Some(p)) = (self.design.layers[sel].anchor, par[sel]) {
-                // Its parent: any layer not placed by this one.
-                let opts: Vec<usize> = (0..n).filter(|&j| j != sel && !self.design.is_within(j, sel, &par)).collect();
+                // Its parent: a layer above it in the list, not one it holds.
+                let opts = self.can_hold(sel);
                 let names: Vec<String> = opts.iter().map(|&j| self.design.layers[j].label()).collect();
                 let refs: Vec<&str> = names.iter().map(|x| x.as_str()).collect();
                 let cur = opts.iter().position(|&j| j == p).unwrap_or(0);
@@ -1384,6 +1472,7 @@ impl Designer {
                     if let Some(an) = self.design.layers[sel].anchor.as_mut() {
                         an.to = to;
                     }
+                    self.retidy();
                 }
                 y += rh + 6 * s;
                 // The nine points (outside: the middle one isn't a side).
@@ -1501,9 +1590,12 @@ impl Designer {
         let kind: u8 = match self.design.layers.get(sel).map(|l| &l.content) {
             Some(Content::Text { .. }) => 0,
             Some(Content::Shape { .. }) => 1,
+            Some(Content::Check { .. }) => 3,
             _ => 2,
         };
-        let (ny, open) = self.section(ui, r, y, 2 + kind, ["Text", "Box", "Picture"][kind as usize]);
+        let now = self.t;
+        let mut seek_to: Option<f64> = None;
+        let (ny, open) = self.section(ui, r, y, [2, 3, 4, 7][kind as usize], ["Text", "Box", "Picture", "Tick box"][kind as usize]);
         y = ny;
         if open {
             if let Some(l) = self.design.layers.get_mut(sel) {
@@ -1518,6 +1610,7 @@ impl Designer {
                                 a => a,
                             })
                             .collect();
+                        self.text.word_align = spans.iter().filter(|sp| sp.align < 3).map(|sp| (sp.a, sp.b, sp.align, sp.shift)).collect();
                         let lh = crate::gfx::font::line_height(s) + 2 * s;
                         let rows = (n_lines as i32 + 2).clamp(6, 16);
                         let box_h = rows * lh + 8 * s;
@@ -1571,16 +1664,37 @@ impl Designer {
                         }
                         y += rh + 6 * s;
                     }
-                    Content::Shape { w, h, fill, outline, outline_w, round, fit, pad } => {
-                        let fr = Rect::new(r.x, y, r.w, rh);
-                        ui.tip(fr, "The box grows and shrinks with what is placed inside it (its padding all round)");
-                        ui.checkbox(id("ds-fit"), fr, "Fit around what is inside it", fit);
+                    Content::Shape { w, h, fill, outline, outline_w, round, fit, pad, squeeze } => {
+                        // Its size: its own, round what is in it, or its own with what is in it made to fit.
+                        ui.text_left(Rect::new(r.x, y, lw, rh), "Size", th.text_dim);
+                        let mode = if *fit { 1 } else if *squeeze { 2 } else { 0 };
+                        let mut x = r.x + lw;
+                        for (k, label, tip) in [
+                            (0usize, "Its own", "Its own width and height"),
+                            (1, "Fits round", "It grows and shrinks with what is placed inside it (with its padding all round)"),
+                            (2, "Squeezes in", "Its own width and height; what is placed inside it is made smaller when it would stick out (keeping its padding)"),
+                        ] {
+                            let cw = chip_w(ui, label);
+                            if x + cw > r.right() && x > r.x + lw {
+                                x = r.x + lw;
+                                y += rh + 2 * s;
+                            }
+                            let cr = Rect::new(x, y, cw, rh);
+                            ui.tip(cr, tip);
+                            if chip(ui, id_n("ds-boxsize", k), cr, label, mode == k) {
+                                (*fit, *squeeze) = (k == 1, k == 2);
+                            }
+                            x += cw + 4 * s;
+                        }
                         y += rh + 4 * s;
-                        let rows: Vec<(usize, &str, String)> = if *fit {
-                            vec![(21, "Padding", format!("{:.1}%", *pad * 100.0))]
-                        } else {
-                            vec![(22, "Width", format!("{:.0}%", *w * 100.0)), (23, "Height", format!("{:.0}%", *h * 100.0))]
-                        };
+                        let mut rows: Vec<(usize, &str, String)> = Vec::new();
+                        if !*fit {
+                            rows.push((22, "Width", format!("{:.0}%", *w * 100.0)));
+                            rows.push((23, "Height", format!("{:.0}%", *h * 100.0)));
+                        }
+                        if *fit || *squeeze {
+                            rows.push((21, "Padding", format!("{:.1}%", *pad * 100.0)));
+                        }
                         for (key, label, val) in rows {
                             let d = stepper(ui, r, y, key, label, &val);
                             if d != 0.0 {
@@ -1639,6 +1753,71 @@ impl Designer {
                         }
                         y += 6 * s;
                     }
+                    Content::Check { size, fill, edge, tick, cross, marks } => {
+                        // What it shows from the playhead on.
+                        let (cur, _) = design::mark_at(marks, now);
+                        ui.text_left(Rect::new(r.x, y, r.w, rh), &format!("From the playhead ({now:.2} s) on", ), th.text_dim);
+                        y += rh;
+                        let mut x = r.x;
+                        for (k, label, tip) in [(0u8, "Empty", "Nothing in it (not tried yet)"), (1, "Cross", "A cross: not done, failed"), (2, "Tick", "A tick: done")] {
+                            let cw = chip_w(ui, label) + 10 * s;
+                            let cr = Rect::new(x, y, cw, rh);
+                            ui.tip(cr, &format!("{tip}, from the playhead on (it pops in there)"));
+                            if chip(ui, id_n("ds-mark", k as usize), cr, label, cur == k) {
+                                set_mark(marks, now, k);
+                            }
+                            x += cw + 4 * s;
+                        }
+                        y += rh + 4 * s;
+                        // The changes so far: click one to go there, x to drop it.
+                        if marks.is_empty() {
+                            ui.text_left(Rect::new(r.x, y, r.w, rh), "Empty all the way: move the playhead and pick Tick or Cross", th.text_faint);
+                            y += rh;
+                        }
+                        let mut drop = None;
+                        for (mi, (t, m)) in marks.iter().enumerate() {
+                            let rr = Rect::new(r.x, y, r.w - rh - 4 * s, rh);
+                            let b = ui.behave(id_n("ds-markrow", mi), rr);
+                            if b.hovered {
+                                ui.c.fill_round_rect(rr, 3 * s, th.tab_hover);
+                            }
+                            ui.text_left(rr.shrink_xy(6 * s, 0), &format!("{t:.2} s   {}", ["Empty", "Cross", "Tick"][*m as usize]), if (t - now).abs() < 1e-6 { th.text } else { th.text_dim });
+                            ui.tip(rr, "Go to this change");
+                            if b.clicked {
+                                seek_to = Some(*t);
+                            }
+                            let xr = Rect::new(rr.right() + 4 * s, y + 2 * s, rh - 4 * s, rh - 4 * s);
+                            ui.tip(xr, "Take this change out");
+                            if ui.button(id_n("ds-markx", mi), xr, "x") {
+                                drop = Some(mi);
+                            }
+                            y += rh + 2 * s;
+                        }
+                        if let Some(mi) = drop {
+                            marks.remove(mi);
+                        }
+                        y += 4 * s;
+                        let d = stepper(ui, r, y, 27, "Size", &format!("{:.1}%", *size * 100.0));
+                        if d != 0.0 {
+                            *size = ((*size + d * if ui.inp.mods.shift { 0.01 } else { 0.002 }) * 1000.0).round().clamp(5.0, 1000.0) / 1000.0;
+                        }
+                        y += rh + 4 * s;
+                        for (ci, label) in [(0usize, "Tick"), (1, "Cross"), (2, "Box"), (3, "Edge")] {
+                            ui.text_left(Rect::new(r.x, y, 60 * s, rh), label, th.text_dim);
+                            let cur = [*tick, *cross, *fill, *edge][ci];
+                            if let Some(c) = swatches(ui, Rect::new(r.x + 60 * s, y, r.w - 60 * s, rh), &format!("ds-checkcol{ci}"), cur, ci >= 2) {
+                                match ci {
+                                    0 => *tick = c | 0xFF00_0000,
+                                    1 => *cross = c | 0xFF00_0000,
+                                    // (The box keeps how see-through it is.)
+                                    2 => *fill = if c == 0 { 0 } else { (c & 0xFF_FFFF) | if *fill == 0 { 0x9000_0000 } else { *fill & 0xFF00_0000 } },
+                                    _ => *edge = c,
+                                }
+                            }
+                            y += rh + 2 * s;
+                        }
+                        y += 6 * s;
+                    }
                     Content::Picture { path, size, tint, flip, stretch } => {
                         let nr = Rect::new(r.x, y, r.w, rh);
                         ui.c.push_clip(nr);
@@ -1686,6 +1865,10 @@ impl Designer {
                     }
                 }
             }
+        }
+        if let Some(t) = seek_to {
+            self.t = t;
+            self.draft = None;
         }
         // ---- Text look: colours, outline, box; shadows.
         if kind == 0 {
@@ -1848,16 +2031,34 @@ impl Designer {
             }
             return;
         }
-        // A parent: the nearest box behind it, else the layer behind it, else any other.
-        let pick = (0..i)
-            .rev()
-            .find(|&j| matches!(self.design.layers[j].content, Content::Shape { .. }) && !self.design.is_within(j, i, &par))
-            .or_else(|| (0..self.design.layers.len()).rev().find(|&j| j != i && !self.design.is_within(j, i, &par)));
-        let Some(p) = pick else { return };
+        // A parent: the nearest box above it in the list, else the layer just above it.
+        let opts = self.can_hold(i);
+        let pick = opts.iter().rev().copied().find(|&j| matches!(self.design.layers[j].content, Content::Shape { .. })).or_else(|| opts.last().copied());
+        let Some(p) = pick else {
+            self.note = Some("Only a layer above it in the list can hold it: drag a box above it first".into());
+            return;
+        };
         self.design.give_ids();
         let to = self.design.layers[p].id;
         self.design.layers[i].anchor = Some(design::Anchor { to, point: if outside { 7 } else { 0 }, outside, gap: 0.02 });
         self.relative_keys(i);
+        let sel_id = self.design.layers.get(self.sel).map(|l| l.id);
+        // In front of what is in it already (at the top of what it holds).
+        let l = self.design.layers.remove(i);
+        self.design.layers.push(l);
+        if let Some(k) = sel_id.and_then(|id| self.design.index_of(id)) {
+            self.sel = k;
+        }
+        self.retidy();
+    }
+
+    /// The layers that can hold layer `i`: those above it in the list, not
+    /// ones it holds itself (top of the list first).
+    fn can_hold(&self, i: usize) -> Vec<usize> {
+        let par = self.design.parents();
+        let order = self.design.list_order();
+        let at = order.iter().position(|&j| j == i).unwrap_or(0);
+        order[..at].iter().copied().filter(|&j| j != i && !self.design.is_within(j, i, &par)).collect()
     }
 
     /// Layer `i`'s keyframes as nudges from its anchor point: its first
@@ -2109,6 +2310,31 @@ impl Designer {
             if let (Some(a), Some(z)) = (keys.first(), keys.last()) {
                 let (xa, xz) = (t2x(a.t), t2x(z.t));
                 ui.c.fill_rect(Rect::new(xa, lane.cy() - s, (xz - xa).max(1), 2 * s), with_alpha(if sel { th.accent } else { th.text_faint }, 130));
+            }
+            // A tick box's changes: a small tick or cross where each starts.
+            if let Content::Check { marks, tick, cross, .. } = &self.design.layers[li].content {
+                for (t, m) in marks {
+                    let (cx, cy) = (t2x(*t), lane.cy());
+                    let col = match m {
+                        2 => *tick | 0xFF00_0000,
+                        1 => *cross | 0xFF00_0000,
+                        _ => th.text_faint,
+                    };
+                    let q = 4 * s;
+                    let (x0, y0) = (cx + 7 * s, cy - q);
+                    match m {
+                        2 => {
+                            ui.c.line(x0, y0 + q, x0 + q * 2 / 3, y0 + 2 * q - s, s.max(1), col);
+                            ui.c.line(x0 + q * 2 / 3, y0 + 2 * q - s, x0 + 2 * q, y0, s.max(1), col);
+                        }
+                        1 => {
+                            ui.c.line(x0, y0, x0 + 2 * q, y0 + 2 * q, s.max(1), col);
+                            ui.c.line(x0 + 2 * q, y0, x0, y0 + 2 * q, s.max(1), col);
+                        }
+                        _ => ui.c.stroke_rect(Rect::new(x0, y0, 2 * q, 2 * q), 1, col),
+                    }
+                    ui.c.vline(cx, lane.y + 2 * s, lane.bottom() - 2 * s, 1, col);
+                }
             }
             let lb = ui.behave(id_n("ds-lane", li), lane);
             for (ki, k) in keys.iter().enumerate() {
@@ -2440,6 +2666,20 @@ fn stepper(ui: &mut Ui, r: Rect, y: i32, key: usize, label: &str, val: &str) -> 
 }
 
 /// A row of colour swatches (with "none" first when `none`); Some(colour) when one is clicked.
+/// Sets a tick box's mark from `t` on (replacing a change at that moment;
+/// a change to what it shows already is dropped).
+fn set_mark(marks: &mut Vec<(f64, u8)>, t: f64, m: u8) {
+    marks.retain(|x| (x.0 - t).abs() > 1.0 / 120.0);
+    marks.push((t, m));
+    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut prev = 0u8;
+    marks.retain(|x| {
+        let keep = x.1 != prev;
+        prev = x.1;
+        keep
+    });
+}
+
 fn swatches(ui: &mut Ui, r: Rect, key: &str, cur: u32, none: bool) -> Option<u32> {
     let th = ui.th;
     let s = ui.s();
@@ -2517,6 +2757,14 @@ fn kind_glyph(ui: &mut Ui, r: Rect, c: &Content, col: u32) {
         Content::Shape { .. } => {
             ui.c.stroke_rect(r.shrink(s), s.max(1), col);
             ui.c.fill_rect(r.shrink(3 * s), with_alpha(col, 90));
+        }
+        Content::Check { .. } => {
+            ui.c.stroke_rect(r.shrink(s), s.max(1), col);
+            let (x0, y0, w) = (r.x as f32, r.y as f32, r.w as f32);
+            let p = |u: f32, v: f32| ((x0 + u * w) as i32, (y0 + v * w) as i32);
+            let (a, b, c) = (p(0.25, 0.52), p(0.43, 0.72), p(0.78, 0.3));
+            ui.c.line(a.0, a.1, b.0, b.1, s.max(1) + 1, col);
+            ui.c.line(b.0, b.1, c.0, c.1, s.max(1) + 1, col);
         }
         Content::Picture { .. } => {
             ui.c.stroke_rect(r.shrink(s), 1, col);
@@ -2936,14 +3184,74 @@ mod tests {
         for (b, a) in before.iter().zip(&after) {
             assert!((b.0 - a.0).abs() <= 3 && (b.1 - a.1).abs() <= 3, "stayed: {before:?} {after:?}");
         }
+        // At the top of the list now: nothing above it can hold it.
         d.set_placement(2, 1);
+        assert!(d.design.layers[2].anchor.is_none() && d.note.take().is_some(), "refused, with a note");
+        // Moved to the bottom of the list: it goes into the box above it, and
+        // comes right after it (in front of the name, at the top of what it holds).
+        let l = d.design.layers.remove(2);
+        d.design.layers.insert(0, l);
+        d.sel = 0;
+        d.set_placement(0, 1);
         let a = d.design.layers[2].anchor.expect("placed again");
-        assert!(a.to == d.design.layers[0].id && !a.outside, "inside the card: {a:?}");
+        assert!(a.to == d.design.layers[0].id && !a.outside && d.sel == 2, "inside the card: {a:?}");
+        assert_eq!(d.design.list_order(), vec![0, 2, 1], "the card, then the role and the name under it");
         // Deleting the card leaves the name where it was.
         let name = design::render_all(&d.design, 2.0, 1920, 1080).swap_remove(1).unwrap().0;
         d.delete_layer(0);
         let back = design::render_all(&d.design, 2.0, 1920, 1080).swap_remove(0).unwrap().0;
         assert!((name.x - back.x).abs() <= 2 && (name.y - back.y).abs() <= 2, "the name stayed");
+    }
+
+    /// A box holding centred text, dragged to the frame's centre and held
+    /// still: it stays put (it hooked onto its own text, which moves with it,
+    /// and jumped up and down every frame). The text came after the box in the
+    /// file: it is put right after it (in front of it, under it in the list).
+    #[test]
+    fn a_box_dragged_with_its_text_stays_put() {
+        let src = "TIETITLE 1\nname=Bob\nlen=4\ntext=Text\nwords=Transition incoming\\nthis\nsize=0.12\ncolor=FFFFFFFF\nalign=1\nid=1\nanchor=2 1 in 0.005\nkey=0 0 0 1 1 linear 0 00000000 1 1\nshape=\nbox_size=0.6 0.16\nfill=D00A120E\nround=0.15\nid=2\nkey=0 0.43 0.47 1 1 linear 0 00000000 1 1\n";
+        let design = Design::from_text(src).expect("reads");
+        assert!(matches!(design.layers[0].content, Content::Shape { .. }) && design.layers[1].anchor.is_some(), "the box first");
+        let mut d = Designer::new(None, design);
+        d.detached = true;
+        let mut b = Bench { d, st: Default::default(), inp: Default::default() };
+        b.inp.inside = true;
+        b.frame();
+        b.d.sel = 0;
+        b.d.chosen = true;
+        b.frame();
+        let f = b.d.frame_rect;
+        let (bx, by) = (f.x + (0.43 * f.w as f32) as i32, f.y + (0.47 * f.h as f32) as i32);
+        b.press(bx - 40, by + 5, false);
+        // To about the centre (within hooking range), in steps, then held still.
+        let (tx, ty) = (f.cx() - 40 + 3, f.cy() + 5 + 2);
+        for k in 1..=6 {
+            b.move_to(bx - 40 + (tx - bx + 40) * k / 6, by + 5 + (ty - by - 5) * k / 6, false);
+        }
+        let mut seen = Vec::new();
+        for _ in 0..6 {
+            b.move_to(tx, ty, false);
+            seen.push((b.key0(0).x, b.key0(0).y));
+        }
+        b.release();
+        assert!(seen.windows(2).all(|w| w[0] == w[1]), "held still, it stays put: {seen:?}");
+        assert!((seen[0].0 - 0.5).abs() < 0.002 && (seen[0].1 - 0.5).abs() < 0.002, "hooked onto the centre: {seen:?}");
+    }
+
+    /// Picking Tick / Cross / Empty at the playhead: a change from there on;
+    /// one where it changes nothing is left out.
+    #[test]
+    fn tick_box_changes_are_set_at_the_playhead() {
+        let mut m = Vec::new();
+        set_mark(&mut m, 1.0, 2);
+        set_mark(&mut m, 2.0, 1);
+        assert_eq!(m, vec![(1.0, 2), (2.0, 1)]);
+        set_mark(&mut m, 2.0, 2);
+        assert_eq!(m, vec![(1.0, 2)], "the same as before it: dropped");
+        set_mark(&mut m, 0.5, 0);
+        assert_eq!(m, vec![(1.0, 2)], "empty at the start changes nothing");
+        set_mark(&mut m, 1.0, 0);
+        assert!(m.is_empty());
     }
 
     /// + Text adds a layer and leaves the text already there exactly as it was

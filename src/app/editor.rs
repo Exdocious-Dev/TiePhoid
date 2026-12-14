@@ -683,6 +683,9 @@ pub struct Editor {
     pub media_drag: Option<MediaDrag>,
     /// A title preset dragged from the Titles panel: (design, press point, moved far enough).
     pub title_new_drag: Option<(Box<super::design::Design>, (i32, i32), bool)>,
+    /// A title tile's right-click menu: where, the custom title's file (None:
+    /// a built-in one), the title, and whether it opened this frame.
+    pub titles_menu: Option<(i32, i32, Option<std::path::PathBuf>, Box<super::design::Design>, bool)>,
     pub drag: Option<EditDrag>,
     /// Markers on the sequence (sorted by time).
     pub markers: Vec<Marker>,
@@ -1040,6 +1043,7 @@ impl Default for Editor {
             selected_media: None,
             media_drag: None,
             title_new_drag: None,
+            titles_menu: None,
             drag: None,
             markers: Vec::new(),
             mark_in: None,
@@ -1232,6 +1236,8 @@ impl Editor {
             || self.cuts_dd.is_some()
             || self.lib.menu.is_some()
             || self.lib.hl_menu.is_some()
+            || self.lib.shelf_ui.menu_open()
+            || self.titles_menu.is_some()
     }
 
     /// The key shown for `tool`: as bound in Preferences, else its default.

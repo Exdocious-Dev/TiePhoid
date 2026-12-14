@@ -4,6 +4,11 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** a box with words placed in it jumped up and down while being dragged (it hooked onto its own words, which move with it).
+- **Added:** right-click a custom title (in the Titles panel or the Title designer) to edit or delete it (asks first). Right-click menus of the library and titles no longer let the tile under them take the click.
+- **Changed:** the Title designer's layer list is a tree: a box is above what is placed in it (indented under it) and drawn behind it; a layer can only be placed in one above it in the list, and dragging moves a layer among those at its level (what it holds goes with it). Older titles are put in this order when opened.
+- **Changed:** the Title designer's text box shows words lined up on their own (left, centre or right edge) where the title puts them.
+- **Added:** tick boxes in titles (+ Tick): empty, a cross (not done) or a tick (done), set from the playhead on and popping in as the title plays; a "Checklist" preset of goals. A box can now also squeeze what is placed in it to fit inside it.
 - **Changed:** the Title designer is tidied up and modern: presets as picture cards, a layer list with an eye (hide) and a lock for each layer and lines showing what sits in what, foldable sections, rounded -/+ steppers and icon buttons for lining up text. The stage is bigger.
 - **Added:** layers have labels of their own (type one in, or double-click a layer in the list); without one a layer is still called by its first words.
 - **Added:** boxes and placing layers by other layers (as in LVGL): + Box adds a panel (fill, edge, round corners) that can grow round what is in it; any layer can be placed inside another (a corner, an edge or the middle, with a gap) or outside it (above, below or beside, butting up against it) and follows it as it moves, fades or hides; its own keyframes nudge it from there. A new "Name card" preset shows it.

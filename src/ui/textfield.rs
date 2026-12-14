@@ -31,38 +31,87 @@ pub struct TextField {
     /// An `area`'s lines lined up as they will look (by line: 0 left, 1
     /// centre, 2 right, 3 justified; lines past the end: left). Empty: all left.
     pub line_align: Vec<u8>,
+    /// Words lined up on their own (as the title shows them).
+    pub word_align: Vec<WordAlign>,
 }
 
-/// Where each character of line `ls..le` starts, and the line's end, from
-/// the box's left edge: lined up by `align` (0 left, 1 centre, 2 right, 3
-/// spread to the width, unless it is the `last` line) in `w` pixels.
-fn line_xs(chars: &[char], ls: usize, le: usize, align: u8, last: bool, w: i32, s: i32) -> Vec<i32> {
-    let mut xs = Vec::with_capacity(le - ls + 1);
+/// Words lined up on their own in a text box: characters `a..b`, at the
+/// left (0), middle (1) or right (2) of the box, shifted by `shift` letter sizes.
+pub type WordAlign = (usize, usize, u8, f32);
+
+/// Where each character of line `ls..le` starts and how wide it is, from the
+/// box's left edge, as the title shows them: the line lined up by `align` (0
+/// left, 1 centre, 2 right, 3 spread to the width unless it is the `last`
+/// line) in `w` pixels, and the words in `lifts` taken out of it and put at
+/// the box's edge or middle. (Places for the caret: `le - ls + 1`, the last
+/// after the last character.)
+fn line_xs(chars: &[char], ls: usize, le: usize, align: u8, last: bool, w: i32, s: i32, lifts: &[WordAlign]) -> (Vec<i32>, Vec<i32>) {
+    let n = le - ls;
+    let lift_of = |k: usize| lifts.iter().position(|l| ls + k >= l.0 && ls + k < l.1 && l.2 < 3);
+    let room = w - 2 * s;
+    let mut xs = vec![0; n + 1];
+    let mut ws = vec![0; n];
+    // The line without the lifted words.
+    let flow: Vec<usize> = (0..n).filter(|&k| lift_of(k).is_none()).collect();
     let mut buf = String::new();
-    xs.push(0);
-    for c in &chars[ls..le] {
-        buf.push(*c);
-        xs.push(font::measure(&buf, s));
+    let mut fx = Vec::with_capacity(flow.len() + 1);
+    fx.push(0);
+    for &k in &flow {
+        buf.push(chars[ls + k]);
+        fx.push(font::measure(&buf, s));
     }
-    let free = (w - xs.last().copied().unwrap_or(0) - 2 * s).max(0);
-    match align {
-        1 => xs.iter_mut().for_each(|x| *x += free / 2),
-        2 => xs.iter_mut().for_each(|x| *x += free),
-        3 if !last => {
-            let spaces = chars[ls..le].iter().filter(|c| **c == ' ').count() as i32;
-            if spaces > 0 {
-                let mut seen = 0;
-                for (k, x) in xs.iter_mut().enumerate() {
-                    *x += free * seen / spaces;
-                    if k < le - ls && chars[ls + k] == ' ' {
-                        seen += 1;
-                    }
-                }
+    let fw = *fx.last().unwrap_or(&0);
+    let free = (room - fw).max(0);
+    let spaces = flow.iter().filter(|&&k| chars[ls + k] == ' ').count() as i32;
+    let (start, spread) = match align {
+        1 => (free / 2, false),
+        2 => (free, false),
+        3 if !last && spaces > 0 => (0, true),
+        _ => (0, false),
+    };
+    let mut seen = 0;
+    for (f, &k) in flow.iter().enumerate() {
+        let extra = if spread { free * seen / spaces } else { 0 };
+        xs[k] = start + fx[f] + extra;
+        ws[k] = fx[f + 1] - fx[f];
+        if chars[ls + k] == ' ' {
+            seen += 1;
+            if spread {
+                ws[k] += free * seen / spaces - free * (seen - 1) / spaces;
             }
         }
-        _ => {}
     }
-    xs
+    // The lifted words, run by run.
+    let em = font::measure("M", s).max(1) as f32;
+    let mut k = 0;
+    while k < n {
+        let Some(li) = lift_of(k) else {
+            k += 1;
+            continue;
+        };
+        let e = (k..n).find(|&j| lift_of(j) != Some(li)).unwrap_or(n);
+        let run: String = chars[ls + k..ls + e].iter().collect();
+        let rw = font::measure(&run, s);
+        let (_, _, a, shift) = lifts[li];
+        let x = match a {
+            0 => 0,
+            1 => (room - rw) / 2,
+            _ => room - rw,
+        } + (shift * em).round() as i32;
+        let x = x.clamp(0, (room - rw).max(0));
+        let mut buf = String::new();
+        let mut px = 0;
+        for j in k..e {
+            buf.push(chars[ls + j]);
+            let nx = font::measure(&buf, s);
+            xs[j] = x + px;
+            ws[j] = nx - px;
+            px = nx;
+        }
+        k = e;
+    }
+    xs[n] = if n == 0 { start } else { xs[n - 1] + ws[n - 1] };
+    (xs, ws)
 }
 
 impl TextField {
@@ -425,18 +474,24 @@ impl TextField {
             }
         }
         let aligns = self.line_align.clone();
-        let xs_of = |chars: &[char], starts: &[usize], li: usize| -> Vec<i32> {
+        let lifts = self.word_align.clone();
+        let xs_of = |chars: &[char], starts: &[usize], li: usize| -> (Vec<i32>, Vec<i32>) {
             let ls = starts[li];
             let le = starts.get(li + 1).map_or(chars.len(), |n| n - 1);
-            line_xs(chars, ls, le, aligns.get(li).copied().unwrap_or(0), li + 1 == starts.len(), inner.w, s)
+            line_xs(chars, ls, le, aligns.get(li).copied().unwrap_or(0), li + 1 == starts.len(), inner.w, s, &lifts)
         };
         // Mouse: the line under the pointer, then the nearest caret place on it.
         if self.focused {
             let (mx, my) = (ui.inp.mx, ui.inp.my);
             let pos_at = |_ui: &Ui, top: usize| -> usize {
                 let li = (top + ((my - inner.y).max(0) / lh) as usize).min(starts.len() - 1);
-                let xs = xs_of(&chars, &starts, li);
-                starts[li] + (0..xs.len()).min_by_key(|k| (xs[*k] - (mx - inner.x)).abs()).unwrap_or(0)
+                let (xs, ws) = xs_of(&chars, &starts, li);
+                // The caret place nearest the pointer: before a character (its
+                // left half) or after it.
+                let x = mx - inner.x;
+                let n = ws.len();
+                let k = (0..n).min_by_key(|&k| (xs[k] + ws[k] / 2 - x).abs()).map_or(0, |k| if x < xs[k] + ws[k] / 2 { k } else { k + 1 });
+                starts[li] + k.min(n)
             };
             if ui.inp.pressed[0] && hovered {
                 let i = pos_at(ui, self.top);
@@ -495,7 +550,7 @@ impl TextField {
         ui.outline(r, 4 * s, self.focused || hovered);
         ui.c.push_clip(inner);
         // Lined-up lines: faint guides at the edges and the middle.
-        if self.line_align.iter().any(|a| *a > 0) {
+        if self.line_align.iter().any(|a| *a > 0) || !self.word_align.is_empty() {
             let g = with_alpha(th.text_faint, 40);
             for x in [inner.x, inner.x + inner.w / 2, inner.right() - 1] {
                 ui.c.fill_rect(Rect::new(x, inner.y, 1, inner.h), g);
@@ -509,25 +564,32 @@ impl TextField {
             let ls = starts[li];
             let le = starts.get(li + 1).map_or(chars.len(), |n| n - 1);
             let y = inner.y + (li - self.top) as i32 * lh;
-            let xs = xs_of(&chars, &starts, li);
+            let (xs, ws) = xs_of(&chars, &starts, li);
             let wd = |p: usize| xs[(p - ls).min(xs.len() - 1)];
+            // The selection: each selected character (lifted words sit apart),
+            // and a little past the end when it runs on to the next line.
             if let (true, Some((a, b))) = (self.focused, sel) {
-                let (sa, sb) = (a.max(ls), b.min(le));
-                if sa < sb || (a <= le && b > le) {
-                    let xa = wd(sa.min(le));
-                    let xb = if b > le { wd(le) + 4 * s } else { wd(sb) };
-                    ui.c.fill_rect(Rect::new(inner.x + xa, y, (xb - xa).max(0), lh), with_alpha(th.accent, 140));
+                for p in a.max(ls)..b.min(le) {
+                    let k = p - ls;
+                    ui.c.fill_rect(Rect::new(inner.x + xs[k], y, ws[k].max(1), lh), with_alpha(th.accent, 140));
+                }
+                if a <= le && b > le {
+                    ui.c.fill_rect(Rect::new(inner.x + wd(le), y, 4 * s, lh), with_alpha(th.accent, 140));
                 }
             }
-            // Word by word (justified lines spread their spaces).
+            // In runs that sit side by side (a justified line's spaces grow,
+            // lifted words sit apart).
             let mut k = ls;
             while k < le {
-                let e = (k..le).find(|&j| chars[j] == ' ').unwrap_or(le);
-                if e > k {
-                    let word: String = chars[k..e].iter().collect();
-                    ui.text(inner.x + wd(k), y + s, &word, th.text);
+                let mut e = k + 1;
+                while e < le && chars[e - 1] != ' ' && xs[e - ls] == xs[e - 1 - ls] + ws[e - 1 - ls] {
+                    e += 1;
                 }
-                k = e + 1;
+                let run: String = chars[k..e].iter().collect();
+                if !run.trim().is_empty() {
+                    ui.text(inner.x + xs[k - ls], y + s, run.trim_end(), th.text);
+                }
+                k = e;
             }
             if self.focused && self.caret >= ls && self.caret <= le && caret_on(ui) {
                 let cx = wd(self.caret);
@@ -589,17 +651,25 @@ mod tests {
     fn lines_are_shown_lined_up() {
         let chars: Vec<char> = "ab cd ef".chars().collect();
         let (w, s) = (400, 1);
-        let left = super::line_xs(&chars, 0, chars.len(), 0, false, w, s);
+        let xs = |align: u8, last: bool| super::line_xs(&chars, 0, chars.len(), align, last, w, s, &[]).0;
+        let left = xs(0, false);
         let end = *left.last().unwrap();
         assert_eq!(left[0], 0);
-        let right = super::line_xs(&chars, 0, chars.len(), 2, false, w, s);
+        let right = xs(2, false);
         assert_eq!(*right.last().unwrap(), w - 2 * s, "right: ends at the edge");
-        let mid = super::line_xs(&chars, 0, chars.len(), 1, false, w, s);
+        let mid = xs(1, false);
         assert_eq!(mid[0], (w - end - 2 * s) / 2, "centred");
-        let just = super::line_xs(&chars, 0, chars.len(), 3, false, w, s);
+        let just = xs(3, false);
         assert!(just[0] == 0 && *just.last().unwrap() == w - 2 * s, "justified: edge to edge {just:?}");
         assert!(just.windows(2).all(|p| p[0] <= p[1]), "in order");
-        assert_eq!(super::line_xs(&chars, 0, chars.len(), 3, true, w, s), left, "the last line stays left");
+        assert_eq!(xs(3, true), left, "the last line stays left");
+        // "Left Right" with Left at the left edge and Right at the right edge
+        // (as the title draws them), the line itself centred.
+        let chars: Vec<char> = "Left Right".chars().collect();
+        let (x, wd) = super::line_xs(&chars, 0, chars.len(), 1, true, w, s, &[(0, 4, 0, 0.0), (5, 10, 2, 0.0)]);
+        assert_eq!(x[0], 0, "Left at the left edge");
+        assert_eq!(x[9] + wd[9], w - 2 * s, "Right at the right edge: {x:?}");
+        assert!(x[4] > x[0] + wd[0] * 3 && x[4] < x[5], "the space in the middle: {x:?}");
     }
 
     use super::*;
