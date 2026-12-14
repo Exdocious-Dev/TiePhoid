@@ -231,6 +231,11 @@ impl Biquad {
         let b = if high { [(1.0 + cs) / 2.0, -(1.0 + cs), (1.0 + cs) / 2.0] } else { [(1.0 - cs) / 2.0, 1.0 - cs, (1.0 - cs) / 2.0] };
         Biquad { b: [b[0] / a0, b[1] / a0, b[2] / a0], a: [-2.0 * cs / a0, (1.0 - alpha) / a0], z: [0.0; 2] }
     }
+    /// b0, b1, b2, a1, a2 (for filters run elsewhere the same way as `run`).
+    pub(crate) fn coefs(&self) -> [f32; 5] {
+        [self.b[0], self.b[1], self.b[2], self.a[0], self.a[1]]
+    }
+
     #[inline]
     pub(crate) fn run(&mut self, x: f32) -> f32 {
         let y = self.b[0] * x + self.z[0];

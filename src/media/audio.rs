@@ -32,68 +32,153 @@ fn speech_code(mean_square: f64) -> u8 {
     ((db + 127.5) * 2.0).round().clamp(0.0, 255.0) as u8
 }
 
-/// The speech band (200-3800 Hz) of the mono mix, its energy summed per
-/// SPEECH_BLOCK frames from block `b0` on.
-struct SpeechSum {
-    hp: crate::app::audiofx::Biquad,
-    lp: crate::app::audiofx::Biquad,
+/// The overview's three measures of decoded stereo, in one pass: waveform
+/// peaks per PEAK_BLOCK frames, the speech band's (200-3800 Hz of the mono
+/// mix) energy per SPEECH_BLOCK and the K-weighted energy per 100 ms step
+/// (what `loudness::integrated` measures). The filters run side by side as
+/// lanes: left and right K-weighting, the speech band, one unused.
+struct Meters {
+    /// Per stage: b0, b1, b2, a1, a2 of each lane.
+    c: [[[f32; 4]; 5]; 2],
+    /// Per stage: the two state values of each lane.
+    z: [[[f32; 4]; 2]; 2],
+    step: usize,
+    /// The first peak block, speech block and step kept.
+    p0: usize,
     b0: usize,
-    sums: Vec<(f64, u32)>,
+    s0: usize,
+    peaks: Vec<u8>,
+    speech: Vec<(f64, u32)>,
+    loud: Vec<f64>,
 }
 
-impl SpeechSum {
-    fn new(rate: u32, b0: usize) -> SpeechSum {
+impl Meters {
+    /// Measures kept from frame `first` on.
+    fn new(rate: u32, first: usize) -> Meters {
         let r = rate.max(1) as f32;
-        SpeechSum { hp: crate::app::audiofx::Biquad::new(true, 200.0, r), lp: crate::app::audiofx::Biquad::new(false, 3800.0, r), b0, sums: Vec::new() }
+        let sp = [crate::app::audiofx::Biquad::new(true, 200.0, r).coefs(), crate::app::audiofx::Biquad::new(false, 3800.0, r).coefs()];
+        let k = super::loudness::k_coefs(rate);
+        let mut c = [[[0f32; 4]; 5]; 2];
+        for s in 0..2 {
+            for j in 0..5 {
+                c[s][j] = [k[s][j], k[s][j], sp[s][j], 0.0];
+            }
+        }
+        let step = super::loudness::step_frames(rate);
+        Meters { c, z: [[[0.0; 4]; 2]; 2], step, p0: first / PEAK_BLOCK, b0: first / SPEECH_BLOCK, s0: first / step, peaks: Vec::new(), speech: Vec::new(), loud: Vec::new() }
     }
 
-    /// Interleaved stereo frames `d`, the first being frame `f0`.
-    fn add_block(&mut self, f0: i64, d: &[i16]) {
+    /// Interleaved stereo frames `d`, the first being frame `f0` (frames
+    /// before 0 only run through the filters).
+    fn add(&mut self, f0: i64, d: &[i16]) {
         let fr = d.as_chunks::<2>().0;
-        let (mut hp, mut lp) = (self.hp, self.lp);
+        let c = self.c;
+        let mut z = self.z;
+        let (mut es, mut ns, mut ek) = (0f64, 0u32, 0f64);
         let mut i = 0;
         while i < fr.len() {
-            // Up to the end of this block (or to frame 0, before the stream).
+            // Up to the next block, step or peak end (or to frame 0).
             let at = f0 + i as i64;
-            let (end, slot) = if at < 0 {
-                (((i as i64 - at) as usize).min(fr.len()), None)
+            let end = if at < 0 {
+                (i as i64 - at) as usize
             } else {
-                let b = at as usize / SPEECH_BLOCK;
-                ((i + SPEECH_BLOCK - at as usize % SPEECH_BLOCK).min(fr.len()), b.checked_sub(self.b0))
-            };
-            let mut e = 0f64;
-            for x in &fr[i..end] {
-                let m = (x[0] as f32 + x[1] as f32) * (0.5 / 32768.0);
-                let v = lp.run(hp.run(m)) as f64;
-                e += v * v;
+                let a = at as usize;
+                i + (SPEECH_BLOCK - a % SPEECH_BLOCK).min(self.step - a % self.step).min(PEAK_BLOCK - a % PEAK_BLOCK)
             }
-            if let Some(b) = slot {
-                if self.sums.len() <= b {
-                    self.sums.resize(b + 1, (0.0, 0));
+            .min(fr.len());
+            let mut top = 0u16;
+            for x in &fr[i..end] {
+                let (l, r) = (x[0] as f32, x[1] as f32);
+                let mut v = [l / 32768.0, r / 32768.0, (l + r) * (0.5 / 32768.0), 0.0];
+                for (cs, zs) in c.iter().zip(z.iter_mut()) {
+                    let mut y = [0f32; 4];
+                    for j in 0..4 {
+                        y[j] = cs[0][j] * v[j] + zs[0][j];
+                        zs[0][j] = cs[1][j] * v[j] - cs[3][j] * y[j] + zs[1][j];
+                        zs[1][j] = cs[2][j] * v[j] - cs[4][j] * y[j];
+                    }
+                    v = y;
                 }
-                self.sums[b].0 += e;
-                self.sums[b].1 += (end - i) as u32;
+                ek += (v[0] * v[0] + v[1] * v[1]) as f64;
+                es += v[2] as f64 * v[2] as f64;
+                top = top.max(x[0].unsigned_abs()).max(x[1].unsigned_abs());
+            }
+            ns += (end - i) as u32;
+            if at < 0 {
+                (es, ns, ek) = (0.0, 0, 0.0);
+            } else {
+                let (a, e) = (at as usize, at as usize + (end - i));
+                if let Some(b) = (a / PEAK_BLOCK).checked_sub(self.p0) {
+                    if self.peaks.len() <= b {
+                        self.peaks.resize(b + 1, 0);
+                    }
+                    let v = ((top as u32 * 255 + 16383) / 32767).min(255) as u8;
+                    self.peaks[b] = self.peaks[b].max(v);
+                }
+                if e % SPEECH_BLOCK == 0 || end == fr.len() {
+                    if let Some(b) = (a / SPEECH_BLOCK).checked_sub(self.b0) {
+                        if self.speech.len() <= b {
+                            self.speech.resize(b + 1, (0.0, 0));
+                        }
+                        self.speech[b].0 += es;
+                        self.speech[b].1 += ns;
+                    }
+                    (es, ns) = (0.0, 0);
+                }
+                if e % self.step == 0 || end == fr.len() {
+                    if let Some(s) = (a / self.step).checked_sub(self.s0) {
+                        if self.loud.len() <= s {
+                            self.loud.resize(s + 1, 0.0);
+                        }
+                        self.loud[s] += ek;
+                    }
+                    ek = 0.0;
+                }
             }
             i = end;
         }
-        (self.hp, self.lp) = (hp, lp);
+        self.z = z;
+    }
+
+    /// The measures of `frames` frames from parts that cover them (a block
+    /// across two parts: both halves count): peaks, speech levels and mean
+    /// squares per step.
+    fn finish(parts: Vec<Meters>, frames: usize) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+        let step = parts.first().map_or(1, |m| m.step);
+        let mut peaks = vec![0u8; frames.div_ceil(PEAK_BLOCK)];
+        let mut sums = vec![(0f64, 0u32); frames.div_ceil(SPEECH_BLOCK)];
+        let mut ksums = vec![0f64; frames.div_ceil(step)];
+        for m in parts {
+            for (i, v) in m.peaks.into_iter().enumerate() {
+                if let Some(p) = peaks.get_mut(m.p0 + i) {
+                    *p = (*p).max(v);
+                }
+            }
+            for (i, (e, n)) in m.speech.into_iter().enumerate() {
+                if let Some(s) = sums.get_mut(m.b0 + i) {
+                    s.0 += e;
+                    s.1 += n;
+                }
+            }
+            for (i, e) in m.loud.into_iter().enumerate() {
+                if let Some(s) = ksums.get_mut(m.s0 + i) {
+                    *s += e;
+                }
+            }
+        }
+        let speech = sums.iter().map(|(e, n)| speech_code(e / (*n).max(1) as f64)).collect();
+        let loud = ksums.iter().map(|e| (e / step as f64) as f32).collect();
+        (peaks, speech, loud)
     }
 }
 
-/// K-weighted 100 ms steps of interleaved stereo samples held in memory.
-fn loud_of(d: &[i16], rate: u32) -> Vec<f32> {
-    let mut k = super::loudness::KSum::new(rate, 0);
-    k.add_block(0, d);
-    let step = super::loudness::step_frames(rate) as f64;
-    k.sums.iter().map(|e| (e / step) as f32).collect()
+/// Peaks, speech levels and loudness steps of interleaved stereo in memory.
+fn measures(d: &[i16], rate: u32) -> (Vec<u8>, Vec<u8>, Vec<f32>) {
+    let mut m = Meters::new(rate, 0);
+    m.add(0, d);
+    Meters::finish(vec![m], d.len() / 2)
 }
 
-/// Speech levels of interleaved stereo samples held in memory.
-fn speech_of(d: &[i16], rate: u32) -> Vec<u8> {
-    let mut s = SpeechSum::new(rate, 0);
-    s.add_block(0, d);
-    s.sums.iter().map(|(e, n)| speech_code(e / (*n).max(1) as f64)).collect()
-}
 /// AAC packets per decoded chunk (1024 frames each: ~1.4 s at 48 kHz).
 const CHUNK: usize = 64;
 /// Decoded chunks kept per stream.
@@ -275,9 +360,7 @@ struct Cache {
 impl Pcm {
     /// Decoded interleaved stereo samples as they are (tests, generated audio).
     pub fn from_samples(rate: u32, d: Vec<i16>) -> Pcm {
-        let peaks = peaks_of(&d);
-        let speech = speech_of(&d, rate);
-        let loud = loud_of(&d, rate);
+        let (peaks, speech, loud) = measures(&d, rate);
         Pcm { rate, peaks, speech, loud, frames: d.len() / 2, store: Store::Memory(d) }
     }
 
@@ -780,9 +863,7 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
         f.extend(s.iter().skip(skip).map(|v| *v as f32 / 32767.0));
         let f = resample(&f, rate, out_rate);
         let d: Vec<i16> = f.iter().map(|v| to_i16(*v)).collect();
-        let peaks = peaks_of(&d);
-        let speech = speech_of(&d, out_rate);
-        let loud = loud_of(&d, out_rate);
+        let (peaks, speech, loud) = measures(&d, out_rate);
         progress.store(1000, Ordering::Relaxed);
         return Ok(Pcm { rate: out_rate, peaks, speech, loud, frames: d.len() / 2, store: Store::Memory(d) });
     }
@@ -790,81 +871,38 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
     // 2. Overview: decode in parallel segments (each primed by the packet
     //    before it) and keep only the peaks.
     let n = packets.starts.len();
-    let blocks = frames.div_ceil(PEAK_BLOCK);
     let threads = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(4).clamp(1, 16);
     let seg = n.div_ceil(threads).max(CHUNK);
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let parts: Vec<(usize, Vec<u8>, SpeechSum, super::loudness::KSum)> = std::thread::scope(|sc| {
+    let parts: Vec<Meters> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..n)
             .step_by(seg)
             .map(|first| {
                 let (packets, done) = (&packets, &done);
                 sc.spawn(move || {
                     let last = (first + seg).min(n);
-                    let b0 = (packets.starts[first].max(0) as usize) / PEAK_BLOCK;
-                    let mut local: Vec<u8> = Vec::new();
-                    let mut speech = SpeechSum::new(rate, (packets.starts[first].max(0) as usize) / SPEECH_BLOCK);
-                    let mut loud = super::loudness::KSum::new(rate, (packets.starts[first].max(0) as usize) / super::loudness::step_frames(rate));
+                    let mut m = Meters::new(rate, packets.starts[first].max(0) as usize);
                     let mut k = first;
                     while k < last {
                         if cancel.load(Ordering::Relaxed) {
                             break;
                         }
                         let e = (k + CHUNK).min(last);
-                        decode_range(packets, k, e, false, |f0, d| {
-                            for (i, x) in d.as_chunks::<2>().0.iter().enumerate() {
-                                let f = f0 + i as i64;
-                                if f >= 0 {
-                                    let b = f as usize / PEAK_BLOCK - b0;
-                                    if local.len() <= b {
-                                        local.resize(b + 1, 0);
-                                    }
-                                    let m = x[0].unsigned_abs().max(x[1].unsigned_abs()) as u32;
-                                    let v = ((m * 255 + 16383) / 32767).min(255) as u8;
-                                    local[b] = local[b].max(v);
-                                }
-                            }
-                            speech.add_block(f0, d);
-                            loud.add_block(f0, d);
-                        });
+                        decode_range(packets, k, e, false, |f0, d| m.add(f0, d));
                         let total = done.fetch_add(e - k, Ordering::Relaxed) + (e - k);
                         progress.store(500 + (total.min(n) * 500 / n) as u32, Ordering::Relaxed);
                         k = e;
                     }
-                    (b0, local, speech, loud)
+                    m
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or((0, Vec::new(), SpeechSum::new(rate, 0), super::loudness::KSum::new(rate, 0)))).collect()
+        handles.into_iter().map(|h| h.join().unwrap_or_else(|_| Meters::new(rate, 0))).collect()
     });
     if cancel.load(Ordering::Relaxed) {
         return err("cancelled");
     }
-    let mut peaks = vec![0u8; blocks];
-    let mut sums = vec![(0f64, 0u32); frames.div_ceil(SPEECH_BLOCK)];
-    let step = super::loudness::step_frames(rate);
-    let mut ksums = vec![0f64; frames.div_ceil(step)];
-    for (b0, local, speech, loud) in parts {
-        for (i, e) in loud.sums.into_iter().enumerate() {
-            if let Some(s) = ksums.get_mut(loud.s0 + i) {
-                *s += e;
-            }
-        }
-        for (i, v) in local.into_iter().enumerate() {
-            if let Some(p) = peaks.get_mut(b0 + i) {
-                *p = (*p).max(v);
-            }
-        }
-        // (A block across two segments: both halves count.)
-        for (i, (e, n)) in speech.sums.into_iter().enumerate() {
-            if let Some(s) = sums.get_mut(speech.b0 + i) {
-                s.0 += e;
-                s.1 += n;
-            }
-        }
-    }
-    let speech = sums.iter().map(|(e, n)| speech_code(e / (*n).max(1) as f64)).collect();
-    let loud = ksums.iter().map(|e| (e / step as f64) as f32).collect();
+    let (peaks, speech, loud) = Meters::finish(parts, frames);
     progress.store(1000, Ordering::Relaxed);
     Ok(Pcm { rate, peaks, speech, loud, frames, store: Store::Packets(Box::new(packets)) })
 }
@@ -1022,9 +1060,7 @@ fn stereo_pcm(rate: u32, ch: u16, s: &[f32], out_rate: u32, progress: &AtomicU32
     }
     let st = if rate != out_rate { resample(&st, rate, out_rate) } else { st };
     let d: Vec<i16> = st.iter().map(|v| to_i16(*v)).collect();
-    let peaks = peaks_of(&d);
-    let speech = speech_of(&d, out_rate);
-    let loud = loud_of(&d, out_rate);
+    let (peaks, speech, loud) = measures(&d, out_rate);
     progress.store(1000, Ordering::Relaxed);
     Pcm { rate: out_rate, peaks, speech, loud, frames: d.len() / 2, store: Store::Memory(d) }
 }
@@ -1041,15 +1077,6 @@ fn fold(f: &[f32]) -> (f32, f32) {
             ((f[0] + c + 0.707 * ls) * 0.5, (f[1] + c + 0.707 * rs) * 0.5)
         }
     }
-}
-
-fn peaks_of(data: &[i16]) -> Vec<u8> {
-    data.chunks(PEAK_BLOCK * 2)
-        .map(|c| {
-            let m = c.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-            ((m as u32 * 255 + 16383) / 32767).min(255) as u8
-        })
-        .collect()
 }
 
 /// Fold any channel layout into stereo. AAC channel order: C, L, R, Ls, Rs, LFE.

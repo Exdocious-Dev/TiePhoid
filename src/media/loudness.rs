@@ -51,65 +51,11 @@ pub fn step_frames(rate: u32) -> usize {
     (rate.max(1) as f64 * 0.1).round().max(1.0) as usize
 }
 
-/// K-weighted energy of stereo frames summed per 100 ms step, from step
-/// `s0` on: what `integrated` measures, found once with a sound's overview
-/// so a clip's loudness needs no decoding (`from_steps`).
-pub struct KSum {
-    /// Per channel: both K-weighting stages in single precision (transposed
-    /// direct form II: b0..b2, a1, a2, then the two state values).
-    f: [[[f32; 7]; 2]; 2],
-    step: usize,
-    pub s0: usize,
-    pub sums: Vec<f64>,
-}
-
-impl KSum {
-    pub fn new(rate: u32, s0: usize) -> KSum {
-        let k = k_filter(rate.max(1) as f64);
-        let one = |q: &Biquad| [q.b[0] as f32, q.b[1] as f32, q.b[2] as f32, q.a[0] as f32, q.a[1] as f32, 0.0, 0.0];
-        let ch = [one(&k[0]), one(&k[1])];
-        KSum { f: [ch, ch], step: step_frames(rate), s0, sums: Vec::new() }
-    }
-
-    /// Interleaved stereo frames `d`, the first being frame `f0`.
-    pub fn add_block(&mut self, f0: i64, d: &[i16]) {
-        let fr = d.as_chunks::<2>().0;
-        let mut f = self.f;
-        let mut i = 0;
-        while i < fr.len() {
-            // Up to the end of this step (or to frame 0, before the stream).
-            let at = f0 + i as i64;
-            let (end, slot) = if at < 0 {
-                (((i as i64 - at) as usize).min(fr.len()), None)
-            } else {
-                let s = at as usize / self.step;
-                ((i + self.step - at as usize % self.step).min(fr.len()), s.checked_sub(self.s0))
-            };
-            let mut e = 0f64;
-            for x in &fr[i..end] {
-                let mut sum = 0f32;
-                for (fl, x) in f.iter_mut().zip([x[0], x[1]]) {
-                    let mut v = x as f32 / 32768.0;
-                    for q in fl.iter_mut() {
-                        let y = q[0] * v + q[5];
-                        q[5] = q[1] * v - q[3] * y + q[6];
-                        q[6] = q[2] * v - q[4] * y;
-                        v = y;
-                    }
-                    sum += v * v;
-                }
-                e += sum as f64;
-            }
-            if let Some(s) = slot {
-                if self.sums.len() <= s {
-                    self.sums.resize(s + 1, 0.0);
-                }
-                self.sums[s] += e;
-            }
-            i = end;
-        }
-        self.f = f;
-    }
+/// Both K-weighting stages in single precision for a transposed direct
+/// form II run (b0, b1, b2, a1, a2): how a sound's overview measures its
+/// 100 ms steps once, so a clip's loudness needs no decoding (`from_steps`).
+pub fn k_coefs(rate: u32) -> [[f32; 5]; 2] {
+    k_filter(rate.max(1) as f64).map(|q| [q.b[0] as f32, q.b[1] as f32, q.b[2] as f32, q.a[0] as f32, q.a[1] as f32])
 }
 
 /// Integrated loudness from mean squares per 100 ms step (four or more, as
