@@ -68,6 +68,32 @@ impl Meters {
         Meters { c, z: [[[0.0; 4]; 2]; 2], step, p0: first / PEAK_BLOCK, b0: first / SPEECH_BLOCK, s0: first / step, peaks: Vec::new(), speech: Vec::new(), loud: Vec::new() }
     }
 
+    /// One frame through the filters: the lanes' outputs.
+    #[inline(always)]
+    fn filter(c: &[[[f32; 4]; 5]; 2], z: &mut [[[f32; 4]; 2]; 2], x: &[i16; 2]) -> [f32; 4] {
+        let (l, r) = (x[0] as f32, x[1] as f32);
+        let mut v = [l / 32768.0, r / 32768.0, (l + r) * (0.5 / 32768.0), 0.0];
+        for (cs, zs) in c.iter().zip(z.iter_mut()) {
+            let mut y = [0f32; 4];
+            for j in 0..4 {
+                y[j] = cs[0][j] * v[j] + zs[0][j];
+                zs[0][j] = cs[1][j] * v[j] - cs[3][j] * y[j] + zs[1][j];
+                zs[1][j] = cs[2][j] * v[j] - cs[4][j] * y[j];
+            }
+            v = y;
+        }
+        v
+    }
+
+    /// Frames that only settle the filters (the sound just before a part).
+    fn warm(&mut self, d: &[i16]) {
+        let (c, mut z) = (self.c, self.z);
+        for x in d.as_chunks::<2>().0 {
+            Self::filter(&c, &mut z, x);
+        }
+        self.z = z;
+    }
+
     /// Interleaved stereo frames `d`, the first being frame `f0` (frames
     /// before 0 only run through the filters).
     fn add(&mut self, f0: i64, d: &[i16]) {
@@ -88,17 +114,7 @@ impl Meters {
             .min(fr.len());
             let mut top = 0u16;
             for x in &fr[i..end] {
-                let (l, r) = (x[0] as f32, x[1] as f32);
-                let mut v = [l / 32768.0, r / 32768.0, (l + r) * (0.5 / 32768.0), 0.0];
-                for (cs, zs) in c.iter().zip(z.iter_mut()) {
-                    let mut y = [0f32; 4];
-                    for j in 0..4 {
-                        y[j] = cs[0][j] * v[j] + zs[0][j];
-                        zs[0][j] = cs[1][j] * v[j] - cs[3][j] * y[j] + zs[1][j];
-                        zs[1][j] = cs[2][j] * v[j] - cs[4][j] * y[j];
-                    }
-                    v = y;
-                }
+                let v = Self::filter(&c, &mut z, x);
                 ek += (v[0] * v[0] + v[1] * v[1]) as f64;
                 es += v[2] as f64 * v[2] as f64;
                 top = top.max(x[0].unsigned_abs()).max(x[1].unsigned_abs());
@@ -593,6 +609,116 @@ struct Gather {
     next_pos: Option<i64>,
     /// Where each packet is in the file, while every one says.
     spots: Option<Vec<(u64, u32)>>,
+    /// Packets handed to the overview's workers so far.
+    sent: usize,
+    /// The bytes of packets [k * JOB, (k + 1) * JOB) for each k so far, shared
+    /// with the workers (`data` holds the packets after them).
+    chunks: Vec<Arc<Vec<u8>>>,
+}
+
+/// Packets per part of the overview decoded while the file is still read
+/// (tests: small, so short fixtures are made of several parts).
+const JOB: usize = if cfg!(test) { 128 } else { 4096 };
+/// Packets before a part that only settle the meters' filters (~0.17 s).
+const WARM: usize = 8;
+/// The most packets any codec primes with (`Packets::prime_from`).
+const PRIME_MAX: usize = 64;
+// (A part's priming packets are all in the chunk before it.)
+const _: () = assert!(JOB > PRIME_MAX + WARM);
+
+/// A part of a stream's overview: its packets (chunk `cur`) with those
+/// before it (the end of chunk `prev`) that prime the decoder and settle
+/// the filters.
+struct Job {
+    /// The gather and the result it is for.
+    gi: usize,
+    ri: usize,
+    rate: u32,
+    kind: Kind,
+    /// The part's first packets' bytes in `prev` start at `prev_from`.
+    prev: Option<Arc<Vec<u8>>>,
+    prev_from: usize,
+    cur: Arc<Vec<u8>>,
+    /// From the first packet before the part on.
+    offsets: Vec<usize>,
+    starts: Vec<i64>,
+    warm_from: usize,
+    first: usize,
+    last: usize,
+}
+
+impl Job {
+    fn run(self) -> (usize, Meters, bool) {
+        let mut data = self.prev.as_ref().map_or_else(Vec::new, |p| p[self.prev_from..].to_vec());
+        data.extend_from_slice(&self.cur);
+        let packets = Packets { kind: self.kind, bytes: Bytes::Memory { data, offsets: self.offsets }, starts: self.starts, cache: Mutex::new(Cache::default()), enhanced: AtomicBool::new(false) };
+        let s0 = packets.starts[self.first];
+        let mut m = Meters::new(self.rate, s0.max(0) as usize);
+        decode_range(&packets, self.warm_from, self.last, false, |f0, d| if f0 < s0 { m.warm(d) } else { m.add(f0, d) });
+        (self.gi, m, packets.enhanced.load(Ordering::Relaxed))
+    }
+}
+
+impl Gather {
+    /// Whether its overview is made while the file is read (else afterwards).
+    fn in_parts(&self, out_rate: u32) -> bool {
+        self.rate == out_rate && !self.whole
+    }
+
+    /// A packet's bytes are in: a full chunk is closed.
+    fn added(&mut self, out_rate: u32) {
+        if self.starts.len().is_multiple_of(JOB) && self.in_parts(out_rate) && self.starts.len() / JOB > self.chunks.len() {
+            self.chunks.push(Arc::new(std::mem::take(&mut self.data)));
+        }
+    }
+
+    /// The next part for a worker: a chunk once the packet after it is in
+    /// (its start known), or what is left at the `end`.
+    fn job(&mut self, gi: usize, ri: usize, out_rate: u32, end: bool) -> Option<Job> {
+        let n = self.starts.len();
+        if !self.in_parts(out_rate) || n == self.sent || (!end && n - self.sent <= JOB) {
+            return None;
+        }
+        let k = self.sent / JOB;
+        if k == self.chunks.len() {
+            // (the end: the packets after the last full chunk)
+            self.chunks.push(Arc::new(std::mem::take(&mut self.data)));
+        }
+        let (a, b) = (self.sent, (self.sent + JOB).min(n));
+        self.sent = b;
+        let base = a.saturating_sub(PRIME_MAX + WARM);
+        let o0 = self.offsets[base];
+        let prev = if base < a { self.chunks.get(k.wrapping_sub(1)).cloned() } else { None };
+        let prev_from = if prev.is_some() { o0 - self.offsets[a - JOB] } else { 0 };
+        Some(Job {
+            gi,
+            ri,
+            rate: self.rate,
+            kind: self.kind.clone(),
+            prev,
+            prev_from,
+            cur: self.chunks[k].clone(),
+            offsets: self.offsets[base..=b].iter().map(|o| o - o0).collect(),
+            // (with the next packet's start when known: a damaged last packet's length)
+            starts: self.starts[base..(b + 1).min(n)].to_vec(),
+            warm_from: a.saturating_sub(WARM) - base,
+            first: a - base,
+            last: b - base,
+        })
+    }
+
+    /// All its packets' bytes, in order.
+    fn bytes(&mut self) -> Vec<u8> {
+        if self.chunks.is_empty() {
+            return std::mem::take(&mut self.data);
+        }
+        let mut d = Vec::with_capacity(self.offsets.last().copied().unwrap_or(0));
+        for c in self.chunks.drain(..) {
+            d.extend_from_slice(&c);
+        }
+        d.append(&mut self.data);
+        d
+    }
 }
 
 /// Decode several audio streams of one file, reading the file only once
@@ -662,7 +788,7 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
         let skip = if let Kind::Opus(h) = &kind { h.pre_skip as i64 } else { 0 };
         let vorbis = if let Kind::Vorbis(h) = &kind { super::vorbis::Decoder::new(&h.0, &h.1).ok().map(|d| (d, None)) } else { None };
         let frame_len = kind.nominal();
-        gathers.push((i, Gather { stream, kind, rate, skip, vorbis, last_len: frame_len, whole: false, frame_len, data: Vec::new(), offsets: vec![0], starts: Vec::new(), next_pos: None, spots: Some(Vec::new()) }));
+        gathers.push((i, Gather { stream, kind, rate, skip, vorbis, last_len: frame_len, whole: false, frame_len, data: Vec::new(), offsets: vec![0], starts: Vec::new(), next_pos: None, spots: Some(Vec::new()), sent: 0, chunks: Vec::new() }));
     }
 
     // 1. Demux once: keep each stream's packets, placed contiguously from its first timestamp.
@@ -676,87 +802,154 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
             reading = Some(super::scancache::reading(path));
         }
     }
+    // The overview is decoded while the file is still read: each JOB packets
+    // of a stream go to a worker as soon as they are in.
+    let mut cancelled = false;
+    let mut parts: Vec<Vec<Meters>> = gathers.iter().map(|_| Vec::new()).collect();
+    let mut enhanced = vec![false; gathers.len()];
     if !gathers.is_empty() {
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                return streams.iter().map(|_| err("cancelled")).collect();
-            }
-            let p = match dmx.next_packet() {
-                Ok(Some(p)) => p,
-                Ok(None) => break,
-                Err(e) => {
-                    for (i, _) in &gathers {
-                        results[*i] = Some(Err(super::MediaError(e.0.clone())));
-                    }
-                    gathers.clear();
+        let workers = std::thread::available_parallelism().map_or(4, |t| t.get()).clamp(2, 16) - 1;
+        let totals: Vec<std::sync::atomic::AtomicUsize> = gathers.iter().map(|_| std::sync::atomic::AtomicUsize::new(usize::MAX)).collect();
+        let done: Vec<std::sync::atomic::AtomicUsize> = gathers.iter().map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
+        // (The read never waits for them: the jobs share the packets' bytes.)
+        let (tx, rx) = std::sync::mpsc::channel::<Job>();
+        let rx = Mutex::new(rx);
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let (rx, totals, done) = (&rx, &totals, &done);
+                    sc.spawn(move || {
+                        let mut out = Vec::new();
+                        loop {
+                            let job = match rx.lock() {
+                                Ok(r) => r.recv(),
+                                Err(_) => break,
+                            };
+                            let Ok(job) = job else { break };
+                            if cancel.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let (gi, ri, n) = (job.gi, job.ri, job.last - job.first);
+                            out.push(job.run());
+                            // After the read: 500..1000 as the parts are done.
+                            let d = done[gi].fetch_add(n, Ordering::Relaxed) + n;
+                            let t = totals[gi].load(Ordering::Relaxed);
+                            if t != usize::MAX {
+                                progress[ri].store(500 + (d.min(t) * 500 / t.max(1)) as u32, Ordering::Relaxed);
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
                     break;
                 }
-            };
-            if p.key {
-                if let Some(k) = keys.iter_mut().find(|k| k.0 == p.stream) {
-                    match p.pos {
-                        Some(o) if !p.data.is_empty() => {
-                            k.1.push(p.pts.max(0.0));
-                            k.2.push((o, p.data.len() as u32));
+                let p = match dmx.next_packet() {
+                    Ok(Some(p)) => p,
+                    Ok(None) => break,
+                    Err(e) => {
+                        for (i, _) in &gathers {
+                            results[*i] = Some(Err(super::MediaError(e.0.clone())));
                         }
-                        // Not every place known: the picture's own pass finds them.
-                        _ => keys.retain(|k| k.0 != p.stream),
+                        gathers.clear();
+                        break;
+                    }
+                };
+                if p.key {
+                    if let Some(k) = keys.iter_mut().find(|k| k.0 == p.stream) {
+                        match p.pos {
+                            Some(o) if !p.data.is_empty() => {
+                                k.1.push(p.pts.max(0.0));
+                                k.2.push((o, p.data.len() as u32));
+                            }
+                            // Not every place known: the picture's own pass finds them.
+                            _ => keys.retain(|k| k.0 != p.stream),
+                        }
                     }
                 }
-            }
-            let Some((i, g)) = gathers.iter_mut().find(|(_, g)| g.stream == p.stream) else { continue };
-            // The samples it holds, from its headers alone.
-            let len = match &g.kind {
-                Kind::Aac(_) => g.frame_len,
-                Kind::Opus(_) => super::opus::packet_samples(&p.data) as i64,
-                Kind::Vorbis(_) => match g.vorbis.as_mut() {
-                    Some((d, last)) => match d.block_size(&p.data) {
-                        Some(n) => (last.replace(n).map_or(0, |l| l / 4 + n / 4)) as i64,
+                let Some(gi) = gathers.iter().position(|(_, g)| g.stream == p.stream) else { continue };
+                let (i, g) = &mut gathers[gi];
+                // The samples it holds, from its headers alone.
+                let len = match &g.kind {
+                    Kind::Aac(_) => g.frame_len,
+                    Kind::Opus(_) => super::opus::packet_samples(&p.data) as i64,
+                    Kind::Vorbis(_) => match g.vorbis.as_mut() {
+                        Some((d, last)) => match d.block_size(&p.data) {
+                            Some(n) => (last.replace(n).map_or(0, |l| l / 4 + n / 4)) as i64,
+                            None => 0,
+                        },
                         None => 0,
                     },
-                    None => 0,
-                },
-                Kind::Ac3 => {
-                    if g.rate == 0 {
-                        g.rate = super::ac3::probe(&p.data).map_or(0, |x| x.0);
+                    Kind::Ac3 => {
+                        if g.rate == 0 {
+                            g.rate = super::ac3::probe(&p.data).map_or(0, |x| x.0);
+                        }
+                        super::ac3::packet_samples(&p.data) as i64
                     }
-                    super::ac3::packet_samples(&p.data) as i64
-                }
-                Kind::Mp3 => {
-                    let (n, tag, rate) = super::mp3::packet_samples(&p.data);
-                    g.whole |= tag && g.starts.is_empty();
-                    if g.rate == 0 {
-                        g.rate = rate;
+                    Kind::Mp3 => {
+                        let (n, tag, rate) = super::mp3::packet_samples(&p.data);
+                        g.whole |= tag && g.starts.is_empty();
+                        if g.rate == 0 {
+                            g.rate = rate;
+                        }
+                        n as i64
                     }
-                    n as i64
+                };
+                if g.rate == 0 {
+                    continue; // (nothing to place it by yet)
                 }
-            };
-            if g.rate == 0 {
-                continue; // (nothing to place it by yet)
+                let pos = *g.next_pos.get_or_insert((p.pts * g.rate as f64).round() as i64 - g.skip);
+                g.next_pos = Some(pos + len);
+                g.last_len = len;
+                g.starts.push(pos);
+                match (p.pos, g.spots.as_mut()) {
+                    (Some(o), Some(s)) if !p.data.is_empty() => s.push((o, p.data.len() as u32)),
+                    _ => g.spots = None,
+                }
+                g.data.extend_from_slice(&p.data);
+                g.offsets.push(g.offsets.last().copied().unwrap_or(0) + p.data.len());
+                g.added(out_rate);
+                progress[*i].store(((p.pts / duration).clamp(0.0, 1.0) * 500.0) as u32, Ordering::Relaxed);
+                if let Some(job) = g.job(gi, *i, out_rate, false) {
+                    let _ = tx.send(job);
+                }
             }
-            let pos = *g.next_pos.get_or_insert((p.pts * g.rate as f64).round() as i64 - g.skip);
-            g.next_pos = Some(pos + len);
-            g.last_len = len;
-            g.starts.push(pos);
-            match (p.pos, g.spots.as_mut()) {
-                (Some(o), Some(s)) if !p.data.is_empty() => s.push((o, p.data.len() as u32)),
-                _ => g.spots = None,
+
+            drop(dmx);
+            // The read is done: its key frames kept, the picture's wait over
+            // (while the workers finish).
+            if !cancelled && !gathers.is_empty() {
+                for (stream, times, offsets) in &keys {
+                    if !times.is_empty() {
+                        super::scancache::store(path, &format!("keys{stream}"), &super::video::keys_body(times, offsets));
+                    }
+                }
             }
-            g.data.extend_from_slice(&p.data);
-            g.offsets.push(g.data.len());
-            progress[*i].store(((p.pts / duration).clamp(0.0, 1.0) * 500.0) as u32, Ordering::Relaxed);
-        }
+            drop(reading.take());
+            if !cancelled {
+                for (gi, (i, g)) in gathers.iter_mut().enumerate() {
+                    totals[gi].store(g.starts.len(), Ordering::Relaxed);
+                    if let Some(job) = g.job(gi, *i, out_rate, true) {
+                        let _ = tx.send(job);
+                    }
+                }
+            }
+            drop(tx);
+            for h in handles {
+                for (gi, m, e) in h.join().unwrap_or_default() {
+                    parts[gi].push(m);
+                    enhanced[gi] |= e;
+                }
+            }
+        });
     }
-    drop(dmx);
-    if !gathers.is_empty() {
-        for (stream, times, offsets) in &keys {
-            if !times.is_empty() {
-                super::scancache::store(path, &format!("keys{stream}"), &super::video::keys_body(times, offsets));
-            }
-        }
+    if cancelled || cancel.load(Ordering::Relaxed) {
+        return streams.iter().map(|_| err("cancelled")).collect();
     }
-    drop(reading);
-    for (i, g) in gathers {
+    for (gi, (i, mut g)) in gathers.into_iter().enumerate() {
         if g.whole {
             results[i] = Some(decode_whole(path, &info, g.stream, out_rate, progress[i]));
             continue;
@@ -765,8 +958,24 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
         let r = if g.starts.is_empty() {
             err("no audio packets")
         } else {
-            let packets = Packets { kind: g.kind, bytes: Bytes::Memory { data: g.data, offsets: g.offsets }, starts: g.starts, cache: Mutex::new(Cache::default()), enhanced: AtomicBool::new(false) };
-            finish_stream(packets, g.rate, g.last_len, out_rate, progress[i], cancel).map(|mut pcm| {
+            let frames = (g.starts.last().copied().unwrap_or(0) + g.last_len).max(0) as usize;
+            // (Read from the file from now on when every packet's place is known.)
+            let bytes = match &g.spots {
+                Some(spots) if spots.len() == g.starts.len() && g.sent > 0 => Bytes::File { path: path.to_path_buf(), spots: spots.clone(), file: Mutex::new(None) },
+                _ => Bytes::Memory { data: g.bytes(), offsets: std::mem::take(&mut g.offsets) },
+            };
+            let packets = Packets { kind: g.kind, bytes, starts: g.starts, cache: Mutex::new(Cache::default()), enhanced: AtomicBool::new(false) };
+            let made = if enhanced[gi] {
+                err(super::ac3::ENHANCED_COUPLING)
+            } else if g.sent > 0 {
+                // Its overview made while the file was read.
+                let (peaks, speech, loud) = Meters::finish(std::mem::take(&mut parts[gi]), frames);
+                progress[i].store(1000, Ordering::Relaxed);
+                Ok(Pcm { rate: g.rate, peaks, speech, loud, frames, store: Store::Packets(Box::new(packets)) })
+            } else {
+                finish_stream(packets, g.rate, g.last_len, out_rate, progress[i], cancel)
+            };
+            made.map(|mut pcm| {
                 // Every packet's place known: kept on disk, and read from the file from now on.
                 if let (Store::Packets(p), Some(spots)) = (&mut pcm.store, g.spots) {
                     if spots.len() == p.starts.len() {
