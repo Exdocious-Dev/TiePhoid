@@ -27,6 +27,20 @@ impl Drop for LoudnessJob {
     }
 }
 
+/// A clip's loudness from the 100 ms steps kept with its sound's overview
+/// (no decoding): the whole steps inside frames [from, from + n). None when
+/// they aren't there or the clip is under a block long (then it's measured).
+fn kept_loudness(pcm: &crate::media::audio::Pcm, from: i64, n: usize) -> Option<Option<f64>> {
+    let step = crate::media::loudness::step_frames(pcm.rate) as i64;
+    let a = (from.max(0) as u64).div_ceil(step as u64) as usize;
+    let b = (((from + n as i64) / step).max(0) as usize).min(pcm.loud.len());
+    if b < a + 4 {
+        return None;
+    }
+    let steps: Vec<f64> = pcm.loud[a..b].iter().map(|v| *v as f64).collect();
+    Some(crate::media::loudness::from_steps(&steps))
+}
+
 /// The gain (dB) that brings a clip measured at `lufs` to `target`.
 pub fn gain_for(lufs: f64, target: f64) -> f32 {
     (target - lufs).clamp(-MAX_CHANGE, MAX_CHANGE) as f32
@@ -73,7 +87,7 @@ impl Editor {
                 }
                 let rate = pcm.rate as f64;
                 let (from, n) = ((inp * rate).round() as i64, (dur * rate).round().max(0.0) as usize);
-                let l = crate::media::loudness::integrated(pcm.rate, n, &mut |f, o| pcm.read(from + f, o));
+                let l = kept_loudness(&pcm, from, n).unwrap_or_else(|| crate::media::loudness::integrated(pcm.rate, n, &mut |f, o| pcm.read(from + f, o)));
                 out.push((id, l));
             }
             let _ = tx.send(out);
@@ -117,6 +131,49 @@ impl Editor {
 
 #[cfg(test)]
 mod tests {
+
+    /// TIEPHOID_LOUD_BENCH=<media>: the first sound stream's loudness over
+    /// its whole length, measured by decoding it (as before) and from the
+    /// kept steps.
+    #[test]
+    fn loudness_bench() {
+        let Ok(f) = std::env::var("TIEPHOID_LOUD_BENCH") else { return };
+        let path = std::path::Path::new(&f);
+        let info = crate::media::probe(path).unwrap();
+        let s = info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Audio).unwrap().index;
+        let pcm = crate::media::audio::decode_stream(path, s, 48000, &std::sync::atomic::AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        let n = pcm.frames();
+        let t = std::time::Instant::now();
+        let measured = crate::media::loudness::integrated(48000, n, &mut |f, o| pcm.read(f, o));
+        println!("decoding again: {:?} ({measured:?} LUFS)", t.elapsed());
+        let t = std::time::Instant::now();
+        let kept = kept_loudness(&pcm, 0, n).flatten();
+        println!("kept steps: {:?} ({kept:?} LUFS)", t.elapsed());
+    }
+
+    /// A clip's loudness from the kept 100 ms steps is what measuring its
+    /// samples gives (within 0.1 LU), wherever the clip starts and ends.
+    #[test]
+    fn kept_steps_give_the_measured_loudness() {
+        let mut d = Vec::new();
+        let mut rng = 3u64;
+        for i in 0..40 * 48000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let t = i as f64 / 48000.0;
+            let level = if (t * 0.7).sin() > 0.0 { 9000.0 } else { 900.0 } * (1.0 + 0.5 * (t * 0.13).sin());
+            let noise = ((rng >> 40) as f64 / (1u64 << 24) as f64 - 0.5) * 0.4;
+            let v = (((t * std::f64::consts::TAU * 220.0).sin() * 0.6 + noise) * level) as i16;
+            d.push(v);
+            d.push((v as f64 * 0.7) as i16);
+        }
+        let pcm = crate::media::audio::Pcm::from_samples(48000, d);
+        for (a, secs) in [(0.0, 40.0), (3.37, 20.0), (11.01, 7.5), (0.25, 1.0)] {
+            let (from, n) = ((a * 48000.0) as i64, (secs * 48000.0) as usize);
+            let measured = crate::media::loudness::integrated(48000, n, &mut |f, o| pcm.read(from + f, o)).unwrap();
+            let kept = kept_loudness(&pcm, from, n).unwrap().unwrap();
+            assert!((measured - kept).abs() < 0.1, "{a} s for {secs} s: measured {measured:.3}, kept {kept:.3}");
+        }
+    }
     use super::*;
 
     #[test]

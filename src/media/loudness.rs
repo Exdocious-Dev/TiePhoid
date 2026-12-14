@@ -46,6 +46,73 @@ fn k_filter(rate: f64) -> [Biquad; 2] {
     [shelf, hp]
 }
 
+/// Frames in one 100 ms step (a gating block is four).
+pub fn step_frames(rate: u32) -> usize {
+    (rate.max(1) as f64 * 0.1).round().max(1.0) as usize
+}
+
+/// K-weighted energy of stereo frames summed per 100 ms step, from step
+/// `s0` on: what `integrated` measures, found once with a sound's overview
+/// so a clip's loudness needs no decoding (`from_steps`).
+pub struct KSum {
+    /// Per channel: both K-weighting stages in single precision (transposed
+    /// direct form II: b0..b2, a1, a2, then the two state values).
+    f: [[[f32; 7]; 2]; 2],
+    step: usize,
+    pub s0: usize,
+    pub sums: Vec<f64>,
+}
+
+impl KSum {
+    pub fn new(rate: u32, s0: usize) -> KSum {
+        let k = k_filter(rate.max(1) as f64);
+        let one = |q: &Biquad| [q.b[0] as f32, q.b[1] as f32, q.b[2] as f32, q.a[0] as f32, q.a[1] as f32, 0.0, 0.0];
+        let ch = [one(&k[0]), one(&k[1])];
+        KSum { f: [ch, ch], step: step_frames(rate), s0, sums: Vec::new() }
+    }
+
+    #[inline]
+    pub fn add(&mut self, frame: i64, l: i16, r: i16) {
+        let mut e = 0.0f32;
+        for (fl, x) in self.f.iter_mut().zip([l, r]) {
+            let mut v = x as f32 / 32768.0;
+            for q in fl.iter_mut() {
+                let y = q[0] * v + q[5];
+                q[5] = q[1] * v - q[3] * y + q[6];
+                q[6] = q[2] * v - q[4] * y;
+                v = y;
+            }
+            e += v * v;
+        }
+        let e = e as f64;
+        if frame < 0 {
+            return;
+        }
+        let Some(s) = (frame as usize / self.step).checked_sub(self.s0) else { return };
+        if self.sums.len() <= s {
+            self.sums.resize(s + 1, 0.0);
+        }
+        self.sums[s] += e;
+    }
+}
+
+/// Integrated loudness from mean squares per 100 ms step (four or more, as
+/// `integrated` makes them). None when it's all under the -70 LUFS gate.
+pub fn from_steps(steps: &[f64]) -> Option<f64> {
+    let blocks: Vec<f64> = steps.windows(4).map(|w| w.iter().sum::<f64>() / 4.0).collect();
+    let lufs = |z: f64| -0.691 + 10.0 * z.max(1e-20).log10();
+    let above: Vec<f64> = blocks.iter().copied().filter(|&z| lufs(z) > -70.0).collect();
+    if above.is_empty() {
+        return None;
+    }
+    let rel = lufs(above.iter().sum::<f64>() / above.len() as f64) - 10.0;
+    let gated: Vec<f64> = above.into_iter().filter(|&z| lufs(z) > rel).collect();
+    if gated.is_empty() {
+        return None;
+    }
+    Some(lufs(gated.iter().sum::<f64>() / gated.len() as f64))
+}
+
 /// Integrated loudness (LUFS) of interleaved stereo i16 frames, read in
 /// pieces by `read(from_frame, out)`, over `frames` frames at `rate`.
 /// None when everything is under the -70 LUFS gate (silence).
@@ -84,18 +151,7 @@ pub fn integrated(rate: u32, frames: usize, read: &mut dyn FnMut(i64, &mut [i16]
         let l = -0.691 + 10.0 * z.max(1e-20).log10();
         return (l > -70.0).then_some(l);
     }
-    let blocks: Vec<f64> = steps.windows(4).map(|w| w.iter().sum::<f64>() / 4.0).collect();
-    let lufs = |z: f64| -0.691 + 10.0 * z.max(1e-20).log10();
-    let above: Vec<f64> = blocks.iter().copied().filter(|&z| lufs(z) > -70.0).collect();
-    if above.is_empty() {
-        return None;
-    }
-    let rel = lufs(above.iter().sum::<f64>() / above.len() as f64) - 10.0;
-    let gated: Vec<f64> = above.into_iter().filter(|&z| lufs(z) > rel).collect();
-    if gated.is_empty() {
-        return None;
-    }
-    Some(lufs(gated.iter().sum::<f64>() / gated.len() as f64))
+    from_steps(&steps)
 }
 
 #[cfg(test)]

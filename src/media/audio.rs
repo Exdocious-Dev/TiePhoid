@@ -63,6 +63,16 @@ impl SpeechSum {
     }
 }
 
+/// K-weighted 100 ms steps of interleaved stereo samples held in memory.
+fn loud_of(d: &[i16], rate: u32) -> Vec<f32> {
+    let mut k = super::loudness::KSum::new(rate, 0);
+    for (i, f) in d.as_chunks::<2>().0.iter().enumerate() {
+        k.add(i as i64, f[0], f[1]);
+    }
+    let step = super::loudness::step_frames(rate) as f64;
+    k.sums.iter().map(|e| (e / step) as f32).collect()
+}
+
 /// Speech levels of interleaved stereo samples held in memory.
 fn speech_of(d: &[i16], rate: u32) -> Vec<u8> {
     let mut s = SpeechSum::new(rate, 0);
@@ -83,6 +93,9 @@ pub struct Pcm {
     /// Speech-band level per SPEECH_BLOCK frames (see `speech_db`): found with
     /// the overview, so listening for quiet times decodes nothing again.
     pub speech: Vec<u8>,
+    /// K-weighted mean square per 100 ms step (`loudness::from_steps`): a
+    /// clip's loudness without decoding it again.
+    pub loud: Vec<f32>,
     frames: usize,
     store: Store,
 }
@@ -251,7 +264,8 @@ impl Pcm {
     pub fn from_samples(rate: u32, d: Vec<i16>) -> Pcm {
         let peaks = peaks_of(&d);
         let speech = speech_of(&d, rate);
-        Pcm { rate, peaks, speech, frames: d.len() / 2, store: Store::Memory(d) }
+        let loud = loud_of(&d, rate);
+        Pcm { rate, peaks, speech, loud, frames: d.len() / 2, store: Store::Memory(d) }
     }
 
     pub fn frames(&self) -> usize {
@@ -540,7 +554,7 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
         };
         // Read before (and the file unchanged): its overview and where its packets are.
         if rate == 0 || rate == out_rate {
-            if let Some(p) = super::scancache::load(path, &format!("{}{stream}s", kind.name())).and_then(|b| read_kept(&b, path, &kind, out_rate)) {
+            if let Some(p) = super::scancache::load(path, &format!("{}{stream}k", kind.name())).and_then(|b| read_kept(&b, path, &kind, out_rate)) {
                 progress[i].store(1000, Ordering::Relaxed);
                 results[i] = Some(Ok(p));
                 continue;
@@ -657,7 +671,7 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 // Every packet's place known: kept on disk, and read from the file from now on.
                 if let (Store::Packets(p), Some(spots)) = (&mut pcm.store, g.spots) {
                     if spots.len() == p.starts.len() {
-                        super::scancache::store(path, &format!("{name}{}s", g.stream), &kept_body(pcm.rate, g.frame_len, pcm.frames, &pcm.peaks, &pcm.speech, &p.starts, &spots));
+                        super::scancache::store(path, &format!("{name}{}k", g.stream), &kept_body(pcm.rate, g.frame_len, pcm.frames, &pcm.peaks, &pcm.speech, &pcm.loud, &p.starts, &spots));
                         p.bytes = Bytes::File { path: path.to_path_buf(), spots, file: Mutex::new(None) };
                     }
                 }
@@ -674,13 +688,15 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
 }
 
 /// A stream's overview and its packets' places, as kept on disk.
-fn kept_body(rate: u32, frame_len: i64, frames: usize, peaks: &[u8], speech: &[u8], starts: &[i64], spots: &[(u64, u32)]) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+fn kept_body(rate: u32, frame_len: i64, frames: usize, peaks: &[u8], speech: &[u8], loud: &[f32], starts: &[i64], spots: &[(u64, u32)]) -> Vec<u8> {
     let mut w = super::scancache::W::new();
     w.u(rate as u64);
     w.u(frame_len as u64);
     w.u(frames as u64);
     w.bytes(peaks);
     w.bytes(speech);
+    w.bytes(&loud.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
     w.u(starts.len() as u64);
     let (mut next_start, mut next_pos) = (starts.first().copied().unwrap_or(0), 0u64);
     w.i(next_start);
@@ -702,8 +718,10 @@ fn read_kept(b: &[u8], path: &Path, kind: &Kind, out_rate: u32) -> Option<Pcm> {
     let frames = r.u()? as usize;
     let peaks = r.bytes()?.to_vec();
     let speech = r.bytes()?.to_vec();
+    let lb = r.bytes()?;
+    let loud: Vec<f32> = lb.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     let n = r.u()? as usize;
-    if rate != out_rate || n == 0 || frame_len <= 0 || peaks.len() != frames.div_ceil(PEAK_BLOCK) || speech.len() > frames.div_ceil(SPEECH_BLOCK) {
+    if rate != out_rate || n == 0 || frame_len <= 0 || peaks.len() != frames.div_ceil(PEAK_BLOCK) || speech.len() > frames.div_ceil(SPEECH_BLOCK) || lb.len() % 4 != 0 || loud.len() > frames.div_ceil(super::loudness::step_frames(rate)) {
         return None;
     }
     let (mut starts, mut spots) = (Vec::with_capacity(n.min(1 << 24)), Vec::with_capacity(n.min(1 << 24)));
@@ -720,7 +738,7 @@ fn read_kept(b: &[u8], path: &Path, kind: &Kind, out_rate: u32) -> Option<Pcm> {
         return None;
     }
     let packets = Packets { kind: kind.clone(), bytes: Bytes::File { path: path.to_path_buf(), spots, file: Mutex::new(None) }, starts, cache: Mutex::new(Cache::default()), enhanced: AtomicBool::new(false) };
-    Some(Pcm { rate, peaks, speech, frames, store: Store::Packets(Box::new(packets)) })
+    Some(Pcm { rate, peaks, speech, loud, frames, store: Store::Packets(Box::new(packets)) })
 }
 
 /// After demuxing: the waveform overview (or a resampled copy in memory).
@@ -748,8 +766,9 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
         let d: Vec<i16> = f.iter().map(|v| to_i16(*v)).collect();
         let peaks = peaks_of(&d);
         let speech = speech_of(&d, out_rate);
+        let loud = loud_of(&d, out_rate);
         progress.store(1000, Ordering::Relaxed);
-        return Ok(Pcm { rate: out_rate, peaks, speech, frames: d.len() / 2, store: Store::Memory(d) });
+        return Ok(Pcm { rate: out_rate, peaks, speech, loud, frames: d.len() / 2, store: Store::Memory(d) });
     }
 
     // 2. Overview: decode in parallel segments (each primed by the packet
@@ -759,7 +778,7 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
     let threads = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(4).clamp(1, 16);
     let seg = n.div_ceil(threads).max(CHUNK);
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let parts: Vec<(usize, Vec<u8>, SpeechSum)> = std::thread::scope(|sc| {
+    let parts: Vec<(usize, Vec<u8>, SpeechSum, super::loudness::KSum)> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..n)
             .step_by(seg)
             .map(|first| {
@@ -769,6 +788,7 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
                     let b0 = (packets.starts[first].max(0) as usize) / PEAK_BLOCK;
                     let mut local: Vec<u8> = Vec::new();
                     let mut speech = SpeechSum::new(rate, (packets.starts[first].max(0) as usize) / SPEECH_BLOCK);
+                    let mut loud = super::loudness::KSum::new(rate, (packets.starts[first].max(0) as usize) / super::loudness::step_frames(rate));
                     let mut k = first;
                     while k < last {
                         if cancel.load(Ordering::Relaxed) {
@@ -786,24 +806,32 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
                                 local[b] = local[b].max(v);
                             }
                             speech.add(f, l, r);
+                            loud.add(f, l, r);
                             (l, r)
                         });
                         let total = done.fetch_add(e - k, Ordering::Relaxed) + (e - k);
                         progress.store(500 + (total.min(n) * 500 / n) as u32, Ordering::Relaxed);
                         k = e;
                     }
-                    (b0, local, speech)
+                    (b0, local, speech, loud)
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or((0, Vec::new(), SpeechSum::new(rate, 0)))).collect()
+        handles.into_iter().map(|h| h.join().unwrap_or((0, Vec::new(), SpeechSum::new(rate, 0), super::loudness::KSum::new(rate, 0)))).collect()
     });
     if cancel.load(Ordering::Relaxed) {
         return err("cancelled");
     }
     let mut peaks = vec![0u8; blocks];
     let mut sums = vec![(0f64, 0u32); frames.div_ceil(SPEECH_BLOCK)];
-    for (b0, local, speech) in parts {
+    let step = super::loudness::step_frames(rate);
+    let mut ksums = vec![0f64; frames.div_ceil(step)];
+    for (b0, local, speech, loud) in parts {
+        for (i, e) in loud.sums.into_iter().enumerate() {
+            if let Some(s) = ksums.get_mut(loud.s0 + i) {
+                *s += e;
+            }
+        }
         for (i, v) in local.into_iter().enumerate() {
             if let Some(p) = peaks.get_mut(b0 + i) {
                 *p = (*p).max(v);
@@ -818,8 +846,9 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
         }
     }
     let speech = sums.iter().map(|(e, n)| speech_code(e / (*n).max(1) as f64)).collect();
+    let loud = ksums.iter().map(|e| (e / step as f64) as f32).collect();
     progress.store(1000, Ordering::Relaxed);
-    Ok(Pcm { rate, peaks, speech, frames, store: Store::Packets(Box::new(packets)) })
+    Ok(Pcm { rate, peaks, speech, loud, frames, store: Store::Packets(Box::new(packets)) })
 }
 
 /// A stream of a video file decoded whole (kept in memory): transport
@@ -977,8 +1006,9 @@ fn stereo_pcm(rate: u32, ch: u16, s: &[f32], out_rate: u32, progress: &AtomicU32
     let d: Vec<i16> = st.iter().map(|v| to_i16(*v)).collect();
     let peaks = peaks_of(&d);
     let speech = speech_of(&d, out_rate);
+    let loud = loud_of(&d, out_rate);
     progress.store(1000, Ordering::Relaxed);
-    Pcm { rate: out_rate, peaks, speech, frames: d.len() / 2, store: Store::Memory(d) }
+    Pcm { rate: out_rate, peaks, speech, loud, frames: d.len() / 2, store: Store::Memory(d) }
 }
 
 /// One frame in WAV / OS channel order (L, R, C, LFE, Ls, Rs) folded to stereo.
@@ -1204,6 +1234,10 @@ mod tests {
             assert_eq!(first.speech.len(), first.frames().div_ceil(SPEECH_BLOCK), "{name}");
             let worst = first.speech.iter().zip(&whole.speech).filter(|(_, w)| speech_db(**w) > -90.0).map(|(a, w)| a.abs_diff(*w)).max().unwrap_or(0);
             assert!(worst <= 2, "{name}: speech levels {worst} steps apart");
+            // The same for the 100 ms loudness steps (within 2 %, away from the very start).
+            assert_eq!(first.loud.len(), whole.loud.len(), "{name}");
+            let off = first.loud.iter().zip(&whole.loud).skip(2).filter(|(_, w)| **w > 1e-6).map(|(a, w)| (a / w - 1.0).abs()).fold(0f32, f32::max);
+            assert!(off < 0.02, "{name}: loudness steps {off} apart");
             println!("{name}: {db:.1} dB, {} frames", first.frames());
             assert!(db >= min_db, "{name}: {db:.1} dB from the whole stream's decode");
         }
