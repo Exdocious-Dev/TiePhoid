@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** finding quiet times no longer decodes the voice tracks again or reads the files: the speech levels are measured once with the waveform when a file is first opened (and kept in the media cache). 20 minutes of a voice track: 2.5 s of decoding and file reading before, under a millisecond now.
 - **Changed:** Opus, Vorbis, AC-3 / E-AC-3 and MP3 sound in video files now works like AAC: read from the file as it plays instead of held decoded in memory (a 20-minute track: 230 MB to under 1 MB), opened several times faster, joined to the one read of the file and kept in the media cache. The sound is the same sample for sample (AC-3 within its own random dither).
 - **Changed:** a video's first open reads the file once instead of twice (the sound's pass also finds the key frames); on a long recording not yet in memory that saves a second read of the whole file. Working in the editor writes nothing to the disk (checked by a test); player.log stays under 256 KB.
 - **Added:** a media cache: what opening a video finds (its key frames, its sound's overview and packet places) is kept on disk, so opening it again is near instant (a 3-hour 11 GB recording: 21 s, now 0.03 s). Key frames and compressed sound are read from the file when needed instead of held in memory (about 1.7 GB less for that recording). Limit (default 2 GB) and Clear in Preferences > Performance.

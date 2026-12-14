@@ -19,6 +19,58 @@ use std::sync::{Arc, Mutex};
 
 /// Frames (per channel) summarised by one waveform peak.
 pub const PEAK_BLOCK: usize = 256;
+/// Frames per speech level (10 ms at 48 kHz).
+pub const SPEECH_BLOCK: usize = 480;
+
+/// A speech level as dB (0.5 dB steps; 0 = -127.5 dB or quieter).
+pub fn speech_db(v: u8) -> f32 {
+    v as f32 / 2.0 - 127.5
+}
+
+fn speech_code(mean_square: f64) -> u8 {
+    let db = 10.0 * (mean_square + 1e-18).log10();
+    ((db + 127.5) * 2.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// The speech band (200-3800 Hz) of the mono mix, its energy summed per
+/// SPEECH_BLOCK frames from block `b0` on.
+struct SpeechSum {
+    hp: crate::app::audiofx::Biquad,
+    lp: crate::app::audiofx::Biquad,
+    b0: usize,
+    sums: Vec<(f64, u32)>,
+}
+
+impl SpeechSum {
+    fn new(rate: u32, b0: usize) -> SpeechSum {
+        let r = rate.max(1) as f32;
+        SpeechSum { hp: crate::app::audiofx::Biquad::new(true, 200.0, r), lp: crate::app::audiofx::Biquad::new(false, 3800.0, r), b0, sums: Vec::new() }
+    }
+
+    #[inline]
+    fn add(&mut self, f: i64, l: i16, r: i16) {
+        let m = (l as f32 + r as f32) * (0.5 / 32768.0);
+        let v = self.lp.run(self.hp.run(m)) as f64;
+        if f < 0 {
+            return;
+        }
+        let Some(b) = (f as usize / SPEECH_BLOCK).checked_sub(self.b0) else { return };
+        if self.sums.len() <= b {
+            self.sums.resize(b + 1, (0.0, 0));
+        }
+        self.sums[b].0 += v * v;
+        self.sums[b].1 += 1;
+    }
+}
+
+/// Speech levels of interleaved stereo samples held in memory.
+fn speech_of(d: &[i16], rate: u32) -> Vec<u8> {
+    let mut s = SpeechSum::new(rate, 0);
+    for (i, f) in d.as_chunks::<2>().0.iter().enumerate() {
+        s.add(i as i64, f[0], f[1]);
+    }
+    s.sums.iter().map(|(e, n)| speech_code(e / (*n).max(1) as f64)).collect()
+}
 /// AAC packets per decoded chunk (1024 frames each: ~1.4 s at 48 kHz).
 const CHUNK: usize = 64;
 /// Decoded chunks kept per stream.
@@ -28,6 +80,9 @@ pub struct Pcm {
     pub rate: u32,
     /// Max |sample| (0..=255) per PEAK_BLOCK frames, both channels combined.
     pub peaks: Vec<u8>,
+    /// Speech-band level per SPEECH_BLOCK frames (see `speech_db`): found with
+    /// the overview, so listening for quiet times decodes nothing again.
+    pub speech: Vec<u8>,
     frames: usize,
     store: Store,
 }
@@ -195,7 +250,8 @@ impl Pcm {
     /// Decoded interleaved stereo samples as they are (tests, generated audio).
     pub fn from_samples(rate: u32, d: Vec<i16>) -> Pcm {
         let peaks = peaks_of(&d);
-        Pcm { rate, peaks, frames: d.len() / 2, store: Store::Memory(d) }
+        let speech = speech_of(&d, rate);
+        Pcm { rate, peaks, speech, frames: d.len() / 2, store: Store::Memory(d) }
     }
 
     pub fn frames(&self) -> usize {
@@ -484,7 +540,7 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
         };
         // Read before (and the file unchanged): its overview and where its packets are.
         if rate == 0 || rate == out_rate {
-            if let Some(p) = super::scancache::load(path, &format!("{}{stream}", kind.name())).and_then(|b| read_kept(&b, path, &kind, out_rate)) {
+            if let Some(p) = super::scancache::load(path, &format!("{}{stream}s", kind.name())).and_then(|b| read_kept(&b, path, &kind, out_rate)) {
                 progress[i].store(1000, Ordering::Relaxed);
                 results[i] = Some(Ok(p));
                 continue;
@@ -601,7 +657,7 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 // Every packet's place known: kept on disk, and read from the file from now on.
                 if let (Store::Packets(p), Some(spots)) = (&mut pcm.store, g.spots) {
                     if spots.len() == p.starts.len() {
-                        super::scancache::store(path, &format!("{name}{}", g.stream), &kept_body(pcm.rate, g.frame_len, pcm.frames, &pcm.peaks, &p.starts, &spots));
+                        super::scancache::store(path, &format!("{name}{}s", g.stream), &kept_body(pcm.rate, g.frame_len, pcm.frames, &pcm.peaks, &pcm.speech, &p.starts, &spots));
                         p.bytes = Bytes::File { path: path.to_path_buf(), spots, file: Mutex::new(None) };
                     }
                 }
@@ -618,12 +674,13 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
 }
 
 /// A stream's overview and its packets' places, as kept on disk.
-fn kept_body(rate: u32, frame_len: i64, frames: usize, peaks: &[u8], starts: &[i64], spots: &[(u64, u32)]) -> Vec<u8> {
+fn kept_body(rate: u32, frame_len: i64, frames: usize, peaks: &[u8], speech: &[u8], starts: &[i64], spots: &[(u64, u32)]) -> Vec<u8> {
     let mut w = super::scancache::W::new();
     w.u(rate as u64);
     w.u(frame_len as u64);
     w.u(frames as u64);
     w.bytes(peaks);
+    w.bytes(speech);
     w.u(starts.len() as u64);
     let (mut next_start, mut next_pos) = (starts.first().copied().unwrap_or(0), 0u64);
     w.i(next_start);
@@ -644,8 +701,9 @@ fn read_kept(b: &[u8], path: &Path, kind: &Kind, out_rate: u32) -> Option<Pcm> {
     let frame_len = r.u()? as i64;
     let frames = r.u()? as usize;
     let peaks = r.bytes()?.to_vec();
+    let speech = r.bytes()?.to_vec();
     let n = r.u()? as usize;
-    if rate != out_rate || n == 0 || frame_len <= 0 || peaks.len() != frames.div_ceil(PEAK_BLOCK) {
+    if rate != out_rate || n == 0 || frame_len <= 0 || peaks.len() != frames.div_ceil(PEAK_BLOCK) || speech.len() > frames.div_ceil(SPEECH_BLOCK) {
         return None;
     }
     let (mut starts, mut spots) = (Vec::with_capacity(n.min(1 << 24)), Vec::with_capacity(n.min(1 << 24)));
@@ -662,7 +720,7 @@ fn read_kept(b: &[u8], path: &Path, kind: &Kind, out_rate: u32) -> Option<Pcm> {
         return None;
     }
     let packets = Packets { kind: kind.clone(), bytes: Bytes::File { path: path.to_path_buf(), spots, file: Mutex::new(None) }, starts, cache: Mutex::new(Cache::default()), enhanced: AtomicBool::new(false) };
-    Some(Pcm { rate, peaks, frames, store: Store::Packets(Box::new(packets)) })
+    Some(Pcm { rate, peaks, speech, frames, store: Store::Packets(Box::new(packets)) })
 }
 
 /// After demuxing: the waveform overview (or a resampled copy in memory).
@@ -689,8 +747,9 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
         let f = resample(&f, rate, out_rate);
         let d: Vec<i16> = f.iter().map(|v| to_i16(*v)).collect();
         let peaks = peaks_of(&d);
+        let speech = speech_of(&d, out_rate);
         progress.store(1000, Ordering::Relaxed);
-        return Ok(Pcm { rate: out_rate, peaks, frames: d.len() / 2, store: Store::Memory(d) });
+        return Ok(Pcm { rate: out_rate, peaks, speech, frames: d.len() / 2, store: Store::Memory(d) });
     }
 
     // 2. Overview: decode in parallel segments (each primed by the packet
@@ -700,7 +759,7 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
     let threads = std::thread::available_parallelism().map(|t| t.get()).unwrap_or(4).clamp(1, 16);
     let seg = n.div_ceil(threads).max(CHUNK);
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let parts: Vec<(usize, Vec<u8>)> = std::thread::scope(|sc| {
+    let parts: Vec<(usize, Vec<u8>, SpeechSum)> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..n)
             .step_by(seg)
             .map(|first| {
@@ -709,6 +768,7 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
                     let last = (first + seg).min(n);
                     let b0 = (packets.starts[first].max(0) as usize) / PEAK_BLOCK;
                     let mut local: Vec<u8> = Vec::new();
+                    let mut speech = SpeechSum::new(rate, (packets.starts[first].max(0) as usize) / SPEECH_BLOCK);
                     let mut k = first;
                     while k < last {
                         if cancel.load(Ordering::Relaxed) {
@@ -725,31 +785,41 @@ fn finish_overview(packets: Packets, rate: u32, last_len: i64, out_rate: u32, pr
                                 let v = ((m * 255 + 16383) / 32767).min(255) as u8;
                                 local[b] = local[b].max(v);
                             }
+                            speech.add(f, l, r);
                             (l, r)
                         });
                         let total = done.fetch_add(e - k, Ordering::Relaxed) + (e - k);
                         progress.store(500 + (total.min(n) * 500 / n) as u32, Ordering::Relaxed);
                         k = e;
                     }
-                    (b0, local)
+                    (b0, local, speech)
                 })
             })
             .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or((0, Vec::new()))).collect()
+        handles.into_iter().map(|h| h.join().unwrap_or((0, Vec::new(), SpeechSum::new(rate, 0)))).collect()
     });
     if cancel.load(Ordering::Relaxed) {
         return err("cancelled");
     }
     let mut peaks = vec![0u8; blocks];
-    for (b0, local) in parts {
+    let mut sums = vec![(0f64, 0u32); frames.div_ceil(SPEECH_BLOCK)];
+    for (b0, local, speech) in parts {
         for (i, v) in local.into_iter().enumerate() {
             if let Some(p) = peaks.get_mut(b0 + i) {
                 *p = (*p).max(v);
             }
         }
+        // (A block across two segments: both halves count.)
+        for (i, (e, n)) in speech.sums.into_iter().enumerate() {
+            if let Some(s) = sums.get_mut(speech.b0 + i) {
+                s.0 += e;
+                s.1 += n;
+            }
+        }
     }
+    let speech = sums.iter().map(|(e, n)| speech_code(e / (*n).max(1) as f64)).collect();
     progress.store(1000, Ordering::Relaxed);
-    Ok(Pcm { rate, peaks, frames, store: Store::Packets(Box::new(packets)) })
+    Ok(Pcm { rate, peaks, speech, frames, store: Store::Packets(Box::new(packets)) })
 }
 
 /// A stream of a video file decoded whole (kept in memory): transport
@@ -906,8 +976,9 @@ fn stereo_pcm(rate: u32, ch: u16, s: &[f32], out_rate: u32, progress: &AtomicU32
     let st = if rate != out_rate { resample(&st, rate, out_rate) } else { st };
     let d: Vec<i16> = st.iter().map(|v| to_i16(*v)).collect();
     let peaks = peaks_of(&d);
+    let speech = speech_of(&d, out_rate);
     progress.store(1000, Ordering::Relaxed);
-    Pcm { rate: out_rate, peaks, frames: d.len() / 2, store: Store::Memory(d) }
+    Pcm { rate: out_rate, peaks, speech, frames: d.len() / 2, store: Store::Memory(d) }
 }
 
 /// One frame in WAV / OS channel order (L, R, C, LFE, Ls, Rs) folded to stereo.
@@ -1128,6 +1199,11 @@ mod tests {
                 err += (*x as f64 - *y as f64).powi(2);
             }
             let db = 10.0 * (sig / err.max(1e-9)).log10();
+            // The speech levels found in parallel pieces with the overview are
+            // those of the whole decode (within a step or two at the joins).
+            assert_eq!(first.speech.len(), first.frames().div_ceil(SPEECH_BLOCK), "{name}");
+            let worst = first.speech.iter().zip(&whole.speech).filter(|(_, w)| speech_db(**w) > -90.0).map(|(a, w)| a.abs_diff(*w)).max().unwrap_or(0);
+            assert!(worst <= 2, "{name}: speech levels {worst} steps apart");
             println!("{name}: {db:.1} dB, {} frames", first.frames());
             assert!(db >= min_db, "{name}: {db:.1} dB from the whole stream's decode");
         }

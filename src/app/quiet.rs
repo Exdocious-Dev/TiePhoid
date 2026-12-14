@@ -205,6 +205,9 @@ fn levels_of(c: &VoiceClip, cancel: &AtomicBool) -> Vec<f32> {
         // A freeze frame is silent.
         return vec![-120.0; (c.dur / FRAME_SECS).ceil() as usize];
     }
+    if !c.pcm.speech.is_empty() {
+        return levels_kept(c);
+    }
     if let Some(m) = &c.map {
         return levels_zoned(c, m, cancel);
     }
@@ -241,6 +244,50 @@ fn levels_of(c: &VoiceClip, cancel: &AtomicBool) -> Vec<f32> {
     if n > 0 {
         out.push((10.0 * (acc / n as f64 + 1e-18).log10()) as f32);
     }
+    if c.reverse {
+        out.reverse();
+    }
+    out
+}
+
+/// `levels_of` from the levels the sound's overview found (no decoding: the
+/// footage of each 20 ms of timeline, its 10 ms levels averaged by energy).
+fn levels_kept(c: &VoiceClip) -> Vec<f32> {
+    use crate::media::audio::{speech_db, SPEECH_BLOCK};
+    let energy: Vec<f64> = (0..=255u8).map(|v| 10f64.powf(speech_db(v) as f64 / 10.0)).collect();
+    let sp = &c.pcm.speech;
+    let bs = SPEECH_BLOCK as i64;
+    let level = |a: i64, b: i64| -> f32 {
+        let b = b.max(a + 1);
+        let (mut e, mut x) = (0f64, a);
+        while x < b {
+            let blk = x.div_euclid(bs);
+            let end = ((blk + 1) * bs).min(b);
+            let ms = usize::try_from(blk).ok().and_then(|i| sp.get(i)).map_or(1e-18, |v| energy[*v as usize]);
+            e += ms * (end - x) as f64;
+            x = end;
+        }
+        (10.0 * (e / (b - a) as f64 + 1e-18).log10()) as f32
+    };
+    let rate = c.pcm.rate.max(1) as f64;
+    let mut out = if let Some(m) = &c.map {
+        let frames = (c.dur / FRAME_SECS).ceil() as usize;
+        let mut a = (m.src_at(0.0) * rate).round() as i64;
+        (0..frames)
+            .map(|k| {
+                let b = (m.src_at(((k + 1) as f64 * FRAME_SECS).min(c.dur)) * rate).round() as i64;
+                let l = level(a, a + (b - a).max(1));
+                a = b;
+                l
+            })
+            .collect()
+    } else {
+        // Source samples per 20 ms of timeline, over the footage the clip shows.
+        let frame = ((rate * FRAME_SECS * c.speed) as i64).max(1);
+        let first = (c.src_in * rate).round() as i64;
+        let total = (c.dur * c.speed * rate).round().max(0.0) as i64;
+        (0..(total + frame - 1) / frame).map(|k| level(first + k * frame, (first + (k + 1) * frame).min(first + total))).collect::<Vec<f32>>()
+    };
     if c.reverse {
         out.reverse();
     }
@@ -1129,6 +1176,75 @@ mod tests {
         let t = talking(&lv, &s);
         assert_eq!(t.len(), 1, "{t:?}");
         assert!((t[0].0 - 2.0).abs() < 1e-9 && (t[0].1 - 2.6).abs() < 1e-9, "{t:?}");
+    }
+
+    /// The levels kept with the sound's overview give what decoding the clip
+    /// again and measuring it gives (the same talking found, to a frame), at
+    /// any speed, in a speed zone and played backwards.
+    #[test]
+    fn kept_levels_match_listening_again() {
+        // 6 s: talking-like bursts of tones and noise with pauses.
+        let mut d = Vec::new();
+        let mut rng = 7u64;
+        for i in 0..6 * 48000 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let t = i as f32 / 48000.0;
+            let on = (t * 1.7).sin() > -0.2;
+            let noise = ((rng >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 300.0;
+            let v = if on { (t * std::f32::consts::TAU * (300.0 + 200.0 * (t * 0.9).sin())).sin() * 6000.0 + noise } else { noise * 0.05 };
+            d.push(v as i16);
+            d.push((v * 0.8) as i16);
+        }
+        let kept = Arc::new(Pcm::from_samples(48000, d.clone()));
+        let mut again = Pcm::from_samples(48000, d);
+        again.speech.clear();
+        let again = Arc::new(again);
+        use super::super::ramp::{RampKey, SpeedMap};
+        let keys = [RampKey { at: 1.0, speed: 1.0 }, RampKey { at: 1.0, speed: 1.8 }, RampKey { at: 5.0, speed: 0.6 }];
+        let m = SpeedMap::new(&keys, 1.0, 0.0);
+        for (src_in, dur, speed, reverse, map) in [(0.0, 6.0, 1.0, false, None), (0.37, 3.0, 1.5, false, None), (1.2, 4.0, 0.75, true, None), (0.0, m.tau_at(5.5), 1.0, false, Some(m))] {
+            let clip = |pcm: &Arc<Pcm>| VoiceClip { pcm: pcm.clone(), start: 0.0, src_in, dur, speed, reverse, map: map.clone() };
+            let (a, b) = (levels_of(&clip(&kept), &AtomicBool::new(false)), levels_of(&clip(&again), &AtomicBool::new(false)));
+            assert_eq!(a.len(), b.len(), "speed {speed}");
+            // Away from the start of a sound (where a 10 ms level spreads over
+            // the 20 ms frame it falls in): within 3 dB (fast footage in a
+            // fade, a frame over parts of four levels), mostly far closer.
+            let steady = |i: usize| b[i.saturating_sub(1)..(i + 2).min(b.len())].iter().all(|v| (v - b[i]).abs() < 6.0);
+            let worst = (0..a.len()).filter(|&i| b[i] > -90.0 && steady(i)).map(|i| (a[i] - b[i]).abs()).fold(0f32, f32::max);
+            assert!(worst < 3.0, "speed {speed}: {worst} dB apart");
+            // And the same talking found (to a frame).
+            let s = QuietSettings::default();
+            let (ta, tb) = (talking(&a, &s), talking(&b, &s));
+            assert_eq!(ta.len(), tb.len(), "speed {speed}: {ta:?} / {tb:?}");
+            assert!(ta.iter().zip(&tb).all(|(x, y)| (x.0 - y.0).abs() <= FRAME_SECS + 1e-9 && (x.1 - y.1).abs() <= FRAME_SECS + 1e-9), "speed {speed}: {ta:?} / {tb:?}");
+        }
+    }
+
+    /// TIEPHOID_QUIET_BENCH=<media>: listening for quiet times in its first
+    /// sound stream (TIEPHOID_QUIET_SECS long, default 1200) by decoding it
+    /// again (as before) and from the kept levels.
+    #[test]
+    fn quiet_bench() {
+        let Ok(f) = std::env::var("TIEPHOID_QUIET_BENCH") else { return };
+        let secs: f64 = std::env::var("TIEPHOID_QUIET_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(1200.0);
+        let path = std::path::Path::new(&f);
+        let info = crate::media::probe(path).unwrap();
+        let s = info.streams.iter().find(|s| s.kind == crate::media::StreamKind::Audio).unwrap().index;
+        let t = std::time::Instant::now();
+        let mut pcm = crate::media::audio::decode_stream(path, s, 48000, &std::sync::atomic::AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        println!("sound opened in {:?}", t.elapsed());
+        let clip = |pcm: &Arc<Pcm>| VoiceClip { pcm: pcm.clone(), start: 0.0, src_in: 0.0, dur: secs.min(pcm.duration()), speed: 1.0, reverse: false, map: None };
+        let speech = std::mem::take(&mut pcm.speech);
+        let mut pcm = Arc::new(pcm);
+        let t = std::time::Instant::now();
+        let old = levels_of(&clip(&pcm), &AtomicBool::new(false));
+        println!("decoding again: {:?} for {secs} s", t.elapsed());
+        Arc::get_mut(&mut pcm).unwrap().speech = speech;
+        let t = std::time::Instant::now();
+        let new = levels_of(&clip(&pcm), &AtomicBool::new(false));
+        println!("kept levels: {:?}", t.elapsed());
+        let st = QuietSettings::default();
+        println!("talking stretches: {} / {}", talking(&old, &st).len(), talking(&new, &st).len());
     }
 
     #[test]
