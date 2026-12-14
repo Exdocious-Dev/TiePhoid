@@ -1,5 +1,5 @@
 //! User preferences and the key map, saved as a plain text file in the
-//! user's settings folder (%APPDATA%\Tiephoid\preferences.cfg on Windows,
+//! user's settings folder (%APPDATA%\Tiephoid\preferences.tiepref on Windows,
 //! $XDG_CONFIG_HOME/tiephoid or ~/.config/tiephoid on Linux):
 //!
 //! ```text
@@ -722,8 +722,13 @@ pub fn config_dir() -> Option<PathBuf> {
     }
 }
 
+/// The settings file (its own type, shown with the gears icon).
+pub const PREFS_FILE: &str = "preferences.tiepref";
+/// What it was called before 2026-12-14.
+pub const OLD_PREFS_FILE: &str = "preferences.cfg";
+
 pub fn prefs_path() -> Option<PathBuf> {
-    config_dir().map(|d| d.join("preferences.cfg"))
+    config_dir().map(|d| d.join(PREFS_FILE))
 }
 
 /// Recent folders kept for the file browser.
@@ -740,9 +745,23 @@ impl Prefs {
 
     /// Load from the settings file (defaults for anything missing).
     pub fn load() -> Prefs {
-        match prefs_path().and_then(|p| std::fs::read_to_string(p).ok()) {
-            Some(text) => Prefs::from_text(&text),
-            None => Prefs::default(),
+        config_dir().map_or_else(Prefs::default, |d| Prefs::load_from(&d))
+    }
+
+    /// From settings folder `dir`: preferences.tiepref, or else an earlier
+    /// version's preferences.cfg, copied to the new name (the old file
+    /// stays, for an older Tiephoid).
+    fn load_from(dir: &std::path::Path) -> Prefs {
+        let new = dir.join(PREFS_FILE);
+        if let Ok(text) = std::fs::read_to_string(&new) {
+            return Prefs::from_text(&text);
+        }
+        match std::fs::read_to_string(dir.join(OLD_PREFS_FILE)) {
+            Ok(text) => {
+                let _ = crate::app::safe_write::write_atomic(&new, &text); // (read from the old name again next time if this fails)
+                Prefs::from_text(&text)
+            }
+            Err(_) => Prefs::default(),
         }
     }
 
@@ -996,6 +1015,24 @@ impl Prefs {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn earlier_settings_move_to_the_new_file() {
+        let dir = std::env::temp_dir().join(format!("tiephoid-test-prefmove-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(Prefs::load_from(&dir).theme, Prefs::default().theme, "nothing there: defaults");
+        let mut p = Prefs::default();
+        p.theme = if p.theme == "neon_light" { "neon_dark".into() } else { "neon_light".into() };
+        std::fs::write(dir.join(OLD_PREFS_FILE), p.to_text()).unwrap();
+        assert_eq!(Prefs::load_from(&dir).theme, p.theme);
+        assert_eq!(std::fs::read_to_string(dir.join(PREFS_FILE)).unwrap(), p.to_text(), "copied to the new name");
+        assert!(dir.join(OLD_PREFS_FILE).is_file(), "the old file stays");
+        // From now on the new file is read.
+        std::fs::write(dir.join(OLD_PREFS_FILE), "theme = something else").unwrap();
+        assert_eq!(Prefs::load_from(&dir).theme, p.theme);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn combos_parse_and_print() {

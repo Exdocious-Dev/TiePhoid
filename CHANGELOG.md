@@ -4,7 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Added:** Tiephoid's files have icons of their own, told apart at a glance: the Tiephoid tile with a picture of what each holds (a project a small timeline, a template its clips as outlines, a library a shelf of books, an office a building, a title preset a T, team files a note). Installing (or Repair) registers them.
+- **Added:** Tiephoid's files have icons of their own, told apart at a glance: the Tiephoid tile with a picture of what each holds (a project a small timeline, a template its clips as outlines, a library a shelf of books, an office a building, a title preset a T, team files a note, the preferences gears). Installing (or Repair) registers them.
+- **Changed:** the preferences file is now preferences.tiepref (with its own gears icon); settings from preferences.cfg are carried over on the first start, and the old file is left for an older Tiephoid.
 - **Changed:** AAC sound decodes about 40% faster (its inverse transform uses wide vector arithmetic where the processor has it; scaling without per-band powers or branches), with the same output to the last bit.
 - **Changed:** the first open of a long recording is quicker (a 3-hour file with five sound tracks: sound ready after 21.5 s before, 9.9 s now): the sound is decoded while the file is still being read, AAC unpacks faster (Huffman codes looked up 9 bits at a time, bit fields read at once), and the waveform, speech levels and loudness are measured together in one pass.
 - **Changed:** evening out loudness no longer decodes the clips again: their loudness steps are measured once when a file is first opened (and kept in the media cache). A 3-hour voice track: 21 s before, under a millisecond now, the same result.

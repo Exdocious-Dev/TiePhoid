@@ -258,7 +258,7 @@ since={secs}
 fn carry_settings(data: &Path) -> Result<(), String> {
     std::fs::create_dir_all(data).map_err(|e| format!("{}: {e}", data.display()))?;
     if let Some(old) = crate::app::prefs::config_dir().filter(|o| o != data) {
-        for name in ["preferences.cfg", "workspaces.cfg", "dock.cfg"] {
+        for name in [crate::app::prefs::PREFS_FILE, crate::app::prefs::OLD_PREFS_FILE, "workspaces.cfg", "dock.cfg"] {
             let (a, b) = (old.join(name), data.join(name));
             if a.is_file() && !b.exists() {
                 let _ = std::fs::copy(&a, &b); // settings start fresh if one can't be copied
@@ -476,7 +476,7 @@ pub fn uninstall() -> Result<String, String> {
 /// Tiephoid's file types and their icons: (extension, type name, what it
 /// is, picture). Projects open in Tiephoid; the others are shown with
 /// their own icon (they are opened from inside Tiephoid).
-const FILE_TYPES: [(&str, &str, &str, crate::icon::FileArt); 10] = {
+const FILE_TYPES: [(&str, &str, &str, crate::icon::FileArt); 11] = {
     use crate::icon::FileArt::*;
     [
         ("tieproj", "project", "Tiephoid Project", Project),
@@ -489,6 +489,7 @@ const FILE_TYPES: [(&str, &str, &str, crate::icon::FileArt); 10] = {
         ("tietake", "team", "Tiephoid Team File", Team),
         ("tienotes", "team", "Tiephoid Team File", Team),
         ("tiesave", "team", "Tiephoid Team File", Team),
+        ("tiepref", "settings", "Tiephoid Preferences", Settings),
     ]
 };
 

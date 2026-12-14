@@ -111,7 +111,7 @@ pub enum FileArt {
     Title,
     /// .tiework, .tietake, .tienotes, .tiesave: a note (team work on an episode).
     Team,
-    /// Settings: gears.
+    /// .tiepref (the preferences): gears.
     Settings,
 }
 
