@@ -16,58 +16,95 @@ impl C {
     }
 }
 
-/// In-place iterative radix-2 FFT with precomputed twiddles and bit reversal.
+/// In-place iterative radix-2 FFT on split real / imaginary arrays (so each
+/// stage's butterflies run as plain vector arithmetic), with precomputed
+/// twiddles. The input is given in bit-reversed order (`rev`).
 struct Fft {
     n: usize,
     rev: Vec<usize>,
     /// Each stage's twiddles in the order its butterflies use them (stage
-    /// of length `len` at [len/2 - 1 .. len - 1]; the first stage's are 1).
-    tw: Vec<C>,
+    /// of length `len` at [len/2 - 1 .. len - 1]; the first stages' are not
+    /// needed).
+    tw_re: Vec<f64>,
+    tw_im: Vec<f64>,
+    #[cfg(target_arch = "x86_64")]
+    avx2: bool,
 }
 
 impl Fft {
     fn new(n: usize) -> Self {
-        assert!(n.is_power_of_two());
+        assert!(n.is_power_of_two() && n >= 4);
         let bits = n.trailing_zeros();
-        let rev = (0..n).map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (usize::BITS - bits) }).collect();
-        let mut tw = Vec::with_capacity(n);
+        let rev = (0..n).map(|i| i.reverse_bits() >> (usize::BITS - bits)).collect();
+        let (mut tw_re, mut tw_im) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let mut len = 2;
         while len <= n {
             for k in 0..len / 2 {
                 let a = -2.0 * PI * k as f64 / len as f64;
-                tw.push(C { re: a.cos(), im: a.sin() });
+                tw_re.push(a.cos());
+                tw_im.push(a.sin());
             }
             len <<= 1;
         }
-        Fft { n, rev, tw }
+        #[cfg(target_arch = "x86_64")]
+        let avx2 = std::arch::is_x86_feature_detected!("avx2");
+        Fft { n, rev, tw_re, tw_im, #[cfg(target_arch = "x86_64")] avx2 }
     }
 
-    fn run(&self, x: &mut [C]) {
+    fn run(&self, re: &mut [f64], im: &mut [f64]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.avx2 {
+            // SAFETY: the CPU has AVX2 (checked in `new`).
+            unsafe { self.stages_avx2(re, im) };
+            return;
+        }
+        self.stages(re, im);
+    }
+
+    /// The same code with 4-wide vectors; no FMA, so the results are the same.
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn stages_avx2(&self, re: &mut [f64], im: &mut [f64]) {
+        self.stages(re, im);
+    }
+
+    #[inline(always)]
+    fn stages(&self, re: &mut [f64], im: &mut [f64]) {
         let n = self.n;
-        for i in 0..n {
-            let j = self.rev[i];
-            if j > i {
-                x.swap(i, j);
-            }
+        let (re, im) = (&mut re[..n], &mut im[..n]);
+        // Lengths 2 and 4 together: their twiddles are 1 and -i.
+        for (r, i) in re.as_chunks_mut::<4>().0.iter_mut().zip(im.as_chunks_mut::<4>().0) {
+            let (a0r, a0i) = (r[0] + r[1], i[0] + i[1]);
+            let (a1r, a1i) = (r[0] - r[1], i[0] - i[1]);
+            let (a2r, a2i) = (r[2] + r[3], i[2] + i[3]);
+            let (a3r, a3i) = (r[2] - r[3], i[2] - i[3]);
+            r[0] = a0r + a2r;
+            i[0] = a0i + a2i;
+            r[2] = a0r - a2r;
+            i[2] = a0i - a2i;
+            // a3 * -i = (a3i, -a3r)
+            r[1] = a1r + a3i;
+            i[1] = a1i - a3r;
+            r[3] = a1r - a3i;
+            i[3] = a1i + a3r;
         }
-        let x = &mut x[..n];
-        // Length 2: the twiddle is 1.
-        for p in x.as_chunks_mut::<2>().0 {
-            let (a, b) = (p[0], p[1]);
-            p[0] = C { re: a.re + b.re, im: a.im + b.im };
-            p[1] = C { re: a.re - b.re, im: a.im - b.im };
-        }
-        let mut len = 4;
+        let mut len = 8;
         while len <= n {
             let half = len / 2;
-            let tw = &self.tw[half - 1..len - 1];
-            for block in x.chunks_exact_mut(len) {
-                let (lo, hi) = block.split_at_mut(half);
-                for ((a, b), w) in lo.iter_mut().zip(hi.iter_mut()).zip(tw) {
-                    let t = b.mul(*w);
-                    let u = *a;
-                    *a = C { re: u.re + t.re, im: u.im + t.im };
-                    *b = C { re: u.re - t.re, im: u.im - t.im };
+            let (wr, wi) = (&self.tw_re[half - 1..len - 1], &self.tw_im[half - 1..len - 1]);
+            for (br, bi) in re.chunks_exact_mut(len).zip(im.chunks_exact_mut(len)) {
+                let (lr, hr) = br.split_at_mut(half);
+                let (li, hi) = bi.split_at_mut(half);
+                let (hr, li, hi, wr, wi) = (&mut hr[..lr.len()], &mut li[..lr.len()], &mut hi[..lr.len()], &wr[..lr.len()], &wi[..lr.len()]);
+                for k in 0..lr.len() {
+                    let (xr, xi) = (hr[k], hi[k]);
+                    let tr = xr * wr[k] - xi * wi[k];
+                    let ti = xr * wi[k] + xi * wr[k];
+                    let (ur, ui) = (lr[k], li[k]);
+                    lr[k] = ur + tr;
+                    li[k] = ui + ti;
+                    hr[k] = ur - tr;
+                    hi[k] = ui - ti;
                 }
             }
             len <<= 1;
@@ -82,7 +119,8 @@ pub struct Imdct {
     fft: Fft,
     pre: Vec<C>,
     post: Vec<C>,
-    buf: Vec<C>,
+    re: Vec<f64>,
+    im: Vec<f64>,
     u: Vec<f64>,
 }
 
@@ -98,40 +136,72 @@ impl Imdct {
             let a = -PI * k as f64 / m as f64;
             C { re: a.cos(), im: a.sin() }
         }).collect();
-        Imdct { n, fft: Fft::new(q), pre, post, buf: vec![C::default(); q], u: vec![0.0; m] }
+        Imdct { n, fft: Fft::new(q), pre, post, re: vec![0.0; q], im: vec![0.0; q], u: vec![0.0; m] }
     }
 
     /// The (unscaled) DCT-IV of `x` (length n/2) into `self.u`.
-    fn dct4(&mut self, x: impl Fn(usize) -> f64) {
+    #[inline(always)]
+    fn dct4<T: Copy + Into<f64>>(&mut self, x: &[T]) {
         let m = self.n / 2;
         let q = m / 2;
-        for p in 0..q {
-            let v = C { re: x(2 * p), im: x(m - 1 - 2 * p) };
-            self.buf[p] = v.mul(self.pre[p]);
+        let x = &x[..m];
+        let (re, im) = (&mut self.re[..q], &mut self.im[..q]);
+        // x[2p] and x[m - 1 - 2p], twiddled, to the FFT's bit-reversed places
+        for (((a, b), w), &j) in x.as_chunks::<2>().0.iter().zip(x.as_rchunks::<2>().1.iter().rev()).zip(&self.pre).zip(&self.fft.rev) {
+            let v = C { re: a[0].into(), im: b[1].into() }.mul(*w);
+            re[j] = v.re;
+            im[j] = v.im;
         }
-        self.fft.run(&mut self.buf);
-        for k in 0..q {
-            let s = self.buf[k].mul(self.post[k]);
-            self.u[2 * k] = s.re;
-            self.u[m - 1 - 2 * k] = -s.im;
+        self.fft.run(re, im);
+        let u = &mut self.u[..m];
+        let (lo, hi) = u.split_at_mut(q);
+        // u[2k] = re, u[m - 1 - 2k] = -im: even places from the front, odd from the back
+        for (k, ((r, i), w)) in self.re.iter().zip(&self.im).zip(&self.post).enumerate() {
+            let s = C { re: *r, im: *i }.mul(*w);
+            if k < q / 2 {
+                lo[2 * k] = s.re;
+                hi[q - 1 - 2 * k] = -s.im;
+            } else {
+                hi[2 * k - q] = s.re;
+                lo[m - 1 - 2 * k] = -s.im;
+            }
         }
     }
 
     /// `input.len() == n/2`, `out.len() == n`.
     pub fn run(&mut self, input: &[f32], out: &mut [f32]) {
+        #[cfg(target_arch = "x86_64")]
+        if self.fft.avx2 {
+            // SAFETY: the CPU has AVX2 (checked in `Fft::new`).
+            unsafe { self.run_avx2(input, out) };
+            return;
+        }
+        self.run_with(input, out);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    unsafe fn run_avx2(&mut self, input: &[f32], out: &mut [f32]) {
+        self.run_with(input, out);
+    }
+
+    #[inline(always)]
+    fn run_with(&mut self, input: &[f32], out: &mut [f32]) {
         let m = self.n / 2;
-        self.dct4(|i| input[i] as f64);
+        self.dct4(input);
         // Unfold DCT-IV into the 2M-point IMDCT output.
         let scale = 2.0 / self.n as f64;
-        let (h, u) = (m / 2, &self.u);
-        for i in 0..h {
-            out[i] = (u[i + h] * scale) as f32;
+        let (h, u) = (m / 2, &self.u[..m]);
+        let (a, rest) = out[..2 * m].split_at_mut(h);
+        let (b, c) = rest.split_at_mut(2 * h);
+        for (o, v) in a.iter_mut().zip(&u[h..]) {
+            *o = (v * scale) as f32;
         }
-        for i in h..3 * h {
-            out[i] = (-u[3 * h - 1 - i] * scale) as f32;
+        for (o, v) in b.iter_mut().zip(u.iter().rev()) {
+            *o = (-v * scale) as f32;
         }
-        for i in 3 * h..2 * m {
-            out[i] = (-u[i - 3 * h] * scale) as f32;
+        for (o, v) in c.iter_mut().zip(&u[..h]) {
+            *o = (-v * scale) as f32;
         }
     }
 }
@@ -161,7 +231,7 @@ impl Mdct {
             self.v[j] = z[j - h] as f64 - z[3 * h - 1 - j] as f64;
         }
         let v = std::mem::take(&mut self.v);
-        self.inner.dct4(|i| v[i]);
+        self.inner.dct4(&v);
         self.v = v;
         for (o, u) in out.iter_mut().zip(&self.inner.u) {
             *o = (2.0 * u) as f32;
