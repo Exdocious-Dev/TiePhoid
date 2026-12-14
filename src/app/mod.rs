@@ -2521,7 +2521,7 @@ impl Tiephoid {
             }
             designer::DesignerUi::Notify(m) => self.status = m,
             designer::DesignerUi::Delete(p) => {
-                self.apply(Action::DeleteTitlePreset(p, false));
+                self.apply(Action::DeleteTitlePreset(p, true));
             }
             designer::DesignerUi::PickPicture | designer::DesignerUi::PickSound => {
                 let kind = if matches!(res, designer::DesignerUi::PickSound) { "sound" } else { "png" };

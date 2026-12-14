@@ -343,6 +343,27 @@ pub fn anchor_place(p: [f32; 4], cw: f32, ch: f32, point: u8, outside: bool, gap
     }
 }
 
+/// Where an anchor holds a layer, for drawing it: the point on the parent box
+/// `p` it hangs from, the layer's box where the anchor alone puts it (with the
+/// gap, before its keyframes nudge it), and the layer's own point there that
+/// meets the parent's (inside: the same point, the gap apart; outside: the
+/// facing edge). Boxes are (x, y, w, h); the layer's size is `c`'s.
+pub fn anchor_guide(p: [f32; 4], c: [f32; 4], a: &Anchor, gap: f32) -> ((f32, f32), [f32; 4], (f32, f32)) {
+    let (tx, ty) = anchor_place(p, c[2], c[3], a.point, a.outside, gap);
+    let rest = [tx, ty, c[2], c[3]];
+    let (col, row) = ((a.point % 3) as f32, (a.point / 3).min(2) as f32);
+    let at = |b: [f32; 4], col: f32, row: f32| (b[0] + b[2] * col / 2.0, b[1] + b[3] * row / 2.0);
+    let spot = at(p, col, row);
+    let own = if !a.outside || a.point == 4 {
+        at(rest, col, row)
+    } else if row != 1.0 {
+        at(rest, col, 2.0 - row) // above: its bottom edge; below: its top
+    } else {
+        at(rest, 2.0 - col, 1.0) // beside: its facing side
+    };
+    (spot, rest, own)
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Design {
     pub name: String,
@@ -528,6 +549,12 @@ pub type Placed = (Patch, [f32; 4]);
 /// what is inside them sized to it. Hidden layers and fully faded ones are
 /// None (and what is placed by them too); a parent's fade carries to its children.
 pub fn render_all(d: &Design, t: f64, w: i32, h: i32) -> Vec<Option<Placed>> {
+    render_all_scaled(d, t, w, h).0
+}
+
+/// `render_all`, and how much each layer was made smaller to fit a squeezing
+/// box (1: not at all; its anchor gap and nudges are that much smaller too).
+pub fn render_all_scaled(d: &Design, t: f64, w: i32, h: i32) -> (Vec<Option<Placed>>, Vec<f32>) {
     let n = d.layers.len();
     let par = d.parents();
     let order = d.order(&par);
@@ -564,7 +591,7 @@ pub fn render_all(d: &Design, t: f64, w: i32, h: i32) -> Vec<Option<Placed>> {
                     out[i] = None;
                 }
             }
-            return out;
+            return (out, ks);
         }
     }
     let mut out = lay_out(d, &par, &order, &st, &op, &hid, &ks, w, h);
@@ -573,7 +600,7 @@ pub fn render_all(d: &Design, t: f64, w: i32, h: i32) -> Vec<Option<Placed>> {
             out[i] = None;
         }
     }
-    out
+    (out, ks)
 }
 
 /// The box round the cores of everything placed in layer `i` (x, y, w, h).
@@ -2244,6 +2271,28 @@ mod tests {
         assert_eq!(names, ["Card", "Heading", "Tick 1", "Goal 1", "Tick 2", "Goal 2", "Tick 3", "Goal 3"]);
         let mut again = c.clone();
         assert!(!again.tidy(), "already in order");
+    }
+
+    /// The anchor guide: the parent's point, the place the anchor alone gives
+    /// (the gap in from the edge, or out from it) and the layer's own point there.
+    #[test]
+    fn anchor_guides_show_where_the_anchor_holds() {
+        let p = [100.0, 100.0, 200.0, 100.0];
+        let c = [0.0, 0.0, 40.0, 20.0];
+        let a = |point, outside| Anchor { to: 1, point, outside, gap: 0.0 };
+        // Centre: the middles meet.
+        let (spot, rest, own) = anchor_guide(p, c, &a(4, false), 10.0);
+        assert_eq!((spot, own), ((200.0, 150.0), (200.0, 150.0)));
+        assert_eq!(rest, [180.0, 140.0, 40.0, 20.0]);
+        // Top left inside: its corner the gap in from the parent's.
+        let (spot, rest, own) = anchor_guide(p, c, &a(0, false), 10.0);
+        assert_eq!((spot, own, [rest[0], rest[1]]), ((100.0, 100.0), (110.0, 110.0), [110.0, 110.0]));
+        // Below: the parent's bottom middle, its top middle the gap under it.
+        let (spot, _, own) = anchor_guide(p, c, &a(7, true), 10.0);
+        assert_eq!((spot, own), ((200.0, 200.0), (200.0, 210.0)));
+        // Right, outside: its left side's middle the gap past the parent's right.
+        let (spot, _, own) = anchor_guide(p, c, &a(5, true), 10.0);
+        assert_eq!((spot, own), ((300.0, 150.0), (310.0, 150.0)));
     }
 
     /// Tick boxes: empty before their first change, then what each change

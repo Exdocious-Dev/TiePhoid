@@ -118,6 +118,15 @@ pub struct Designer {
     thumbs: std::collections::HashMap<(String, i32), Vec<u32>>,
     /// A custom title card's right-click menu: where, its file, the title, opened this frame.
     card_menu: Option<(i32, i32, std::path::PathBuf, Box<Design>, bool)>,
+    /// "Delete this custom title?", asked here (in its own window the app's
+    /// question would be hidden behind it): the question and the file.
+    asking: Option<(super::project_ops::Ask, std::path::PathBuf)>,
+    /// The areas' sizes (unscaled pixels): presets width, settings width,
+    /// keyframe timeline height (0: as it fits). Dragged at the gaps between
+    /// them; kept for next time.
+    panes: [i32; 3],
+    /// A gap being dragged: (which, mouse at the start, its size then).
+    pane_drag: Option<(usize, i32, i32)>,
     /// A message for the status bar.
     note: Option<String>,
 }
@@ -166,6 +175,49 @@ fn opposite(i: usize) -> usize {
 /// Points a dragged layer hooks onto (frame pixels): the frame's corners,
 /// edge middles and centre, the same half a margin outside it (for waiting
 /// off-screen), the safe area's, and the other layers' handles.
+/// The file the designer's area sizes are kept in.
+fn panes_file() -> Option<std::path::PathBuf> {
+    super::prefs::config_dir().map(|d| d.join("designer-areas.txt"))
+}
+
+/// The designer's area sizes as last left (else the usual ones).
+fn load_panes() -> [i32; 3] {
+    let mut p = [214, 330, 0];
+    if let Some(t) = panes_file().and_then(|f| std::fs::read_to_string(f).ok()) {
+        for (k, v) in t.split_whitespace().take(3).enumerate() {
+            if let Ok(v) = v.parse::<i32>() {
+                p[k] = v.clamp(0, 4000);
+            }
+        }
+    }
+    p
+}
+
+fn save_panes(p: [i32; 3]) {
+    if let Some(f) = panes_file() {
+        let _ = std::fs::write(f, format!("{} {} {}", p[0], p[1], p[2]));
+    }
+}
+
+/// A dashed outline (dashes `dash` long).
+fn dashed_rect(ui: &mut Ui, r: Rect, dash: i32, col: u32) {
+    let dash = dash.max(2);
+    let mut x = r.x;
+    while x < r.right() {
+        let w = dash.min(r.right() - x);
+        ui.c.fill_rect(Rect::new(x, r.y, w, 1), col);
+        ui.c.fill_rect(Rect::new(x, r.bottom() - 1, w, 1), col);
+        x += 2 * dash;
+    }
+    let mut y = r.y;
+    while y < r.bottom() {
+        let h = dash.min(r.bottom() - y);
+        ui.c.fill_rect(Rect::new(r.x, y, 1, h), col);
+        ui.c.fill_rect(Rect::new(r.right() - 1, y, 1, h), col);
+        y += 2 * dash;
+    }
+}
+
 fn hook_points(fw: f32, fh: f32, others: &[(f32, f32, f32, f32)]) -> Vec<(f32, f32)> {
     let mut v = Vec::new();
     let m = fw.min(fh) * 0.05;
@@ -195,7 +247,7 @@ fn hook(pts: &[(f32, f32)], hooks: &[(f32, f32)], range: f32) -> Option<((f32, f
 
 pub enum DesignerUi {
     None,
-    /// Delete this custom title preset (after asking).
+    /// Delete this custom title preset (it has asked already).
     Delete(std::path::PathBuf),
     Close,
     /// Put the design on the timeline (new) or back into its title.
@@ -267,6 +319,9 @@ impl Designer {
             preset_scroll: 0,
             thumbs: std::collections::HashMap::new(),
             card_menu: None,
+            asking: None,
+            panes: load_panes(),
+            pane_drag: None,
             note: None,
         };
         d.design.give_ids();
@@ -416,7 +471,7 @@ impl Designer {
         // The colour wheel is on top: under it, nothing else takes the mouse.
         let was_blocked = ui.blocked;
         self.outer_blocked = was_blocked;
-        if self.wheel.is_some() && (self.wheel_rect.contains(ui.inp.mx, ui.inp.my) || self.wheel_grab != 0) {
+        if self.asking.is_some() || (self.wheel.is_some() && (self.wheel_rect.contains(ui.inp.mx, ui.inp.my) || self.wheel_grab != 0)) {
             ui.blocked = true;
         }
         // One of its own menus open: it takes every click, nothing under it reacts.
@@ -483,15 +538,21 @@ impl Designer {
             }
         }
         let body = Rect::new(b.x + 10 * s, b.y + 34 * s, b.w - 20 * s, b.h - 44 * s);
-        let left = Rect::new(body.x, body.y, 214 * s, body.h);
-        let right = Rect::new(body.right() - 330 * s, body.y, 330 * s, body.h);
+        // The areas' sizes: as dragged (within limits that keep each usable).
+        let lw = (self.panes[0] * s).clamp(140 * s, (body.w / 3).max(140 * s));
+        let rw = (self.panes[1] * s).clamp(260 * s, (body.w * 2 / 5).max(260 * s));
+        let left = Rect::new(body.x, body.y, lw, body.h);
+        let right = Rect::new(body.right() - rw, body.y, rw, body.h);
         // The stage takes what the keyframe timeline doesn't need; the frame sits
         // in it with room around for layers waiting off-screen.
         let mid_w = right.x - left.right() - 20 * s;
-        let min_strip = 7 * rh + 46 * s;
-        let stage_h = (body.h - min_strip - 8 * s).max(80 * s);
+        let fit_strip = 7 * rh + 46 * s;
+        let want = if self.panes[2] > 0 { self.panes[2] * s } else { fit_strip };
+        let strip_h = want.clamp(4 * rh + 46 * s, (body.h - 128 * s).max(4 * rh + 46 * s));
+        let stage_h = (body.h - strip_h - 8 * s).max(80 * s);
         let mid = Rect::new(left.right() + 10 * s, body.y, mid_w, stage_h);
         let strip = Rect::new(mid.x, mid.bottom() + 8 * s, mid.w, body.bottom() - mid.bottom() - 8 * s);
+        self.drag_panes(ui, [Rect::new(left.right(), body.y, mid.x - left.right(), body.h), Rect::new(mid.right(), body.y, right.x - mid.right(), body.h), Rect::new(mid.x, mid.bottom(), mid.w, strip.y - mid.bottom())], [lw / s, rw / s, strip_h / s]);
 
         // ---- presets: a little picture of each, two across
         ui.text_left(Rect::new(left.x, left.y, left.w, rh), "Presets", th.text);
@@ -543,7 +604,7 @@ impl Designer {
             self.load_preset(d);
         }
         if let Some(p) = del {
-            res = DesignerUi::Delete(p); // the app asks first
+            self.ask_delete(p);
         }
         // Saving as a custom title: only when asked, the name confirmed each time.
         let save_r = Rect::new(left.x, left.bottom() - rh, left.w, rh);
@@ -573,8 +634,9 @@ impl Designer {
         }
         let shown = self.shown();
         ui.c.push_clip(mid);
+        let (placed, ks) = design::render_all_scaled(&shown, self.t, frame.w, frame.h);
         let patches: Vec<(usize, design::Patch, (f32, f32, f32, f32))> =
-            design::render_all(&shown, self.t, frame.w, frame.h).into_iter().enumerate().filter_map(|(i, x)| x.map(|(p, c)| (i, p, (c[0], c[1], c[2], c[3])))).collect();
+            placed.into_iter().enumerate().filter_map(|(i, x)| x.map(|(p, c)| (i, p, (c[0], c[1], c[2], c[3])))).collect();
         for (_, p, _) in &patches {
             ui.c.blit_argb_rect(frame.x + p.x, frame.y + p.y, p.w, p.h, &p.px);
         }
@@ -614,6 +676,7 @@ impl Designer {
                     ui.c.stroke_rect(to_rect(*c), 1, with_alpha(th.accent, 120));
                 }
             }
+            self.draw_anchor_guides(ui, frame, &shown, &parents, &patches, &ks);
         }
         let sel_locked = self.chosen && locked(self.sel);
         let hooks = hook_points(frame.w as f32, frame.h as f32, &others);
@@ -909,13 +972,22 @@ impl Designer {
             let (choice, mr) = super::library::lib_menu(ui, px, py, &entries, Some(1), "ds-card-menu");
             match choice {
                 Some(0) => self.load_preset(*d),
-                Some(_) => res = DesignerUi::Delete(p),
+                Some(_) => self.ask_delete(p),
                 None => {
                     let (mx, my) = ui.mouse();
                     let away = (ui.inp.pressed[0] || ui.inp.pressed[1]) && !mr.contains(mx, my) && !fresh;
                     if !away && !ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape) {
                         self.card_menu = Some((px, py, p, d, false));
                     }
+                }
+            }
+        }
+        if let Some((q, p)) = self.asking.clone() {
+            ui.blocked = was_blocked;
+            if let Some(i) = super::project_ops::draw_ask(ui, &q, "") {
+                self.asking = None;
+                if i == 0 {
+                    res = DesignerUi::Delete(p);
                 }
             }
         }
@@ -950,6 +1022,95 @@ impl Designer {
         self.draft = None;
         self.name.set(&self.design.name);
         self.load_text();
+    }
+
+    /// Where the anchors hold things, on the stage: for the selected layer (and,
+    /// fainter, what it holds) the point of its parent it hangs from (a
+    /// diamond; the parent's other anchor points as dots), the place the anchor
+    /// alone puts it (dashed, when its keyframes nudge it away) and a line from
+    /// the anchor point to the layer's own point, with the nudge written by it.
+    fn draw_anchor_guides(&self, ui: &mut Ui, frame: Rect, shown: &Design, parents: &[Option<usize>], patches: &[(usize, design::Patch, (f32, f32, f32, f32))], ks: &[f32]) {
+        let th = ui.th;
+        let s = ui.s();
+        let rect_of = |j: usize| patches.iter().find(|(i, _, _)| *i == j).map(|(_, _, c)| [c.0, c.1, c.2, c.3]);
+        let at = |p: (f32, f32)| (frame.x + p.0.round() as i32, frame.y + p.1.round() as i32);
+        for &(j, _, _) in patches {
+            let strong = j == self.sel;
+            let Some(p) = parents.get(j).copied().flatten() else { continue };
+            if !strong && p != self.sel {
+                continue;
+            }
+            let (Some(a), Some(pc), Some(c)) = (shown.layers[j].anchor, rect_of(p), rect_of(j)) else { continue };
+            let gap = a.gap * frame.h as f32 * ks.get(j).copied().unwrap_or(1.0);
+            let (spot, rest, own) = design::anchor_guide(pc, c, &a, gap);
+            let (dx, dy) = (c[0] - rest[0], c[1] - rest[1]);
+            let now = (own.0 + dx, own.1 + dy);
+            let col = if strong { th.orange } else { with_alpha(th.orange, 130) };
+            if strong {
+                // The parent's anchor points (outside: only its edges).
+                for k in (0..9u8).filter(|k| !a.outside || *k != 4) {
+                    let q = (pc[0] + pc[2] * (k % 3) as f32 / 2.0, pc[1] + pc[3] * (k / 3) as f32 / 2.0);
+                    let (x, y) = at(q);
+                    ui.c.fill_rect(Rect::new(x - s, y - s, 2 * s + 1, 2 * s + 1), with_alpha(th.orange, 150));
+                }
+            }
+            let moved = dx.abs() >= 1.0 || dy.abs() >= 1.0;
+            if strong && moved {
+                let r = Rect::new(frame.x + rest[0].round() as i32, frame.y + rest[1].round() as i32, rest[2].round() as i32, rest[3].round() as i32);
+                dashed_rect(ui, r, 5 * s, with_alpha(th.orange, 170));
+            }
+            let (sx, sy) = at(spot);
+            let (nx, ny) = at(now);
+            ui.c.line(sx, sy, nx, ny, 1, col);
+            let d = if strong { 5 * s } else { 3 * s };
+            for k in -d..=d {
+                let w = d - k.abs();
+                ui.c.fill_rect(Rect::new(sx - w, sy + k, 2 * w + 1, 1), col);
+            }
+            ui.c.fill_rect(Rect::new(nx - 2 * s, ny - 2 * s, 4 * s + 1, 4 * s + 1), col);
+            if strong && moved {
+                let tag = format!("nudged {:+.0}% across, {:+.0}% down", dx / frame.w as f32 * 100.0, dy / frame.h as f32 * 100.0);
+                let tw = ui.measure(&tag) + 10 * s;
+                let rh = ui.m.row_h;
+                let tr = Rect::new((sx + nx) / 2 - tw / 2, (sy + ny) / 2 + 4 * s, tw, rh - 2 * s);
+                ui.c.fill_round_rect(tr, 3 * s, with_alpha(0, 170));
+                ui.text_center(tr, &tag, th.orange);
+            }
+        }
+    }
+
+    /// The gaps between the areas, dragged to size them (`now`: their sizes,
+    /// unscaled).
+    fn drag_panes(&mut self, ui: &mut Ui, gaps: [Rect; 3], now: [i32; 3]) {
+        let s = ui.s();
+        for (k, r) in gaps.iter().enumerate() {
+            let b = ui.behave(id_n("ds-pane", k), *r);
+            let mine = self.pane_drag.is_some_and(|d| d.0 == k);
+            if b.hovered || mine {
+                ui.st.cursor = if k == 2 { crate::platform::Cursor::ResizeV } else { crate::platform::Cursor::ResizeH };
+                let line = if k == 2 { Rect::new(r.x, r.cy(), r.w, s.max(1)) } else { Rect::new(r.cx(), r.y, s.max(1), r.h) };
+                ui.c.fill_rect(line, with_alpha(ui.th.accent, if mine { 220 } else { 120 }));
+            }
+            if b.held && ui.inp.pressed[0] && self.pane_drag.is_none() {
+                self.pane_drag = Some((k, if k == 2 { ui.inp.my } else { ui.inp.mx }, now[k]));
+            }
+        }
+        if let Some((k, m0, v0)) = self.pane_drag {
+            let d = (if k == 2 { ui.inp.my } else { ui.inp.mx } - m0) / s.max(1);
+            // The presets grow rightwards; the settings and the timeline towards the stage.
+            self.panes[k] = (v0 + if k == 0 { d } else { -d }).max(1);
+            if !ui.inp.down[0] {
+                self.pane_drag = None;
+                save_panes(self.panes);
+            }
+        }
+    }
+
+    /// Asks before deleting the custom title in file `p`.
+    fn ask_delete(&mut self, p: std::path::PathBuf) {
+        let what = format!("the custom title {}", design::file_name(&p.to_string_lossy()));
+        let then = Box::new(super::menu::Action::DeleteTitlePreset(p.clone(), true));
+        self.asking = Some((super::project_ops::Ask::Delete { what, then }, p));
     }
 
     /// A preset's card: its picture (made once) and name. (Opened, delete
@@ -2964,27 +3125,29 @@ mod tests {
             b.frame();
             b
         }
-        fn frame(&mut self) {
+        fn frame(&mut self) -> DesignerUi {
             let mut c = crate::gfx::Canvas::new(1400, 900);
+            let r;
             {
                 let mut ui = Ui { c: &mut c, inp: &self.inp, st: &mut self.st, th: &crate::ui::theme::DARK, m: crate::ui::Metrics::new(1), blocked: false };
-                self.d.draw(&mut ui);
+                r = self.d.draw(&mut ui);
                 if self.inp.released[0] {
                     ui.st.active = 0;
                 }
             }
             self.inp.end_frame();
+            r
         }
         fn mid(&self) -> (i32, i32) {
             (self.d.frame_rect.cx(), self.d.frame_rect.cy())
         }
-        fn press(&mut self, x: i32, y: i32, shift: bool) {
+        fn press(&mut self, x: i32, y: i32, shift: bool) -> DesignerUi {
             self.inp.mx = x;
             self.inp.my = y;
             self.inp.mods.shift = shift;
             self.inp.pressed[0] = true;
             self.inp.down[0] = true;
-            self.frame();
+            self.frame()
         }
         fn move_to(&mut self, x: i32, y: i32, shift: bool) {
             self.inp.mx = x;
@@ -2992,14 +3155,42 @@ mod tests {
             self.inp.mods.shift = shift;
             self.frame();
         }
-        fn release(&mut self) {
+        fn release(&mut self) -> DesignerUi {
             self.inp.down[0] = false;
             self.inp.released[0] = true;
-            self.frame();
+            self.frame()
         }
         fn key0(&self, i: usize) -> design::Key {
             self.d.design.layers[i].keys[0]
         }
+    }
+
+    /// Deleting a custom title asks in the designer itself (in its own window
+    /// the app's question was hidden behind it, so nothing was deleted):
+    /// Delete gives it to the app to delete, and nothing else reacts meanwhile.
+    #[test]
+    fn deleting_a_custom_title_asks_in_the_designer() {
+        let mut b = Bench::new(1);
+        let p = std::path::PathBuf::from("mine.tietitle");
+        b.d.ask_delete(p.clone());
+        crate::ui::audit::start();
+        b.frame();
+        let (widgets, _) = crate::ui::audit::take();
+        let del = widgets.iter().find(|w| w.id == id_n("ask-btn", 0)).expect("the Delete button").r;
+        let mut got = vec![b.press(del.cx(), del.cy(), false)];
+        got.push(b.release());
+        assert!(got.iter().any(|r| matches!(r, DesignerUi::Delete(q) if *q == p)), "Delete deletes it");
+        assert!(b.d.asking.is_none());
+        // Cancel: nothing deleted.
+        b.d.ask_delete(p);
+        crate::ui::audit::start();
+        b.frame();
+        let (widgets, _) = crate::ui::audit::take();
+        let cancel = widgets.iter().find(|w| w.id == id_n("ask-btn", 1)).expect("Cancel").r;
+        let mut got = vec![b.press(cancel.cx(), cancel.cy(), false)];
+        got.push(b.release());
+        assert!(!got.iter().any(|r| matches!(r, DesignerUi::Delete(_))));
+        assert!(b.d.asking.is_none());
     }
 
     /// Undo / redo in the designer: a whole drag is one step.

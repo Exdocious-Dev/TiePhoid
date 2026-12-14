@@ -15,6 +15,12 @@ use crate::platform::install::{self, Asked, Installed, Place, Plan, LICENCE_VERS
 use crate::ui::textfield::TextField;
 use crate::ui::{id, id_n, Ui};
 
+/// The same folder (Windows paths ignore case and a trailing slash).
+fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let key = |p: &std::path::Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    key(a) == key(b)
+}
+
 /// Lines of a text file joined into paragraphs (for wrapping to any width): a
 /// blank line, a numbered point or a list item starts a new one.
 fn paragraphs(t: &str) -> String {
@@ -131,6 +137,8 @@ pub struct InstallDialog {
     error: Option<String>,
     /// An installed Tiephoid found on the computer.
     installed: Option<Installed>,
+    /// The other copies found (installing gathers them into one place).
+    others: Vec<install::Found>,
     /// Opened from Help > Install (else: the window Tiephoid starts with).
     in_app: bool,
     /// Its own title bar (the small first window): (height, where its buttons start).
@@ -146,12 +154,15 @@ pub struct InstallDialog {
 impl InstallDialog {
     /// The window Tiephoid starts with (a copy that isn't installed).
     pub fn welcome() -> InstallDialog {
+        let place = Self::default_place();
         let mut rest = TextField::default();
-        rest.set(Place::JustMe.default_rest());
+        rest.set(place.default_rest());
+        let installed = install::find_installed();
+        let others = install::find_copies().into_iter().filter(|c| installed.as_ref().is_none_or(|i| !same_dir(&i.plan.dir, &c.dir))).collect();
         InstallDialog {
             page: Page::Welcome,
             accepted: false,
-            place: Place::JustMe,
+            place,
             rest,
             start_menu: true,
             desktop: true,
@@ -159,13 +170,33 @@ impl InstallDialog {
             scroll: 0,
             wrapped: None,
             error: None,
-            installed: install::find_installed(),
+            installed,
+            others,
             in_app: false,
             caption: None,
             replace: None,
             migrate: true,
             listing: None,
         }
+    }
+
+    /// Where an install goes unless chosen otherwise: for everyone on Windows
+    /// (Program Files\Exdocious\Tiephoid), for the user elsewhere.
+    fn default_place() -> Place {
+        if cfg!(windows) {
+            Place::Everyone
+        } else {
+            Place::JustMe
+        }
+    }
+
+    /// The other copies, for the pages: None when there are none.
+    fn others_note(&self) -> Option<String> {
+        let n = self.others.len();
+        (n > 0).then(|| {
+            let dirs: Vec<String> = self.others.iter().map(|c| c.dir.display().to_string()).collect();
+            format!("{} other {} found ({}): installing removes {} and brings the settings along, so Tiephoid is in one place.", n, if n == 1 { "copy" } else { "copies" }, dirs.join("; "), if n == 1 { "it" } else { "them" })
+        })
     }
 
     /// Help > Install Tiephoid... (running portable: the licence was accepted).
@@ -212,9 +243,10 @@ impl InstallDialog {
     /// window is only this dialog (and its title bar).
     pub fn wanted_size(&self, s: i32, bar_h: i32) -> (i32, i32) {
         let (w, h) = match self.page {
+            Page::Welcome if !self.others.is_empty() => (560, 360),
             Page::Welcome | Page::Working { .. } | Page::Done(..) | Page::Removed(_) => (560, 300),
             Page::Uninstall { .. } => (640, 400),
-            Page::Existing { .. } => (640, 400),
+            Page::Existing { .. } => (640, if self.others.is_empty() { 400 } else { 450 }),
             _ => (780, 640),
         };
         (w * s, h * s + bar_h)
@@ -289,7 +321,8 @@ impl InstallDialog {
             ui.c.fill_rect(full, with_alpha(0, 140));
             let small = matches!(self.page, Page::Welcome | Page::Working { .. } | Page::Done(..) | Page::Removed(_) | Page::Uninstall { .. });
             let w = (if small { 560 } else { 760 } * s).min(full.w - 30 * s);
-            let h = (if small { 300 } else { 620 } * s).min(full.h - 30 * s);
+            let more = if matches!(self.page, Page::Welcome) && !self.others.is_empty() { 60 } else { 0 };
+            let h = ((if small { 300 + more } else { 620 }) * s).min(full.h - 30 * s);
             full.center_sized(w, h)
         } else {
             // The first window: only this dialog, with its own title bar (Windows;
@@ -367,6 +400,10 @@ impl InstallDialog {
                         _ => format!("A newer Tiephoid ({}) is installed on this computer.", i.version),
                     };
                     ui.text_wrap(Rect::new(inner.x, y, inner.w, 2 * rh), &note, th.text_dim);
+                    y += 2 * rh;
+                }
+                if let Some(o) = self.others_note() {
+                    ui.text_wrap(Rect::new(inner.x, y, inner.w, 3 * rh), &o, th.text_faint);
                 }
                 ui.tip(left, "Run Tiephoid as it is, from here (e.g. a flash drive): nothing is installed, and its settings stay in a Data folder beside it");
                 if ui.button(id("inst-portable"), left, "Run portable") {
@@ -449,10 +486,16 @@ impl InstallDialog {
                     ("Settings", if p.data_beside { "beside the program (Data folder)".to_string() } else { "in your user folder".to_string() }),
                     ("Shortcuts", if also.is_empty() { "none".to_string() } else { also.join(", ") }),
                 ];
+                let others = self.others_note();
                 for (k, v) in facts {
                     ui.text_left(Rect::new(inner.x, y, 90 * s, rh), k, th.text_dim);
                     ui.text_left(Rect::new(inner.x + 90 * s, y, inner.w - 90 * s, rh), &v, th.text);
                     y += rh + 2 * s;
+                }
+                if let Some(o) = &others {
+                    ui.text_left(Rect::new(inner.x, y, 90 * s, rh), "Also", th.text_dim);
+                    ui.text_wrap(Rect::new(inner.x + 90 * s, y, inner.w - 90 * s, 3 * rh), o, th.text_faint);
+                    y += 2 * rh + 2 * s;
                 }
                 y += 10 * s;
                 let keep_label = format!("Keep it as it is: {} it in place (the same folder and options)", if action == "Update" { "update" } else { "repair" });
@@ -484,8 +527,8 @@ impl InstallDialog {
                         // Afresh: the options from their defaults, the old install removed when installing.
                         self.replace = Some(i.plan.clone());
                         self.migrate = i.plan.data_beside;
-                        self.place = Place::JustMe;
-                        self.rest.set(Place::JustMe.default_rest());
+                        self.place = Self::default_place();
+                        self.rest.set(self.place.default_rest());
                         self.start_menu = true;
                         self.desktop = true;
                         self.data_beside = false;
@@ -929,6 +972,9 @@ mod tests {
     fn choices_start_from_their_defaults() {
         let d = InstallDialog::welcome();
         assert!(d.desktop && d.start_menu);
+        // For everyone by default on Windows (Program Files\Exdocious\Tiephoid).
+        assert_eq!(d.place, if cfg!(windows) { Place::Everyone } else { Place::JustMe });
+        assert_eq!(d.rest.text, d.place.default_rest());
         assert_eq!(InstallDialog::default_text(Place::JustMe), Place::JustMe.default_rest());
         assert_eq!(InstallDialog::default_text(Place::Everyone), "Tiephoid");
         assert!(std::path::Path::new(&InstallDialog::default_text(Place::Custom)).is_absolute());

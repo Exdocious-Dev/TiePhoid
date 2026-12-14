@@ -4,6 +4,12 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** installing on Windows is for everyone by default (Program Files\Exdocious\Tiephoid). Install, Repair and Update now gather Tiephoid into one place: other copies found (older folders, a just-me copy, a leftover registration) are removed and their settings brought along; the dialog lists them first.
+- **Fixed:** the Install dialog said Install instead of Repair / Update when an old just-me registration was left over next to the copy for everyone.
+- **Fixed:** deleting a custom title in the Title designer (the x or right-click > Delete) did nothing: the question was asked behind the designer's window. It now asks in the designer.
+- **Added:** the Title designer's areas can be sized: drag the gaps between the presets, the stage, the settings and the keyframe timeline (kept for next time).
+- **Added:** the Title designer shows where anchors hold things: the parent's anchor points, a diamond on the one used, a line to the layer and, when its keyframes move it away, the anchored place dashed with the nudge written by it.
+
 - **Changed:** the lanes of the timeline are called channels everywhere (menus, tips, messages, Preferences): a channel holds clips; "track" now only means a stream inside a file (the audio tracks of a recording, the sound tracks of an export).
 - **Fixed:** a box with words placed in it jumped up and down while being dragged (it hooked onto its own words, which move with it).
 - **Added:** right-click a custom title (in the Titles panel or the Title designer) to edit or delete it (asks first). Right-click menus of the library and titles no longer let the tile under them take the click.

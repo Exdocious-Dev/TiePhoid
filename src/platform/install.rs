@@ -117,31 +117,108 @@ pub struct Installed {
     pub licence: u32,
 }
 
-/// The installed Tiephoid, if there is one: where the system's installed apps
-/// list (Windows) or the desktop's menu entry (Linux) points, and the record
-/// beside it.
+/// A copy of Tiephoid on this computer: one the system lists as installed,
+/// or one left in one of the usual folders.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub dir: PathBuf,
+    /// For everyone (Program Files, the machine's installed apps list).
+    pub everyone: bool,
+    /// Listed in the installed apps (its registration may be all that is left).
+    pub registered: bool,
+    /// Its program is there.
+    pub has_exe: bool,
+    /// The version the installed apps list gives for it.
+    pub listed_version: Option<String>,
+}
+
+/// Every copy of Tiephoid found: where the installed apps list (for everyone,
+/// then for this user) points, and the usual folders (also the older ones).
+pub fn find_copies() -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
+    let mut add = |dir: PathBuf, everyone: bool, registered: bool, version: Option<String>| {
+        let key = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        if let Some(c) = out.iter_mut().find(|c| key(&c.dir) == key(&dir)) {
+            c.registered |= registered;
+            c.everyone |= everyone;
+            if c.listed_version.is_none() {
+                c.listed_version = version;
+            }
+            return;
+        }
+        let has_exe = dir.join(exe_name()).is_file();
+        let leftovers = has_exe || dir.join(RECORD).is_file() || dir.join(format!("{}.prev", exe_name())).is_file();
+        if registered || leftovers {
+            out.push(Found { dir, everyone, registered, has_exe, listed_version: version });
+        }
+    };
+    for (everyone, dir, version) in registered_locations() {
+        add(dir, everyone, true, version);
+    }
+    for (everyone, dir) in usual_folders() {
+        add(dir, everyone, false, None);
+    }
+    out
+}
+
+/// Where Tiephoid has been installed by default (now and before).
+fn usual_folders() -> Vec<(bool, PathBuf)> {
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from);
+    let mut v = Vec::new();
+    if let Some(d) = Plan::default_dir(true).filter(|_| cfg!(windows)) {
+        v.push((true, d));
+    }
+    if let Some(d) = Plan::default_dir(false) {
+        v.push((false, d));
+    }
+    if cfg!(windows) {
+        if let Some(p) = env("ProgramFiles") {
+            v.push((true, p.join("Tiephoid")));
+        }
+        if let Some(p) = env("LOCALAPPDATA") {
+            v.push((false, p.join("Programs").join("Tiephoid")));
+        }
+    }
+    v
+}
+
+/// The installed copy among `copies`: one whose program is there, the one
+/// for everyone first.
+pub fn pick_installed(copies: &[Found]) -> Option<&Found> {
+    copies.iter().filter(|c| c.has_exe && (c.registered || c.dir.join(RECORD).is_file())).max_by_key(|c| (c.everyone, c.registered))
+}
+
+/// The installed Tiephoid, if there is one (see `pick_installed`), and the
+/// record beside it.
 pub fn find_installed() -> Option<Installed> {
-    let dir = installed_location()?;
+    let copies = find_copies();
+    let c = pick_installed(&copies)?;
+    let dir = c.dir.clone();
     let text = std::fs::read_to_string(dir.join(RECORD)).ok();
     let field = |k: &str| text.as_deref().and_then(|t| t.lines().find_map(|l| l.strip_prefix(k)).map(|v| v.trim().to_string()));
     let plan = field("plan=").and_then(|a| Plan::from_arg(&a)).unwrap_or_else(|| {
-        let mut p = Plan::new(true);
+        let mut p = Plan::new(c.everyone);
         p.dir = dir.clone();
         p
     });
-    let version = field("version=").or_else(registered_version).unwrap_or_else(|| "0.0.0".into());
+    let version = field("version=").or_else(|| c.listed_version.clone()).unwrap_or_else(|| "0.0.0".into());
     let licence = field("licence_version=").and_then(|v| v.parse().ok()).unwrap_or(0);
-    dir.join(exe_name()).is_file().then_some(Installed { plan, version, licence })
+    Some(Installed { plan, version, licence })
 }
 
+/// (for everyone, folder, version) of each installed apps entry.
 #[cfg(windows)]
-fn installed_location() -> Option<PathBuf> {
-    win::read_uninstall("InstallLocation").map(PathBuf::from)
+fn registered_locations() -> Vec<(bool, PathBuf, Option<String>)> {
+    [true, false]
+        .into_iter()
+        .filter_map(|everyone| win::read_uninstall_in(everyone, "InstallLocation").map(|d| (everyone, PathBuf::from(d), win::read_uninstall_in(everyone, "DisplayVersion"))))
+        .collect()
 }
-#[cfg(windows)]
-fn registered_version() -> Option<String> {
-    win::read_uninstall("DisplayVersion")
+#[cfg(not(windows))]
+fn registered_locations() -> Vec<(bool, PathBuf, Option<String>)> {
+    installed_location().map(|d| (false, d, None)).into_iter().collect()
 }
+
 #[cfg(not(windows))]
 fn installed_location() -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
@@ -150,10 +227,6 @@ fn installed_location() -> Option<PathBuf> {
     let exec = entry.lines().find_map(|l| l.strip_prefix("Exec="))?;
     let exe = exec.trim().strip_prefix('"').and_then(|e| e.split('"').next()).unwrap_or(exec.split_whitespace().next()?);
     Path::new(exe).parent().map(Path::to_path_buf)
-}
-#[cfg(not(windows))]
-fn registered_version() -> Option<String> {
-    None
 }
 
 /// What an install does (chosen in the Install dialog).
@@ -305,6 +378,12 @@ pub enum Asked {
 pub fn request_replace(plan: &Plan, old: Option<&Plan>, migrate: bool) -> Asked {
     #[cfg(windows)]
     if plan.everyone || old.is_some_and(|o| o.everyone) {
+        // This user's own copies and registration, from here (the copy with
+        // administrator rights may run as another account).
+        if plan.everyone {
+            let mine: Vec<Found> = find_copies().into_iter().filter(|c| !c.everyone).collect();
+            gather(plan, &mine, true);
+        }
         let out = std::env::temp_dir().join(format!("tiephoid-install-{}.txt", std::process::id()));
         let _ = std::fs::remove_file(&out);
         let mut args = format!("--install \"{}\" --result \"{}\"", plan.to_arg(), out.display());
@@ -326,6 +405,10 @@ pub fn request_replace(plan: &Plan, old: Option<&Plan>, migrate: bool) -> Asked 
 /// record go (its Data folder moved to the new place when `migrate`), then
 /// `plan` is installed.
 pub fn install_replacing(plan: &Plan, old: Option<&Plan>, migrate: bool) -> Result<String, String> {
+    // Every other copy goes first (one Tiephoid, in one place).
+    // (The one being replaced is handled below, its Data folder as asked.)
+    let others: Vec<Found> = find_copies().into_iter().filter(|c| old.is_none_or(|o| o.dir != c.dir)).collect();
+    let gathered = gather(plan, &others, true);
     let mut moved = String::new();
     if let Some(o) = old {
         let data = o.dir.join("Data");
@@ -349,7 +432,71 @@ pub fn install_replacing(plan: &Plan, old: Option<&Plan>, migrate: bool) -> Resu
             let _ = std::fs::remove_dir(&o.dir); // only when empty (a Data folder left behind stays)
         }
     }
-    install(plan).map(|m| m + &moved)
+    install(plan).map(|m| m + &moved + &gathered)
+}
+
+/// Brings Tiephoid together in `plan`'s folder: every other copy in `copies`
+/// is removed (its installed apps entry, file types and shortcuts when
+/// `registry`, its program, a left-behind older program and its record; the
+/// folder when that leaves it empty), its Data folder moved to where `plan`
+/// keeps settings. Copies for everyone are only touched by an install for
+/// everyone (it has the rights). What was done, for the message.
+pub fn gather(plan: &Plan, copies: &[Found], registry: bool) -> String {
+    let key = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    let mut done = Vec::new();
+    // This user's own registration goes when installing for everyone (it
+    // would win over the machine's), even when its folder is gone.
+    #[cfg(windows)]
+    if registry && plan.everyone {
+        win::unregister_keys(false);
+        let (menu, desk) = win::shortcut_dirs(false);
+        for (d, on) in [(menu, plan.start_menu), (desk, plan.desktop)] {
+            if let (Some(d), true) = (d, on) {
+                let _ = std::fs::remove_file(d.join("Tiephoid.lnk"));
+            }
+        }
+    }
+    for c in copies.iter().filter(|c| key(&c.dir) != key(&plan.dir)) {
+        if c.everyone && !plan.everyone {
+            continue;
+        }
+        if registry && c.registered {
+            #[cfg(windows)]
+            {
+                let mut p = Plan::new(c.everyone);
+                p.dir = c.dir.clone();
+                // (Its keys go; an install for the same people writes them again after.)
+                let _ = win::unregister(&p);
+            }
+        }
+        let data = c.dir.join("Data");
+        if data.is_dir() {
+            let to = if plan.data_beside { Some(plan.dir.join("Data")) } else { user_settings_dir() };
+            if let Some(to) = to {
+                if copy_tree(&data, &to).is_ok() {
+                    let _ = std::fs::remove_dir_all(&data);
+                }
+            }
+        }
+        for f in [exe_name().to_string(), format!("{}.prev", exe_name()), RECORD.to_string(), PORTABLE.to_string()] {
+            let p = c.dir.join(&f);
+            if p.exists() && std::fs::remove_file(&p).is_err() {
+                #[cfg(windows)]
+                if plan.everyone {
+                    win::delete_on_reboot(&p);
+                }
+            }
+        }
+        let _ = std::fs::remove_dir(&c.dir);
+        done.push(c.dir.display().to_string());
+    }
+    // A left-behind older program in the folder itself.
+    let _ = std::fs::remove_file(plan.dir.join(format!("{}.prev", exe_name())));
+    if done.is_empty() {
+        String::new()
+    } else {
+        format!("\nOther copies were removed (one Tiephoid, in one place): {}.", done.join("; "))
+    }
 }
 
 /// The usual settings folder (not a portable one).
@@ -577,7 +724,7 @@ mod win {
     }
 
     /// Start menu and desktop folders, for everyone or for this user.
-    fn shortcut_dirs(everyone: bool) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
+    pub fn shortcut_dirs(everyone: bool) -> (Option<std::path::PathBuf>, Option<std::path::PathBuf>) {
         let env = |k: &str| std::env::var_os(k).map(std::path::PathBuf::from);
         if everyone {
             (env("ProgramData").map(|p| p.join(r"Microsoft\Windows\Start Menu\Programs")), env("PUBLIC").map(|p| p.join("Desktop")))
@@ -638,7 +785,18 @@ mod win {
     }
 
     pub fn unregister(plan: &super::Plan) -> Result<(), String> {
-        let root = if plan.everyone { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
+        unregister_keys(plan.everyone);
+        let (menu, desk) = shortcut_dirs(plan.everyone);
+        for d in [menu, desk].into_iter().flatten() {
+            let _ = std::fs::remove_file(d.join("Tiephoid.lnk"));
+        }
+        Ok(())
+    }
+
+    /// The file types, the app entry and the installed apps entry, for
+    /// everyone or for this user.
+    pub fn unregister_keys(everyone: bool) {
+        let root = if everyone { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
         // SAFETY: Win32 path/registry buffers are sized for the call and stay alive through it.
         unsafe {
             for (ext, kind, _, _) in super::FILE_TYPES {
@@ -650,22 +808,21 @@ mod win {
             }
             SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null());
         }
-        let (menu, desk) = shortcut_dirs(plan.everyone);
-        for d in [menu, desk].into_iter().flatten() {
-            let _ = std::fs::remove_file(d.join("Tiephoid.lnk"));
-        }
-        Ok(())
     }
 
-    /// A value of the installed apps entry (this user's first, then everyone's).
-    pub fn read_uninstall(name: &str) -> Option<String> {
+    /// A value of the installed apps entry for everyone or for this user.
+    pub fn read_uninstall_in(everyone: bool, name: &str) -> Option<String> {
+        read_uninstall_roots(&[if everyone { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER }], name)
+    }
+
+    fn read_uninstall_roots(roots: &[HKEY], name: &str) -> Option<String> {
         #[link(name = "advapi32")]
         extern "system" {
             fn RegGetValueW(k: HKEY, sub: *const u16, value: *const u16, flags: u32, ty: *mut u32, data: *mut c_void, len: *mut u32) -> i32;
         }
         let key = w(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tiephoid");
         let val = w(name);
-        for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for &root in roots {
             let mut buf = vec![0u16; 1024];
             let mut len = (buf.len() * 2) as u32;
             // SAFETY: a buffer of `len` bytes; RRF_RT_REG_SZ (2) nul-terminates it.
@@ -924,6 +1081,59 @@ mod plan_tests {
         std::fs::write(old.join("preferences.cfg"), "changed").unwrap();
         copy_tree(&old, &to).unwrap();
         assert_eq!(std::fs::read_to_string(to.join("preferences.cfg")).unwrap(), "theme=neon_light");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The installed copy is one with its program: the one for everyone first; a
+    /// registration whose folder only holds an older program left behind isn't it.
+    #[test]
+    fn the_installed_copy_is_the_one_with_its_program() {
+        let f = |dir: &str, everyone, registered, has_exe| Found { dir: PathBuf::from(dir), everyone, registered, has_exe, listed_version: None };
+        let copies = [f("user", false, true, false), f("pf", true, true, true), f("user2", false, true, true)];
+        assert_eq!(pick_installed(&copies).unwrap().dir, PathBuf::from("pf"));
+        assert_eq!(pick_installed(&copies[..1]), None);
+        assert_eq!(pick_installed(&[copies[0].clone(), copies[2].clone()]).unwrap().dir, PathBuf::from("user2"));
+    }
+
+    /// Gathering removes the other copies (program, older program, record) and
+    /// brings their Data folder along; a just-me install leaves copies for
+    /// everyone alone. (Never with `registry` here: that is the real machine.)
+    #[test]
+    fn other_copies_are_gathered_into_one_place() {
+        let d = std::env::temp_dir().join(format!("tiephoid-gather-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let mk = |name: &str, files: &[&str]| {
+            let dir = d.join(name);
+            std::fs::create_dir_all(dir.join("Data")).unwrap();
+            for f in files {
+                std::fs::write(dir.join(f), "x").unwrap();
+            }
+            std::fs::write(dir.join("Data").join(format!("{name}.cfg")), name).unwrap();
+            dir
+        };
+        let exe = exe_name();
+        let prev = format!("{exe}.prev");
+        let a = mk("a", &[exe, RECORD]);
+        let b = mk("b", &[&prev]);
+        let pf = mk("pf", &[exe]);
+        let mut plan = Plan::new(false);
+        plan.dir = d.join("main");
+        plan.data_beside = true; // (else the settings would go to the real user folder)
+        std::fs::create_dir_all(&plan.dir).unwrap();
+        std::fs::write(plan.dir.join(&prev), "x").unwrap();
+        let f = |dir: &Path, everyone, has_exe| Found { dir: dir.to_path_buf(), everyone, registered: false, has_exe, listed_version: None };
+        let copies = [f(&a, false, true), f(&b, false, false), f(&pf, true, true)];
+        let msg = gather(&plan, &copies, false);
+        assert!(!a.exists() && !b.exists(), "the user's copies are gone");
+        assert!(pf.join(exe).is_file(), "a copy for everyone is left by a just-me install");
+        assert!(!plan.dir.join(&prev).exists());
+        assert_eq!(std::fs::read_to_string(plan.dir.join("Data").join("a.cfg")).unwrap(), "a");
+        assert!(plan.dir.join("Data").join("b.cfg").is_file());
+        assert!(msg.contains("Other copies were removed"));
+        // For everyone, that copy goes too.
+        plan.everyone = true;
+        gather(&plan, &copies, false);
+        assert!(!pf.exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 
