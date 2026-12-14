@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** "Lower under voices" in a track's right-click menu lowered every music track; it now lowers only the track it was opened on (the command of the same name still does all of them).
 - **Added:** Tiephoid's files have icons of their own, told apart at a glance: the Tiephoid tile with a picture of what each holds (a project a small timeline, a template its clips as outlines, a library a shelf of books, an office a building, a title preset a T, team files a note, the preferences gears). Installing (or Repair) registers them.
 - **Changed:** the preferences file is now preferences.tiepref (with its own gears icon); settings from preferences.cfg are carried over on the first start, and the old file is left for an older Tiephoid.
 - **Changed:** AAC sound decodes about 40% faster (its inverse transform uses wide vector arithmetic where the processor has it; scaling without per-band powers or branches), with the same output to the last bit.

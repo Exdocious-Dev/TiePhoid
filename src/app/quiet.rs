@@ -520,8 +520,9 @@ pub struct QuietState {
     pub levels: Option<(u64, Vec<ClipLevels>)>,
     /// Settings changed while a slider is held: re-mark when it's let go.
     pub pending: bool,
-    /// The listen running is for ducking music under the voices (not quiet areas).
-    pub duck_after: bool,
+    /// The listen running is for ducking music under the voices (not quiet
+    /// areas): Some(None) every music track, Some(Some(t)) only track t.
+    pub duck_after: Option<Option<usize>>,
 }
 
 /// Music lowered under the voices: talking closer together than this is one
@@ -615,8 +616,8 @@ impl Editor {
         let levels = self.quiet.job.as_ref()?.poll()?;
         let sig = self.quiet.job.take().map(|j| j.sig).unwrap_or(0);
         self.quiet.levels = Some((sig, levels));
-        if std::mem::take(&mut self.quiet.duck_after) {
-            return Some(self.duck_under_voices());
+        if let Some(only) = self.quiet.duck_after.take() {
+            return Some(self.duck_under_voices_on(only));
         }
         Some(self.remark_quiet())
     }
@@ -627,20 +628,29 @@ impl Editor {
     /// voice clips, else listens first (then ducks). Zones already on a track
     /// stay; new ones aren't put over them. One undo step.
     pub fn duck_under_voices(&mut self) -> String {
+        self.duck_under_voices_on(None)
+    }
+
+    /// As `duck_under_voices`, on track `only` alone when given (the track
+    /// menu's button: the track it was opened on, no other).
+    pub fn duck_under_voices_on(&mut self, only: Option<usize>) -> String {
         let (voices, marked) = self.voice_tracks();
         if !marked {
             return "Mark the tracks with people talking as Voice first (track header right-click), so Tiephoid knows which is the music".into();
         }
-        let music: Vec<usize> = self.tracks.iter().enumerate().filter(|(i, t)| t.kind == TrackKind::Audio && t.enabled && !voices.contains(i)).map(|(i, _)| i).collect();
+        let music: Vec<usize> = self.tracks.iter().enumerate().filter(|(i, t)| t.kind == TrackKind::Audio && t.enabled && !voices.contains(i) && only.is_none_or(|o| o == *i)).map(|(i, _)| i).collect();
+        if music.is_empty() && only.is_some() {
+            return "This track can't be lowered under the voices: it is a Voice track, muted, or not an audio track".into();
+        }
         if music.is_empty() {
             return "No other audio track to lower: put the music on an audio track that isn't marked Voice".into();
         }
         if !self.quiet_levels_current() {
-            self.quiet.duck_after = true;
+            self.quiet.duck_after = Some(only);
             return match self.start_quiet() {
                 Ok(_) => "Listening to the voices first, then the music is lowered under them...".into(),
                 Err(e) => {
-                    self.quiet.duck_after = false;
+                    self.quiet.duck_after = None;
                     e
                 }
             };
@@ -1314,5 +1324,30 @@ mod duck_tests {
         assert!(ed.duck_under_voices().contains("already"));
         ed.undo();
         assert!(ed.tracks[music].ducks.is_empty());
+    }
+
+    /// From a track's menu only that track is lowered, not the other music tracks.
+    #[test]
+    fn a_track_menu_lowers_only_its_own_track() {
+        let mut ed = Editor::default();
+        let mut audio: Vec<usize> = ed.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Audio).map(|(i, _)| i).collect();
+        while audio.len() < 3 {
+            ed.tracks.push(ed.tracks[audio[0]].clone());
+            ed.tracks.last_mut().unwrap().ducks.clear();
+            audio.push(ed.tracks.len() - 1);
+        }
+        let (voice, music, other) = (audio[0], audio[1], audio[2]);
+        ed.tracks[voice].voice = true;
+        let mut levels = vec![-80.0f32; (12.0 / FRAME_SECS) as usize];
+        for l in &mut levels[(2.0 / FRAME_SECS) as usize..(4.0 / FRAME_SECS) as usize] {
+            *l = -20.0;
+        }
+        ed.quiet.levels = Some((ed.voice_sig(), vec![ClipLevels { start: 0.0, levels }]));
+        assert!(ed.duck_under_voices_on(Some(voice)).contains("can't"), "not the Voice track itself");
+        let msg = ed.duck_under_voices_on(Some(music));
+        assert!(msg.starts_with("Lowered 1 "), "{msg}");
+        assert_eq!(ed.tracks[music].ducks.len(), 1);
+        assert!(ed.tracks[other].ducks.is_empty(), "the other music track is left alone");
+        assert!(ed.tracks[voice].ducks.is_empty());
     }
 }

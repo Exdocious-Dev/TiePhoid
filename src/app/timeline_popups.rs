@@ -527,9 +527,9 @@ pub fn draw_track_menu(ui: &mut Ui, ed: &mut Editor, field: &mut crate::ui::text
             let dw = ui.measure(dl) + 16 * s;
             if inner.w > qw + dw + 10 * s {
                 let dr = Rect::new(inner.right() - dw, yy + 2 * s, dw, rh - 4 * s);
-                ui.tip(dr, "Volume zones on the music tracks (every audio track not marked Voice) wherever someone on a Voice track talks; level: Preferences > volume zones. One undo removes them");
+                ui.tip(dr, "Volume zones on this track wherever someone on a Voice track talks (no other track changes); level: Preferences > volume zones. One undo removes them");
                 if ui.button(id("tm-duck"), dr, dl) {
-                    ed.notice = Some(ed.duck_under_voices());
+                    ed.notice = Some(ed.duck_under_voices_on(Some(ti)));
                 }
             }
         }
