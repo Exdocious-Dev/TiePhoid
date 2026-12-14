@@ -473,6 +473,32 @@ pub fn uninstall() -> Result<String, String> {
     Ok("Tiephoid is uninstalled. Your settings and projects were kept.".into())
 }
 
+/// Tiephoid's file types and their icons: (extension, type name, what it
+/// is, picture). Projects open in Tiephoid; the others are shown with
+/// their own icon (they are opened from inside Tiephoid).
+const FILE_TYPES: [(&str, &str, &str, crate::icon::FileArt); 10] = {
+    use crate::icon::FileArt::*;
+    [
+        ("tieproj", "project", "Tiephoid Project", Project),
+        ("tietemplate", "template", "Tiephoid Template", Template),
+        ("tielib", "library", "Tiephoid Library", Library),
+        ("tielibl", "library", "Tiephoid Library", Library),
+        ("tieoff", "office", "Tiephoid Office", Office),
+        ("tietitle", "title", "Tiephoid Title", Title),
+        ("tiework", "team", "Tiephoid Team File", Team),
+        ("tietake", "team", "Tiephoid Team File", Team),
+        ("tienotes", "team", "Tiephoid Team File", Team),
+        ("tiesave", "team", "Tiephoid Team File", Team),
+    ]
+};
+
+/// The registry / MIME name of a file type ("project" -> "Project").
+#[cfg_attr(not(windows), allow(dead_code))]
+fn type_title(kind: &str) -> String {
+    let mut c = kind.chars();
+    c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
+}
+
 #[cfg(windows)]
 mod win {
     use std::ffi::c_void;
@@ -562,13 +588,19 @@ mod win {
     pub fn register(exe: &Path, plan: &super::Plan) -> Result<(), String> {
         let e = exe.display().to_string();
         let root = if plan.everyone { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
-        // File type
+        // File types, each with its own icon (a resource number in the .exe);
+        // projects open in Tiephoid.
         if plan.associate {
-            set(root, r"Software\Classes\.tieproj", None, "Tiephoid.Project")?;
-            set(root, r"Software\Classes\.tieproj", Some("Content Type"), "application/x-tiephoid-project")?;
-            set(root, r"Software\Classes\Tiephoid.Project", None, "Tiephoid Project")?;
-            set(root, r"Software\Classes\Tiephoid.Project\DefaultIcon", None, &format!("\"{e}\",0"))?;
-            set(root, r"Software\Classes\Tiephoid.Project\shell\open\command", None, &format!("\"{e}\" \"%1\""))?;
+            for (ext, kind, name, art) in super::FILE_TYPES {
+                let id = format!("Tiephoid.{}", super::type_title(kind));
+                set(root, &format!(r"Software\Classes\.{ext}"), None, &id)?;
+                set(root, &format!(r"Software\Classes\.{ext}"), Some("Content Type"), &format!("application/x-tiephoid-{kind}"))?;
+                set(root, &format!(r"Software\Classes\{id}"), None, name)?;
+                set(root, &format!(r"Software\Classes\{id}\DefaultIcon"), None, &format!("\"{e}\",-{}", art.resource()))?;
+                if kind == "project" {
+                    set(root, &format!(r"Software\Classes\{id}\shell\open\command"), None, &format!("\"{e}\" \"%1\""))?;
+                }
+            }
         }
         set(root, r"Software\Classes\Applications\tiephoid.exe\shell\open\command", None, &format!("\"{e}\" \"%1\""))?;
         set(root, r"Software\Classes\Applications\tiephoid.exe", Some("FriendlyAppName"), "Tiephoid")?;
@@ -597,7 +629,11 @@ mod win {
         let root = if plan.everyone { HKEY_LOCAL_MACHINE } else { HKEY_CURRENT_USER };
         // SAFETY: Win32 path/registry buffers are sized for the call and stay alive through it.
         unsafe {
-            for k in [r"Software\Classes\.tieproj", r"Software\Classes\Tiephoid.Project", r"Software\Classes\Applications\tiephoid.exe", r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tiephoid"] {
+            for (ext, kind, _, _) in super::FILE_TYPES {
+                RegDeleteTreeW(root, w(&format!(r"Software\Classes\.{ext}")).as_ptr());
+                RegDeleteTreeW(root, w(&format!(r"Software\Classes\Tiephoid.{}", super::type_title(kind))).as_ptr());
+            }
+            for k in [r"Software\Classes\Applications\tiephoid.exe", r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tiephoid"] {
                 RegDeleteTreeW(root, w(k).as_ptr());
             }
             SHChangeNotify(0x0800_0000, 0, std::ptr::null(), std::ptr::null());
@@ -685,6 +721,22 @@ mod win {
 mod unix {
     use std::path::{Path, PathBuf};
 
+    /// The shared-mime-info entry: one MIME type per kind of file, with its globs.
+    pub(super) fn mime_xml() -> String {
+        let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n");
+        let mut kinds: Vec<&str> = super::FILE_TYPES.iter().map(|t| t.1).collect();
+        kinds.dedup();
+        for kind in kinds {
+            let name = super::FILE_TYPES.iter().find(|t| t.1 == kind).map_or("", |t| t.2);
+            x += &format!("  <mime-type type=\"application/x-tiephoid-{kind}\">\n    <comment>{name}</comment>\n    <icon name=\"application-x-tiephoid-{kind}\"/>\n");
+            for (ext, _, _, _) in super::FILE_TYPES.iter().filter(|t| t.1 == kind) {
+                x += &format!("    <glob pattern=\"*.{ext}\"/>\n");
+            }
+            x += "  </mime-type>\n";
+        }
+        x + "</mime-info>\n"
+    }
+
     fn data_home() -> Option<PathBuf> {
         std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
     }
@@ -708,11 +760,12 @@ mod unix {
             )
             .as_bytes(),
         )?;
-        w(
-            data.join("mime/packages/tiephoid.xml"),
-            b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<mime-info xmlns=\"http://www.freedesktop.org/standards/shared-mime-info\">\n  <mime-type type=\"application/x-tiephoid-project\">\n    <comment>Tiephoid project</comment>\n    <glob pattern=\"*.tieproj\"/>\n  </mime-type>\n</mime-info>\n",
-        )?;
+        w(data.join("mime/packages/tiephoid.xml"), mime_xml().as_bytes())?;
         w(data.join("icons/hicolor/256x256/apps/tiephoid.png"), &super::png(&crate::icon::icon_pixels(256), 256))?;
+        // Each file type's icon (named as its MIME type with "-" for "/").
+        for (_, kind, _, art) in super::FILE_TYPES {
+            w(data.join(format!("icons/hicolor/256x256/mimetypes/application-x-tiephoid-{kind}.png")), &super::png(&crate::icon::file_icon_pixels(art, 256), 256))?;
+        }
         // Refresh the desktop's caches when the tools are there (no error if not).
         // Desktop integration tools: optional, absent on some systems.
         let _ = std::process::Command::new("update-mime-database").arg(data.join("mime")).status();
@@ -725,6 +778,9 @@ mod unix {
         if let Some(data) = data_home() {
             for f in ["applications/tiephoid.desktop", "mime/packages/tiephoid.xml", "icons/hicolor/256x256/apps/tiephoid.png"] {
                 let _ = std::fs::remove_file(data.join(f));
+            }
+            for (_, kind, _, _) in super::FILE_TYPES {
+                let _ = std::fs::remove_file(data.join(format!("icons/hicolor/256x256/mimetypes/application-x-tiephoid-{kind}.png")));
             }
             let _ = std::process::Command::new("update-mime-database").arg(data.join("mime")).status();
         }
@@ -802,6 +858,20 @@ mod tests {
         let p = super::png(&px, 16);
         assert_eq!(&p[1..4], b"PNG");
         assert!(p.len() > 16 * 16 * 4);
+    }
+
+    /// Every file type once, each kind with one name and picture, every
+    /// picture an icon the .exe holds (groups 2 to 1 + the number of pictures).
+    #[test]
+    fn file_types_are_consistent() {
+        let t = super::FILE_TYPES;
+        for (i, a) in t.iter().enumerate() {
+            assert!(t[..i].iter().all(|b| b.0 != a.0), "{} twice", a.0);
+            assert!(t.iter().filter(|b| b.1 == a.1).all(|b| b.2 == a.2 && b.3 == a.3), "{} differs within its kind", a.1);
+            assert!((2..=1 + crate::icon::FILE_ARTS.len() as u16).contains(&a.3.resource()));
+        }
+        assert_eq!(t[0].0, crate::app::editor::project::EXTENSION);
+        assert_eq!(super::type_title("project"), "Project");
     }
 }
 
