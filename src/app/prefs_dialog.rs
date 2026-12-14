@@ -414,7 +414,7 @@ impl PrefsDialog {
         let p = &mut self.draft;
         heading(ui, r, y, "Scrolling");
         toggle(ui, r, y, "Invert horizontal scroll", "Turn the direction the timeline moves with the tilt wheel / Shift + wheel around.", "p-invh", &mut p.invert_scroll_h);
-        toggle(ui, r, y, "Invert vertical scroll", "Turn the direction the track rows move with the mouse wheel around.", "p-invv", &mut p.invert_scroll_v);
+        toggle(ui, r, y, "Invert vertical scroll", "Turn the direction the channel rows move with the mouse wheel around.", "p-invv", &mut p.invert_scroll_v);
         choice(ui, r, y, "Scroll speed", "How far one wheel step moves the timeline.", "p-speed", &["Slow", "Normal", "Fast"], &mut p.scroll_speed);
         heading(ui, r, y, "Editing");
         {
@@ -454,8 +454,8 @@ impl PrefsDialog {
         if p.waveforms {
             toggle(ui, r, y, "Effects in waveforms", "Waveforms show each clip's effects: its volume, fades and keyframes, and the sound after filters, noise reduction, compressor and channel effects (worked out in the background after each change). On a slow PC, turning it off saves that work.", "p-wavefx", &mut p.wave_fx);
         }
-        choice(ui, r, y, "Track height", "Height of the track rows.", "p-rows", &["Compact", "Normal", "Large"], &mut p.row_size);
-        toggle(ui, r, y, "Show track numbers", "\"A1\" / \"V1\" beside tracks you named (unnamed tracks always show them).", "p-trackids", &mut p.track_ids);
+        choice(ui, r, y, "Channel height", "Height of the channel rows.", "p-rows", &["Compact", "Normal", "Large"], &mut p.row_size);
+        toggle(ui, r, y, "Show channel numbers", "\"A1\" / \"V1\" beside channels you named (unnamed channels always show them).", "p-trackids", &mut p.track_ids);
     }
 
     fn page_playback(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
@@ -1125,7 +1125,7 @@ impl PrefsDialog {
         heading(ui, r, y, &format!("Channels → people ({})", self.draft.voice_channels.len()));
         ui.text_wrap(
             Rect::new(r.x, *y, r.w - 10 * s, 2 * ui.m.text_h() + 4 * s),
-            "Type a channel label exactly as it appears on the timeline (or after rename). Apply links matching audio tracks; renaming a linked track keeps the person.",
+            "Type a channel label exactly as it appears on the timeline (or after rename). Apply links matching audio channels; renaming a linked channel keeps the person.",
             th.text_faint,
         );
         *y += 2 * ui.m.text_h() + 10 * s;

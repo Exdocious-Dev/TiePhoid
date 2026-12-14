@@ -1223,7 +1223,7 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
                     rows.push(("Stream".into(), format!("#{} {}", st.index, st.detail)));
                 }
             }
-            rows.push(("Track".into(), ed.tracks[c.track].name.clone()));
+            rows.push(("Channel".into(), ed.tracks[c.track].name.clone()));
             rows.push(("Start".into(), ed.timecode(c.start)));
             rows.push(("In".into(), ed.timecode(c.in_point)));
             rows.push(("Duration".into(), ed.timecode(c.dur)));
@@ -1425,7 +1425,7 @@ fn inspector(ui: &mut Ui, ed: &mut Editor, r: Rect) {
             ("Frame rate", format!("{} fps", fmt_fps(ed.fps))),
             ("Sample rate", format!("{} Hz", ed.sample_rate)),
             ("Length", ed.timecode(ed.content_end())),
-            ("Tracks", format!("{} video, {} audio", ed.tracks_of(TrackKind::Video).len(), ed.tracks_of(TrackKind::Audio).len())),
+            ("Channels", format!("{} video, {} audio", ed.tracks_of(TrackKind::Video).len(), ed.tracks_of(TrackKind::Audio).len())),
         ];
         for (k, v) in rows.iter() {
             kv(ui, Rect::new(kx, y, kw, rh), k, v);
@@ -1785,7 +1785,7 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
     out.toggle_mute = mb.clicked;
     if let (Some(solo), Some(r)) = (v.solo, sr2) {
         let sb = ui.behave(id_n("mx-solo", key), r);
-        ui.tip(r, "Solo: hear only the soloed tracks");
+        ui.tip(r, "Solo: hear only the soloed channels");
         let bg = if solo { th.solo } else if sb.hovered { th.button_hover } else { th.button };
         ui.c.fill_round_rect(r, 2 * s, bg);
         ui.text_center(r, "S", if solo { th.dark_ink } else { th.text_dim });
@@ -1881,7 +1881,7 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
 
     let audio: Vec<usize> = (0..ed.tracks.len()).filter(|&i| ed.tracks[i].kind == TrackKind::Audio).collect();
     if audio.is_empty() {
-        ui.text_center(tracks_r, "No audio tracks", th.text_faint);
+        ui.text_center(tracks_r, "No audio channels", th.text_faint);
         return;
     }
     let content = audio.len() as i32 * (sw + gap) - gap;
@@ -1925,7 +1925,7 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
             t.levels[i].1 = v;
         }
         if duck < 0.999 {
-            ui.tip(sr, "A volume zone changes this track's level at the playhead; the fader is the level outside it");
+            ui.tip(sr, "A volume zone changes this channel's level at the playhead; the fader is the level outside it");
         } else if point.is_some() {
             ui.tip(sr, "Following a level point at the playhead: the fader changes that point's level");
         }

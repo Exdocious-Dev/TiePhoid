@@ -54,7 +54,7 @@ impl Editor {
             return "A selected clip is already in a compound clip (open it or break it apart first)".into();
         }
         if ids.iter().any(|i| self.clip(*i).is_some_and(|c| self.is_locked(c))) {
-            return "A selected clip is on a locked track".into();
+            return "A selected clip is on a locked channel".into();
         }
         self.record_edit("Make compound clip");
         let link = self.new_id();

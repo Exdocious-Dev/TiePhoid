@@ -604,19 +604,19 @@ pub fn xf_anim(x: &Transform, local: f64, dur: f64) -> Transform {
 
 /// The picture effects the Effects panel offers: (id, label, description).
 pub const POSITION_EFFECTS: &[(&str, &str, &str)] = &[
-    ("p_pip_tr", "Picture in picture: top right", "A third of the size, in the top-right corner over the track below."),
+    ("p_pip_tr", "Picture in picture: top right", "A third of the size, in the top-right corner over the channel below."),
     ("p_pip_tl", "Picture in picture: top left", "A third of the size, in the top-left corner."),
     ("p_pip_br", "Picture in picture: bottom right", "A third of the size, in the bottom-right corner."),
     ("p_pip_bl", "Picture in picture: bottom left", "A third of the size, in the bottom-left corner."),
     ("p_half", "Half size, centred", "Half the size, in the middle."),
     ("p_crop", "Crop the sides (10%)", "Cuts 10% off the left and right."),
-    ("p_fade50", "Half see-through (50%)", "The track below shows through."),
+    ("p_fade50", "Half see-through (50%)", "The channel below shows through."),
     ("p_in_left", "Slide in from the left", "Comes in from the left edge (eases out)."),
     ("p_in_right", "Slide in from the right", "Comes in from the right edge."),
     ("p_out_left", "Slide out to the left", "Leaves to the left edge at the end (eases in)."),
     ("p_out_right", "Slide out to the right", "Leaves to the right edge at the end."),
-    ("p_fade_in", "Fade the picture in", "Becomes solid over the track below at the start."),
-    ("p_fade_out", "Fade the picture out", "Fades away over the track below at the end."),
+    ("p_fade_in", "Fade the picture in", "Becomes solid over the channel below at the start."),
+    ("p_fade_out", "Fade the picture out", "Fades away over the channel below at the end."),
     ("p_pop", "Pop in (zoom)", "Grows from nothing at the start."),
     ("p_screen", "Blend: screen (glow)", "Only lightens what's below: glows, light leaks."),
     ("p_add", "Blend: add", "Adds its light to what's below."),
@@ -626,8 +626,8 @@ pub const POSITION_EFFECTS: &[(&str, &str, &str)] = &[
     ("p_darken", "Blend: darken", "Keeps the darker of the two."),
     ("p_lighten", "Blend: lighten", "Keeps the lighter of the two."),
     ("p_reset", "Reset position, size and crop", "Back to filling the frame, solid, no animation."),
-    ("k_green", "Green screen (chroma key)", "The green turns see-through: the track below shows behind. Adjust Key, Key edge and Spill in the Inspector."),
-    ("k_blue", "Blue screen (chroma key)", "The blue turns see-through: the track below shows behind."),
+    ("k_green", "Green screen (chroma key)", "The green turns see-through: the channel below shows behind. Adjust Key, Key edge and Spill in the Inspector."),
+    ("k_blue", "Blue screen (chroma key)", "The blue turns see-through: the channel below shows behind."),
     ("k_off", "Chroma key off", "The whole picture again."),
 ];
 

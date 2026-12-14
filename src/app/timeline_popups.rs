@@ -111,7 +111,7 @@ pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, ask_again: &mut bool) -> Picker
     let cols = [b.x + 16 * s, b.x + 76 * s, b.x + 300 * s, b.x + 470 * s];
     let hr = Rect::new(cols[1], y, cols[2] - cols[1] - 12 * s, rh);
     ui.text_left(hr, "Channel name", th.text_faint);
-    ui.tip(hr, "The name the channel (timeline track) gets, e.g. Exdocious, Game, Guests; captions use it for the speaker. The clips keep the file's own name.");
+    ui.tip(hr, "The name the channel gets, e.g. Exdocious, Game, Guests; captions use it for the speaker. The clips keep the file's own name.");
     ui.text_left(Rect::new(cols[2], y, 160 * s, rh), "Channel", th.text_faint);
     ui.text_left(Rect::new(cols[3], y, 160 * s, rh), "Flags", th.text_faint);
     // Every track in or out at once (files with many tracks).
@@ -206,8 +206,8 @@ pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, ask_again: &mut bool) -> Picker
         let what = match (names.get(lands), on) {
             (_, false) => "(not added)".to_string(),
             (Some(n), _) if used[lands] => if n.is_empty() { "(has clips)".to_string() } else { format!("{n} (has clips)") },
-            (Some(_), _) => "(empty track)".to_string(),
-            (None, _) => "(new track)".to_string(),
+            (Some(_), _) => "(empty channel)".to_string(),
+            (None, _) => "(new channel)".to_string(),
         };
         ui.text_left(Rect::new(pr.right() + 6 * s, y, cols[3] - pr.right() - 10 * s, rh), &what, th.text_faint);
         // Flags (a track with clips: its own, shown, not changed here)
@@ -247,7 +247,7 @@ pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, ask_again: &mut bool) -> Picker
     let clash = dests.windows(2).any(|w| w[0] == w[1]);
     y += 4 * s;
     let note = if ctrl {
-        "Ctrl: each goes on the first track free here (the number shown); + moves it on to new tracks."
+        "Ctrl: each goes on the first channel free here (the number shown); + moves it on to new channels."
     } else if clash {
         "Two tracks share a channel: the second goes to the next free channel."
     } else {
@@ -470,7 +470,7 @@ pub fn draw_track_menu(ui: &mut Ui, ed: &mut Editor, field: &mut crate::ui::text
     // Label (rename)
     ui.text_left(Rect::new(inner.x, yy, 50 * s, rh), "Name", th.text_dim);
     let fr = Rect::new(inner.x + 50 * s, yy + 2 * s, inner.w - 50 * s, rh - 4 * s);
-    let ev = field.ui(ui, fr, "Track name");
+    let ev = field.ui(ui, fr, "Channel name");
     if ev.changed {
         ed.tracks[ti].label = field.text.clone();
     }
@@ -527,7 +527,7 @@ pub fn draw_track_menu(ui: &mut Ui, ed: &mut Editor, field: &mut crate::ui::text
             let dw = ui.measure(dl) + 16 * s;
             if inner.w > qw + dw + 10 * s {
                 let dr = Rect::new(inner.right() - dw, yy + 2 * s, dw, rh - 4 * s);
-                ui.tip(dr, "Volume zones on this track wherever someone on a Voice track talks (no other track changes); level: Preferences > volume zones. One undo removes them");
+                ui.tip(dr, "Volume zones on this channel wherever someone on a Voice channel talks (no other channel changes); level: Preferences > volume zones. One undo removes them");
                 if ui.button(id("tm-duck"), dr, dl) {
                     ed.notice = Some(ed.duck_under_voices_on(Some(ti)));
                 }
@@ -595,7 +595,7 @@ pub fn draw_track_menu(ui: &mut Ui, ed: &mut Editor, field: &mut crate::ui::text
     // Delete track (asks for a second click)
     let n_clips = ed.clips.iter().filter(|c| c.track == ti).count();
     let can_delete = ed.tracks.iter().filter(|t| t.kind == kind).count() > 1;
-    let dl = if *armed_delete { format!("Click again to delete ({n_clips} clips)") } else { "Delete track".to_string() };
+    let dl = if *armed_delete { format!("Click again to delete ({n_clips} clips)") } else { "Delete channel".to_string() };
     let dr = Rect::new(inner.x, yy, inner.w, rh - 2 * s);
     let mut close = false;
     if can_delete && ui.button(id("tm-del"), dr, &dl) {
@@ -606,7 +606,7 @@ pub fn draw_track_menu(ui: &mut Ui, ed: &mut Editor, field: &mut crate::ui::text
             *armed_delete = true;
         }
     } else if !can_delete {
-        ui.text_left(dr, "Keep at least one track of each kind", th.text_faint);
+        ui.text_left(dr, "Keep at least one channel of each kind", th.text_faint);
     }
     ui.c.pop_clip();
     if ui.inp.pressed[0] && !b.contains(ui.inp.mx, ui.inp.my) {
@@ -1227,7 +1227,7 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
     if c.kind == TrackKind::Audio {
         rows.push((MItem::act("Add volume zone here", true), "duck"));
         if sel_tracks.len() > 1 {
-            rows.push((MItem::act(format!("Add volume zones on the {} selected tracks", sel_tracks.len()), true), "duck_all"));
+            rows.push((MItem::act(format!("Add volume zones on the {} selected channels", sel_tracks.len()), true), "duck_all"));
         }
     }
     rows.push((MItem::act("Add cut area", true), "flag"));
@@ -1355,7 +1355,7 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         "lvl_down" => {
             let now = ed.level_at(c.track, t);
             ed.add_level_point(c.track, t, now * 10f32.powf(-12.0 / 20.0), "Lower the level");
-            note("Track level lowered from here (-12 dB); the mixer follows it".into())
+            note("Channel level lowered from here (-12 dB); the mixer follows it".into())
         }
         "lvl_duck" => {
             let db = ed.zone_db;
@@ -1370,7 +1370,7 @@ pub fn draw_clip_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         "duck_all" => {
             let db = ed.zone_db;
             ed.add_ducks(&sel_tracks, t, t + 2.0, db);
-            note(format!("Volume zones on {} tracks ({db:+} dB)", sel_tracks.len()))
+            note(format!("Volume zones on {} channels ({db:+} dB)", sel_tracks.len()))
         }
         "lane" => {
             ed.lane_menu = Some((ax, ay, c.track, t));
@@ -1501,11 +1501,11 @@ pub fn draw_lane_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         }
         items.push((String::new(), false, ""));
     }
-    items.push((format!("Track options: {name}..."), true, "options"));
-    items.push(("Move this track up".into(), true, "up"));
-    items.push(("Move this track down".into(), true, "down"));
-    items.push(("Select everything on this track".into(), true, "sel_track"));
-    items.push(("Close the gaps on this track".into(), true, "close_gaps"));
+    items.push((format!("Channel options: {name}..."), true, "options"));
+    items.push(("Move this channel up".into(), true, "up"));
+    items.push(("Move this channel down".into(), true, "down"));
+    items.push(("Select everything on this channel".into(), true, "sel_track"));
+    items.push(("Close the gaps on this channel".into(), true, "close_gaps"));
     items.push((format!("Paste here ({tc})"), !ed.clipboard.is_empty(), "paste"));
     items.push((String::new(), false, ""));
     items.push(("Add cut area".into(), true, "flag"));
@@ -1538,7 +1538,7 @@ pub fn draw_lane_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         }
         "lvl_back" => {
             ed.add_level_point(tr, t, -1.0, "Back to the fader level");
-            note("From here the track follows its fader again")
+            note("From here the channel follows its fader again")
         }
         "lvl_clear" => {
             ed.clear_levels(tr);
@@ -1550,19 +1550,19 @@ pub fn draw_lane_menu(ui: &mut Ui, ed: &mut Editor) -> Option<super::menu::Actio
         }
         "up" | "down" => {
             if ed.move_track(tr, what == "up") {
-                note("Track moved")
+                note("Channel moved")
             } else {
-                note("It can't go further that way (Titles stays on top; video and audio tracks keep their own sections)")
+                note("It can't go further that way (Titles stays on top; video and audio channels keep their own sections)")
             }
         }
         "close_gaps" => {
             let n = ed.close_gaps(tr);
-            let m = if n > 0 { format!("Closed {n} gap(s): what came after moved back (Ctrl+Z undoes it)") } else { "No gap there can close (other tracks or locked clips hold it)".to_string() };
+            let m = if n > 0 { format!("Closed {n} gap(s): what came after moved back (Ctrl+Z undoes it)") } else { "No gap there can close (other channels or locked clips hold it)".to_string() };
             note(&m)
         }
         "sel_track" => {
             ed.selected = ed.clips.iter().filter(|c| c.track == tr).map(|c| c.id).collect();
-            note("Selected everything on the track")
+            note("Selected everything on the channel")
         }
         "paste" => {
             ed.program.playing = false;

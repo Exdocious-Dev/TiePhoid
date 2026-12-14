@@ -366,7 +366,7 @@ impl Editor {
     /// stay with their footage. Returns how much later the edit after now ends.
     pub fn set_ramp_now(&mut self, id: u64, mut keys: Vec<RampKey>) -> Result<f64, String> {
         self.ramp_check(id)?;
-        let group = self.speed_group(id).ok_or("That clip is on a locked track")?;
+        let group = self.speed_group(id).ok_or("That clip is on a locked channel")?;
         let c0 = self.clip(id).cloned().ok_or("No such clip")?;
         tidy(&mut keys);
         let before = self.clips.clone();
@@ -494,7 +494,7 @@ impl Editor {
             return Err("Speed zones work on clips playing forwards".into());
         }
         if self.speed_group(id).is_none() {
-            return Err("That clip is on a locked track".into());
+            return Err("That clip is on a locked channel".into());
         }
         Ok(())
     }

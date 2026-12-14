@@ -269,7 +269,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let foul_label = format!("Foul words ({})", foul.len());
     let unsure: Vec<usize> = ed.captions.iter().enumerate().filter(|(_, c)| super::captions::needs_check(c)).map(|(i, _)| i).collect();
     let unsure_label = format!("Check words ({})", unsure.len());
-    let speech_tip = "Listens only to the audio tracks marked CC Captions (right-click a track's name to mark it) with Tiephoid's own recogniser and adds lines where there are none. With no track marked, it doesn't run.";
+    let speech_tip = "Listens only to the audio channels marked CC Captions (right-click a channel's name to mark it) with Tiephoid's own recogniser and adds lines where there are none. With no channel marked, it doesn't run.";
     let (hit, mut y) = grouped_rows(
         ui,
         "tr-act",
@@ -283,7 +283,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                     (7, &unsure_label, "Go to the next line to check (marked orange): \"(inaudible)\" where a word couldn't be made out, or a word the recogniser wasn't sure of. Retype it (double-click), or press Enter on it if it's right; it then leaves the list and counts as confirmed for voice training", false),
                     (9, "Confirm all lines", "Mark every caption as confirmed by you (for a whole import you trust, or after you have checked them). Only confirmed lines will be used as voice-training material. One undo step", false),
                     (4, &foul_label, "Go to the next line with a foul word (they're marked red in the list), to keep the video within YouTube's rules", false),
-                    (5, "Censor", "Mask foul words in the lines (\"f***\") and mute them on the CC tracks (one undo step)", false),
+                    (5, "Censor", "Mask foul words in the lines (\"f***\") and mute them on the CC channels (one undo step)", false),
                     (6, "Find retakes", "Flag lines said again soon after (the earlier take, to cut) and lines with foul words, as suggestions on the timeline (one undo step)", false),
                     (8, "Cut fillers", "Cut filler words (\"um\", \"uh\") as areas; silences are left to Quiet times (one undo step; the Areas panel can keep any). Exact with captions from speech; from an .srt they're suggestions to look at. The word list: Preferences > Captions", false),
                 ],
@@ -712,7 +712,7 @@ fn quiet_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
         "tq-act",
         r,
         &[
-            (if busy { "Listening..." } else { "Find quiet times" }, "Listen to the Voice tracks (all audio tracks when none is) and mark where nobody talks", true),
+            (if busy { "Listening..." } else { "Find quiet times" }, "Listen to the Voice channels (all audio channels when none is) and mark where nobody talks", true),
             ("More settings...", "The full Quiet Times window (profiles, smooth cuts)", false),
         ],
     );

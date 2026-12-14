@@ -179,7 +179,7 @@ pub fn merge(base: &str, theirs: &str, mine: &str) -> Result<String, String> {
     }
     let tracks = |v: &[String]| v.iter().filter(|l| l.starts_with("track\t")).cloned().collect::<Vec<_>>();
     if tracks(&b) != tracks(&t) || tracks(&b) != tracks(&m) {
-        return Err("the tracks were changed".into());
+        return Err("the channels were changed".into());
     }
     let (br, tr) = (refs(&b), refs(&t));
     // Ids new on both sides: yours renumbered above every id in use.
@@ -267,6 +267,6 @@ mod tests {
     fn changed_tracks_are_not_merged() {
         let base = doc(&["clip\tid=1"]);
         let theirs = format!("{HEAD}\ntrack\tname=V1\ntrack\tname=V2\nclip\tid=1\n");
-        assert!(merge(&base, &theirs, &doc(&["clip\tid=1", "marker\tt=1"])).unwrap_err().contains("tracks"));
+        assert!(merge(&base, &theirs, &doc(&["clip\tid=1", "marker\tt=1"])).unwrap_err().contains("channels"));
     }
 }

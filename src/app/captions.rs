@@ -685,7 +685,7 @@ impl Editor {
             .map(|&t| (t, self.speaker_name(t)))
             .collect();
         if clips.is_empty() {
-            return Err("No audio to listen to on the CC tracks".into());
+            return Err("No audio to listen to on the CC channels".into());
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1251,14 +1251,14 @@ impl Editor {
             self.tracks[t].ducks.sort_by(|x, y| x.start.total_cmp(&y.start));
         }
         if tracks.is_empty() {
-            return format!("Censored {} word(s) in the captions; no track is marked CC Captions, so nothing was muted (undo to take it back)", spans.len());
+            return format!("Censored {} word(s) in the captions; no channel is marked CC Captions, so nothing was muted (undo to take it back)", spans.len());
         }
-        format!("Censored {} word(s): masked in the captions and muted on the CC tracks (adjust the mutes like any volume zone; undo to take it back)", spans.len())
+        format!("Censored {} word(s): masked in the captions and muted on the CC channels (adjust the mutes like any volume zone; undo to take it back)", spans.len())
     }
 }
 
 /// Why Transcribe doesn't run: no track is marked CC Captions.
-pub const NO_CC: &str = "No track is marked CC Captions: right-click the name of the audio track with the speech (the microphone) and turn on CC Captions, then Transcribe";
+pub const NO_CC: &str = "No channel is marked CC Captions: right-click the name of the audio channel with the speech (the microphone) and turn on CC Captions, then Transcribe";
 
 impl Editor {
     /// The audio tracks marked CC Captions: the only ones transcribed (and
@@ -1574,7 +1574,7 @@ impl CaptionsWindow {
                 Ok(m) | Err(m) => m,
             });
         }
-        ui.tip(auto, if have { "Listens to the tracks marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet." } else { "Needs Tiephoid's speech model: put a speech.tiem in the settings folder (%APPDATA%\\Tiephoid on Windows) or beside tiephoid.exe. None is installed yet." });
+        ui.tip(auto, if have { "Listens to the channels marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet." } else { "Needs Tiephoid's speech model: put a speech.tiem in the settings folder (%APPDATA%\\Tiephoid on Windows) or beside tiephoid.exe. None is installed yet." });
         if ed.captions.is_empty() {
             ui.c.fill_round_rect(cr, 4 * s, with_alpha(th.button, 110));
             ui.text_center(cr, clear, th.text_faint);

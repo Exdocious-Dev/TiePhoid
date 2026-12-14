@@ -112,7 +112,7 @@ impl Editor {
         }
         self.update_duration_pub();
         let sync = if overlap.0 >= overlap.1 { " (they don't overlap in time: sync them first, Edit > Sync)" } else { "" };
-        let snd = if muted > 0 { format!("; sound from angle 1, {muted} other audio track(s) muted") } else { String::new() };
+        let snd = if muted > 0 { format!("; sound from angle 1, {muted} other audio channel(s) muted") } else { String::new() };
         format!(
             "Multicam of {} angles from {} to {}{sync}{snd}: play, and press an angle's key (or click its button under the program monitor) to cut to it",
             angles.len(),
@@ -129,7 +129,7 @@ impl Editor {
         let Some((aid, name)) = angles.get(k).cloned() else { return format!("The multicam has no angle {}", k + 1) };
         let Some(a) = self.clip(aid).cloned() else { return String::new() };
         if self.tracks[track].locked {
-            return "The Multicam track is locked".into();
+            return "The Multicam channel is locked".into();
         }
         let t = self.snap_frame(t);
         if t < a.start - EPS || t >= a.end() - EPS {

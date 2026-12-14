@@ -160,7 +160,7 @@ pub const AUDIO_EFFECTS: &[(&str, &str, &str, &str)] = &[
     ("a_comp", "Compressor", "Dynamics", "Evens out loud and soft parts (-20 dB, 3:1)."),
     ("a_voice", "Voice clean-up", "Presets", "Rumble cut, noise reduction, de-esser, compressor and limiter for speech."),
     ("a_reset", "Remove audio effects", "Presets", "Takes every audio effect off the clip."),
-    ("a_loudness", "Even out loudness", "Volume", "Measures each selected clip (EBU R 128) and sets its gain: talking tracks (Voice / CC) to -16 LUFS, everything else to -23 LUFS, under the voices."),
+    ("a_loudness", "Even out loudness", "Volume", "Measures each selected clip (EBU R 128) and sets its gain: talking channels (Voice / CC) to -16 LUFS, everything else to -23 LUFS, under the voices."),
 ];
 
 

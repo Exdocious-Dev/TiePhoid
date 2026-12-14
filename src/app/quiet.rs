@@ -581,7 +581,7 @@ impl Editor {
         let (tracks, marked) = self.voice_tracks();
         let clips: Vec<&super::editor::Clip> = self.clips.iter().filter(|c| c.kind == TrackKind::Audio && tracks.contains(&c.track)).collect();
         if clips.is_empty() {
-            return Err("No audio to listen to: put the recording on an audio track (and turn on Voice for the tracks with people talking).".into());
+            return Err("No audio to listen to: put the recording on an audio channel (and turn on Voice for the channels with people talking).".into());
         }
         let mut voice = Vec::new();
         for c in clips {
@@ -607,7 +607,7 @@ impl Editor {
             let _ = tx.send(out);
         });
         self.quiet.job = Some(QuietJob { done, total, cancel, rx, sig: self.voice_sig() });
-        Ok(if marked { "Listening for quiet times...".into() } else { "No track is marked Voice: listening to every audio track...".into() })
+        Ok(if marked { "Listening for quiet times...".into() } else { "No channel is marked Voice: listening to every audio channel...".into() })
     }
 
     /// A finished listen: mark the areas (or duck, when that's what it was
@@ -636,14 +636,14 @@ impl Editor {
     pub fn duck_under_voices_on(&mut self, only: Option<usize>) -> String {
         let (voices, marked) = self.voice_tracks();
         if !marked {
-            return "Mark the tracks with people talking as Voice first (track header right-click), so Tiephoid knows which is the music".into();
+            return "Mark the channels with people talking as Voice first (right-click a channel's name), so Tiephoid knows which is the music".into();
         }
         let music: Vec<usize> = self.tracks.iter().enumerate().filter(|(i, t)| t.kind == TrackKind::Audio && t.enabled && !voices.contains(i) && only.is_none_or(|o| o == *i)).map(|(i, _)| i).collect();
         if music.is_empty() && only.is_some() {
-            return "This track can't be lowered under the voices: it is a Voice track, muted, or not an audio track".into();
+            return "This channel can't be lowered under the voices: it is a Voice channel, muted, or not an audio channel".into();
         }
         if music.is_empty() {
-            return "No other audio track to lower: put the music on an audio track that isn't marked Voice".into();
+            return "No other audio channel to lower: put the music on an audio channel that isn't marked Voice".into();
         }
         if !self.quiet_levels_current() {
             self.quiet.duck_after = Some(only);
@@ -668,13 +668,13 @@ impl Editor {
             }
         }
         if adds.is_empty() {
-            return if spans.is_empty() { "Nobody is talking on the Voice tracks".into() } else { "The music is already lowered there".into() };
+            return if spans.is_empty() { "Nobody is talking on the Voice channels".into() } else { "The music is already lowered there".into() };
         }
         self.areas_edit("Lower the music under the voices");
         for &(t, a, b) in &adds {
             self.push_duck_pub(t, a, b, db);
         }
-        format!("Lowered {} track(s) by {db:.0} dB in {} place(s) where someone talks (volume zones: drag or delete any; one undo removes them all)", music.len(), spans.len())
+        format!("Lowered {} channel(s) by {db:.0} dB in {} place(s) where someone talks (volume zones: drag or delete any; one undo removes them all)", music.len(), spans.len())
     }
 
     /// Mark the quiet areas again from the measured levels (after a listen or
@@ -797,7 +797,7 @@ impl QuietWindow {
         };
         y += ui.text_wrap(
             Rect::new(inner.x, y, inner.w, 0),
-            "Marks where nobody on a Voice track is talking. Nothing is cut until Confirm: closed flags are left out when playing, so watch it through first. Click a flag's strip on the timeline to keep it.",
+            "Marks where nobody on a Voice channel is talking. Nothing is cut until Confirm: closed flags are left out when playing, so watch it through first. Click a flag's strip on the timeline to keep it.",
             th.text_dim,
         );
         y += 4 * s;

@@ -22,7 +22,7 @@ pub enum Tool {
     Area,
     /// Drag to suggest a cut (a reviewer's cut, open).
     Suggest,
-    /// Drag across an audio track for a volume zone there; click for a level point.
+    /// Drag across an audio channel for a volume zone there; click for a level point.
     Duck,
     /// Drag across the timeline to highlight that stretch.
     Highlight,
@@ -79,7 +79,7 @@ impl Tool {
             Tool::Slip => "Drag inside a clip to change which part of the footage plays, without moving it.",
             Tool::Area => "Drag across the timeline to flag an area to cut. It's left out when playing and exporting; Finish cuts it for good.",
             Tool::Suggest => "Drag across the timeline to suggest a cut (open: nothing changes until someone closes its flag).",
-            Tool::Duck => "Drag across an audio track for a volume zone there (-12 dB to start; drag its middle up to +12 dB); click for a level point.",
+            Tool::Duck => "Drag across an audio channel for a volume zone there (-12 dB to start; drag its middle up to +12 dB); click for a level point.",
             Tool::Highlight => "Drag across the timeline to highlight that stretch (kept for previews and replays; it shows in the Media Library).",
             Tool::Shot => "Drag across the timeline to mark a Social (blue strip): a range for Shorts / Reels / vertical export. Vertical / Zoom tracking writes blue keys used only when you export that Social.",
             Tool::Speed => "Drag across a clip for a speed ramp there; click a clip for one around that moment, or click its ramp's line to add a point. Drag the points and the middles; Alt+click a point for its exact moment and speed in the Inspector.",
@@ -1764,7 +1764,7 @@ impl Editor {
         let Some(kind) = self.tracks.get(i).map(|t| t.kind) else { return false };
         let j = if up { i.checked_sub(1) } else { Some(i + 1) };
         let Some(j) = j.filter(|j| self.tracks.get(*j).is_some_and(|t| t.kind == kind && !t.titles) && !self.tracks[i].titles) else { return false };
-        self.begin_edit(if up { "Move track up" } else { "Move track down" });
+        self.begin_edit(if up { "Move channel up" } else { "Move channel down" });
         self.tracks.swap(i, j);
         for c in &mut self.clips {
             if c.track == i {
@@ -2412,7 +2412,7 @@ impl Editor {
         if self.tracks_of(kind).len() <= 1 {
             return false;
         }
-        self.begin_edit(&format!("Delete track {}", self.tracks[track].name));
+        self.begin_edit(&format!("Delete channel {}", self.tracks[track].name));
         // Captions spoken on this track go with it (unless another speech
         // track holds that moment too).
         let speech = self.speech_tracks();

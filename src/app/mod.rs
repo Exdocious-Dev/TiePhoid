@@ -2710,7 +2710,7 @@ fn draw_finish(ui: &mut Ui, o: &mut [bool; 2], n_flags: usize) -> Option<bool> {
     y += font::line_height(2 * s) + 14 * s;
     let rows = [
         (format!("Cut the flagged areas for good ({n_flags}): closed flags are cut, open ones dismissed"), "Areas flagged to cut (closed) are cut from the timeline; open flags and suggestions are dismissed. Transitions from Quiet times > Add transitions to the cuts."),
-        ("Cut music and ambience running past the end".to_string(), "Independent audio tracks (music, ambience) end where the last video clip or title ends, with a short fade-out: no black screen with sound at the end."),
+        ("Cut music and ambience running past the end".to_string(), "Independent audio channels (music, ambience) end where the last video clip or title ends, with a short fade-out: no black screen with sound at the end."),
     ];
     for (i, (label, tip)) in rows.iter().enumerate() {
         let r = Rect::new(b.x + 24 * s, y, b.w - 48 * s, rh);
@@ -4408,7 +4408,7 @@ mod tests {
         jo.editor.add_track(crate::app::editor::TrackKind::Audio, "Jo's track");
         jo.save(Some(Then::New));
         let Some(Ask::Conflict { by, then, merged, .. }) = jo.ask.clone() else { panic!("Jo's save must ask") };
-        assert!(merged.unwrap_err().contains("tracks"), "both added a track: not merged");
+        assert!(merged.unwrap_err().contains("channels"), "both added a channel: not merged");
         assert_eq!(by.map(|b| b.0).as_deref(), Some("Sam"));
         assert_eq!(then, Some(Then::New), "what was to happen next waits for the answer");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), sams, "nothing overwritten yet");

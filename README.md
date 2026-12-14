@@ -80,7 +80,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 ### Colour, effects, sound
 - Colour tab: levels, wheels, curve, qualifier, `.cube` LUTs, looks, Before  
 - Scopes · match colours · effects over part of a clip · 35 transitions + auto transitions per kind of cut  
-- Mixer (up to 128 tracks) · volume zones · voice clean-up · music under voices · beat markers · LUFS  
+- Mixer (up to 128 channels) · volume zones · voice clean-up · music under voices · beat markers · LUFS  
 
 ### Titles, captions, review, export
 - Title designer (layers, keyframes, shadows, presets)  

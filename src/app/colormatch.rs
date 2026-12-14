@@ -189,7 +189,7 @@ impl Editor {
             return "Colour match works on video clips".into();
         }
         if self.is_locked(&c) {
-            return "That clip is on a locked track".into();
+            return "That clip is on a locked channel".into();
         }
         let (Some(a), Some(b)) = (frame_of(self, &c), frame_of(self, &r)) else { return "A clip's file isn't in the project".into() };
         let (base, rfx) = (c.vfx.clone(), r.vfx.clone());

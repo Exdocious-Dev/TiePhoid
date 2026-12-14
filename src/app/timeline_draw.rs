@@ -389,11 +389,11 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
                 None => "Link / Unlink: select clips from two groups to link them, or a linked clip to unlink it",
             },
             5 => "Sync: select the video and the audio you recorded separately, then click: the audio is moved to match by its sound, and linked",
-            6 => "Quiet times (Q): find where nobody on a Voice track is talking and flag it to cut",
+            6 => "Quiet times (Q): find where nobody on a Voice channel is talking and flag it to cut",
             7 => "Finish: cut every closed flag for good, dismiss open ones (one undo step)",
             8 => "Markers: add one at the playhead, rename, remove, or jump to one",
             9 => "CC: the Captions window: type and time captions, export .srt, burn them into exports",
-            10 => "Censor: mask foul words in the captions (\"f***\") and mute them on the CC tracks (one undo step)",
+            10 => "Censor: mask foul words in the captions (\"f***\") and mute them on the CC channels (one undo step)",
             _ => "Titles: open the Title designer to make a title (presets, your own, text and pictures, keyframed movement)",
         });
         ui.button_face(br, ui.radius(), &b, enabled);
@@ -440,7 +440,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         for (k, (label, kind)) in [("+Video", TrackKind::Video), ("+Audio", TrackKind::Audio)].into_iter().enumerate() {
             if ui.button(id_n("tl-addtrack", k), Rect::new(x, corner.y + (corner.h - bh) / 2, w, bh), label) {
                 ed.add_track(kind, "");
-                out.push(Action::Notify(format!("Added a{} {} track", if kind == TrackKind::Audio { "n" } else { "" }, if kind == TrackKind::Video { "video" } else { "audio" })));
+                out.push(Action::Notify(format!("Added a{} {} channel", if kind == TrackKind::Audio { "n" } else { "" }, if kind == TrackKind::Video { "video" } else { "audio" })));
             }
             x += w + 4 * s;
         }
@@ -722,7 +722,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         }
         for &(a, b) in &gaps {
             draw_tear(ui, cr, a, b, &c, tr.color, tr.enabled);
-            ui.tip(Rect::new(a, cr.y, b - a, cr.h).intersect(&sec).intersect(&lanes), "This track isn't cut with the area: it carries on unbroken on the other side of it");
+            ui.tip(Rect::new(a, cr.y, b - a, cr.h).intersect(&sec).intersect(&lanes), "This channel isn't cut with the area: it carries on unbroken on the other side of it");
         }
         if offline {
             let p = paths.get(&c.media).map(|p| p.display().to_string()).unwrap_or_default();
@@ -782,7 +782,7 @@ Put the file back, or use Replace media."));
         // Colour bar: click to pick the track colour.
         let bar = Rect::new(hr.x, hr.y, 6 * s, hr.h - 1);
         let bb = ui.behave(id_n("trk-color", i), bar);
-        ui.tip(bar, "Track colour: click to change it");
+        ui.tip(bar, "Channel colour: click to change it");
         ui.c.fill_rect(bar, trk.color);
         if bb.hovered {
             ui.c.stroke_rect(bar, 1, th.clip_ink);
@@ -862,8 +862,8 @@ Put the file back, or use Replace media."));
             ed.track_menu = Some((i, ui.inp.mx, ui.inp.my));
         }
         let vis_icon = if trk.kind == TrackKind::Video { Icon::Eye } else { Icon::Speaker };
-        ui.tip(r1, if trk.kind == TrackKind::Video { "Show / hide this track" } else { "Mute / unmute this track" });
-        ui.tip(r2, "Lock: clips on this track can't be moved, trimmed or cut");
+        ui.tip(r1, if trk.kind == TrackKind::Video { "Show / hide this channel" } else { "Mute / unmute this channel" });
+        ui.tip(r2, "Lock: clips on this channel can't be moved, trimmed or cut");
         if ui.icon_button(id_n("trk-en", i), r1, vis_icon, trk.enabled) {
             trk.enabled = !trk.enabled;
         }
@@ -874,7 +874,7 @@ Put the file back, or use Replace media."));
             // Solo
             let r0 = Rect::new(r1.x - ib - 2 * s, r1.y, ib, ib);
             let sb = ui.behave(id_n("trk-solo", i), r0);
-            ui.tip(r0, "Solo: hear only the soloed tracks");
+            ui.tip(r0, "Solo: hear only the soloed channels");
             // Solo: solid yellow when on, else a plain button.
             if trk.solo {
                 ui.c.fill_round_rect(r0, 4 * s, th.solo);
@@ -1594,7 +1594,7 @@ Put the file back, or use Replace media."));
                         ed.area_new = Some(at(ed, mx));
                         ed.duck_track = Some(t);
                     }
-                    None => out.push(Action::Notify("The Volume zone tool works on audio tracks: drag across one".into())),
+                    None => out.push(Action::Notify("The Volume zone tool works on audio channels: drag across one".into())),
                 }
             }
             if let (Some(t0), Some(tr)) = (ed.area_new, ed.duck_track) {

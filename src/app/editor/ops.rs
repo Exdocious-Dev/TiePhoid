@@ -242,7 +242,7 @@ impl Editor {
     /// Clip `id` and its linked clips play backwards (`on`) or forwards again.
     /// Their captions turn round with them.
     pub fn set_reverse(&mut self, id: u64, on: bool) -> String {
-        let Some(group) = self.speed_group(id) else { return "That clip is on a locked track".into() };
+        let Some(group) = self.speed_group(id) else { return "That clip is on a locked channel".into() };
         self.record_edit(if on { "Reverse" } else { "Play forwards" });
         // A speed zone only plays forwards: it goes first (in the same undo step),
         // so the clip keeps showing the same footage.
@@ -284,7 +284,7 @@ impl Editor {
     /// same place among its tracks. Clips the new file has nothing for go;
     /// a clip longer than the new file is shortened. One undo step.
     pub fn replace_media(&mut self, id: u64, media: u64) -> Result<String, String> {
-        let group = self.speed_group(id).ok_or("That clip is on a locked track")?;
+        let group = self.speed_group(id).ok_or("That clip is on a locked channel")?;
         let c0 = self.clip(id).ok_or("No such clip")?.clone();
         let new = self.media_item(media).ok_or("That file is not in the library")?.info.clone();
         let old = self.media_item(c0.media).map(|m| m.info.clone());
@@ -324,13 +324,13 @@ impl Editor {
         }
         self.clips.retain(|c| !gone.contains(&c.id));
         let name = new.file_name();
-        Ok(if gone.is_empty() { format!("Replaced with {name}") } else { format!("Replaced with {name} ({} part(s) it has no track for removed)", gone.len()) })
+        Ok(if gone.is_empty() { format!("Replaced with {name}") } else { format!("Replaced with {name} ({} part(s) it has no channel for removed)", gone.len()) })
     }
 
     /// Sped up / slowed down sound of clip `id` and its linked clips keeps
     /// its pitch (`on`) or follows the speed like tape.
     pub fn set_keep_pitch(&mut self, id: u64, on: bool) -> String {
-        let Some(group) = self.speed_group(id) else { return "That clip is on a locked track".into() };
+        let Some(group) = self.speed_group(id) else { return "That clip is on a locked channel".into() };
         self.record_edit(if on { "Keep pitch" } else { "Tape speed" });
         for i in group {
             self.clips[i].keep_pitch = on;
@@ -353,7 +353,7 @@ impl Editor {
         let Some(c0) = self.clip(id).cloned() else { return String::new() };
         let group: Vec<usize> = (0..self.clips.len()).filter(|&i| self.clips[i].id == id || (c0.link != 0 && self.clips[i].link == c0.link)).collect();
         if group.iter().any(|&i| self.is_locked(&self.clips[i])) {
-            return "That clip is on a locked track".into();
+            return "That clip is on a locked channel".into();
         }
         let speed = if speed <= 0.0 { 0.0 } else { speed.clamp(0.05, 16.0) };
         // A speed zone changes with the clip: every point by the same factor, so its
@@ -480,7 +480,7 @@ impl Editor {
             return "Hold the last frame works on video clips".into();
         };
         if self.is_locked(&c) {
-            return "That clip is on a locked track".into();
+            return "That clip is on a locked channel".into();
         }
         let secs = self.snap_frame(secs.clamp(0.1, 60.0)).max(self.frame());
         let t = c.end();

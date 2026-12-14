@@ -153,7 +153,7 @@ impl Editor {
             return "Reframe works on moving video clips".into();
         }
         if self.is_locked(&c) {
-            return "That clip is on a locked track".into();
+            return "That clip is on a locked channel".into();
         }
         let Some(m) = self.media_item(c.media) else { return String::new() };
         let Some(v) = m.info.video().cloned() else { return "That clip has no picture".into() };
