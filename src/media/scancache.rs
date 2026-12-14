@@ -57,11 +57,31 @@ pub fn wait_for_reading(path: &Path) {
     }
 }
 
+/// Earlier test runs leave a folder each; ones untouched for an hour are
+/// from runs that have finished, so the first use in a run clears them.
+#[cfg(test)]
+fn sweep_old_test_dirs() {
+    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else { return };
+    let mine = format!("tiephoid-test-cache-{}", std::process::id());
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("tiephoid-test-cache-") || name == mine {
+            continue;
+        }
+        let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|a| a.as_secs() > 3600);
+        if old {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
 /// Where the entries live: a Cache folder in Tiephoid's local data (beside
 /// the program for a portable copy). Tests use a folder of their own.
 pub fn dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
+        static SWEPT: std::sync::Once = std::sync::Once::new();
+        SWEPT.call_once(sweep_old_test_dirs);
         Some(TEST_DIR.with(|d| d.borrow().clone()).unwrap_or_else(|| std::env::temp_dir().join(format!("tiephoid-test-cache-{}", std::process::id()))))
     }
     #[cfg(not(test))]
