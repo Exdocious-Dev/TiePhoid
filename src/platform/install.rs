@@ -591,6 +591,17 @@ mod win {
         // File types, each with its own icon (a resource number in the .exe);
         // projects open in Tiephoid.
         if plan.associate {
+            // Installed for everyone: this user's own entries from an earlier
+            // install for one would win over these (an old icon), so they go.
+            if plan.everyone {
+                for (ext, kind, _, _) in super::FILE_TYPES {
+                    // SAFETY: the key names are NUL-terminated wide strings alive through the call.
+                    unsafe {
+                        RegDeleteTreeW(HKEY_CURRENT_USER, w(&format!(r"Software\Classes\.{ext}")).as_ptr());
+                        RegDeleteTreeW(HKEY_CURRENT_USER, w(&format!(r"Software\Classes\Tiephoid.{}", super::type_title(kind))).as_ptr());
+                    }
+                }
+            }
             for (ext, kind, name, art) in super::FILE_TYPES {
                 let id = format!("Tiephoid.{}", super::type_title(kind));
                 set(root, &format!(r"Software\Classes\.{ext}"), None, &id)?;
