@@ -20,6 +20,8 @@ impl C {
 struct Fft {
     n: usize,
     rev: Vec<usize>,
+    /// Each stage's twiddles in the order its butterflies use them (stage
+    /// of length `len` at [len/2 - 1 .. len - 1]; the first stage's are 1).
     tw: Vec<C>,
 }
 
@@ -28,10 +30,15 @@ impl Fft {
         assert!(n.is_power_of_two());
         let bits = n.trailing_zeros();
         let rev = (0..n).map(|i| if bits == 0 { 0 } else { i.reverse_bits() >> (usize::BITS - bits) }).collect();
-        let tw = (0..n / 2).map(|k| {
-            let a = -2.0 * PI * k as f64 / n as f64;
-            C { re: a.cos(), im: a.sin() }
-        }).collect();
+        let mut tw = Vec::with_capacity(n);
+        let mut len = 2;
+        while len <= n {
+            for k in 0..len / 2 {
+                let a = -2.0 * PI * k as f64 / len as f64;
+                tw.push(C { re: a.cos(), im: a.sin() });
+            }
+            len <<= 1;
+        }
         Fft { n, rev, tw }
     }
 
@@ -43,17 +50,24 @@ impl Fft {
                 x.swap(i, j);
             }
         }
-        let mut len = 2;
+        let x = &mut x[..n];
+        // Length 2: the twiddle is 1.
+        for p in x.as_chunks_mut::<2>().0 {
+            let (a, b) = (p[0], p[1]);
+            p[0] = C { re: a.re + b.re, im: a.im + b.im };
+            p[1] = C { re: a.re - b.re, im: a.im - b.im };
+        }
+        let mut len = 4;
         while len <= n {
             let half = len / 2;
-            let step = n / len;
-            for start in (0..n).step_by(len) {
-                for k in 0..half {
-                    let w = self.tw[k * step];
-                    let a = x[start + k];
-                    let b = x[start + k + half].mul(w);
-                    x[start + k] = C { re: a.re + b.re, im: a.im + b.im };
-                    x[start + k + half] = C { re: a.re - b.re, im: a.im - b.im };
+            let tw = &self.tw[half - 1..len - 1];
+            for block in x.chunks_exact_mut(len) {
+                let (lo, hi) = block.split_at_mut(half);
+                for ((a, b), w) in lo.iter_mut().zip(hi.iter_mut()).zip(tw) {
+                    let t = b.mul(*w);
+                    let u = *a;
+                    *a = C { re: u.re + t.re, im: u.im + t.im };
+                    *b = C { re: u.re - t.re, im: u.im - t.im };
                 }
             }
             len <<= 1;
