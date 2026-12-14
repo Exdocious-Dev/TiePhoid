@@ -231,6 +231,17 @@ pub struct ShelfState {
     pub info: Option<InfoDialog>,
 }
 
+impl ShelfState {
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some()
+    }
+    /// The menu was drawn (it has a place on screen).
+    #[cfg(test)]
+    pub fn menu_drawn(&self) -> bool {
+        self.menu.is_some() && self.menu_rect.w > 0
+    }
+}
+
 /// The kind's words for people.
 fn kind_name(kind: &str) -> &'static str {
     match kind {
@@ -431,7 +442,13 @@ pub fn view(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         for (k, rmv) in removed.iter().rev().take(5).enumerate() {
             let bl = "Put back";
             let bw = ui.measure(bl) + 16 * s;
-            let br = Rect::new(view.right() - bw - 4 * s, ry + 1, bw, rh - 2);
+            let dw = ui.measure("Delete") + 16 * s;
+            let xr = Rect::new(view.right() - dw - 4 * s, ry + 1, dw, rh - 2);
+            let br = Rect::new(xr.x - bw - 4 * s, ry + 1, bw, rh - 2);
+            ui.tip(xr, "Delete it for good (asks first; a copy kept in the library folder is deleted too)");
+            if ui.button(id_n("lib-gone", k), xr, "Delete") {
+                out.push(Action::LibraryDelete(scope, dir.clone(), rmv.id.clone(), rmv.name.clone(), false));
+            }
             ui.text_left(Rect::new(view.x + 12 * s, ry, br.x - view.x - 16 * s, rh), &format!("{} - by {} {}", rmv.name, if rmv.by.is_empty() { "someone" } else { &rmv.by }, super::project_ops::ago(rmv.at)), th.text_faint);
             ui.tip(br, "Put it back in the library (taking out only recorded it as removed)");
             if ui.button(id_n("lib-back", k), br, bl) {
@@ -523,8 +540,8 @@ fn draw_look(ui: &mut Ui, looks: &mut Looks, it: &Item, look: Option<&Look>, img
 pub fn draw_menu(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
     let Some((px, py, it, scope, dir)) = ed.lib.shelf_ui.menu.clone() else { return };
     let fresh = std::mem::take(&mut ed.lib.shelf_ui.menu_fresh);
-    let entries = ["Use in this project", "Put at the end of the timeline", "Info and notes...", "Take out of the library"].map(String::from);
-    let (choice, mr) = super::library::lib_menu(ui, px, py, &entries, Some(3), "lib-shelf-menu");
+    let entries = ["Use in this project", "Put at the end of the timeline", "Info and notes...", "Take out of the library", "Delete..."].map(String::from);
+    let (choice, mr) = super::library::lib_menu(ui, px, py, &entries, Some(4), "lib-shelf-menu");
     let st = &mut ed.lib.shelf_ui;
     st.menu_rect = mr;
     let path = it.path(&dir);
@@ -541,6 +558,7 @@ pub fn draw_menu(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
             }
             ed.lib.shelf_ui.cache = None;
         }
+        Some(4) => out.push(Action::LibraryDelete(scope, dir.clone(), it.id.clone(), it.name.clone(), false)),
         _ => {
             let (mx, my) = ui.mouse();
             let away = (ui.inp.pressed[0] || ui.inp.pressed[1]) && !mr.contains(mx, my) && !fresh;

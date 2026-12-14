@@ -204,6 +204,7 @@ pub fn list(scope: Scope, dir: &Path) -> (Vec<Item>, Vec<Removed>) {
     // Notes (older records) and information, applied in time order.
     let mut infos: Vec<(String, Option<Info>, String, u64)> = Vec::new();
     let mut backs: Vec<(String, u64)> = Vec::new();
+    let mut deleted: Vec<String> = Vec::new();
     for f in record_files(scope, dir) {
         let Ok(text) = super::safe_write::read_text_limited(&f, 16 << 20) else { continue };
         for line in text.lines() {
@@ -224,6 +225,7 @@ pub fn list(scope: Scope, dir: &Path) -> (Vec<Item>, Vec<Removed>) {
                     infos.push((get("id"), Some(i), String::new(), at));
                 }
                 "putback" => backs.push((get("id"), at)),
+                "delete" => deleted.push(get("id")),
                 _ => {}
             }
         }
@@ -237,6 +239,7 @@ pub fn list(scope: Scope, dir: &Path) -> (Vec<Item>, Vec<Removed>) {
             }
         }
     }
+    items.retain(|i| !deleted.contains(&i.id));
     // An entry is out when its latest removal is newer than its latest putting back.
     let mut removed = Vec::new();
     items.retain(|i| {
@@ -294,7 +297,11 @@ pub fn add(scope: Scope, dir: &Path, file: &Path, copy: bool, user: &str) -> Res
         file.display().to_string()
     };
     let at = now();
-    let id = format!("{}-{at}-{}", super::office::safe_name(user), name.len() ^ (at as usize & 0xFFFF));
+    // Its own id even for the same file added twice in one second.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.subsec_nanos());
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let id = format!("{}-{at}-{:x}", super::office::safe_name(user), nanos ^ n.wrapping_mul(0x9E37_79B9));
     let item = Item { id, name, kind: kind_of(file).into(), copied: copy, stored, by: user.to_string(), at, info: Info::default() };
     append(
         scope,
@@ -310,9 +317,44 @@ pub fn remove(scope: Scope, dir: &Path, id: &str, user: &str) -> Result<(), Stri
     append(scope, dir, user, format!("remove\tid={}\tby={}\tat={}", esc(id), esc(user), now()))
 }
 
+/// Deletes an entry for good: it leaves the list (and Taken out), and its copy
+/// in the library folder is deleted when no other entry uses it. A file used
+/// where it is (not copied) is never touched.
+pub fn delete(scope: Scope, dir: &Path, id: &str, user: &str) -> Result<(), String> {
+    let (items, removed) = list(scope, dir);
+    let all = all_items(scope, dir);
+    append(scope, dir, user, format!("delete\tid={}\tby={}\tat={}", esc(id), esc(user), now()))?;
+    if let Some(it) = all.iter().find(|i| i.id == id).filter(|i| i.copied && i.stored.starts_with("files/")) {
+        // Kept while another entry (in the list or taken out) uses the same copy.
+        let others = items.iter().map(|i| &i.id).chain(removed.iter().map(|r| &r.id)).filter(|o| *o != id);
+        let shared = others.filter_map(|o| all.iter().find(|i| i.id == *o)).any(|o| o.stored == it.stored);
+        if !shared {
+            let f = it.path(dir);
+            if f.starts_with(dir.join("files")) {
+                std::fs::remove_file(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Every entry ever added (deleted ones too), for finding its file.
+fn all_items(scope: Scope, dir: &Path) -> Vec<Item> {
+    let mut out = Vec::new();
+    for f in record_files(scope, dir) {
+        let Ok(text) = super::safe_write::read_text_limited(&f, 16 << 20) else { continue };
+        for line in text.lines().filter(|l| l.starts_with("add\t")) {
+            let fields: Vec<(&str, &str)> = line.split('\t').skip(1).filter_map(|kv| kv.split_once('=')).collect();
+            let get = |k: &str| fields.iter().find(|(a, _)| *a == k).map(|(_, v)| unesc(v)).unwrap_or_default();
+            out.push(Item { id: get("id"), name: get("name"), kind: get("kind"), copied: get("copied") == "1", stored: get("file"), by: get("by"), at: 0, info: Info::default() });
+        }
+    }
+    out
+}
+
 /// Puts a taken-out entry back (it was only recorded as removed, never deleted).
 pub fn put_back(scope: Scope, dir: &Path, id: &str, user: &str) -> Result<(), String> {
-    append(scope, dir, user, format!("putback	id={}	by={}	at={}", esc(id), esc(user), now()))
+    append(scope, dir, user, format!("putback\tid={}\tby={}\tat={}", esc(id), esc(user), now()))
 }
 
 /// An entry's notes alone (as written before there was `Info`).
@@ -379,6 +421,35 @@ mod tests {
 
     /// A library from before (in the offices folder) moves to its new place,
     /// entries and copied files with it; one already there is left alone.
+    /// Delete: the entry is gone (not under Taken out), its copy is deleted
+    /// unless another entry shares it, and a file used where it is stays.
+    #[test]
+    fn delete_removes_the_entry_and_its_copy() {
+        let d = tmp("delete");
+        let lib = d.join("Library");
+        let song = d.join("Theme.mp3");
+        std::fs::write(&song, b"music").unwrap();
+        let video = d.join("Big.mp4");
+        std::fs::write(&video, b"video").unwrap();
+        let a = add(Scope::Local, &lib, &song, true, "Sam").unwrap();
+        let a2 = add(Scope::Local, &lib, &song, true, "Sam").unwrap();
+        let b = add(Scope::Local, &lib, &video, false, "Sam").unwrap();
+        assert_eq!(a.stored, a2.stored, "the same file twice: one copy");
+        delete(Scope::Local, &lib, &a.id, "Sam").unwrap();
+        let (items, removed) = list(Scope::Local, &lib);
+        assert_eq!(items.iter().map(|i| &i.id).collect::<Vec<_>>(), vec![&a2.id, &b.id]);
+        assert!(removed.is_empty());
+        assert!(a2.path(&lib).is_file(), "still used by the second entry");
+        remove(Scope::Local, &lib, &a2.id, "Sam").unwrap();
+        delete(Scope::Local, &lib, &a2.id, "Sam").unwrap();
+        assert!(!a2.path(&lib).exists(), "the last entry using the copy deletes it");
+        delete(Scope::Local, &lib, &b.id, "Sam").unwrap();
+        assert!(video.is_file() && song.is_file(), "originals are never touched");
+        let (items, removed) = list(Scope::Local, &lib);
+        assert!(items.is_empty() && removed.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn an_earlier_global_library_moves_up() {
         let d = tmp("move");

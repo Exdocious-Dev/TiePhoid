@@ -44,6 +44,8 @@ pub enum Action {
     UseFilesAt(Vec<std::path::PathBuf>, i32, i32),
     /// Library files imported and put at the end of the timeline.
     UseFilesAtEnd(Vec<std::path::PathBuf>),
+    /// Delete a library entry for good (scope, folder, id, name), asked first unless .
+    LibraryDelete(super::libstore::Scope, std::path::PathBuf, String, String, bool),
     /// Find moved files: pick one missing file where it is now; the others are looked for near it.
     RelinkMedia,
     /// The selected clips (and the titles over them) saved as a template.

@@ -1605,7 +1605,7 @@ impl Tiephoid {
             timeline_popups::draw_cuts_dropdown(&mut ui, &mut self.editor, &mut actions);
             ui.blocked = was;
         }
-        if self.editor.lib.menu.is_some() || self.editor.lib.hl_menu.is_some() {
+        if self.editor.lib.menu.is_some() || self.editor.lib.hl_menu.is_some() || self.editor.lib.shelf_ui.menu_open() {
             let was = ui.blocked;
             ui.blocked = false;
             library::draw_menus(&mut ui, &mut self.editor, &mut actions);
@@ -4041,6 +4041,45 @@ mod tests {
         let end = app.editor.clips.iter().filter(|c| c.media != id).map(|c| c.end()).fold(0.0, f64::max);
         let c = app.editor.clips.iter().find(|c| c.media == id).expect("put on the timeline");
         assert!((c.start - end).abs() < 1e-6, "at the end: {} vs {end}", c.start);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Right-clicking a Global library tile opens its menu in the app (it was
+    /// only drawn while a project media menu was open), and Delete asks first.
+    #[test]
+    fn a_library_tile_has_a_right_click_menu() {
+        let dir = scratch("lib-menu");
+        let wav = dir.join("Bell.wav");
+        crate::app::speech_prep::write_wav_mono_16k(&wav, &vec![0.1; 1600]).unwrap();
+        let mut app = app_with_edit();
+        app.home = None;
+        let g = libstore::global_dir().unwrap();
+        let _ = std::fs::remove_dir_all(&g);
+        libstore::add(libstore::Scope::Global, &g, &wav, true, "Sam").unwrap();
+        app.dock.show(crate::app::panels::PanelId::MediaLibrary);
+        app.editor.lib.shelf = true;
+        app.editor.lib.scope = Some(libstore::Scope::Global);
+        let mut c = Canvas::new(1440, 860);
+        app.on_event(Event::Resize);
+        app.frame(&mut c);
+        app.frame(&mut c);
+        let mut found = false;
+        'scan: for y in (60..400).step_by(10) {
+            for x in (10..280).step_by(30) {
+                app.on_event(Event::MouseMove { x, y });
+                app.on_event(Event::MouseDown { button: crate::platform::MouseButton::Right, x, y, mods: Default::default() });
+                app.on_event(Event::MouseUp { button: crate::platform::MouseButton::Right, x, y });
+                app.frame(&mut c);
+                if app.editor.lib.shelf_ui.menu_open() {
+                    found = true;
+                    break 'scan;
+                }
+            }
+        }
+        assert!(found, "right-clicking the tile opens its menu");
+        app.frame(&mut c);
+        assert!(app.editor.lib.shelf_ui.menu_drawn(), "and the app draws it");
+        let _ = std::fs::remove_dir_all(&g);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

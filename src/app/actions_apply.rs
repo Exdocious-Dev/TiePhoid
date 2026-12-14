@@ -75,6 +75,18 @@ impl Tiephoid {
                 self.browser = Some(b);
                 self.status = "Pick one of the missing files where it is now: the others are looked for in its folder and the folders inside it".into();
             }
+            Action::LibraryDelete(scope, dir, id, name, sure) => {
+                if !sure {
+                    let what = format!("\"{name}\" from the library (a copy kept in the library folder is deleted too; a file used where it is stays)");
+                    self.ask = Some(project_ops::Ask::Delete { what, then: Box::new(Action::LibraryDelete(scope, dir, id, name, true)) });
+                } else {
+                    self.status = match super::libstore::delete(scope, &dir, &id, &self.editor.user_name) {
+                        Ok(()) => format!("Deleted \"{name}\" from the library"),
+                        Err(e) => format!("Couldn't delete \"{name}\" from the library: {e}"),
+                    };
+                    self.editor.lib.shelf_ui.cache = None;
+                }
+            }
             Action::LibraryAdd(scope) => {
                 let mut b = FileBrowser::new(self.last_dir.clone());
                 b.for_library = Some(scope);

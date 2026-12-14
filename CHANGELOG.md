@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** a Global / Local library tile's right-click menu didn't open. It now does, with **Delete...** (asks first; the library's own copy of the file is deleted, an original used where it is never is); taken-out entries can be deleted too. Two copies of one file added in the same second no longer share an id.
 - **Changed:** the Global and Local libraries look like the Media Library: tiles (or the list) with a thumbnail, sound wave or picture and the name under it. Drag one straight onto the timeline (no need to add it to the project first); double-click brings it into the project; right-click to use it, put it at the end of the timeline, open its info or take it out. The Global library now lives in Documents\Tiephoid\Library (or the shared offices folder's Library); an earlier one is moved there.
 - **Added:** Info and notes for each library file (the i on its tile, or right-click): where it came from, the copyright and licence, the credit line, allowed uses / expiry and notes, each box as tall as its text; Enlarge makes the dialog fill the window. Saved for everyone who uses the library.
 - **Fixed:** "Lower under voices" in a track's right-click menu lowered every music track; it now lowers only the track it was opened on (the command of the same name still does all of them).
