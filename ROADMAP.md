@@ -21,6 +21,8 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Done
 
+- **Workspaces and smoother tracking** (v0.4.0): a workspace for each kind of work, fields in sections, a tracking
+  range with a scrubber that keeps to it, framings that glide in and out, and the export format picked for each PC.
 - **Ready for Shorts, Reels and TikTok** (v0.3.0): captions and titles in a vertical export stay clear of what the apps
   draw over the picture; the safe-zone guide shows where.
 - **Auto transitions** per kind of cut, each with its own sound level, random but the same every time

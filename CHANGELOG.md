@@ -4,6 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+## [0.4.0] (pre-release)
+
 - **Added:** the export format is picked for each PC (Preferences > Export > Format: Automatic, the default): AV1 where the graphics card makes it (about half the size of H.264 at the same look), otherwise H.264. Socials and vertical / portrait presets stay H.264 (every app and phone plays it). The first export in a format made by the graphics card is tried on half a second first; if the card can't make it, the export is H.264 and says why (kept, so the trial happens once per PC and again only when the card's encoders change). The Export window's Format tip says what was picked and why.
 - **Added:** importing a heavy video (above 1080p, or 1080p above 45 fps) that this PC's graphics card can't decode says so, with how to keep editing smooth (Make proxy).
 - **Changed:** the Subject / tracking panel's picture is much bigger: when the panel is wide, the steps and cards sit in a column of their own beside it (it scrolls by itself) and the track buttons go right under the picture. Drag the gap between them for a wider picture or wider settings; when the panel is narrow, drag the gap under the buttons for a taller or shorter picture. The sizes are kept for next time.
