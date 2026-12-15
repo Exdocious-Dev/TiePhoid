@@ -23,10 +23,11 @@ pub enum PanelId {
     Titles,
     Areas,
     Tracking,
+    Assistant,
 }
 
 impl PanelId {
-    pub const COUNT: usize = 14;
+    pub const COUNT: usize = 15;
     pub const ALL: [PanelId; Self::COUNT] = [
         PanelId::MediaLibrary,
         PanelId::Effects,
@@ -42,6 +43,7 @@ impl PanelId {
         PanelId::Titles,
         PanelId::Areas,
         PanelId::Tracking,
+        PanelId::Assistant,
     ];
     pub fn index(self) -> usize {
         self as usize
@@ -62,6 +64,7 @@ impl PanelId {
             PanelId::Titles => "Titles",
             PanelId::Areas => "Areas",
             PanelId::Tracking => "Subject / tracking",
+            PanelId::Assistant => "Assistant",
         }
     }
 
@@ -82,18 +85,20 @@ impl PanelId {
             PanelId::Titles => "titles and the Title designer",
             PanelId::Areas => "cuts, quiet times, highlights and socials",
             PanelId::Tracking => "follow a subject: framing that tracks it",
+            PanelId::Assistant => "talk with a connected program and look at what it suggests",
         }
     }
 }
 
 /// The panels in groups by the work they do (View > Panels shows a dropdown
 /// for each). One table, so a panel can change group in one place.
-pub const PANEL_GROUPS: [(&str, &[PanelId]); 5] = [
+pub const PANEL_GROUPS: [(&str, &[PanelId]); 6] = [
     ("Editing", &[PanelId::Tools, PanelId::Timeline, PanelId::TimelinePreview, PanelId::MediaPreview, PanelId::Inspector, PanelId::History]),
     ("Media and looks", &[PanelId::MediaLibrary, PanelId::Effects, PanelId::Transitions, PanelId::Titles]),
     ("Captions and review", &[PanelId::Transcript, PanelId::Areas]),
     ("Tracking", &[PanelId::Tracking]),
     ("Sound", &[PanelId::AudioMeters]),
+    ("Extensions", &[PanelId::Assistant]),
 ];
 
 /// TIEPHOID_PANEL_PROF=1: time spent per panel, printed every 120 frames (profiling).
@@ -127,7 +132,7 @@ fn draw_inner(ui: &mut Ui, ed: &mut Editor, p: PanelId, r: Rect, out: &mut Vec<A
     // (the timeline, viewers, library and tools scroll their own way).
     // Effects (its tiles), Transitions and Titles have their own scrolling lists;
     // the Colour tab uses the panel's.
-    let own_scroll = matches!(p, PanelId::Timeline | PanelId::TimelinePreview | PanelId::MediaPreview | PanelId::MediaLibrary | PanelId::Tools | PanelId::Transitions | PanelId::Titles) || (p == PanelId::Effects && ed.fx_tab != 1);
+    let own_scroll = matches!(p, PanelId::Timeline | PanelId::TimelinePreview | PanelId::MediaPreview | PanelId::MediaLibrary | PanelId::Tools | PanelId::Transitions | PanelId::Titles | PanelId::Assistant) || (p == PanelId::Effects && ed.fx_tab != 1);
     // (Tests: TIEPHOID_TEST_NO_OVERFLOW proves the usability check catches unreachable content.)
     let off = cfg!(test) && std::env::var_os("TIEPHOID_TEST_NO_OVERFLOW").is_some();
     if !own_scroll && !off {
@@ -154,6 +159,7 @@ fn draw_one(ui: &mut Ui, ed: &mut Editor, p: PanelId, r: Rect, out: &mut Vec<Act
         PanelId::Titles => super::titles_tab::titles_tab(ui, ed, r, out),
         PanelId::Areas => super::areas_panel::panel(ui, ed, r, out),
         PanelId::Tracking => super::tracking_panel::panel(ui, ed, r, out),
+        PanelId::Assistant => super::assist::panel(ui, ed, r, out),
     }
 }
 

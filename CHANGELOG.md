@@ -4,6 +4,11 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** extensions (Options > Extensions, off until switched on). An assistant program on this PC can connect with a one-time code, talk with you in the new Assistant panel about what to do and what to leave alone, and suggest edits (cuts, parts to keep, highlights, socials, markers, chapters, captions, titles) that you tick and apply as one undo step. Nothing changes until you press Apply.
+- **Added:** installed extensions (Windows): a folder with an extension.json and a program, run in a box that can't see your files or other programs and reaches the internet only if you allow it. Its files are checked before every start. They aren't signed yet, and Tiephoid says so.
+- **Security:** extensions can't open files, change settings, save or export; reading a project is asked about every time, with the exact text to look at; everything asked for is in a log on this PC; nothing listens on the network.
+- **Added:** a guide to connecting an assistant and making extensions, with a small sample (docs/extensions).
+
 ## [0.4.0] (pre-release)
 
 - **Added:** the export format is picked for each PC (Preferences > Export > Format: Automatic, the default): AV1 where the graphics card makes it (about half the size of H.264 at the same look), otherwise H.264. Socials and vertical / portrait presets stay H.264 (every app and phone plays it). The first export in a format made by the graphics card is tried on half a second first; if the card can't make it, the export is H.264 and says why (kept, so the trial happens once per PC and again only when the card's encoders change). The Export window's Format tip says what was picked and why.

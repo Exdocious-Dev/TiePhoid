@@ -1135,6 +1135,9 @@ impl Editor {
         }
         crate::app::voice_people::apply_channel_people_to_tracks(&mut fresh.tracks, &fresh.voice_people, &fresh.voice_channels);
         fresh.update_duration();
+        // The connections stay; what they may read is asked again for this project.
+        fresh.ext = std::mem::take(&mut self.ext);
+        fresh.ext.project_changed();
         *self = fresh;
         Ok(report)
     }

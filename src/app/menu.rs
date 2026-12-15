@@ -96,6 +96,8 @@ pub enum Action {
     ToggleFollow,
     ToggleMute,
     Preferences,
+    /// Preferences > Extensions.
+    Extensions,
     /// Store new preferences (and close the window when true).
     ApplyPrefs(Box<super::prefs::Prefs>, bool),
     /// Show or hide a dock panel (View menu, double-click area banner, etc.).
@@ -298,6 +300,7 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             check("Follow Playhead", k(Cmd::ToggleFollow), Action::ToggleFollow, cx.editor.follow),
             check("Loop Playback", k(Cmd::Loop), Action::ToggleLoop, cx.editor.program.looping),
             Entry::Separator,
+            item("Extensions...", "", Action::Extensions),
             item("Preferences...", k(Cmd::Preferences), Action::Preferences),
         ],
         3 => {

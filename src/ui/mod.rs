@@ -333,7 +333,7 @@ impl<'a> Ui<'a> {
     /// How far down a panel drew (see `overflow`): things in the panel's own
     /// clip count in full, things in a nested clip (a list) only to its edge.
     #[inline]
-    fn grow_extent(&mut self, bottom: i32) {
+    pub fn grow_extent(&mut self, bottom: i32) {
         if let Some((pc, e)) = self.st.extent.as_mut() {
             let clip = self.c.clip();
             // Clipped to nothing (e.g. a row scrolled out of a box of its own):

@@ -4257,8 +4257,14 @@ pub(crate) fn area_inspector(ui: &mut Ui, ed: &mut Editor, i: usize, r: Rect, kx
     for (k, label, t) in [(0usize, "Starts", q.start), (1, "Ends", q.end)] {
         row(ui, y, label);
         let bw = 24 * s;
-        let minus = Rect::new(kx + lw, y, bw, rh);
-        let val = Rect::new(minus.right() + 4 * s, y, (kw - lw - 2 * bw - 8 * s).max(40 * s), rh);
+        // (Under its name when the panel is too narrow for both.)
+        let mut at = lw;
+        if kw - lw - 2 * bw - 8 * s < ui.measure(&ed.timecode(t)) + 4 * s {
+            at = 0;
+            y += rh;
+        }
+        let minus = Rect::new(kx + at, y, bw, rh);
+        let val = Rect::new(minus.right() + 4 * s, y, (kw - at - 2 * bw - 8 * s).max(40 * s), rh);
         let plus = Rect::new(val.right() + 4 * s, y, bw, rh);
         ui.c.fill_round_rect(val, 3 * s, th.panel_alt);
         ui.text_center(val, &ed.timecode(t), th.text);

@@ -149,6 +149,26 @@ pub fn popup_windows() -> bool {
     (cfg!(windows) || cfg!(all(unix, not(target_os = "macos")))) && std::env::var_os("TIEPHOID_INLINE_POPUPS").is_none()
 }
 
+/// Whether `copy_text` can put text on this system's clipboard.
+pub const CAN_COPY: bool = cfg!(windows);
+
+/// Puts text on the clipboard (asked for with a button; false: it couldn't be).
+pub fn copy_text(text: &str) -> bool {
+    // (Tests click every button: the person's own clipboard stays as it is.)
+    if cfg!(test) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        win32::copy_text(text)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        false
+    }
+}
+
 /// Window actions the app's own title bar asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowCmd {
