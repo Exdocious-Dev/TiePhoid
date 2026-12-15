@@ -218,10 +218,17 @@ fn dashed_rect(ui: &mut Ui, r: Rect, dash: i32, col: u32) {
     }
 }
 
+/// The title-safe area's margins in a `fw` x `fh` frame: 5% of the width at
+/// the sides, 5% of the height at the top and bottom (the faint line on the
+/// stage, and its hook points, are both this).
+fn safe_margins(fw: f32, fh: f32) -> (f32, f32) {
+    ((fw * 0.05).round(), (fh * 0.05).round())
+}
+
 fn hook_points(fw: f32, fh: f32, others: &[(f32, f32, f32, f32)]) -> Vec<(f32, f32)> {
     let mut v = Vec::new();
-    let m = fw.min(fh) * 0.05;
-    for r in [(0.0, 0.0, fw, fh), (-m, -m, fw + 2.0 * m, fh + 2.0 * m), (m, m, fw - 2.0 * m, fh - 2.0 * m)] {
+    let (mx, my) = safe_margins(fw, fh);
+    for r in [(0.0, 0.0, fw, fh), (-mx, -my, fw + 2.0 * mx, fh + 2.0 * my), (mx, my, fw - 2.0 * mx, fh - 2.0 * my)] {
         v.extend(handle_points(r));
     }
     for r in others {
@@ -649,7 +656,8 @@ impl Designer {
         ui.c.fill_rect(Rect::new(mid.x, frame.y, frame.x - mid.x, frame.h), dim);
         ui.c.fill_rect(Rect::new(frame.right(), frame.y, mid.right() - frame.right(), frame.h), dim);
         ui.c.stroke_rect(frame, 1, with_alpha(0xFF_FFFF, 140));
-        let safe = Rect::new(frame.x + frame.w / 20, frame.y + frame.h / 20, frame.w * 9 / 10, frame.h * 9 / 10);
+        let (mx, my) = safe_margins(frame.w as f32, frame.h as f32);
+        let safe = Rect::new(frame.x + mx as i32, frame.y + my as i32, frame.w - 2 * mx as i32 + 1, frame.h - 2 * my as i32 + 1);
         ui.c.stroke_rect(safe, 1, with_alpha(0xFF_FFFF, 40));
         // The selected layer's box and handles; hook points (Alt shows them).
         let sel_box = patches.iter().find(|(i, _, _)| *i == self.sel && self.chosen).map(|(_, _, c)| *c);
@@ -3546,6 +3554,8 @@ mod tests {
         assert!(hooks.contains(&(960.0, 540.0)), "the centre of the frame");
         assert!(hooks.contains(&(960.0, 0.0)) && hooks.contains(&(0.0, 540.0)), "edge middles");
         assert!(hooks.iter().any(|h| h.0 < 0.0 && h.1 < 0.0), "just outside the frame");
+        // On the title-safe line: 5% of the width in at the sides, of the height at the top.
+        assert!(hooks.contains(&(96.0, 54.0)) && hooks.contains(&(1824.0, 1026.0)), "the safe area's corners");
         assert!(hooks.contains(&(110.0, 60.0)), "another layer's handle");
         // A point 5 px from the centre hooks on; 50 px away it doesn't.
         let (d, h) = hook(&[(955.0, 543.0)], &hooks, 8.0).unwrap();
