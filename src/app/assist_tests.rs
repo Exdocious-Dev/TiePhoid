@@ -292,6 +292,178 @@ fn words_and_times() {
     assert_eq!(as_lines(&t).replace('\n', ""), t, "nothing is left out of what is shown");
 }
 
+/// How loud it is, from the recording: who talks when, as numbers.
+#[test]
+fn sound_as_numbers() {
+    let mut ed = editor();
+    let c = ed.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().clone();
+    ed.tracks[c.track].voice = true;
+    // Talking from 2 to 4 s and 10 to 13 s, louder the second time.
+    let rate = 48_000;
+    let d: Vec<i16> = (0..60 * rate)
+        .flat_map(|i| {
+            let t = i as f32 / rate as f32;
+            let a = if (2.0..4.0).contains(&t) { 2000.0 } else if (10.0..13.0).contains(&t) { 12_000.0 } else { 3.0 };
+            let v = ((t * std::f32::consts::TAU * 440.0).sin() * a) as i16;
+            [v, v]
+        })
+        .collect();
+    let before = sound_text(&ed, 0.0, 60.0, 0.5);
+    assert!(before.contains(r#""still_being_read":true"#), "{before}");
+    ed.audio.insert_pcm(c.media, c.stream, std::sync::Arc::new(crate::media::audio::Pcm::from_samples(rate, d)));
+    ed.ext.store.guest.set(Perm::Sound, true);
+    let mut f = connected(&mut ed, "sound");
+    let (bad, t) = call(&mut ed, &mut f, "read_sound", r#"{"from":0,"to":20}"#);
+    assert!(bad && t.contains("Not yet"), "asked first: {t}");
+    let What::MayRead { perm: Perm::Sound, text, .. } = last(&ed).1.clone() else { panic!() };
+    assert!(text.contains(r#""levels""#));
+    let card = last(&ed).0;
+    ed.ext.answer_read(card, true);
+    let (bad, t) = call(&mut ed, &mut f, "read_sound", r#"{"from":0,"to":20}"#);
+    assert!(!bad, "{t}");
+    let v = Json::parse(&t).unwrap();
+    let ch = v.get("channels").unwrap().arr().unwrap().iter().find(|x| x.get("someone_speaks").unwrap().bool() == Some(true)).unwrap().clone();
+    let nums = |j: &Json| j.arr().unwrap().iter().map(|x| x.num().unwrap()).collect::<Vec<f64>>();
+    let sounds: Vec<Vec<f64>> = ch.get("sounds").unwrap().arr().unwrap().iter().map(nums).collect();
+    assert_eq!(sounds.len(), 2, "{t}");
+    assert!((sounds[0][0] - 2.0).abs() < 0.1 && (sounds[0][1] - 4.0).abs() < 0.1 && (sounds[1][0] - 10.0).abs() < 0.1 && (sounds[1][1] - 13.0).abs() < 0.1, "{sounds:?}");
+    assert!(sounds[1][2] > sounds[0][2] + 10.0, "louder: {sounds:?}");
+    let levels = nums(ch.get("levels").unwrap());
+    assert!(levels.len() == 40 && levels[22] > -20.0 && levels[14] < -60.0, "{levels:?}");
+    assert_eq!(v.get("go_on_from"), Some(&Json::Null));
+    // A very long, fine look comes in pieces that join up.
+    let m = tests_support::add(&mut ed, 2, 30_000.0);
+    assert!(ed.insert_media(m, 100.0, None));
+    let mut from = 0.0;
+    let mut rounds = 0;
+    loop {
+        let t = sound_text(&ed, from, f64::MAX, 0.1);
+        assert!(t.len() < MAX_REPLY + 40_000, "{}", t.len());
+        let v = Json::parse(&t).unwrap();
+        rounds += 1;
+        match v.get("go_on_from").unwrap().num() {
+            Some(n) if rounds < 200 => {
+                assert_eq!(v.get("to").unwrap().num(), Some(n));
+                from = n;
+            }
+            _ => break,
+        }
+    }
+    assert!((2..200).contains(&rounds), "{rounds}");
+}
+
+/// What is typed in an extension's form reaches it and stays nowhere else.
+#[test]
+fn settings_go_to_the_extension_only() {
+    let mut ed = editor();
+    let mut f = connected(&mut ed, "settings");
+    let form = r#"{"title":"Pick your service","fields":[{"id":"where","name":"Service","kind":"choice","choices":["One","Two"],"value":"Two"},{"id":"key","name":"Your key","kind":"secret"}]}"#;
+    let (bad, t) = call(&mut ed, &mut f, "ask_setup", form);
+    assert!(bad && t.contains("aren't allowed"), "only an installed one may: {t}");
+    ed.ext.sessions[0].can.set(Perm::Setup, true);
+    assert!(!call(&mut ed, &mut f, "ask_setup", form).0);
+    let key = ed.ext.sessions[0].key;
+    {
+        let x = ed.ext.sessions[0].form.as_mut().unwrap();
+        assert!(x.fields[0].2 == 1 && x.fields[1].1.masked);
+        x.fields[1].1.set(" made-up-key-123 ");
+    }
+    ed.ext.answer_setup(key, true);
+    let (_, t) = call(&mut ed, &mut f, "wait_for_user", "{}");
+    assert!(t.contains(r#""values":{"where":"Two","key":"made-up-key-123"}"#), "{t}");
+    assert!(ed.ext.sessions[0].form.is_none());
+    assert!(!ed.ext.log.iter().any(|l| l.contains("made-up")) && !format!("{:?}", ed.ext.notes).contains("made-up"), "not in the log or the talk");
+    assert!(!ed.project_text(None, false).contains("made-up"), "not in the project");
+    // Set up asks for the form; closing it says so.
+    ed.ext.want_setup(key);
+    assert!(call(&mut ed, &mut f, "wait_for_user", "{}").1.contains("setup_wanted"));
+    call(&mut ed, &mut f, "ask_setup", form);
+    ed.ext.answer_setup(key, false);
+    assert!(call(&mut ed, &mut f, "wait_for_user", "{}").1.contains(r#""cancelled":true"#));
+}
+
+#[test]
+fn messages_and_code() {
+    let b = blocks("Do this:\n```js\nlet a = 1;\n\n    b();\n```\n\nThen that.");
+    let v: Vec<(bool, &str)> = b.iter().map(|b| (b.code, &*b.text)).collect();
+    assert_eq!(v, [(false, "Do this:"), (true, "let a = 1;\n\n    b();"), (false, "Then that.")]);
+    assert!(blocks("```\nleft open").iter().all(|b| b.code && b.text == "left open"));
+    // Every line starts where it says it does.
+    let t = "  one two  three\n\nfourfivesixseveneight nine\n    ten";
+    let c: Vec<char> = t.chars().collect();
+    for w in [30, 60, 90, 400] {
+        for l in crate::gfx::font::wrap_at(t, w, 1).into_iter().chain(crate::gfx::font::wrap_exact(t, w, 1)) {
+            assert_eq!(c[l.0..l.0 + l.1.chars().count()].iter().collect::<String>(), l.1, "{w}");
+        }
+        let all: String = crate::gfx::font::wrap_exact(t, w, 1).into_iter().map(|l| l.1).collect();
+        assert_eq!(all, t.replace('\n', ""), "nothing of code is lost");
+    }
+}
+
+/// Text in the panel is picked with the mouse and copied, with the keys and the button.
+#[test]
+fn text_is_picked_and_copied() {
+    use crate::gfx::Canvas;
+    use crate::platform::{paste_text, Key, Mods};
+    use crate::ui::{theme::DARK, Input, Metrics, UiState};
+    let mut ed = editor();
+    crate::ext::tests::show_all(&mut ed.ext);
+    ed.ext.notes.clear();
+    let k = ed.ext.to;
+    ed.ext.note(k, "Helper", What::They("Hello there\n```\ncode one\n  code two\n```".into()));
+    ed.ext.note(k, "Helper", What::They("Second message".into()));
+    let mut c = Canvas::new(500, 700);
+    let mut st = UiState::default();
+    let r = Rect::new(0, 0, 500, 700);
+    let mut step = |ed: &mut Editor, at: (i32, i32), mouse: (bool, bool, bool), ctrl_c: bool| {
+        let mut inp = Input { mx: at.0, my: at.1, inside: true, ..Default::default() };
+        (inp.pressed[0], inp.down[0], inp.released[0]) = mouse;
+        if ctrl_c {
+            inp.keys.push((Key::Char('c'), Mods { ctrl: true, ..Default::default() }));
+        }
+        if !inp.down[0] && !inp.released[0] {
+            st.active = 0;
+        }
+        let mut ui = Ui { c: &mut c, inp: &inp, st: &mut st, th: &DARK, m: Metrics::new(1), blocked: false };
+        panel(&mut ui, ed, r, &mut Vec::new());
+    };
+    for _ in 0..3 {
+        step(&mut ed, (0, 0), (false, false, false), false);
+    }
+    // Where each text is: pressed all over the panel's left side.
+    let mut spots = Vec::new();
+    for y in (0..690).step_by(3) {
+        step(&mut ed, (24, y), (true, true, false), false);
+        if let Some((p, _)) = ed.ext.ui.picked {
+            spots.push((p, y));
+        }
+        step(&mut ed, (24, y), (false, false, true), false);
+    }
+    let first = ed.ext.notes[0].id;
+    let y0 = spots.iter().find(|s| s.0 .0 == first && s.0 .1 == 0).expect("the first text").1 + 4;
+    let y1 = spots.iter().find(|s| s.0 .0 == first + 1).expect("the second message").1 + 4;
+    // From the first message's start past the second one's end.
+    step(&mut ed, (2, y0), (false, false, false), false);
+    step(&mut ed, (14, y0), (true, true, false), false);
+    step(&mut ed, (480, y1), (false, true, false), false);
+    step(&mut ed, (480, y1), (false, false, true), false);
+    crate::platform::copy_text("nothing yet");
+    step(&mut ed, (480, y1), (false, false, false), true);
+    let got = paste_text().unwrap();
+    assert!(got.ends_with("code one\n  code two\nSecond message") && got.contains("there"), "{got:?}");
+    // A press without a drag picks nothing, twice picks the word.
+    step(&mut ed, (40, y1), (true, true, false), false);
+    step(&mut ed, (40, y1), (false, false, true), false);
+    assert!(ed.ext.ui.picked.is_none());
+    step(&mut ed, (40, y1), (true, true, false), false);
+    step(&mut ed, (40, y1), (false, false, true), true);
+    assert_eq!(paste_text().as_deref(), Some("Second"));
+    // Out of sight: nothing stays picked (Ctrl+C is the editor's again).
+    poll(&mut ed);
+    poll(&mut ed);
+    assert!(ed.ext.ui.picked.is_none());
+}
+
 /// A long recording with everything on it: the map still fits in one message.
 #[test]
 fn the_map_of_a_long_recording_gets_through() {

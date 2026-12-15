@@ -24,7 +24,8 @@ pub mod rules;
 use json::{obj, s, Json};
 use link::{AtDoor, Door, Duplex, In, Wire};
 use packs::{Pack, Store};
-use rules::{answer, fail, Ask, Edit, Msg, Perm, Perms};
+use crate::ui::textfield::TextField;
+use rules::{answer, fail, Ask, Edit, Field, FieldKind, Msg, Perm, Perms};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
@@ -88,6 +89,17 @@ pub struct Note {
     pub what: What,
 }
 
+/// An installed extension's settings form while it is open. What is typed
+/// lives here until it is sent to the extension, nowhere else.
+pub struct Form {
+    pub id: u64,
+    pub title: String,
+    pub about: String,
+    /// What it asks for, the box to type in, and the choice picked.
+    pub fields: Vec<(Field, TextField, usize)>,
+    pub since: Instant,
+}
+
 /// One connected program.
 pub struct Session {
     pub key: u64,
@@ -103,6 +115,7 @@ pub struct Session {
     wait: Option<(Json, Instant)>,
     room: (f64, Instant),
     strikes: u32,
+    pub form: Option<Form>,
 }
 
 impl Session {
@@ -136,6 +149,8 @@ pub struct Ext {
     pub door: Option<Waiting>,
     pub sessions: Vec<Session>,
     starting: Vec<(String, Starting)>,
+    /// The extension the person switched on just now: the panel comes up for it.
+    fresh: Option<String>,
     /// Why an extension isn't running (id, why).
     pub trouble: Vec<(String, String)>,
     pub notes: Vec<Note>,
@@ -151,6 +166,9 @@ pub struct Ext {
     pub ui: PanelUi,
 }
 
+/// A place in the talk: the line of it, which text there, the character.
+pub type Place = (u64, usize, usize);
+
 /// The Assistant panel's and the Extensions page's own state.
 #[derive(Default)]
 pub struct PanelUi {
@@ -161,8 +179,16 @@ pub struct PanelUi {
     pub follow: bool,
     /// When the list last got something new (its cards moved).
     pub moved: Option<Instant>,
-    /// The command was copied.
-    pub copied: bool,
+    /// The Copy button that was pressed last, and when (it says so for a moment).
+    pub copied: Option<(u64, Instant)>,
+    /// Text of the talk picked with the mouse: from, to (either way round).
+    pub picked: Option<(Place, Place)>,
+    /// The mouse button is held since it was pressed in the talk's text.
+    pub picking: bool,
+    /// The last press there (a second one soon after picks the word).
+    pub pressed: Option<(Place, Instant)>,
+    /// The panel was drawn since the last look (else nothing stays picked).
+    pub drawn: bool,
     /// "Add an extension" was pressed: the file browser opens.
     pub browse: bool,
     /// A package looked through, to accept or not; what it may do, ticked.
@@ -326,6 +352,7 @@ impl Ext {
         self.save();
         self.write_log("You", &format!("switched \"{name}\" {}", if on { "on" } else { "off" }));
         if on {
+            self.fresh = Some(id.to_string());
             self.start(id);
         } else {
             self.stop_extension(id, "you switched it off");
@@ -442,8 +469,8 @@ impl Ext {
             None => format!("A program that calls itself \"{name}\" connected with your code. Write to it below."),
         };
         self.note(key, &name, What::Info(hello));
-        let id_none = id.is_none();
-        self.sessions.push(Session { key, name, id, can, may: Perms::default(), wire, inbox: Vec::new(), wait: None, room: (BURST, Instant::now()), strikes: 0 });
+        let id_none = id.is_none() || (id == self.fresh && self.fresh.take().is_some());
+        self.sessions.push(Session { key, name, id, can, may: Perms::default(), wire, inbox: Vec::new(), wait: None, room: (BURST, Instant::now()), strikes: 0, form: None });
         // The one let in with the code just now is the one to talk to; one that starts by
         // itself doesn't take the place of another, or bring the panel up.
         if id_none || self.sessions.len() == 1 && self.ui.field.text.trim().is_empty() {
@@ -489,6 +516,7 @@ impl Ext {
                     self.door = None;
                     let mut can = self.store.guest;
                     can.set(Perm::Network, false); // (not ours to give: it isn't in a box)
+                    can.set(Perm::Setup, false); // (only for what was installed)
                     self.join(name, None, can, wire);
                 }
                 AtDoor::Shut(why) => {
@@ -628,6 +656,60 @@ impl Ext {
         let name = x.name.clone();
         self.note(to, &name, What::You(t));
         true
+    }
+
+    // ----- an extension's own settings -----------------------------------------
+
+    /// Shows an extension's settings form (in place of one still open).
+    pub fn ask_setup(&mut self, key: u64, title: String, about: String, fields: Vec<Field>) {
+        self.next += 1;
+        let id = self.next;
+        let idle = self.ui.field.text.trim().is_empty();
+        self.ui.field.focused = false;
+        let Some(x) = self.session(key) else { return };
+        let fields = fields
+            .into_iter()
+            .map(|f| {
+                let mut t = TextField { masked: f.kind == FieldKind::Secret, ..Default::default() };
+                t.set(&f.value);
+                let at = if let FieldKind::Choice(c) = &f.kind { c.iter().position(|c| *c == f.value).unwrap_or(0) } else { 0 };
+                (f, t, at)
+            })
+            .collect();
+        x.form = Some(Form { id, title, about, fields, since: Instant::now() });
+        let name = x.name.clone();
+        if idle {
+            self.to = key;
+        }
+        self.notice = Some(format!("{name} asks for its settings in the Assistant panel"));
+    }
+
+    /// The form is sent to its extension, or put away. Nothing of it is kept or written down here.
+    pub fn answer_setup(&mut self, key: u64, send: bool) {
+        let Some(x) = self.session(key) else { return };
+        let Some(f) = x.form.take() else { return };
+        let e = if send {
+            let value = |f: &Field, t: &TextField, at: usize| match &f.kind {
+                FieldKind::Choice(c) => c.get(at).cloned().unwrap_or_default(),
+                _ => t.text.trim().to_string(),
+            };
+            ("values", Json::Obj(f.fields.iter().map(|(f, t, at)| (f.id.clone(), Json::Str(value(f, t, *at)))).collect()))
+        } else {
+            ("cancelled", Json::Bool(true))
+        };
+        x.hear(obj([("type", s("setup")), e]));
+        let name = x.name.clone();
+        self.write_log("You", &format!("{} the settings of {}", if send { "filled in" } else { "closed" }, theirs(&name)));
+        if send {
+            self.note(key, &name, What::Info(format!("Your settings went to {name}. Tiephoid keeps nothing of them.")));
+        }
+    }
+
+    /// The person wants to see an extension's settings: it answers with its form.
+    pub fn want_setup(&mut self, key: u64) {
+        if let Some(x) = self.session(key).filter(|x| x.can.has(Perm::Setup) && x.form.is_none()) {
+            x.hear(obj([("type", s("setup_wanted"))]));
+        }
     }
 
     /// The answer to "may it read this?" (note `id`).

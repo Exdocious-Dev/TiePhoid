@@ -24,14 +24,28 @@ with a command).
 
 **Stop** in the panel disconnects everything at once.
 
+## Use an installed one (Windows)
+
+1. Options > Extensions > **Add an extension...**, pick its `extension.json`, tick what it may do, **Install**, then switch
+   it on. The Assistant panel opens.
+2. If it needs to know something, such as your own key for a service, it shows a form there. **Set up** in the panel
+   brings the form back later. What you fill in goes to that extension only; Tiephoid doesn't keep it, and it is never
+   in the talk, the log or the project.
+
+## Copying from the talk
+
+Every message, list and piece of code has a **Copy** button. Or drag over the text to pick a part of it (two clicks: a
+word) and press Ctrl+C. Ctrl+C, Ctrl+X and Ctrl+V work in text boxes. (Copying and pasting are on Windows only for now.)
+
 ## What an extension can and can't do
 
 | It can, if you allow it | It can't |
 | --- | --- |
-| see the map of the timeline (lengths, channels, where clips, cuts and markers are) | see pictures or hear sound |
+| see the map of the timeline (lengths, channels, where clips, cuts and markers are) | see pictures or listen to the recording |
 | read the captions and the names of markers, highlights, socials and titles | see file names or where files are |
+| see how loud each channel is over time (numbers only) | get at your microphone or speakers |
 | suggest edits | change anything itself, save, export, open files, change settings |
-| write to you in the Assistant panel | run commands or start programs through Tiephoid |
+| write to you in the Assistant panel, or ask for its settings there (installed ones) | run commands or start programs through Tiephoid |
 
 Good to know:
 
@@ -69,7 +83,7 @@ looks for long stretches without words and suggests cutting them.
 ```
 
 - `id`: 3 to 40 of a-z, 0-9 and -. A new version keeps it.
-- `needs`: what it may ask for: `timeline`, `words`, `suggest`, `network`. Ask for as little as you
+- `needs`: what it may ask for: `timeline`, `words`, `sound`, `suggest`, `setup` (a form for its settings), `network`. Ask for as little as you
   can: each one is a switch the person sees.
 - Every field is needed, and no others are allowed.
 

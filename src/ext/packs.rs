@@ -54,7 +54,7 @@ impl Manifest {
             publisher: line("publisher", 60)?,
             about: line("about", 300)?,
             program: line("program", 60)?,
-            needs: v.get("needs").and_then(Perms::from_json).ok_or(format!("{MANIFEST}: \"needs\" is a list of what it may ask for (timeline, words, suggest, network)"))?,
+            needs: v.get("needs").and_then(Perms::from_json).ok_or(format!("{MANIFEST}: \"needs\" is a list of what it may ask for (timeline, words, sound, suggest, setup, network)"))?,
         };
         if !good_id(&m.id) {
             return Err(format!("{MANIFEST}: \"id\" is 3 to 40 of a-z, 0-9 and -"));

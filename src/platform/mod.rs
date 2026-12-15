@@ -152,20 +152,43 @@ pub fn popup_windows() -> bool {
 /// Whether `copy_text` can put text on this system's clipboard.
 pub const CAN_COPY: bool = cfg!(windows);
 
-/// Puts text on the clipboard (asked for with a button; false: it couldn't be).
+#[cfg(test)]
+thread_local! {
+    /// Tests copy and paste here: the person's own clipboard stays as it is.
+    static TEST_CLIPBOARD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Puts text on the clipboard (asked for with a button or Ctrl+C; false: it couldn't be).
 pub fn copy_text(text: &str) -> bool {
-    // (Tests click every button: the person's own clipboard stays as it is.)
-    if cfg!(test) {
-        return false;
+    #[cfg(test)]
+    {
+        TEST_CLIPBOARD.with(|c| *c.borrow_mut() = text.to_string());
+        true
     }
-    #[cfg(windows)]
+    #[cfg(all(windows, not(test)))]
     {
         win32::copy_text(text)
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(test)))]
     {
         let _ = text;
         false
+    }
+}
+
+/// The text on the clipboard, read only when the person pastes (None: no text there).
+pub fn paste_text() -> Option<String> {
+    #[cfg(test)]
+    {
+        Some(TEST_CLIPBOARD.with(|c| c.borrow().clone()))
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        win32::paste_text()
+    }
+    #[cfg(all(not(windows), not(test)))]
+    {
+        None
     }
 }
 

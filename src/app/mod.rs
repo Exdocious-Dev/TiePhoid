@@ -1145,6 +1145,9 @@ impl Tiephoid {
                 }
                 continue;
             }
+            if m.ctrl && matches!(k, Key::Char('c' | 'C')) && self.editor.ext.ui.picked.is_some_and(|(a, b)| a != b) {
+                continue; // text picked in the Assistant panel: it copies that
+            }
             // Typing in a text box (its caret showed last frame): its keys don't work the editor.
             if self.ui.caret_shown && !matches!(k, Key::F(_)) && !(m.ctrl && matches!(k, Key::Char('s' | 'S'))) {
                 continue;
@@ -5093,11 +5096,12 @@ mod tests {
                 app.editor.selected = vec![ids[0]];
                 app.editor.multicam_view = true;
             }
-            // TIEPHOID_SHOT_ASSIST=panel | door | page | pack: the Assistant panel (talking / waiting
+            // TIEPHOID_SHOT_ASSIST=panel | form | door | page | pack: the Assistant panel (talking / waiting
             // for the code), Preferences > Extensions (and a package looked at).
             if let Ok(v) = std::env::var("TIEPHOID_SHOT_ASSIST") {
                 let (st, k) = match v.as_str() {
                     "door" => ("assistant-door", 0),
+                    "form" => ("assistant", 1),
                     "page" => ("extensions", 0),
                     "pack" => ("extensions", 1),
                     _ => ("assistant", 0),
@@ -5105,6 +5109,9 @@ mod tests {
                 click_test::variants(st)[k](&mut app);
                 // (TIEPHOID_SHOT_SCROLL=<pixels>: the page scrolled down.)
                 let by = std::env::var("TIEPHOID_SHOT_SCROLL").ok().and_then(|v| v.parse().ok());
+                if let Some(by) = by {
+                    (app.editor.ext.ui.follow, app.editor.ext.ui.scroll) = (false, by);
+                }
                 if let (Some(d), Some(by)) = (app.prefs_dialog.as_mut(), by) {
                     d.scrolled(by);
                 }

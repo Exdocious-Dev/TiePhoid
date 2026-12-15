@@ -1,5 +1,6 @@
 //! Single-line text box with selection: typing replaces the selection;
-//! Ctrl+A selects all; arrows / Home / End move (Shift extends the
+//! Ctrl+A selects all, Ctrl+C / X / V copy, cut and paste (a hidden field
+//! gives nothing out); arrows / Home / End move (Shift extends the
 //! selection, Ctrl moves by word); Backspace / Delete (Ctrl: a word).
 //! Mouse: click puts the caret there, drag selects, Shift+click extends,
 //! double-click selects a word.
@@ -255,6 +256,29 @@ impl TextField {
                 Key::Char('a') if m.ctrl => {
                     self.anchor = Some(0);
                     self.caret = n;
+                }
+                Key::Char('c' | 'C' | 'x' | 'X') if m.ctrl => {
+                    // (What is hidden is never copied.)
+                    if let Some((a, b)) = self.selection().filter(|_| !self.masked) {
+                        let copied = crate::platform::copy_text(&chars[a..b].iter().collect::<String>());
+                        if copied && matches!(k, Key::Char('x' | 'X')) {
+                            cut(&mut chars, &mut self.caret, &mut self.anchor);
+                            ev.changed = true;
+                        }
+                    }
+                }
+                Key::Char('v' | 'V') if m.ctrl => {
+                    let t = crate::platform::paste_text().unwrap_or_default().replace("\r\n", "\n");
+                    let t = if self.multiline { t } else { t.trim().replace(['\n', '\t'], " ") };
+                    let t: Vec<char> = t.chars().filter(|c| !c.is_control() || *c == '\n').collect();
+                    if !t.is_empty() {
+                        cut(&mut chars, &mut self.caret, &mut self.anchor);
+                        for c in t.into_iter().take(max_chars.saturating_sub(chars.len())) {
+                            chars.insert(self.caret, c);
+                            self.caret += 1;
+                        }
+                        ev.changed = true;
+                    }
                 }
                 Key::Left => {
                     let to = if m.ctrl {
@@ -700,6 +724,26 @@ mod tests {
         assert_eq!(f.text, "ello ");
         keys(&mut f, &[(Key::End, N)], "!");
         assert_eq!(f.text, "ello !");
+    }
+
+    #[test]
+    fn copy_cut_and_paste() {
+        let mut f = TextField { focused: true, ..Default::default() };
+        f.set("hello world");
+        keys(&mut f, &[(Key::Left, CS), (Key::Char('c'), C)], "");
+        keys(&mut f, &[(Key::Home, N), (Key::Char('v'), C)], "");
+        assert_eq!(f.text, "worldhello world");
+        keys(&mut f, &[(Key::Char('a'), C), (Key::Char('x'), C)], "");
+        assert_eq!(f.text, "");
+        crate::platform::copy_text(" two\r\nlines \n");
+        keys(&mut f, &[(Key::Char('v'), C)], "");
+        assert_eq!(f.text, "two lines", "one line stays one line");
+        // A hidden field takes a paste and gives nothing out.
+        let mut h = TextField { focused: true, masked: true, ..Default::default() };
+        keys(&mut h, &[(Key::Char('v'), C), (Key::Char('a'), C)], "");
+        crate::platform::copy_text("before");
+        keys(&mut h, &[(Key::Char('c'), C), (Key::Char('x'), C)], "");
+        assert!(!h.text.is_empty() && crate::platform::paste_text().as_deref() == Some("before"));
     }
 
     /// Tab / Shift+Tab move between the boxes of a popup (round it), with the

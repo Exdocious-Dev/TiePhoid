@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 
-const FRAME_SECS: f64 = 0.02;
+pub const FRAME_SECS: f64 = 0.02;
 const BRIDGE_SECS: f64 = 0.25;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -196,6 +196,29 @@ struct VoiceClip {
     /// The clip's speed zone, if it has one: each 20 ms of timeline reads the
     /// footage the zone plays there.
     map: Option<super::ramp::SpeedMap>,
+}
+
+/// The speech levels of any sound clip from what was measured when its file was read (nothing is
+/// decoded; where only the waveform was kept, its peaks stand in). None: not read yet.
+pub fn clip_levels(ed: &Editor, c: &super::editor::Clip) -> Option<ClipLevels> {
+    let pcm = ed.audio.pcm(c.media, c.stream)?;
+    let dur = c.dur;
+    let v = VoiceClip { pcm, start: c.start, src_in: c.in_point, dur, speed: c.mean_speed(), reverse: c.reverse, map: c.has_ramp().then(|| c.speed_map()) };
+    if v.speed > 0.0 && v.pcm.speech.is_empty() {
+        let per = v.pcm.rate.max(1) as f64 / crate::media::audio::PEAK_BLOCK as f64;
+        let at = |t: f64| ((v.src_in + t * v.speed) * per) as usize;
+        let level = |k: usize| {
+            let (a, b) = (at(k as f64 * FRAME_SECS), at((k + 1) as f64 * FRAME_SECS));
+            let p = v.pcm.peaks.get(a..(b + 1).min(v.pcm.peaks.len())).and_then(|p| p.iter().max()).copied().unwrap_or(0);
+            (20.0 * (p as f32 / 255.0 + 1e-6).log10() - 9.0).max(-120.0) // (a peak stands well above the mean)
+        };
+        let mut levels: Vec<f32> = (0..(dur / FRAME_SECS).ceil() as usize).map(level).collect();
+        if v.reverse {
+            levels.reverse();
+        }
+        return Some(ClipLevels { start: c.start, levels });
+    }
+    Some(ClipLevels { start: c.start, levels: levels_of(&v, &AtomicBool::new(false)) })
 }
 
 /// Speech levels of one clip: mono, 200-3800 Hz, dB per 20 ms.
