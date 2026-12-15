@@ -4,10 +4,13 @@
 //!   upper:  | Field 1 (Left) | Field 2 (Center) | Field 3 (Right) |
 //!   lower:  | Bottom 1       | Bottom 2         | Bottom 3        |
 //!
-//! A field exists only while it holds at least one tab. Tabs can be dragged
-//! between fields; empty fields can be re-created by dropping onto the
-//! window edges (Field 1 / 3), the top-centre circle (Field 2) or the
-//! bottom strip / lower-row zones (Bottom 1-3).
+//! Each field can be divided into sections (up to `MAX_PARTS`), side by side
+//! or stacked: a tab dropped on the edge of a field's content makes a new
+//! section there. A section exists only while it holds at least one tab (a
+//! field with none is gone). Tabs can be dragged between sections; missing
+//! fields can be re-created by dropping onto the window edges (Field 1 / 3),
+//! the top-centre circle (Field 2) or the bottom strip / lower-row zones
+//! (Bottom 1-3).
 
 use super::panels::PanelId;
 use crate::gfx::{font, Rect};
@@ -44,11 +47,34 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+/// The most sections one field can be divided into.
+pub const MAX_PARTS: usize = 6;
+
+/// A section of a field: the field and which of its sections (from the left
+/// or the top).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub slot: Slot,
+    pub part: usize,
+}
+
+impl Place {
+    pub const fn of(slot: Slot) -> Place {
+        Place { slot, part: 0 }
+    }
+    /// A number for ids (unique per section).
+    pub fn key(self) -> usize {
+        self.slot.index() * 8 + self.part
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Field {
     pub tabs: Vec<PanelId>,
     pub active: usize,
 }
+
+static NO_FIELD: Field = Field { tabs: Vec::new(), active: 0 };
 
 impl Field {
     pub fn active_panel(&self) -> Option<PanelId> {
@@ -64,12 +90,69 @@ impl Field {
     }
 }
 
+/// One of the six fields: its sections, their sizes, and which way they are
+/// divided.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Region {
+    pub parts: Vec<Field>,
+    pub weights: Vec<f32>,
+    /// Sections side by side (else stacked).
+    pub across: bool,
+}
+
+impl Region {
+    fn visible(&self) -> bool {
+        self.parts.iter().any(|f| !f.tabs.is_empty())
+    }
+    /// Sections with no tabs go (the others share their room).
+    fn tidy(&mut self) {
+        self.weights.resize(self.parts.len(), 1.0);
+        let mut i = 0;
+        while i < self.parts.len() {
+            if self.parts[i].tabs.is_empty() {
+                self.parts.remove(i);
+                self.weights.remove(i);
+            } else {
+                i += 1;
+            }
+        }
+        if self.parts.len() < 2 {
+            self.weights = vec![1.0; self.parts.len()];
+        }
+        // Shares of the field (summing to 1).
+        let sum: f32 = self.weights.iter().sum();
+        if sum > 0.0 {
+            for w in self.weights.iter_mut() {
+                *w /= sum;
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum SplitKind {
     /// Between two neighbouring fields in the same row.
     Col { a: Slot, b: Slot, px_per_weight: f32 },
     /// Between the upper and lower rows.
     Row { avail_h: i32 },
+    /// Between sections `a` and `a + 1` of a field (`across`: side by side).
+    Part { slot: Slot, a: usize, across: bool, px_per_weight: f32 },
+}
+
+impl SplitKind {
+    /// The same splitter (sizes aside).
+    pub fn same(&self, o: &SplitKind) -> bool {
+        match (self, o) {
+            (SplitKind::Row { .. }, SplitKind::Row { .. }) => true,
+            (SplitKind::Col { a, b, .. }, SplitKind::Col { a: a2, b: b2, .. }) => a == a2 && b == b2,
+            (SplitKind::Part { slot, a, .. }, SplitKind::Part { slot: s2, a: a2, .. }) => slot == s2 && a == a2,
+            _ => false,
+        }
+    }
+    /// A bar across (dragged up and down).
+    pub fn horizontal_bar(&self) -> bool {
+        matches!(self, SplitKind::Row { .. } | SplitKind::Part { across: false, .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -80,11 +163,18 @@ pub struct Splitter {
 
 #[derive(Clone, Debug, Default)]
 pub struct DockLayout {
-    pub fields: [Option<Rect>; 6],
+    /// Each section shown and where.
+    pub fields: Vec<(Place, Rect)>,
     pub splitters: Vec<Splitter>,
     pub upper: Option<Rect>,
     pub lower: Option<Rect>,
     pub workspace: Rect,
+}
+
+impl DockLayout {
+    pub fn rect(&self, p: Place) -> Option<Rect> {
+        self.fields.iter().find(|(q, _)| *q == p).map(|(_, r)| *r)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,88 +204,156 @@ pub enum DropShape {
     Edge(Rect),
     /// Create Field 2 / Bottom 2 from a circle zone (centre x, y, radius).
     Circle(i32, i32, i32),
+    /// A new section by a field's edge (the room it would take).
+    Split(Rect),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DropTarget {
-    pub slot: Slot,
+    pub place: Place,
     pub index: usize,
     pub shape: DropShape,
+    /// A new section: made at `place.part` (the others move along), the field
+    /// then divided side by side (true) or stacked.
+    pub split: Option<bool>,
 }
 
 pub struct Dock {
-    pub fields: [Field; 6],
+    pub regions: [Region; 6],
     pub weights: [f32; 6],
     /// Fraction of the workspace height given to the upper row.
     pub upper_frac: f32,
     /// Where each panel lives / last lived (used when re-showing it).
-    pub home: [Slot; PanelId::COUNT],
+    pub home: [Place; PanelId::COUNT],
     pub drag: Option<TabDrag>,
     pub split_drag: Option<SplitDrag>,
-    pub focus: Slot,
+    pub focus: Place,
+}
+
+impl Dock {
+    /// Nothing in any field (the sizes as usual).
+    fn empty() -> Dock {
+        Dock {
+            regions: Default::default(),
+            weights: [0.20, 0.58, 0.22, 0.16, 0.68, 0.16],
+            upper_frac: 0.62,
+            home: [Place::of(Slot::Center); PanelId::COUNT],
+            drag: None,
+            split_drag: None,
+            focus: Place::of(Slot::Center),
+        }
+    }
+
+    /// Puts `ps` in field `s`'s first section.
+    fn put(&mut self, s: Slot, ps: &[PanelId]) {
+        let r = &mut self.regions[s.index()];
+        if r.parts.is_empty() {
+            r.parts.push(Field::default());
+            r.weights = vec![1.0];
+        }
+        for p in ps {
+            r.parts[0].tabs.push(*p);
+            self.home[p.index()] = Place::of(s);
+        }
+    }
 }
 
 impl Default for Dock {
     fn default() -> Self {
-        let mut d = Dock {
-            fields: Default::default(),
-            weights: [0.20, 0.58, 0.22, 0.16, 0.68, 0.16],
-            upper_frac: 0.62,
-            home: [Slot::Center; PanelId::COUNT],
-            drag: None,
-            split_drag: None,
-            focus: Slot::Center,
-        };
-        let put = |d: &mut Dock, s: Slot, ps: &[PanelId]| {
-            for p in ps {
-                d.fields[s.index()].tabs.push(*p);
-                d.home[p.index()] = s;
-            }
-        };
-        put(&mut d, Slot::Left, &[PanelId::MediaLibrary, PanelId::Effects, PanelId::Transitions, PanelId::Titles]);
-        put(&mut d, Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview, PanelId::Tracking]);
-        put(&mut d, Slot::Right, &[PanelId::Inspector, PanelId::History, PanelId::Transcript, PanelId::Areas]);
-        put(&mut d, Slot::BottomLeft, &[PanelId::Tools]);
-        put(&mut d, Slot::BottomCenter, &[PanelId::Timeline]);
-        put(&mut d, Slot::BottomRight, &[PanelId::AudioMeters]);
+        let mut d = Dock::empty();
+        d.put(Slot::Left, &[PanelId::MediaLibrary, PanelId::Effects, PanelId::Transitions, PanelId::Titles]);
+        d.put(Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview, PanelId::Tracking]);
+        d.put(Slot::Right, &[PanelId::Inspector, PanelId::History, PanelId::Transcript, PanelId::Areas]);
+        d.put(Slot::BottomLeft, &[PanelId::Tools]);
+        d.put(Slot::BottomCenter, &[PanelId::Timeline]);
+        d.put(Slot::BottomRight, &[PanelId::AudioMeters]);
         d
     }
 }
 
 impl Dock {
-    pub fn field(&self, s: Slot) -> &Field {
-        &self.fields[s.index()]
+    pub fn region(&self, s: Slot) -> &Region {
+        &self.regions[s.index()]
     }
-    pub fn field_mut(&mut self, s: Slot) -> &mut Field {
-        &mut self.fields[s.index()]
+    pub fn field(&self, p: Place) -> &Field {
+        self.regions[p.slot.index()].parts.get(p.part).unwrap_or(&NO_FIELD)
+    }
+    fn field_mut(&mut self, p: Place) -> Option<&mut Field> {
+        self.regions[p.slot.index()].parts.get_mut(p.part)
     }
     pub fn visible(&self, s: Slot) -> bool {
-        !self.fields[s.index()].tabs.is_empty()
+        self.regions[s.index()].visible()
     }
-    pub fn find(&self, p: PanelId) -> Option<Slot> {
-        Slot::ALL.into_iter().find(|s| self.field(*s).tabs.contains(&p))
+    /// Every section there is.
+    pub fn places(&self) -> Vec<Place> {
+        Slot::ALL.into_iter().flat_map(|s| (0..self.region(s).parts.len()).map(move |part| Place { slot: s, part })).collect()
+    }
+    pub fn find(&self, p: PanelId) -> Option<Place> {
+        self.places().into_iter().find(|q| self.field(*q).tabs.contains(&p))
     }
     pub fn is_shown(&self, p: PanelId) -> bool {
         self.find(p).is_some()
     }
+    /// A section's name: "Field 1", or "Field 1, section 2" in a divided field.
+    pub fn place_name(&self, p: Place) -> String {
+        if self.region(p.slot).parts.len() > 1 {
+            format!("{}, section {}", p.slot.name(), p.part + 1)
+        } else {
+            p.slot.name().to_string()
+        }
+    }
+
+    /// Empty sections go; the focus and the panels' homes follow the
+    /// sections that moved up.
+    fn tidy(&mut self) {
+        for s in Slot::ALL {
+            let r = &mut self.regions[s.index()];
+            let gone: Vec<usize> = (0..r.parts.len()).filter(|i| r.parts[*i].tabs.is_empty()).collect();
+            r.tidy();
+            if gone.is_empty() {
+                continue;
+            }
+            let n = r.parts.len();
+            let fix = |p: &mut Place| {
+                if p.slot == s {
+                    let below = gone.iter().filter(|g| **g < p.part).count();
+                    p.part = (p.part - below).min(n.saturating_sub(1));
+                }
+            };
+            fix(&mut self.focus);
+            for h in self.home.iter_mut() {
+                fix(h);
+            }
+        }
+    }
 
     pub fn hide(&mut self, p: PanelId) {
-        if let Some(s) = self.find(p) {
-            self.field_mut(s).remove(p);
-            self.home[p.index()] = s;
+        if let Some(q) = self.find(p) {
+            if let Some(f) = self.field_mut(q) {
+                f.remove(p);
+            }
+            self.home[p.index()] = q;
+            self.tidy();
         }
     }
 
     pub fn show(&mut self, p: PanelId) {
-        if let Some(s) = self.find(p) {
-            self.activate(s, p);
+        if let Some(q) = self.find(p) {
+            self.activate(q, p);
             return;
         }
-        let s = self.home[p.index()];
-        let f = self.field_mut(s);
+        let h = self.home[p.index()];
+        let r = &mut self.regions[h.slot.index()];
+        if r.parts.is_empty() {
+            r.parts.push(Field::default());
+            r.weights = vec![1.0];
+        }
+        let q = Place { slot: h.slot, part: h.part.min(r.parts.len() - 1) };
+        let f = &mut r.parts[q.part];
         f.tabs.push(p);
         f.active = f.tabs.len() - 1;
-        self.focus = s;
+        self.home[p.index()] = q;
+        self.focus = q;
     }
 
     pub fn toggle(&mut self, p: PanelId) {
@@ -206,21 +364,19 @@ impl Dock {
         }
     }
 
-    pub fn activate(&mut self, s: Slot, p: PanelId) {
-        let f = self.field_mut(s);
-        if let Some(i) = f.tabs.iter().position(|t| *t == p) {
-            f.active = i;
+    pub fn activate(&mut self, q: Place, p: PanelId) {
+        if let Some(f) = self.field_mut(q) {
+            if let Some(i) = f.tabs.iter().position(|t| *t == p) {
+                f.active = i;
+            }
         }
-        self.focus = s;
+        self.focus = q;
     }
 
     /// Move `panel` into `to` at tab position `index`.
-    pub fn move_panel(&mut self, panel: PanelId, to: Slot, index: usize) {
-        let from = match self.find(panel) {
-            Some(s) => s,
-            None => return,
-        };
-        let removed_at = self.field_mut(from).remove(panel);
+    pub fn move_panel(&mut self, panel: PanelId, to: Place, index: usize) {
+        let Some(from) = self.find(panel) else { return };
+        let removed_at = self.field_mut(from).and_then(|f| f.remove(panel));
         let mut idx = index;
         if from == to {
             if let Some(r) = removed_at {
@@ -229,12 +385,65 @@ impl Dock {
                 }
             }
         }
-        let f = self.field_mut(to);
+        let r = &mut self.regions[to.slot.index()];
+        if r.parts.is_empty() {
+            r.parts.push(Field::default());
+            r.weights = vec![1.0];
+        }
+        let to = Place { slot: to.slot, part: to.part.min(r.parts.len() - 1) };
+        let f = &mut r.parts[to.part];
         let idx = idx.min(f.tabs.len());
         f.tabs.insert(idx, panel);
         f.active = idx;
         self.home[panel.index()] = to;
         self.focus = to;
+        self.tidy();
+    }
+
+    /// Moves `panel` into a new section of `at.slot`, made at `at.part` (the
+    /// sections from there move along), the field divided side by side
+    /// (`across`) or stacked. The new section gets an even share (sections of
+    /// one size stay so: two halves become three thirds).
+    pub fn split_panel(&mut self, panel: PanelId, at: Place, across: bool) {
+        let Some(from) = self.find(panel) else { return };
+        if let Some(f) = self.field_mut(from) {
+            f.remove(panel);
+        }
+        // (The emptied section stays until the new one is in, so places hold.)
+        let r = &mut self.regions[at.slot.index()];
+        r.weights.resize(r.parts.len(), 1.0);
+        if r.parts.len() >= MAX_PARTS {
+            // Full: into the nearest section instead.
+            let q = Place { slot: at.slot, part: at.part.min(r.parts.len() - 1) };
+            let f = &mut r.parts[q.part];
+            f.tabs.push(panel);
+            f.active = f.tabs.len() - 1;
+            self.home[panel.index()] = q;
+            self.focus = q;
+            self.tidy();
+            return;
+        }
+        let part = at.part.min(r.parts.len());
+        let w = if r.weights.is_empty() { 1.0 } else { r.weights.iter().sum::<f32>() / r.weights.len() as f32 };
+        r.parts.insert(part, Field { tabs: vec![panel], active: 0 });
+        r.weights.insert(part, w);
+        if r.parts.len() == 2 || r.parts.len() == 1 {
+            r.across = across;
+        }
+        // Places after the new section in this field move along by one.
+        let bump = |p: &mut Place| {
+            if p.slot == at.slot && p.part >= part {
+                p.part += 1;
+            }
+        };
+        bump(&mut self.focus);
+        for h in self.home.iter_mut() {
+            bump(h);
+        }
+        let q = Place { slot: at.slot, part };
+        self.home[panel.index()] = q;
+        self.focus = q;
+        self.tidy();
     }
 
     // ----- layout ------------------------------------------------------------
@@ -289,7 +498,7 @@ impl Dock {
             } else {
                 ((self.weights[s.index()] * ppw) as i32).max(min_w)
             };
-            out.fields[s.index()] = Some(Rect::new(x, r.y, w, r.h));
+            self.layout_parts(*s, Rect::new(x, r.y, w, r.h), sp, m, out);
             x += w;
             if (i as i32) < n - 1 {
                 out.splitters.push(Splitter {
@@ -301,27 +510,68 @@ impl Dock {
         }
     }
 
+    /// A field's sections in its rect `r`, with splitters between them.
+    fn layout_parts(&self, s: Slot, r: Rect, sp: i32, m: &Metrics, out: &mut DockLayout) {
+        let reg = self.region(s);
+        let n = reg.parts.len();
+        if n <= 1 {
+            out.fields.push((Place::of(s), r));
+            return;
+        }
+        let len = if reg.across { r.w } else { r.h };
+        let avail = (len - sp * (n as i32 - 1)).max(0);
+        let ws: Vec<f32> = (0..n).map(|i| reg.weights.get(i).copied().unwrap_or(1.0).max(0.001)).collect();
+        let total: f32 = ws.iter().sum();
+        let ppw = avail as f32 / total;
+        let min = (48 * m.s).min(avail / n as i32);
+        let mut at = if reg.across { r.x } else { r.y };
+        let end = if reg.across { r.right() } else { r.bottom() };
+        for (i, w) in ws.iter().enumerate() {
+            // Each keeps room for the ones after it.
+            let left_after = (n - 1 - i) as i32 * (min + sp);
+            let size = if i == n - 1 { end - at } else { ((w * ppw) as i32).max(min).min(end - at - left_after) };
+            let rect = if reg.across { Rect::new(at, r.y, size, r.h) } else { Rect::new(r.x, at, r.w, size) };
+            out.fields.push((Place { slot: s, part: i }, rect));
+            at += size;
+            if i < n - 1 {
+                let bar = if reg.across { Rect::new(at, r.y, sp, r.h) } else { Rect::new(r.x, at, r.w, sp) };
+                out.splitters.push(Splitter { rect: bar, kind: SplitKind::Part { slot: s, a: i, across: reg.across, px_per_weight: ppw } });
+                at += sp;
+            }
+        }
+    }
+
     pub fn begin_split(&mut self, sp: &Splitter, mouse: (i32, i32)) {
         let (w_a, w_b) = match sp.kind {
             SplitKind::Col { a, b, .. } => (self.weights[a.index()], self.weights[b.index()]),
             SplitKind::Row { .. } => (0.0, 0.0),
+            SplitKind::Part { slot, a, .. } => {
+                let w = &self.region(slot).weights;
+                (w.get(a).copied().unwrap_or(1.0), w.get(a + 1).copied().unwrap_or(1.0))
+            }
         };
         self.split_drag = Some(SplitDrag { kind: sp.kind, start: mouse, w_a, w_b, upper: self.upper_frac });
     }
 
     pub fn update_split(&mut self, mouse: (i32, i32), m: &Metrics) {
         let Some(d) = self.split_drag else { return };
+        // Two neighbours share their room: the one before gets `dw` more.
+        let share = |d: &SplitDrag, moved: i32, ppw: f32, min_px: i32| -> Option<(f32, f32)> {
+            if ppw <= 0.0 {
+                return None;
+            }
+            let dw = moved as f32 / ppw;
+            let min_w = min_px as f32 / ppw;
+            let sum = d.w_a + d.w_b;
+            let na = (d.w_a + dw).clamp(min_w.min(sum / 2.0), (sum - min_w).max(sum / 2.0));
+            Some((na, sum - na))
+        };
         match d.kind {
             SplitKind::Col { a, b, px_per_weight } => {
-                if px_per_weight <= 0.0 {
-                    return;
+                if let Some((na, nb)) = share(&d, mouse.0 - d.start.0, px_per_weight, 120 * m.s) {
+                    self.weights[a.index()] = na;
+                    self.weights[b.index()] = nb;
                 }
-                let dw = (mouse.0 - d.start.0) as f32 / px_per_weight;
-                let min_w = (120 * m.s) as f32 / px_per_weight;
-                let sum = d.w_a + d.w_b;
-                let na = (d.w_a + dw).clamp(min_w.min(sum / 2.0), (sum - min_w).max(sum / 2.0));
-                self.weights[a.index()] = na;
-                self.weights[b.index()] = sum - na;
             }
             SplitKind::Row { avail_h } => {
                 if avail_h <= 0 {
@@ -330,15 +580,25 @@ impl Dock {
                 let df = (mouse.1 - d.start.1) as f32 / avail_h as f32;
                 self.upper_frac = (d.upper + df).clamp(0.15, 0.88);
             }
+            SplitKind::Part { slot, a, across, px_per_weight } => {
+                let moved = if across { mouse.0 - d.start.0 } else { mouse.1 - d.start.1 };
+                if let Some((na, nb)) = share(&d, moved, px_per_weight, 60 * m.s) {
+                    let w = &mut self.regions[slot.index()].weights;
+                    if a + 1 < w.len() {
+                        w[a] = na;
+                        w[a + 1] = nb;
+                    }
+                }
+            }
         }
     }
 
     // ----- tab bar geometry -------------------------------------------------
 
-    /// Rectangles of each tab button in a field's tab bar. Tabs that do not
+    /// Rectangles of each tab button in a section's tab bar. Tabs that do not
     /// fit on the current row wrap onto a new row (stacked tab buttons).
-    pub fn tab_rects(&self, s: Slot, field: Rect, m: &Metrics) -> Vec<Rect> {
-        let f = self.field(s);
+    pub fn tab_rects(&self, p: Place, field: Rect, m: &Metrics) -> Vec<Rect> {
+        let f = self.field(p);
         let start = field.x + m.s;
         let bar_w = (field.w - 2 * m.s).max(1);
         let mut x = start;
@@ -435,37 +695,57 @@ impl Dock {
         v
     }
 
-    pub fn drop_target(&self, lay: &DockLayout, mx: i32, my: i32, m: &Metrics) -> Option<DropTarget> {
+    /// Dropping `panel` on the content of section `p` (rect `content`) at
+    /// (mx, my): near an edge, a new section there (when the field can be
+    /// divided that way); None in the middle.
+    fn split_target(&self, panel: PanelId, p: Place, content: Rect, mx: i32, my: i32) -> Option<DropTarget> {
+        let reg = self.region(p.slot);
+        // Its only tab onto itself: nothing would change.
+        if self.field(p).tabs == [panel] || reg.parts.len() >= MAX_PARTS || content.w < 40 || content.h < 40 {
+            return None;
+        }
+        let fx = (mx - content.x) as f32 / content.w as f32;
+        let fy = (my - content.y) as f32 / content.h as f32;
+        // The nearest edge, if within a quarter of the way in.
+        let edges = [(fx, false, true), (1.0 - fx, true, true), (fy, false, false), (1.0 - fy, true, false)];
+        let (d, after, across) = edges.into_iter().filter(|e| reg.parts.len() < 2 || e.2 == reg.across).fold((f32::MAX, false, false), |b, e| if e.0 < b.0 { e } else { b });
+        if d > 0.25 {
+            return None;
+        }
+        let half = |r: Rect| if across { Rect::new(if after { r.cx() } else { r.x }, r.y, r.w / 2, r.h) } else { Rect::new(r.x, if after { r.cy() } else { r.y }, r.w, r.h / 2) };
+        Some(DropTarget { place: Place { slot: p.slot, part: p.part + after as usize }, index: 0, shape: DropShape::Split(half(content)), split: Some(across) })
+    }
+
+    /// Where `panel` (when given: the dragged tab, which can also make a new
+    /// section) would go if dropped at (mx, my).
+    pub fn drop_target_for(&self, panel: Option<PanelId>, lay: &DockLayout, mx: i32, my: i32, m: &Metrics) -> Option<DropTarget> {
         let in_circle = |c: (i32, i32, i32)| {
             let (dx, dy) = ((mx - c.0) as f32, (my - c.1) as f32);
             (dx * dx + dy * dy).sqrt() <= c.2 as f32 * 1.25
         };
+        let new_field = |s: Slot, shape| Some(DropTarget { place: Place::of(s), index: 0, shape, split: None });
         if let Some(c) = self.center_circle(lay, m) {
             if in_circle(c) {
-                return Some(DropTarget { slot: Slot::Center, index: 0, shape: DropShape::Circle(c.0, c.1, c.2) });
+                return new_field(Slot::Center, DropShape::Circle(c.0, c.1, c.2));
             }
         }
         if let Some(c) = self.bottom_circle(lay, m) {
             if in_circle(c) {
-                return Some(DropTarget {
-                    slot: Slot::BottomCenter,
-                    index: 0,
-                    shape: DropShape::Circle(c.0, c.1, c.2),
-                });
+                return new_field(Slot::BottomCenter, DropShape::Circle(c.0, c.1, c.2));
             }
         }
         for (s, r) in self.edge_zones(lay, m) {
             if r.contains(mx, my) {
-                return Some(DropTarget { slot: s, index: 0, shape: DropShape::Edge(r) });
+                return new_field(s, DropShape::Edge(r));
             }
         }
-        for s in Slot::ALL {
-            let Some(fr) = lay.fields[s.index()] else { continue };
+        for &(p, fr) in &lay.fields {
             if !fr.contains(mx, my) {
                 continue;
             }
-            let tabs = self.tab_rects(s, fr, m);
-            if my < fr.y + Self::tab_bar_h(&tabs, fr, m) {
+            let tabs = self.tab_rects(p, fr, m);
+            let bar_h = Self::tab_bar_h(&tabs, fr, m);
+            if my < fr.y + bar_h {
                 // Insert position within the tab row under the pointer.
                 let row_y = fr.y + (my - fr.y) / m.tab_h * m.tab_h;
                 let in_row: Vec<usize> = (0..tabs.len()).filter(|i| tabs[*i].y == row_y).collect();
@@ -477,30 +757,53 @@ impl Dock {
                     },
                 };
                 let marker = Rect::new(line_x - m.s, row_y + 2 * m.s, 2 * m.s, m.tab_h - 4 * m.s);
-                return Some(DropTarget { slot: s, index: idx, shape: DropShape::TabMarker(marker) });
+                return Some(DropTarget { place: p, index: idx, shape: DropShape::TabMarker(marker), split: None });
             }
-            return Some(DropTarget { slot: s, index: tabs.len(), shape: DropShape::Field(fr) });
+            let content = Rect::new(fr.x, fr.y + bar_h, fr.w, fr.h - bar_h);
+            if let Some(t) = panel.and_then(|pn| self.split_target(pn, p, content, mx, my)) {
+                return Some(t);
+            }
+            return Some(DropTarget { place: p, index: tabs.len(), shape: DropShape::Field(fr), split: None });
         }
         None
+    }
+
+    /// Drops `panel` on `t` (a tab position, or a new section).
+    pub fn drop_on(&mut self, panel: PanelId, t: DropTarget) {
+        match t.split {
+            Some(across) => self.split_panel(panel, t.place, across),
+            None => self.move_panel(panel, t.place, t.index),
+        }
     }
 }
 
 // ---------------------------------------------------------------------------
 // Workstations: saved layouts (which panels are where, which tab is in front,
-// the fields' sizes and the split between the rows).
+// the fields' sizes and sections, and the split between the rows).
 
 /// Built-in workstations (the first is the default layout).
 pub const BUILTIN: [&str; 2] = ["Editing", "Review & captions"];
 
 impl Dock {
-    /// The layout as text: one line per field ("field=<slot>|<active>|<panel>,<panel>..."),
-    /// then the sizes.
+    /// The layout as text: one line per section ("field=<slot>[.<section>]|<active>|<panel>,<panel>..."),
+    /// a divided field's sections ("parts=<slot>|<1 side by side, 0 stacked>|<sizes>"),
+    /// then the sizes. (A layout with no divided field reads in older versions too.)
     pub fn to_text(&self) -> String {
         let mut t = String::new();
         for s in Slot::ALL {
-            let f = &self.fields[s.index()];
-            let tabs: Vec<String> = f.tabs.iter().map(|p| p.index().to_string()).collect();
-            t += &format!("field={}|{}|{}\n", s.index(), f.active, tabs.join(","));
+            let r = self.region(s);
+            if r.parts.is_empty() {
+                t += &format!("field={}|0|\n", s.index());
+            }
+            for (i, f) in r.parts.iter().enumerate() {
+                let tabs: Vec<String> = f.tabs.iter().map(|p| p.index().to_string()).collect();
+                let at = if i == 0 { s.index().to_string() } else { format!("{}.{}", s.index(), i) };
+                t += &format!("field={}|{}|{}\n", at, f.active, tabs.join(","));
+            }
+            if r.parts.len() > 1 {
+                let w: Vec<String> = r.weights.iter().map(|v| format!("{v:.4}")).collect();
+                t += &format!("parts={}|{}|{}\n", s.index(), r.across as u8, w.join(","));
+            }
         }
         let w: Vec<String> = self.weights.iter().map(|v| format!("{v:.4}")).collect();
         t += &format!("weights={}\nupper={:.4}\n", w.join(","), self.upper_frac);
@@ -510,16 +813,28 @@ impl Dock {
     /// A layout from `to_text` (None when a panel is in it twice or nothing
     /// shows, so a damaged file never breaks the layout).
     pub fn from_text(text: &str) -> Option<Dock> {
-        let mut d = Dock { fields: Default::default(), ..Dock::default() };
+        let mut d = Dock::empty();
         let mut seen = [false; PanelId::COUNT];
+        let mut part_sizes: Vec<(usize, bool, Vec<f32>)> = Vec::new();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
             match k.trim() {
                 "field" => {
                     let mut p = v.split('|');
-                    let slot = p.next()?.trim().parse::<usize>().ok().filter(|i| *i < 6)?;
+                    let tok = p.next()?.trim();
+                    let (slot, part) = match tok.split_once('.') {
+                        Some((a, b)) => (a.parse::<usize>().ok()?, b.parse::<usize>().ok().filter(|b| *b < MAX_PARTS)?),
+                        None => (tok.parse::<usize>().ok()?, 0),
+                    };
+                    if slot >= 6 {
+                        return None;
+                    }
                     let active = p.next()?.trim().parse::<usize>().unwrap_or(0);
-                    let f = &mut d.fields[slot];
+                    let r = &mut d.regions[slot];
+                    while r.parts.len() <= part {
+                        r.parts.push(Field::default());
+                    }
+                    let f = &mut r.parts[part];
                     for idx in p.next().unwrap_or("").split(',').filter(|x| !x.trim().is_empty()) {
                         let i = idx.trim().parse::<usize>().ok().filter(|i| *i < PanelId::COUNT)?;
                         if seen[i] {
@@ -527,9 +842,18 @@ impl Dock {
                         }
                         seen[i] = true;
                         f.tabs.push(PanelId::ALL[i]);
-                        d.home[i] = Slot::ALL[slot];
+                        d.home[i] = Place { slot: Slot::ALL[slot], part };
                     }
                     f.active = active.min(f.tabs.len().saturating_sub(1));
+                }
+                "parts" => {
+                    let mut p = v.split('|');
+                    let slot = p.next().and_then(|x| x.trim().parse::<usize>().ok()).filter(|s| *s < 6);
+                    let across = p.next().map(|x| x.trim() == "1").unwrap_or(false);
+                    let w: Vec<f32> = p.next().unwrap_or("").split(',').filter_map(|x| x.trim().parse().ok()).filter(|x: &f32| x.is_finite() && *x > 0.0).collect();
+                    if let Some(slot) = slot {
+                        part_sizes.push((slot, across, w));
+                    }
                 }
                 "weights" => {
                     let w: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).filter(|x: &f32| x.is_finite() && *x > 0.0).collect();
@@ -545,8 +869,29 @@ impl Dock {
                 _ => {}
             }
         }
+        for r in d.regions.iter_mut() {
+            r.weights = vec![1.0; r.parts.len()];
+        }
+        for (slot, across, w) in part_sizes {
+            let r = &mut d.regions[slot];
+            r.across = across;
+            if w.len() == r.parts.len() {
+                r.weights = w;
+            }
+        }
+        // Sections with nothing in them go (their panels' homes follow).
+        let mut empty_home = Vec::new();
+        for (i, h) in d.home.iter().enumerate() {
+            if !seen[i] && d.regions[h.slot.index()].parts.get(h.part).is_none_or(|f| f.tabs.is_empty()) {
+                empty_home.push(i);
+            }
+        }
+        d.tidy();
+        for i in empty_home {
+            d.home[i].part = 0;
+        }
         // Hidden panels are allowed (the View menu brings them back); something must show.
-        d.fields.iter().any(|f| !f.tabs.is_empty()).then_some(d)
+        d.regions.iter().any(|r| r.visible()).then_some(d)
     }
 
     /// A built-in workstation by name.
@@ -556,22 +901,16 @@ impl Dock {
             "Review & captions" => {
                 // A big preview with the Transcript and Areas beside it; the
                 // timeline below, no Tools or Mixer.
-                let mut d = Dock { fields: Default::default(), ..Dock::default() };
-                let put = |d: &mut Dock, s: Slot, ps: &[PanelId]| {
-                    for p in ps {
-                        d.fields[s.index()].tabs.push(*p);
-                        d.home[p.index()] = s;
-                    }
-                };
-                put(&mut d, Slot::Left, &[PanelId::MediaLibrary, PanelId::Titles]);
-                put(&mut d, Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview]);
-                put(&mut d, Slot::Right, &[PanelId::Transcript, PanelId::Areas, PanelId::Inspector, PanelId::History]);
-                put(&mut d, Slot::BottomCenter, &[PanelId::Timeline]);
+                let mut d = Dock::empty();
+                d.put(Slot::Left, &[PanelId::MediaLibrary, PanelId::Titles]);
+                d.put(Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview]);
+                d.put(Slot::Right, &[PanelId::Transcript, PanelId::Areas, PanelId::Inspector, PanelId::History]);
+                d.put(Slot::BottomCenter, &[PanelId::Timeline]);
                 for p in [PanelId::Effects, PanelId::Transitions] {
-                    d.home[p.index()] = Slot::Left;
+                    d.home[p.index()] = Place::of(Slot::Left);
                 }
-                d.home[PanelId::Tools.index()] = Slot::BottomLeft;
-                d.home[PanelId::AudioMeters.index()] = Slot::BottomRight;
+                d.home[PanelId::Tools.index()] = Place::of(Slot::BottomLeft);
+                d.home[PanelId::AudioMeters.index()] = Place::of(Slot::BottomRight);
                 d.weights = [0.16, 0.56, 0.28, 0.16, 0.68, 0.16];
                 d.upper_frac = 0.7;
                 Some(d)
@@ -580,10 +919,14 @@ impl Dock {
         }
     }
 
-    /// Whether this layout is the same as `other` (panels, tabs in front, sizes within a hair).
+    /// Whether this layout is the same as `other` (panels, tabs in front, sections, sizes within a hair).
     pub fn same_layout(&self, other: &Dock) -> bool {
-        self.fields.iter().zip(&other.fields).all(|(a, b)| a.tabs == b.tabs && a.active_panel() == b.active_panel())
-            && self.weights.iter().zip(&other.weights).all(|(a, b)| (a - b).abs() < 0.005)
+        let near = |a: &[f32], b: &[f32]| a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.005);
+        self.regions.iter().zip(&other.regions).all(|(a, b)| {
+            a.parts.len() == b.parts.len()
+                && a.parts.iter().zip(&b.parts).all(|(a, b)| a.tabs == b.tabs && a.active_panel() == b.active_panel())
+                && (a.parts.len() < 2 || (a.across == b.across && near(&a.weights, &b.weights)))
+        }) && near(&self.weights, &other.weights)
             && (self.upper_frac - other.upper_frac).abs() < 0.005
     }
 }
@@ -694,5 +1037,118 @@ mod ws_tests {
         assert!(user_workstations().contains(&"My desk".to_string()), "remembering keeps yours");
         delete_workstation("My desk").unwrap();
         assert!(workstation("My desk").is_none());
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    fn lay(d: &Dock) -> DockLayout {
+        d.layout(Rect::new(0, 0, 1600, 900), &Metrics::new(1))
+    }
+
+    /// A tab dropped on the edge of a field's content makes a new section
+    /// there (side by side or stacked); the field is then two sections with
+    /// a splitter between them.
+    #[test]
+    fn a_field_divides_into_sections() {
+        let mut d = Dock::default();
+        let m = Metrics::new(1);
+        let l = lay(&d);
+        let fr = l.rect(Place::of(Slot::Left)).unwrap();
+        // Near the right edge of Field 1's content: a new section beside it.
+        let t = d.drop_target_for(Some(PanelId::Effects), &l, fr.right() - 5, fr.cy(), &m).unwrap();
+        assert_eq!((t.split, t.place), (Some(true), Place { slot: Slot::Left, part: 1 }));
+        assert!(matches!(t.shape, DropShape::Split(r) if r.x > fr.x && r.right() <= fr.right()));
+        // In the middle: into the field as before.
+        let t2 = d.drop_target_for(Some(PanelId::Effects), &l, fr.cx(), fr.cy(), &m).unwrap();
+        assert_eq!(t2.split, None);
+        d.drop_on(PanelId::Effects, t);
+        let r = d.region(Slot::Left);
+        assert_eq!(r.parts.len(), 2);
+        assert!(r.across);
+        assert_eq!(r.parts[1].tabs, vec![PanelId::Effects]);
+        assert!(!r.parts[0].tabs.contains(&PanelId::Effects));
+        assert_eq!(d.find(PanelId::Effects), Some(Place { slot: Slot::Left, part: 1 }));
+        let l = lay(&d);
+        let (a, b) = (l.rect(Place { slot: Slot::Left, part: 0 }).unwrap(), l.rect(Place { slot: Slot::Left, part: 1 }).unwrap());
+        assert!(a.right() <= b.x && a.y == b.y && a.h == b.h, "side by side: {a:?} {b:?}");
+        assert!(l.splitters.iter().any(|s| matches!(s.kind, SplitKind::Part { slot: Slot::Left, a: 0, .. })));
+        // Divided side by side: the bottom edge doesn't make a stacked section.
+        let t3 = d.drop_target_for(Some(PanelId::History), &l, b.cx(), b.bottom() - 4, &m).unwrap();
+        assert_ne!(t3.split, Some(false));
+        // Its only tab onto its own section: nothing to divide.
+        assert_eq!(d.drop_target_for(Some(PanelId::Effects), &l, b.right() - 4, b.cy(), &m).unwrap().split, None);
+    }
+
+    /// Up to six sections; a seventh tab goes into one there. The last tab
+    /// leaving a section closes it, and the rest close up.
+    #[test]
+    fn sections_come_and_go() {
+        let mut d = Dock::default();
+        let ps = [PanelId::Inspector, PanelId::History, PanelId::Transcript, PanelId::Areas, PanelId::Effects, PanelId::Transitions, PanelId::Titles];
+        for (i, p) in ps.iter().enumerate() {
+            d.split_panel(*p, Place { slot: Slot::Right, part: i + 1 }, false);
+        }
+        let r = d.region(Slot::Right);
+        assert_eq!(r.parts.len(), MAX_PARTS);
+        assert!(!r.across);
+        assert!(r.parts.iter().all(|f| !f.tabs.is_empty()));
+        assert!((r.weights.iter().sum::<f32>() - 1.0).abs() < 0.01, "they share the field: {:?}", r.weights);
+        let l = lay(&d);
+        let rects: Vec<Rect> = (0..MAX_PARTS).map(|i| l.rect(Place { slot: Slot::Right, part: i }).unwrap()).collect();
+        assert!(rects.windows(2).all(|w| w[0].bottom() <= w[1].y && w[0].x == w[1].x), "stacked: {rects:?}");
+        // Taking every tab out of the second section closes it.
+        let second = d.region(Slot::Right).parts[1].tabs.clone();
+        for p in second {
+            d.hide(p);
+        }
+        assert_eq!(d.region(Slot::Right).parts.len(), MAX_PARTS - 1);
+        for p in d.places() {
+            assert!(!d.field(p).tabs.is_empty());
+        }
+        // A hidden panel comes back where it was (or the nearest section).
+        d.show(PanelId::History);
+        assert!(d.is_shown(PanelId::History));
+    }
+
+    /// Sections and their sizes are saved with a workstation; layouts saved
+    /// before sections existed still read.
+    #[test]
+    fn sections_are_saved_and_read_back() {
+        let mut d = Dock::default();
+        d.split_panel(PanelId::Effects, Place { slot: Slot::Left, part: 1 }, false);
+        d.split_panel(PanelId::History, Place { slot: Slot::Right, part: 0 }, true);
+        d.regions[Slot::Left.index()].weights = vec![0.7, 0.3];
+        let t = d.to_text();
+        assert!(t.contains("field=0.1|"));
+        let back = Dock::from_text(&t).unwrap();
+        assert!(back.same_layout(&d), "{t}");
+        assert_eq!(back.find(PanelId::History), Some(Place { slot: Slot::Right, part: 0 }));
+        assert!(!back.same_layout(&Dock::default()));
+        // The old format (one section per field).
+        let old = "field=0|0|0,1\nfield=1|0|2\nfield=2|0|\nfield=3|0|\nfield=4|0|\nfield=5|0|\nweights=0.2,0.6,0.2,0.2,0.6,0.2\nupper=0.6\n";
+        let o = Dock::from_text(old).unwrap();
+        assert_eq!(o.region(Slot::Left).parts.len(), 1);
+        assert!(!o.visible(Slot::Right));
+        assert!(Dock::from_text(&Dock::default().to_text()).unwrap().same_layout(&Dock::default()));
+    }
+
+    /// Dragging the gap between two sections shares their room.
+    #[test]
+    fn the_gap_between_sections_drags() {
+        let mut d = Dock::default();
+        let m = Metrics::new(1);
+        d.split_panel(PanelId::Effects, Place { slot: Slot::Left, part: 1 }, false);
+        let l = lay(&d);
+        let sp = *l.splitters.iter().find(|s| matches!(s.kind, SplitKind::Part { .. })).unwrap();
+        assert!(sp.kind.horizontal_bar(), "stacked sections: a bar across");
+        let a0 = l.rect(Place { slot: Slot::Left, part: 0 }).unwrap().h;
+        d.begin_split(&sp, (sp.rect.cx(), sp.rect.cy()));
+        d.update_split((sp.rect.cx(), sp.rect.cy() + 100), &m);
+        d.split_drag = None;
+        let a1 = lay(&d).rect(Place { slot: Slot::Left, part: 0 }).unwrap().h;
+        assert!((a1 - a0 - 100).abs() <= 2, "{a0} -> {a1}");
     }
 }

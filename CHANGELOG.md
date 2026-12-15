@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** the editor's fields can be divided into sections (up to six each), side by side or stacked: drag a tab onto the edge of a field's content (left / right: side by side, top / bottom: stacked) and it gets a section of its own there, the others sharing the field evenly. Drag the gaps between sections to size them; a section closes when its last tab leaves. Workstations keep their sections (layouts saved before still open).
 - **Fixed:** in the Title designer the snap points by the frame's edges (Alt shows them) weren't on the faint title-safe line at the sides; they now are (5% of the width in at the sides, 5% of the height at the top and bottom).
 - **Changed:** installing on Windows is for everyone by default (Program Files\Exdocious\Tiephoid). Install, Repair and Update now gather Tiephoid into one place: other copies found (older folders, a just-me copy, a leftover registration) are removed and their settings brought along; the dialog lists them first.
 - **Fixed:** the Install dialog said Install instead of Repair / Update when an old just-me registration was left over next to the copy for everyone.

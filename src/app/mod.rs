@@ -76,7 +76,7 @@ use crate::gfx::{font, rgb, with_alpha, Canvas, Rect};
 use crate::platform::{App, Cursor, Event, FrameOutput, HitArea, Key, Mods};
 use crate::ui::{id, id_n, Icon, Input, Metrics, Ui, UiState};
 use browser::{BrowserResult, FileBrowser};
-use dock::{Dock, DockLayout, DropShape, DropTarget, Slot};
+use dock::{Dock, DockLayout, DropShape, DropTarget, Place, Slot};
 use editor::{default_enabled_list, Editor, Tool};
 use prefs::{Cmd, Prefs};
 use prefs_dialog::{PrefsDialog, PrefsResult};
@@ -1293,15 +1293,11 @@ impl Tiephoid {
         let lay = if self.dock.split_drag.is_some() { self.dock.layout(ws, &m) } else { lay };
         let splitting = self.dock.split_drag.is_some();
         for sp in &lay.splitters {
-            let horizontal_bar = matches!(sp.kind, dock::SplitKind::Row { .. });
+            let horizontal_bar = sp.kind.horizontal_bar();
             let hit = if horizontal_bar { sp.rect.shrink_xy(0, -s) } else { sp.rect.shrink_xy(-s, 0) };
             let hovered = !ui.blocked && !splitting && ui.hover(hit);
             let active = splitting
-                && self.dock.split_drag.is_some_and(|d| match (d.kind, sp.kind) {
-                    (dock::SplitKind::Row { .. }, dock::SplitKind::Row { .. }) => true,
-                    (dock::SplitKind::Col { a, b, .. }, dock::SplitKind::Col { a: a2, b: b2, .. }) => a == a2 && b == b2,
-                    _ => false,
-                });
+                && self.dock.split_drag.is_some_and(|d| d.kind.same(&sp.kind));
             if hovered || active {
                 ui.st.cursor = if horizontal_bar { Cursor::ResizeV } else { Cursor::ResizeH };
                 let line = if horizontal_bar {
@@ -1347,11 +1343,9 @@ impl Tiephoid {
             self.home = None;
         }
         // --- fields ------------------------------------------------------------
-        for slot in Slot::ALL.into_iter().filter(|_| self.home.is_none()) {
-            if let Some(fr) = lay.fields[slot.index()] {
-                any = true;
-                draw_field(&mut ui, &mut self.dock, &mut self.editor, slot, fr, &mut actions);
-            }
+        for &(place, fr) in lay.fields.iter().filter(|_| self.home.is_none()) {
+            any = true;
+            draw_field(&mut ui, &mut self.dock, &mut self.editor, place, fr, &mut actions);
         }
         if !any {
             let r = ws;
@@ -1369,7 +1363,7 @@ impl Tiephoid {
                     self.menu.close();
                 }
             }
-            let target = if d.active { self.dock.drop_target(&lay, mx, my, &m) } else { None };
+            let target = if d.active { self.dock.drop_target_for(Some(d.panel), &lay, mx, my, &m) } else { None };
             if d.active {
                 ui.st.cursor = Cursor::Move;
                 draw_drop_overlay(&mut ui, &self.dock, &lay, target, d.panel);
@@ -1377,8 +1371,9 @@ impl Tiephoid {
             if self.input.released[0] || !self.input.down[0] {
                 if d.active {
                     if let Some(t) = target {
-                        self.dock.move_panel(d.panel, t.slot, t.index);
-                        self.status = format!("Moved {} to {}", d.panel.title(), t.slot.name());
+                        self.dock.drop_on(d.panel, t);
+                        let to = self.dock.find(d.panel).map(|p| self.dock.place_name(p)).unwrap_or_default();
+                        self.status = if t.split.is_some() { format!("{} has a section of its own in {to}", d.panel.title()) } else { format!("Moved {} to {to}", d.panel.title()) };
                     }
                 }
                 self.dock.drag = None;
@@ -2869,7 +2864,7 @@ fn collect_media(dir: &std::path::Path, out: &mut Vec<PathBuf>, depth: usize) {
     }
 }
 
-fn draw_field(ui: &mut Ui, dock: &mut Dock, ed: &mut Editor, slot: Slot, fr: Rect, actions: &mut Vec<Action>) {
+fn draw_field(ui: &mut Ui, dock: &mut Dock, ed: &mut Editor, slot: Place, fr: Rect, actions: &mut Vec<Action>) {
     let th = ui.th;
     let m = ui.m;
     let s = m.s;
@@ -2908,7 +2903,7 @@ fn draw_field(ui: &mut Ui, dock: &mut Dock, ed: &mut Editor, slot: Slot, fr: Rec
 
         let mut over_close = false;
         if active || hovered {
-            let cb = ui.behave(id_n("tab-close", slot.index() * 32 + i), close_r);
+            let cb = ui.behave(id_n("tab-close", slot.key() * 32 + i), close_r);
             over_close = cb.hovered;
             if cb.hovered {
                 ui.c.fill_round_rect(close_r, 2 * s, th.button_hover);
@@ -2919,7 +2914,7 @@ fn draw_field(ui: &mut Ui, dock: &mut Dock, ed: &mut Editor, slot: Slot, fr: Rec
             }
         }
         if !over_close {
-            let b = ui.press(id_n("tab", slot.index() * 32 + i), *tr);
+            let b = ui.press(id_n("tab", slot.key() * 32 + i), *tr);
             if b.clicked {
                 pressed_tab = Some(panel);
             }
@@ -2967,7 +2962,7 @@ fn draw_drop_overlay(ui: &mut Ui, dock: &Dock, lay: &DockLayout, target: Option<
     }
     for (slot, c) in [(Slot::Center, dock.center_circle(lay, &m)), (Slot::BottomCenter, dock.bottom_circle(lay, &m))] {
         let Some((cx, cy, r)) = c else { continue };
-        let hot = matches!(target, Some(t) if t.slot == slot && matches!(t.shape, DropShape::Circle(..)));
+        let hot = matches!(target, Some(t) if t.place.slot == slot && matches!(t.shape, DropShape::Circle(..)));
         let (cxf, cyf, rf) = (cx as f32, cy as f32, r as f32);
         ui.c.circle(cxf, cyf, rf + 3.0 * s as f32, 0.0, with_alpha(0, 120));
         ui.c.circle(cxf, cyf, rf, 0.0, with_alpha(acc, if hot { 200 } else { 70 }));
@@ -2986,11 +2981,21 @@ fn draw_drop_overlay(ui: &mut Ui, dock: &Dock, lay: &DockLayout, target: Option<
         }
         Some(DropShape::TabMarker(mk)) => {
             if let Some(t) = target {
-                if let Some(fr) = lay.fields[t.slot.index()] {
+                if let Some(fr) = lay.rect(t.place) {
                     ui.c.fill_rect(fr, with_alpha(acc, 25));
                 }
             }
             ui.c.fill_rect(mk, acc);
+        }
+        // A new section: the room it would take, and which way.
+        Some(DropShape::Split(r)) => {
+            ui.c.fill_round_rect(r, 6 * s, with_alpha(acc, 70));
+            ui.c.stroke_rect(r, 2 * s, acc);
+            let tag = if target.is_some_and(|t| t.split == Some(true)) { "New section, side by side" } else { "New section, stacked" };
+            let tw = ui.measure(tag) + 16 * s;
+            let tr = Rect::new(r.cx() - tw / 2, r.cy() - m.tab_h / 2, tw, m.tab_h);
+            ui.c.fill_round_rect(tr, 4 * s, with_alpha(0, 170));
+            ui.text_center(tr, tag, rgb(255, 255, 255));
         }
         _ => {}
     }
@@ -5020,6 +5025,14 @@ mod tests {
                 app.editor.program.position = 5.0;
                 app.editor.selected = vec![ids[0]];
                 app.editor.multicam_view = true;
+            }
+            // TIEPHOID_SHOT_SECTIONS=1: fields divided into sections (Field 1 side
+            // by side, Field 3 in three stacked).
+            if std::env::var_os("TIEPHOID_SHOT_SECTIONS").is_some() {
+                use crate::app::panels::PanelId;
+                app.dock.split_panel(PanelId::Effects, Place { slot: Slot::Left, part: 1 }, true);
+                app.dock.split_panel(PanelId::History, Place { slot: Slot::Right, part: 1 }, false);
+                app.dock.split_panel(PanelId::Areas, Place { slot: Slot::Right, part: 2 }, false);
             }
             // TIEPHOID_SHOT_AUTOTR=1: the Transitions panel with Auto transitions open and on.
             if std::env::var_os("TIEPHOID_SHOT_AUTOTR").is_some() {
