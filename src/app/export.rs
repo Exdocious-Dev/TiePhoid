@@ -2187,7 +2187,7 @@ mod tests {
                 c.afx.fade_out = 1.0;
             }
         }
-        ed.areas.push(super::super::editor::areas::Area { start: 2.0, end: 4.0, remove: true, kind: super::super::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        ed.areas.push(super::super::editor::areas::Area { id: 0, start: 2.0, end: 4.0, remove: true, kind: super::super::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
         let kind = std::env::var("TIEPHOID_TR_KIND").unwrap_or_else(|_| "wipe_left".into());
         ed.smooth = super::super::quiet::SmoothCuts { enabled: true, kind, dur: 1.0, ..Default::default() };
         // TIEPHOID_CC=1: two captions, burned in (and an .srt next to the video).
@@ -2242,7 +2242,7 @@ mod tests {
                 c.vfx.saturation = 0.0;
             }
         }
-        ed.areas.push(super::super::editor::areas::Area { start: 8.0, end: 9.0, remove: true, kind: super::super::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        ed.areas.push(super::super::editor::areas::Area { id: 0, start: 8.0, end: 9.0, remove: true, kind: super::super::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
         let a = ed.tracks.iter().position(|t| t.kind == TrackKind::Audio).unwrap();
         ed.duck_level(a, 2.0, 2.0, -12.0);
         // A picture in picture on a track above, 6-10 s.

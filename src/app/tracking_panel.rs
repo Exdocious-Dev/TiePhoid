@@ -12,10 +12,17 @@
 //! easing, a dashed line as far as it zooms and stays clear) and how sure the
 //! track was.
 //!
-//! The settings come in cards: Follow (the subject, the source, what it
-//! drives), Framing (Vertical / Zoom: zoom from start to end, easing in and
-//! out, clarity, which keys it writes, lead room) and Feel (ready-made feels,
-//! fine tuning on request). A framing is written again as its settings change.
+//! Right under the picture, a scrubber over the clip: markers ticked on it,
+//! Socials and areas under it, and the range (if any) a band locked at both
+//! ends: the scrubber stops there unless Alt is held, and comes back inside
+//! when Alt is let go. It snaps to markers, Socials, areas and the range.
+//!
+//! The settings come in cards: Follow (the subject, what it drives), Range
+//! (a Social, an area, or between two markers / chapters: tracking and the
+//! framing keep inside it), Framing (Vertical / Zoom: zoom from start to end,
+//! easing in and out or locking straight on, clarity, which keys it writes,
+//! lead room) and Feel (ready-made feels, fine tuning on request). A framing
+//! is written again as its settings change.
 //! Start here / End here make the framing start or end at the playhead, eased
 //! from / to the picture around it.
 //!
@@ -27,10 +34,10 @@
 
 use super::editor::{Clip, Editor};
 use super::menu::Action;
-use super::track::{FramePlan, Subject, CLARITY, FEELS};
+use super::track::{FramePlan, Subject, TrackRange, CLARITY, FEELS};
 use super::tracker::{TrackPt, LOST};
 use crate::gfx::{with_alpha, Rect};
-use crate::ui::{id, id_n, Icon, Ui};
+use crate::ui::{id, id_n, Icon, ScrubLook, Ui};
 
 /// A look's colour by how sure the tracker was.
 fn sure_col(ui: &Ui, sure: f32) -> u32 {
@@ -95,6 +102,7 @@ fn hint_of(ed: &Editor, has_base: bool, step: usize, kind: u8) -> String {
     match step {
         0 if !has_base => "Select the video clip with the person or thing to follow on the timeline".into(),
         0 => "Drag a box around who or what to follow on the picture (a click follows a point)".into(),
+        1 if ed.track_range.is_some() => "Track both ways follows it through the range; Forward / Back go from the playhead to its ends".into(),
         1 => "Track both ways follows it through the whole clip; Forward / Back go from the playhead".into(),
         2 => "Shape the framing below (zoom, easing, clarity), then Apply".into(),
         _ if kind == 0 => "It follows. Drag the marker on the picture where it slips; Apply writes the path again".into(),
@@ -107,6 +115,7 @@ fn hint_of(ed: &Editor, has_base: bool, step: usize, kind: u8) -> String {
 #[derive(Clone, Copy, PartialEq)]
 enum Card {
     Follow,
+    Range,
     Framing,
     Feel,
 }
@@ -115,6 +124,7 @@ impl Card {
     fn title(self) -> &'static str {
         match self {
             Card::Follow => "Follow",
+            Card::Range => "Range",
             Card::Framing => "Framing",
             Card::Feel => "Feel",
         }
@@ -123,7 +133,8 @@ impl Card {
     /// Its row labels (`narrow`: the Framing card's start / end and in / out on rows of their own).
     fn labels(self, narrow: bool) -> &'static [&'static str] {
         match self {
-            Card::Follow => &["Subject", "Source", "Drives"],
+            Card::Follow => &["Subject", "Drives"],
+            Card::Range => &["Keep to", "From", "To"],
             Card::Framing if narrow => &["Start zoom", "End zoom", "Ease in", "Ease out", "Clarity", "Writes to"],
             Card::Framing => &["Zoom", "Ease", "Clarity", "Writes to"],
             Card::Feel => &["Feel", "Smoothness", "Still zone", "Search", "Looks / s"],
@@ -131,10 +142,11 @@ impl Card {
     }
 
     /// Rows it has now.
-    fn rows(self, ed: &Editor, kind: u8, narrow: bool) -> i32 {
+    fn rows(self, ed: &Editor, kind: u8, narrow: bool, base: Option<&Clip>) -> i32 {
         match self {
-            Card::Follow => 3,
-            Card::Framing => 5 + (kind == 2) as i32 + if narrow { 2 } else { 0 },
+            Card::Follow => 2,
+            Card::Range => 2 + if matches!(ed.panel_range(base.map(|b| b.id)), Some(TrackRange::Marks(..))) { 2 } else { 0 },
+            Card::Framing => 6 + (kind == 2) as i32 + if narrow { 2 } else { 0 },
             Card::Feel => 3 + if ed.track_tune { 4 } else { 0 },
         }
     }
@@ -167,8 +179,12 @@ fn card_w(ui: &Ui, ed: &Editor, card: Card, base: Option<&Clip>) -> (i32, i32) {
             let names = base.map(|b| subjects_of(ed, b.id)).unwrap_or_default();
             let longest = names.iter().map(|(_, n, _)| n.as_str()).max_by_key(|n| ui.measure(n)).unwrap_or("Subject 1");
             let subj = crate::ui::form::select_w(ui, longest, 160 * s) + 4 * s + btn("New") + 4 * s + btn("Remove");
-            let src = ed.shots.iter().map(|sh| sh.name.as_str()).chain(["Selected clip"]).map(|n| crate::ui::form::select_w(ui, n, 180 * s)).max().unwrap_or(0);
-            subj.max(src).max(crate::ui::form::select_w(ui, "Overlay", 160 * s))
+            subj.max(crate::ui::form::select_w(ui, "Overlay", 160 * s))
+        }
+        Card::Range => {
+            let names = range_choices(ed, base);
+            let pick = names.iter().map(|c| crate::ui::form::select_w(ui, &c.1, 220 * s)).max().unwrap_or(0);
+            pick.max(ui.measure("0:00:00:00 to 0:00:00:00 (00.0 s)") + 8 * s)
         }
         Card::Framing => framing_pairs_w(ui).max(ui.measure("Update as I change") + rh + 16 * s),
         Card::Feel => {
@@ -184,14 +200,14 @@ fn card_w(ui: &Ui, ed: &Editor, card: Card, base: Option<&Clip>) -> (i32, i32) {
 fn lay_cards(ui: &Ui, ed: &Editor, w: i32, kind: u8, base: Option<&Clip>) -> (Vec<(Card, Rect)>, i32) {
     let s = ui.s();
     let (rh, gap, pad) = (ui.m.row_h, 6 * s, 8 * s);
-    let cards: Vec<Card> = [Card::Follow, Card::Framing, Card::Feel].into_iter().filter(|c| *c != Card::Framing || kind > 0).collect();
+    let cards: Vec<Card> = [Card::Follow, Card::Range, Card::Framing, Card::Feel].into_iter().filter(|c| *c != Card::Framing || kind > 0).collect();
     let mut out = Vec::new();
     let (mut x, mut y, mut line_h) = (0, 0, 0);
     for c in cards {
         let (lw, cw) = card_w(ui, ed, c, base);
         let cw = (lw + cw + 2 * pad).min(w);
         let narrow = c == Card::Framing && framing_narrow(ui, cw - 2 * pad);
-        let ch = pad + rh + c.rows(ed, kind, narrow) * (rh + gap) + pad - gap + 2 * s;
+        let ch = pad + rh + c.rows(ed, kind, narrow, base) * (rh + gap) + pad - gap + 2 * s;
         if x > 0 && x + cw > w {
             x = 0;
             y += line_h + gap;
@@ -313,7 +329,8 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
 
     // ---- what goes under the picture, measured first (the picture gets the rest)
     let curve_h = if plan.is_some() && base.is_some() { 34 * s } else { 0 };
-    let strip_h = 8 * s;
+    let scrub_h = if base.is_some() { rh } else { 0 };
+    let strip_h = 6 * s;
     let step = step_of(ed, base.as_ref(), active.as_ref(), kind);
     let hint = hint_of(ed, base.is_some(), step, kind);
     let hint_h = ui.wrap_h(inner.w, &hint);
@@ -322,26 +339,40 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let acts = actions(ed, base.as_ref(), active.as_ref(), kind);
     let labels: Vec<&str> = acts.iter().map(|a| a.1).collect();
     let (btns, btns_h) = if ed.tracking.is_some() { (Vec::new(), rh) } else { lay_buttons(ui, &labels, inner.w) };
-    let below = gap + if curve_h > 0 { curve_h + gap } else { 0 } + strip_h + gap + steps_h + gap + cards_h + gap + btns_h;
+    let below = gap + scrub_h + s + strip_h + gap + if curve_h > 0 { curve_h + gap } else { 0 } + steps_h + gap + cards_h + gap + btns_h;
     // At least a usable picture; past that the panel scrolls.
     let pv_h = (inner.h - below).max(150 * s);
     let pv = Rect::new(inner.x, inner.y, inner.w, pv_h);
     let mut y = pv.bottom() + gap;
+    // The scrubber over the clip with how sure the track was just under it,
+    // then the zoom's curve (all three across the same stretch: the clip).
+    let scrub_r = Rect::new(inner.x, y, inner.w, scrub_h);
+    y += scrub_h + s;
+    let strip_r = Rect::new(inner.x, y, inner.w, strip_h);
+    y += strip_h + gap;
     let curve_r = Rect::new(inner.x, y, inner.w, curve_h);
     if curve_h > 0 {
         y += curve_h + gap;
     }
-    let strip_r = Rect::new(inner.x, y, inner.w, strip_h);
-    y += strip_h + gap;
 
     // ---- the picture
     let src_t = base.as_ref().map(|b| b.src_at(t.clamp(b.start, b.end() - 1e-3)));
     preview(ui, ed, pv, base.as_ref(), active.as_ref(), plan.as_ref(), &live, kind, out);
     if let (Some(b), Some(st)) = (&base, src_t) {
-        if let (Some(p), true) = (&plan, curve_h > 0) {
-            curve(ui, ed, curve_r, b, p, st);
+        let win = ed.range_on(b, ed.panel_range(Some(b.id)));
+        let snaps = snap_points(ed, b, active.as_ref(), win);
+        // Taken past the range with Alt: back inside once Alt is let go.
+        if ed.track_free && !ui.inp.mods.alt {
+            ed.track_free = false;
+            if let Some((a, z)) = win {
+                ed.program.position = ed.program.position.clamp(a, z - 1e-3);
+            }
         }
-        sure_strip(ui, ed, strip_r, b, active.as_ref(), &live, st);
+        scrubber(ui, ed, scrub_r, b, win, active.as_ref(), &snaps);
+        sure_strip(ui, ed, strip_r, b, active.as_ref(), &live, win, &snaps);
+        if let (Some(p), true) = (&plan, curve_h > 0) {
+            curve(ui, ed, curve_r, b, p, st, win, &snaps);
+        }
     }
 
     // ---- the steps
@@ -354,6 +385,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         let body = card_box(ui, cr, c.title());
         match c {
             Card::Follow => card_follow(ui, ed, body, base.as_ref(), out),
+            Card::Range => card_range(ui, ed, body, base.as_ref(), out),
             Card::Framing => card_framing(ui, ed, body, base.as_ref(), plan.as_ref(), kind),
             Card::Feel => card_feel(ui, ed, body),
         }
@@ -548,7 +580,8 @@ fn preview(ui: &mut Ui, ed: &mut Editor, pv: Rect, base: Option<&Clip>, active: 
 
 /// The zoom over clip `b` (source time across): orange where it eases in
 /// or out, handles to drag the easing, the clarity limit dashed, the playhead.
-fn curve(ui: &mut Ui, ed: &mut Editor, r: Rect, b: &Clip, plan: &FramePlan, src_t: f64) {
+#[allow(clippy::too_many_arguments)]
+fn curve(ui: &mut Ui, ed: &mut Editor, r: Rect, b: &Clip, plan: &FramePlan, src_t: f64, win: Option<(f64, f64)>, snaps: &[f64]) {
     let th = ui.th;
     let s = ui.s();
     ui.c.fill_round_rect(r, 3 * s, th.panel_alt);
@@ -591,7 +624,7 @@ fn curve(ui: &mut Ui, ed: &mut Editor, r: Rect, b: &Clip, plan: &FramePlan, src_
     let (Some(first), Some(last)) = (plan.keys.first(), plan.keys.last()) else { return };
     let (ta, tb) = (b.t_at(first.s), b.t_at(last.s));
     let room = (tb - ta).max(0.0);
-    let (ein, eout) = (ed.track_set.ease_in as f64, ed.track_set.ease_out as f64);
+    let (ein, eout) = (ed.track_set.ease_in_now() as f64, ed.track_set.ease_out as f64);
     let k = if ein + eout > room && ein + eout > 0.0 { room / (ein + eout) } else { 1.0 };
     let handles = [(0u8, b.src_at((ta + ein * k).min(tb))), (1u8, b.src_at((tb - eout * k).max(ta)))];
     let hs = 5 * s;
@@ -610,8 +643,8 @@ fn curve(ui: &mut Ui, ed: &mut Editor, r: Rect, b: &Clip, plan: &FramePlan, src_
         ui.c.fill_triangle([(hx, cy - hs - 2 * s), (hx - hs, cy), (hx + hs, cy)], col);
         ui.c.fill_triangle([(hx - hs, cy), (hx + hs, cy), (hx, cy + hs + 2 * s)], col);
         if on {
-            let secs = if which == 0 { ed.track_set.ease_in } else { ed.track_set.ease_out };
-            let txt = if secs <= 0.0 { "no easing".to_string() } else { format!("{secs:.1} s") };
+            let secs = if which == 0 { ed.track_set.ease_in_now() } else { ed.track_set.ease_out };
+            let txt = if which == 0 && ed.track_set.lock_on { "locks on".to_string() } else if secs <= 0.0 { "no easing".to_string() } else { format!("{secs:.1} s") };
             let tw = ui.measure(&txt) + 8 * s;
             let tr = Rect::new((hx - tw / 2).clamp(r.x, r.right() - tw), r.y + s, tw, ui.m.text_h() + 2 * s);
             ui.c.fill_round_rect(tr, 3 * s, with_alpha(th.dark_ink, 220));
@@ -626,6 +659,7 @@ fn curve(ui: &mut Ui, ed: &mut Editor, r: Rect, b: &Clip, plan: &FramePlan, src_
             let secs = ((secs.clamp(0.0, 3.0) * 20.0).round() / 20.0) as f32;
             if which == 0 {
                 ed.track_set.ease_in = secs;
+                ed.track_set.lock_on = secs <= 0.0;
             } else {
                 ed.track_set.ease_out = secs;
             }
@@ -641,12 +675,14 @@ fn curve(ui: &mut Ui, ed: &mut Editor, r: Rect, b: &Clip, plan: &FramePlan, src_
         ui.tip(r, "The zoom over the clip (orange while it eases in or out; the dashed line is as far as it zooms and stays clear). Drag the orange handles to ease longer or shorter; click to go there");
     }
     if cb.held && !grabbed {
-        ed.program.position = b.t_at(src_of(ui.inp.mx)).clamp(b.start, b.end() - 1e-3);
+        let t = b.t_at(src_of(ui.inp.mx));
+        seek(ui, ed, b, t, win, snaps, (b.end() - b.start) / r.w.max(1) as f64);
     }
 }
 
 /// How sure the track was over the clip (green sure, orange unsure, red lost), the playhead on it.
-fn sure_strip(ui: &mut Ui, ed: &mut Editor, sr: Rect, b: &Clip, active: Option<&Subject>, live: &[TrackPt], src_t: f64) {
+#[allow(clippy::too_many_arguments)]
+fn sure_strip(ui: &mut Ui, ed: &mut Editor, sr: Rect, b: &Clip, active: Option<&Subject>, live: &[TrackPt], win: Option<(f64, f64)>, snaps: &[f64]) {
     let th = ui.th;
     let s = ui.s();
     ui.c.fill_round_rect(sr, 2 * s, th.panel_alt);
@@ -660,21 +696,249 @@ fn sure_strip(ui: &mut Ui, ed: &mut Editor, sr: Rect, b: &Clip, active: Option<&
         let (x0, x1) = (sx(w2[0].t.min(w2[1].t)), sx(w2[0].t.max(w2[1].t)));
         ui.c.fill_rect(Rect::new(x0, sr.y + s, (x1 - x0).max(1), sr.h - 2 * s), sure_col(ui, w2[1].sure));
     }
-    // Where Start here / End here put the framing's ends.
-    if let Some(a) = active {
-        for e in [a.span.0, a.span.1].into_iter().flatten() {
-            let x = sx(e);
-            ui.c.fill_rect(Rect::new(x - s, sr.y - 2 * s, (2 * s).max(2), sr.h + 4 * s), th.orange);
-        }
+    // Outside the range: dimmed.
+    if let Some((a, z)) = win {
+        let (xa, xz) = (sx(b.src_at(a)), sx(b.src_at(z)));
+        ui.c.fill_rect(Rect::new(sr.x, sr.y, xa - sr.x, sr.h), with_alpha(th.panel, 170));
+        ui.c.fill_rect(Rect::new(xz, sr.y, sr.right() - xz, sr.h), with_alpha(th.panel, 170));
     }
-    let ph = sx(src_t);
-    ui.c.fill_rect(Rect::new(ph - s / 2, sr.y - s, s.max(1), sr.h + 2 * s), th.text);
     let sb = ui.behave(id("trk-strip"), sr);
-    ui.tip(sr, "How sure the track was over the clip (green sure, orange unsure, red lost; orange ticks: where Start here / End here set the framing). Click to go there");
+    ui.tip(sr, "How sure the track was over the clip: green sure, orange unsure, red lost (dimmed outside the range). Click to go there");
     if sb.held {
         let k = ((ui.inp.mx - sr.x) as f64 / sr.w.max(1) as f64).clamp(0.0, 1.0);
-        ed.program.position = b.t_at(a0 + k * (a1 - a0)).clamp(b.start, b.end() - 1e-3);
+        let t = b.t_at(a0 + k * (a1 - a0));
+        seek(ui, ed, b, t, win, snaps, (b.end() - b.start) / sr.w.max(1) as f64);
     }
+}
+
+/// Where the panel's scrubber snaps on clip `b`: markers and chapters, the
+/// range's ends, Socials' and areas' ends, Start here / End here, the clip's ends.
+fn snap_points(ed: &Editor, b: &Clip, active: Option<&Subject>, win: Option<(f64, f64)>) -> Vec<f64> {
+    let mut v: Vec<f64> = vec![b.start];
+    v.extend(ed.markers.iter().map(|m| m.t));
+    v.extend(ed.shots.iter().flat_map(|q| [q.start, q.end]));
+    v.extend(ed.areas.iter().flat_map(|q| [q.start, q.end]));
+    if let Some((a, z)) = win {
+        v.extend([a, z]);
+    }
+    if let Some(a) = active {
+        v.extend([a.span.0, a.span.1].into_iter().flatten().map(|e| b.t_at(e)));
+    }
+    v.retain(|&t| t >= b.start - 1e-6 && t <= b.end() + 1e-6);
+    v
+}
+
+/// Puts the playhead at `t` from the panel's scrubber, strip or curve (clip
+/// `b`, `per_px` seconds a pixel): snapped to `snaps` within a few pixels and
+/// kept inside the range `win`, both unless Alt is held (then it may go past
+/// the range, and comes back inside when Alt is let go).
+fn seek(ui: &Ui, ed: &mut Editor, b: &Clip, t: f64, win: Option<(f64, f64)>, snaps: &[f64], per_px: f64) {
+    let mut t = t;
+    if ui.inp.mods.alt {
+        ed.track_free = win.is_some();
+    } else {
+        if let Some(&m) = snaps.iter().min_by(|x, y| (**x - t).abs().total_cmp(&(**y - t).abs())) {
+            if (m - t).abs() <= 6.0 * ui.s() as f64 * per_px {
+                t = m;
+            }
+        }
+        if let Some((a, z)) = win {
+            t = t.clamp(a, z - 1e-3);
+        }
+    }
+    ed.program.position = t.clamp(b.start, b.end() - 1e-3);
+}
+
+/// The panel's scrubber over clip `b`: markers ticked on it, Socials and
+/// areas under it, the range a band with locks at its ends (the scrubber
+/// stops there; Alt goes past), Start here / End here as small flags.
+fn scrubber(ui: &mut Ui, ed: &mut Editor, r: Rect, b: &Clip, win: Option<(f64, f64)>, active: Option<&Subject>, snaps: &[f64]) {
+    let th = ui.th;
+    let s = ui.s();
+    let (t0, t1) = (b.start, b.end().max(b.start + 1e-3));
+    let x_of = |t: f64| r.x + (((t - t0) / (t1 - t0)).clamp(0.0, 1.0) * r.w as f64) as i32;
+    // The range: a band behind the bar, locked at both ends.
+    if let Some((a, z)) = win {
+        let (xa, xz) = (x_of(a), x_of(z));
+        ui.c.fill_round_rect(Rect::new(xa, r.y, (xz - xa).max(1), r.h), 4 * s, with_alpha(th.accent, if th.dark { 40 } else { 56 }));
+        let bw = (2 * s).max(2);
+        for (x, dir) in [(xa, 1), (xz - bw, -1)] {
+            ui.c.fill_rect(Rect::new(x, r.y, bw, r.h), th.orange);
+            let hx = if dir > 0 { x } else { x + bw - 5 * s };
+            ui.c.fill_rect(Rect::new(hx, r.y, 5 * s, bw), th.orange);
+            ui.c.fill_rect(Rect::new(hx, r.bottom() - bw, 5 * s, bw), th.orange);
+        }
+    }
+    // Socials (blue) and areas (their colours) under the bar.
+    let lane = Rect::new(r.x, r.bottom() - 3 * s, r.w, 2 * s);
+    let bar = |ui: &mut Ui, a: f64, z: f64, col: u32| {
+        if z > t0 && a < t1 {
+            let (xa, xz) = (x_of(a), x_of(z));
+            ui.c.fill_rect(Rect::new(xa, lane.y, (xz - xa).max(1), lane.h), col);
+        }
+    };
+    for q in &ed.shots {
+        bar(ui, q.start, q.end, th.keyframe_social);
+    }
+    for q in &ed.areas {
+        let col = match (q.kind, q.remove) {
+            (super::editor::areas::MarkKind::Quiet, _) => th.mark_quiet,
+            (_, true) => th.mark_should_cut,
+            (_, false) => th.mark_suggest,
+        };
+        bar(ui, q.start, q.end, col);
+    }
+    // Start here / End here: small orange flags on top.
+    if let Some(a) = active {
+        for e in [a.span.0, a.span.1].into_iter().flatten() {
+            let x = x_of(b.t_at(e));
+            ui.c.fill_triangle([(x - 4 * s, r.y), (x + 4 * s, r.y), (x, r.y + 5 * s)], th.orange);
+        }
+    }
+    // Markers and chapters ticked on the bar.
+    let marks: Vec<(f32, u32)> = ed.markers.iter().filter(|m| m.t >= t0 && m.t <= t1).map(|m| (((m.t - t0) / (t1 - t0)) as f32, m.kind.color())).collect();
+    let pos = ((ed.program.position - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32;
+    let got = ui.scrubber(id("trk-scrub"), r, pos, &ScrubLook { marks: &marks, ..ScrubLook::default() });
+    let hot = ui.hover(r) || got.is_some();
+    if let Some(u) = got {
+        seek(ui, ed, b, t0 + u as f64 * (t1 - t0), win, snaps, (t1 - t0) / r.w.max(1) as f64);
+        ui.st.animating = true;
+    }
+    // The time (and the marker there) under the bar while it is hot; not over the picture.
+    if hot {
+        let t = if got.is_some() { ed.program.position } else { t0 + ((ui.inp.mx - r.x) as f64 / r.w.max(1) as f64).clamp(0.0, 1.0) * (t1 - t0) };
+        let near = ed.markers.iter().filter(|m| (m.t - t).abs() <= 6.0 * s as f64 * (t1 - t0) / r.w.max(1) as f64).min_by(|p, q| (p.t - t).abs().total_cmp(&(q.t - t).abs()));
+        let mut txt = super::editor::timecode(t, ed.fps);
+        if let Some(m) = near {
+            txt = format!("{}  {txt}", if m.name.is_empty() { m.kind.label() } else { &m.name });
+        }
+        if ui.inp.mods.alt && win.is_some() {
+            txt += "  (past the range)";
+        }
+        let w = ui.measure(&txt) + 12 * s;
+        let h = ui.m.text_h() + 6 * s;
+        let x = (x_of(t) - w / 2).clamp(r.x, (r.right() - w).max(r.x));
+        let br = Rect::new(x, r.bottom() + s, w, h);
+        ui.c.fill_round_rect(br, h / 2, with_alpha(th.dark_ink, 225));
+        ui.text_center(br, &txt, 0xFFFF_FFFF);
+    }
+    ui.tip(
+        r,
+        if win.is_some() {
+            "Drag through the clip. It stops at the range's ends (the orange locks): hold Alt to go past them, it comes back inside when Alt is let go. Snaps to markers, Socials and areas"
+        } else {
+            "Drag through the clip. Snaps to markers, Socials and areas (Alt: no snapping). Range (below) keeps tracking to a Social, an area or between two markers"
+        },
+    );
+}
+
+/// What the Range card offers on clip `base`: (range, name, what it does).
+/// "Between markers" is `Marks(0, 0)` until two are picked.
+fn range_choices(ed: &Editor, base: Option<&Clip>) -> Vec<(Option<TrackRange>, String, String)> {
+    let over = |a: f64, z: f64| base.is_none_or(|b| z > b.start + 1e-3 && a < b.end() - 1e-3);
+    let mut v: Vec<(Option<TrackRange>, String, String)> = vec![(None, "Whole clip".into(), "Tracking and the framing go over the whole clip".into())];
+    for q in ed.shots.iter().filter(|q| over(q.start, q.end)) {
+        v.push((Some(TrackRange::Social(q.id)), q.name.clone(), "From the Social's in to its out: tracking stays inside it and the framing eases in and out at its ends (keys outside it stay)".into()));
+    }
+    for q in ed.areas.iter().filter(|q| q.id != 0 && over(q.start, q.end)) {
+        v.push((Some(TrackRange::Area(q.id)), super::track::area_name(q, ed), "From the area's start to its end".into()));
+    }
+    v.push((Some(TrackRange::Marks(0, 0)), "Between markers".into(), "From one marker or chapter to another (pick them below); moving a marker moves the range".into()));
+    v
+}
+
+/// Markers and chapters a range can run between: (id, "name  timecode").
+fn range_marks(ed: &Editor) -> Vec<(u64, String)> {
+    use super::editor::MarkerKind;
+    ed.markers
+        .iter()
+        .filter(|m| m.id != 0 && matches!(m.kind, MarkerKind::Editor | MarkerKind::Chapter))
+        .map(|m| (m.id, format!("{}  {}", if m.name.is_empty() { m.kind.label() } else { &m.name }, super::editor::timecode(m.t, ed.fps))))
+        .collect()
+}
+
+/// Range: where tracking and the framing keep to (a Social, an area, or
+/// between two markers / chapters), what it covers, or why it can't be used.
+fn card_range(ui: &mut Ui, ed: &mut Editor, body: Rect, base: Option<&Clip>, out: &mut Vec<Action>) {
+    let th = ui.th;
+    let s = ui.s();
+    let rh = ui.m.row_h;
+    let step = rh + 6 * s;
+    let lw = label_col(ui, Card::Range, false);
+    let t = ed.program.position;
+    let cur = ed.panel_range(base.map(|b| b.id));
+    let mut y = body.y;
+    let choices = range_choices(ed, base);
+    let marks = range_marks(ed);
+    {
+        let x = row_label(ui, body, lw, y, "Keep to");
+        let names: Vec<&str> = choices.iter().map(|c| c.1.as_str()).collect();
+        let tips: Vec<&str> = choices.iter().map(|c| c.2.as_str()).collect();
+        let on: Vec<bool> = choices.iter().map(|c| !matches!(c.0, Some(TrackRange::Marks(..))) || marks.len() >= 2).collect();
+        let at = match cur {
+            Some(TrackRange::Marks(..)) => choices.len() - 1,
+            c => choices.iter().position(|q| q.0 == c).unwrap_or(0),
+        };
+        // (A range on something not over this clip shows by its name.)
+        let face = (cur.is_some() && at == 0).then(|| cur.map(|r| ed.range_name(r))).flatten();
+        let sw = crate::ui::form::select_w(ui, face.as_deref().unwrap_or(names[at]), (body.right() - x).max(40 * s).min(220 * s));
+        if let Some(i) = crate::ui::form::select_face(ui, id("trk-range"), Rect::new(x, y, sw, rh), face.as_deref(), &names, &tips, at, &on) {
+            let pick = match choices[i].0 {
+                // Between markers: the ones either side of the playhead to start with.
+                Some(TrackRange::Marks(..)) => {
+                    let ts: Vec<(u64, f64)> = marks.iter().filter_map(|(mid, _)| ed.markers.iter().find(|m| m.id == *mid).map(|m| (m.id, m.t))).collect();
+                    let k = ts.iter().rposition(|m| m.1 <= t + 1e-6).unwrap_or(0).min(ts.len().saturating_sub(2));
+                    (ts.len() >= 2).then(|| TrackRange::Marks(ts[k].0, ts[k + 1].0))
+                }
+                r => r,
+            };
+            // (A Social picked here is the one the export picks too.)
+            if let Some(TrackRange::Social(sid)) = pick {
+                ed.shot_sel = Some(sid);
+            }
+            let msg = ed.set_track_range(pick, t);
+            if !msg.is_empty() {
+                out.push(Action::Notify(msg));
+            }
+        }
+    }
+    y += step;
+    if let Some(TrackRange::Marks(a, z)) = cur {
+        let names: Vec<&str> = marks.iter().map(|m| m.1.as_str()).collect();
+        for (k, (label, mine, other)) in [("From", a, z), ("To", z, a)].into_iter().enumerate() {
+            let x = row_label(ui, body, lw, y, label);
+            let at = marks.iter().position(|m| m.0 == mine);
+            let on: Vec<bool> = marks.iter().map(|m| m.0 != other).collect();
+            let face = if at.is_none() { Some("(gone: pick one)") } else { None };
+            let sw = crate::ui::form::select_w(ui, at.map_or("(gone: pick one)", |i| names[i]), (body.right() - x).max(40 * s).min(220 * s));
+            if let Some(i) = crate::ui::form::select_face(ui, id_n("trk-rmark", k), Rect::new(x, y, sw, rh), face, &names, &[], at.unwrap_or(0), &on) {
+                let r = if k == 0 { TrackRange::Marks(marks[i].0, z) } else { TrackRange::Marks(a, marks[i].0) };
+                let msg = ed.set_track_range(Some(r), t);
+                if !msg.is_empty() {
+                    out.push(Action::Notify(msg));
+                }
+            }
+            y += step;
+        }
+    }
+    // What it covers (or why it can't be used).
+    let (note, col) = match (cur, base) {
+        (None, _) => ("Alt lets the scrubber past a range".to_string(), th.text_faint),
+        (Some(r), _) if ed.range_times(r).is_none() => (
+            match r {
+                TrackRange::Social(_) => "Its Social is gone: pick another".to_string(),
+                TrackRange::Area(_) => "Its area is gone: pick another".to_string(),
+                TrackRange::Marks(..) => "A marker it used is gone: pick another".to_string(),
+            },
+            th.caution_text,
+        ),
+        (Some(r), Some(b)) if ed.range_on(b, Some(r)).is_none() => ("It doesn't cover this clip".to_string(), th.caution_text),
+        (Some(r), _) => {
+            let (a, z) = ed.range_times(r).unwrap_or_default();
+            (format!("{} to {} ({:.1} s)", super::editor::timecode(a, ed.fps), super::editor::timecode(z, ed.fps), z - a), th.text_dim)
+        }
+    };
+    ui.text_left(Rect::new(body.x, y, body.w, rh), &crate::gfx::font::ellipsize(&note, body.w, s), col);
 }
 
 /// The four steps, done ones ticked, the one to do now ringed, and what to do there.
@@ -780,26 +1044,6 @@ fn card_follow(ui: &mut Ui, ed: &mut Editor, body: Rect, base: Option<&Clip>, ou
         out.push(Action::Notify("Subject removed".into()));
     }
     y += step;
-    // Source: the selected clip, or a Social (its range): Vertical / Zoom write blue keys.
-    {
-        let x = row_label(ui, body, lw, y, "Source");
-        let mut labels: Vec<String> = vec!["Selected clip".into()];
-        let mut tips: Vec<String> = vec!["Track on the selected video clip. Vertical / Zoom still write blue social keys (normal export ignores them)".into()];
-        let mut ids: Vec<Option<u64>> = vec![None];
-        for sh in &ed.shots {
-            labels.push(sh.name.clone());
-            tips.push("Track for this Social: blue keys only inside it; export that Social to use them. Normal export is unchanged".into());
-            ids.push(Some(sh.id));
-        }
-        let cur = ids.iter().position(|id| *id == ed.shot_sel).unwrap_or(0);
-        let label_refs: Vec<&str> = labels.iter().map(|s| s.as_str()).collect();
-        let tip_refs: Vec<&str> = tips.iter().map(|s| s.as_str()).collect();
-        let sw = crate::ui::form::select_w(ui, label_refs[cur], (body.right() - x).max(40 * s).min(180 * s));
-        if let Some(i) = crate::ui::form::select_tips(ui, id("trk-src"), Rect::new(x, y, sw, rh), &label_refs, &tip_refs, cur, &[]) {
-            ed.shot_sel = ids[i];
-        }
-    }
-    y += step;
     // What it drives (Vertical / Zoom first for shorts). A feel to suit comes with it.
     {
         let x = row_label(ui, body, lw, y, "Drives");
@@ -874,24 +1118,29 @@ fn card_framing(ui: &mut Ui, ed: &mut Editor, body: Rect, base: Option<&Clip>, p
             let st = if v + d as f32 * 0.05 > 1.0 { 0.5 } else { 0.1 };
             (((v + d as f32 * st) * 10.0).round() / 10.0).clamp(0.0, 3.0)
         };
-        let tip_in = "How long the framing takes to glide in from the picture before it (the whole picture, or the framing it follows on from): no cut into a zoom";
+        let tip_in = "How long the framing takes to glide in from the picture before it (the whole picture, or the framing it follows on from): no cut into a zoom. Lock on at start (below) skips it";
+        let lock = ed.track_set.lock_on;
+        let in_txt = if lock { "locks on".to_string() } else { show(ed.track_set.ease_in) };
+        let in_col = if lock { th.text_faint } else { th.text };
         let tip_out = "How long it takes to glide back out to the picture after it at the framing's end";
         let (d0, d1) = if narrow {
-            let d0 = stepper(ui, "trk-ein", x, y, &show(ed.track_set.ease_in), th.text, tip_in);
+            let d0 = stepper(ui, "trk-ein", x, y, &in_txt, in_col, tip_in);
             y += step;
             let x = row_label(ui, body, lw, y, "Ease out");
             (d0, stepper(ui, "trk-eout", x, y, &show(ed.track_set.ease_out), th.text, tip_out))
         } else {
             let iw = ui.measure("in") + 4 * s;
             ui.text_left(Rect::new(x, y, iw, rh), "in", th.text_dim);
-            let d0 = stepper(ui, "trk-ein", x + iw + 2 * s, y, &show(ed.track_set.ease_in), th.text, tip_in);
+            let d0 = stepper(ui, "trk-ein", x + iw + 2 * s, y, &in_txt, in_col, tip_in);
             let ox = x + iw + 2 * s + stepper_w(ui) + 8 * s;
             let ow = ui.measure("out") + 4 * s;
             ui.text_left(Rect::new(ox, y, ow, rh), "out", th.text_dim);
             (d0, stepper(ui, "trk-eout", ox + ow + 2 * s, y, &show(ed.track_set.ease_out), th.text, tip_out))
         };
         if d0 != 0 {
-            ed.track_set.ease_in = bump(ed.track_set.ease_in, d0);
+            // (Easing again after locking on: from where it was.)
+            ed.track_set.ease_in = if lock && d0 > 0 { ed.track_set.ease_in.max(0.1) } else { bump(ed.track_set.ease_in, d0) };
+            ed.track_set.lock_on = ed.track_set.ease_in <= 0.0;
         }
         if d1 != 0 {
             ed.track_set.ease_out = bump(ed.track_set.ease_out, d1);
@@ -926,8 +1175,18 @@ fn card_framing(ui: &mut Ui, ed: &mut Editor, body: Rect, base: Option<&Clip>, p
         }
         y += step;
     }
-    // Lead room; writing as it changes.
+    // Lock on at start; lead room; writing as it changes.
     let cw = |ui: &Ui, t: &str| (ui.measure(t) + rh + 16 * s).min(body.w);
+    let mut lock = ed.track_set.lock_on;
+    let kb = Rect::new(body.x, y, cw(ui, "Lock on at start"), rh);
+    ui.tip(kb, "On: the framing starts right on the subject. Off: it starts from the plain picture (no zoom, nothing moved; a keyframe of its own you can delete) and glides onto the subject over Ease in");
+    if ui.checkbox(id("trk-lock"), kb, "Lock on at start", &mut lock) {
+        ed.track_set.lock_on = lock;
+        if !lock && ed.track_set.ease_in <= 0.0 {
+            ed.track_set.ease_in = super::track::EASE;
+        }
+    }
+    y += step;
     let mut lead = ed.track_set.lead;
     let lb = Rect::new(body.x, y, cw(ui, "Lead room"), rh);
     ui.tip(lb, "Leave room ahead of a moving subject: the frame leads the way it goes, like a camera operator would");

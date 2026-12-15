@@ -243,7 +243,7 @@ pub fn cut_removed_words(ed: &mut super::editor::Editor, i: usize, text: String)
         all_known = true;
     }
     let count = add.len();
-    let mk = |(a, b, label): (f64, f64, String), cut: bool| Area { start: a, end: b, remove: cut, kind: if cut { MarkKind::Cut } else { MarkKind::Review }, label, edited: true, tr: None };
+    let mk = |(a, b, label): (f64, f64, String), cut: bool| Area { id: 0, start: a, end: b, remove: cut, kind: if cut { MarkKind::Cut } else { MarkKind::Review }, label, edited: true, tr: None };
     ed.record_edit("Cut words by text");
     ed.captions[i].text = text;
     ed.captions[i].check = false;
@@ -366,16 +366,16 @@ impl Editor {
         let fps = self.fps;
         for (i, j) in &retakes {
             let c = &self.captions[*i];
-            add.push(Area { start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: format!("Retake (said again at {})", super::editor::timecode(self.captions[*j].start, fps)), edited: true, tr: None });
+            add.push(Area { id: 0, start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: format!("Retake (said again at {})", super::editor::timecode(self.captions[*j].start, fps)), edited: true, tr: None });
         }
         // The "let me try that again" line itself goes too.
         for i in &phrase_lines {
             let c = &self.captions[*i];
-            add.push(Area { start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: "Retake (asked for again)".into(), edited: true, tr: None });
+            add.push(Area { id: 0, start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: "Retake (asked for again)".into(), edited: true, tr: None });
         }
         for i in &foul {
             let c = &self.captions[*i];
-            add.push(Area { start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: "Foul word".into(), edited: true, tr: None });
+            add.push(Area { id: 0, start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: "Foul word".into(), edited: true, tr: None });
         }
         // Not twice.
         add.retain(|q| !self.areas.iter().any(|o| (o.start - q.start).abs() < 1e-3 && (o.end - q.end).abs() < 1e-3 && o.label == q.label));
@@ -399,7 +399,7 @@ impl Editor {
         let lists = word_lists();
         let exact = !self.words.is_empty();
         let mut add: Vec<Area> = Vec::new();
-        let mk = |a: f64, b: f64, label: String| Area { start: a, end: b, remove: exact, kind: if exact { MarkKind::Cut } else { MarkKind::Review }, label, edited: true, tr: None };
+        let mk = |a: f64, b: f64, label: String| Area { id: 0, start: a, end: b, remove: exact, kind: if exact { MarkKind::Cut } else { MarkKind::Review }, label, edited: true, tr: None };
         // Each word's time: the recogniser's, else shared out over its line by length.
         let words: Vec<(f64, f64, String)> = if exact {
             self.words.iter().map(|w| (w.start, w.end, w.text.clone())).collect()
@@ -2273,7 +2273,7 @@ Second <00:05.000>line
             Caption { start: 3.0, end: 3.5, text: "inside the cut".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
             Caption { start: 6.0, end: 7.0, text: "b".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
         ];
-        e.areas.push(super::super::editor::areas::Area { start: 2.5, end: 4.5, remove: true, kind: super::super::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        e.areas.push(super::super::editor::areas::Area { id: 0, start: 2.5, end: 4.5, remove: true, kind: super::super::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
         let p = e.played_captions();
         assert_eq!(p.len(), 2);
         assert_eq!((p[1].start, p[1].end), (4.0, 5.0));

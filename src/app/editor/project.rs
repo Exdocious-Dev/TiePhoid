@@ -470,6 +470,10 @@ impl Editor {
                 Some(a) => r.f("from", a),
                 None => r,
             };
+            let r = match q.range {
+                Some(g) => r.s("range", &g.to_text()),
+                None => r,
+            };
             let r = match q.span.1 {
                 Some(b) => r.f("until", b),
                 None => r,
@@ -683,6 +687,7 @@ impl Editor {
         for (rec, list) in [("area", &self.areas), ("invalid", &self.invalid)] {
             for q in list {
                 Rec::new(&mut o, rec)
+                    .f("id", q.id)
                     .f("start", q.start)
                     .f("end", q.end)
                     .f("remove", q.remove as u8)
@@ -694,7 +699,7 @@ impl Editor {
             }
         }
         for mk in &self.markers {
-            Rec::new(&mut o, "marker").f("t", mk.t).s("name", &mk.name).s("kind", mk.kind.id()).end();
+            Rec::new(&mut o, "marker").f("id", mk.id).f("t", mk.t).s("name", &mk.name).s("kind", mk.kind.id()).end();
         }
         let mut r = Rec::new(&mut o, "marks");
         if let Some(i) = self.mark_in {
@@ -813,7 +818,7 @@ impl Editor {
                     max_id = max_id.max(id);
                     let v: Vec<f32> = f.s("at").split(':').filter_map(|x| x.parse().ok()).collect();
                     let at = if v.len() == 4 { (v[0], v[1], v[2], v[3]) } else { (0.5, 0.5, 0.1, 0.1) };
-                    let mut q = crate::app::track::Subject { id, clip: f.u64("clip", 0), name: f.s("name"), point: f.b("point", false), at, t0: f.f64("t0", 0.0), path: Vec::new(), span: (f.opt("from"), f.opt("until")) };
+                    let mut q = crate::app::track::Subject { id, clip: f.u64("clip", 0), name: f.s("name"), point: f.b("point", false), at, t0: f.f64("t0", 0.0), path: Vec::new(), span: (f.opt("from"), f.opt("until")), range: super::super::track::TrackRange::from_text(&f.s("range")) };
                     q.set_path_text(&f.s("path"));
                     fresh.subject_sel = id;
                     fresh.subjects.push(q);
@@ -981,7 +986,7 @@ impl Editor {
                         }
                     }
                 }
-                "marker" => fresh.markers.push(Marker { t: f.f64("t", 0.0).max(0.0), name: f.s("name"), kind: super::ops::MarkerKind::from_id(&f.s("kind")) }),
+                "marker" => fresh.markers.push(Marker { id: f.u64("id", 0), t: f.f64("t", 0.0).max(0.0), name: f.s("name"), kind: super::ops::MarkerKind::from_id(&f.s("kind")) }),
                 "episode" => {
                     fresh.episode = Some(crate::app::office::EpisodeInfo { office: f.s("office"), season: f.u64("season", 1) as u32, episode: f.u64("episode", 0) as u32, title: f.s("title") })
                 }
@@ -1035,7 +1040,7 @@ impl Editor {
                 "area" | "invalid" => {
                     let (a, b) = (f.f64("start", 0.0).max(0.0), f.f64("end", 0.0));
                     if let (Some(kind), true) = (super::areas::MarkKind::from_id(&f.s("kind")), b > a) {
-                        let q = super::areas::Area { start: a, end: b, remove: f.b("remove", true), kind, label: f.s("label"), edited: f.b("edited", false), tr: f.get("tr").and_then(|v| parse_tr(&unesc(v))) };
+                        let q = super::areas::Area { id: f.u64("id", 0), start: a, end: b, remove: f.b("remove", true), kind, label: f.s("label"), edited: f.b("edited", false), tr: f.get("tr").and_then(|v| parse_tr(&unesc(v))) };
                         if rec == "area" {
                             fresh.areas.push(q);
                         } else {
@@ -1111,7 +1116,10 @@ impl Editor {
             fresh.add_track(TrackKind::Audio, "Main");
         }
         fresh.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
+        max_id = fresh.markers.iter().map(|m| m.id).chain(fresh.areas.iter().chain(&fresh.invalid).map(|a| a.id)).fold(max_id, u64::max);
         fresh.next_id = max_id; // the last id handed out; new_id() goes above it
+        // (Projects from before markers and areas had numbers get them now.)
+        fresh.ensure_mark_ids();
         let ids: Vec<u64> = fresh.media.iter().map(|m| m.id).collect();
         for id in ids {
             fresh.request_audio(id);

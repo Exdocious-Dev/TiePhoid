@@ -912,7 +912,7 @@ mod tests {
         e.add_caption(8.0, "over a");
         e.add_caption(13.0, "over b");
         e.tracks[v.track].fx.push(FxRegion::new("grade", 13.0, 1.0, RegionFx::Video(Default::default())));
-        e.markers.push(crate::app::editor::Marker { t: 11.0, name: String::new(), kind: Default::default() });
+        e.markers.push(crate::app::editor::Marker { id: 0, t: 11.0, name: String::new(), kind: Default::default() });
         e.mark_in = Some(12.0);
         e.mark_out = Some(14.0);
         e.titles.push(Title { start: 13.0, end: 14.0, design: super::super::design::builtin_presets()[0].clone() });

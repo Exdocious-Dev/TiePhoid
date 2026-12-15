@@ -683,6 +683,11 @@ pub struct Editor {
     pub track_live: bool,
     pub track_seen: Option<(super::track::TrackSettings, f32, f32, u8, bool)>,
     pub track_ease_drag: Option<u8>,
+    /// The range the next subject boxed keeps to (the panel's subject has its own).
+    pub track_range: Option<super::track::TrackRange>,
+    /// The panel's scrubber was taken past the range with Alt held: it goes
+    /// back inside when Alt is let go.
+    pub track_free: bool,
     /// A clip being reframed for vertical.
     pub reframe: Option<super::reframe::ReframeJob>,
     /// A colour match being worked out (Match colours).
@@ -1059,6 +1064,8 @@ impl Default for Editor {
             track_live: true,
             track_seen: None,
             track_ease_drag: None,
+            track_range: None,
+            track_free: false,
             multicam: Vec::new(),
             compounds: Vec::new(),
             multicam_view: false,
@@ -1286,6 +1293,38 @@ impl Editor {
     pub(crate) fn new_id(&mut self) -> u64 {
         self.next_id += 1;
         self.next_id
+    }
+
+    /// Gives every marker and area a number of its own: new ones (made with
+    /// 0), ones from older projects, and copies that share one. Tracking
+    /// ranges refer to them by it. Cheap when nothing needs a number.
+    pub fn ensure_mark_ids(&mut self) {
+        let mut ids: Vec<u64> = self.markers.iter().map(|m| m.id).chain(self.areas.iter().chain(&self.invalid).map(|a| a.id)).collect();
+        ids.sort_unstable();
+        let n = ids.len();
+        ids.dedup();
+        if ids.len() == n && ids.first().is_none_or(|&f| f != 0) {
+            return;
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut fresh = Vec::new();
+        for (k, id) in self.markers.iter().map(|m| m.id).chain(self.areas.iter().chain(&self.invalid).map(|a| a.id)).enumerate() {
+            if id == 0 || !seen.insert(id) {
+                fresh.push(k);
+            }
+        }
+        let nm = self.markers.len();
+        let na = self.areas.len();
+        for k in fresh {
+            let id = self.new_id();
+            if k < nm {
+                self.markers[k].id = id;
+            } else if k < nm + na {
+                self.areas[k - nm].id = id;
+            } else {
+                self.invalid[k - nm - na].id = id;
+            }
+        }
     }
 
     // ----- transport -------------------------------------------------------

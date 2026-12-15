@@ -839,7 +839,7 @@ pub const BUILTIN: [&str; 8] = ["Editing", "Colour", "Subtitles", "Tracking", "S
 pub fn builtin_about(name: &str) -> &'static str {
     match name {
         "Editing" => "everything for cutting: media, preview, inspector, tools, timeline and mixer",
-        "Colour" => "the picture big, looks and colour beside it, the timeline below; captions and areas out of the way",
+"Colour" => "the picture as big as it gets, the Inspector and looks / colour side by side at its left, the timeline below at full width; captions and areas out of the way",
         "Subtitles" => "the preview and the Transcript side by side, the timeline with only its Captions lane",
         "Tracking" => "Subject / tracking big (its own picture, the framing's curve, its settings), the edit's preview and the Inspector beside it",
         "Social clipping" => "areas, highlights and the transcript to find moments, the preview, socials on the timeline",
@@ -998,16 +998,15 @@ impl Dock {
         match name {
             "Editing" => Some(Dock { lanes: Some([true; 4]), fx_tab: Some(0), ..Dock::default() }),
             "Colour" => {
-                // The picture as big as it gets with looks and colour (Effects)
-                // beside it, the clip's settings and history stacked right.
+                // The picture as big as it gets (nothing at its right), the
+                // Inspector and looks / colour (Effects) side by side at its
+                // left, the timeline at full width below (the user's layout).
                 let mut d = Dock::empty();
-                d.put(Slot::Left, &[PanelId::Effects, PanelId::MediaLibrary]);
+                d.put_parts(Slot::Left, true, &[(&[PanelId::Inspector], 0.358), (&[PanelId::Effects, PanelId::MediaLibrary], 0.642)]);
                 d.put(Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview]);
-                d.put_parts(Slot::Right, false, &[(&[PanelId::Inspector], 0.68), (&[PanelId::History], 0.32)]);
-                d.put(Slot::BottomLeft, &[PanelId::Tools]);
                 d.put(Slot::BottomCenter, &[PanelId::Timeline]);
-                d.weights = [0.24, 0.52, 0.24, 0.12, 0.88, 0.16];
-                d.upper_frac = 0.7;
+                d.weights = [0.3217, 0.4383, 0.24, 0.1106, 0.8894, 0.16];
+                d.upper_frac = 0.678;
                 d.lanes = Some([false, false, false, false]);
                 d.fx_tab = Some(1);
                 Some(d)

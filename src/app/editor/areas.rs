@@ -52,6 +52,9 @@ impl MarkKind {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Area {
+    /// Its own number, never reused in the project (ranges refer to it; 0
+    /// until [`Editor::ensure_mark_ids`] gives it one).
+    pub id: u64,
     pub start: f64,
     pub end: f64,
     /// Flag closed: cut (on playback and export now, for good on Finish).
@@ -543,7 +546,7 @@ impl Editor {
             return None;
         }
         self.begin_edit(&format!("Flag {}", kind.what()));
-        self.areas.push(Area { start: a, end: b, remove, kind, label: label.trim().to_string(), edited: true, tr: None });
+        self.areas.push(Area { id: 0, start: a, end: b, remove, kind, label: label.trim().to_string(), edited: true, tr: None });
         let i = self.areas.len() - 1;
         self.merge_areas(i);
         self.areas.sort_by(|x, y| x.start.total_cmp(&y.start));
@@ -1026,8 +1029,8 @@ mod tests {
     fn played_version_follows_closed_flags() {
         let mut e = Editor::default();
         e.clips = vec![clip(1, 1, 0.0, 10.0, 7)];
-        e.areas.push(Area { start: 2.0, end: 4.0, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
-        e.areas.push(Area { start: 6.0, end: 7.0, remove: false, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
+        e.areas.push(Area { id: 0, start: 2.0, end: 4.0, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
+        e.areas.push(Area { id: 0, start: 6.0, end: 7.0, remove: false, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
         let p = e.played_clips();
         assert_eq!(p.iter().map(|c| c.dur).sum::<f64>(), 8.0, "only the closed flag is left out");
         assert_eq!(e.clips.len(), 1, "the edit itself is untouched");
@@ -1039,10 +1042,10 @@ mod tests {
     fn finish_cuts_closed_and_clears_open_of_the_ticked_kinds() {
         let mut e = Editor::default();
         e.clips = vec![clip(1, 1, 0.0, 10.0, 7)];
-        e.markers.push(super::super::Marker { t: 8.0, name: "m".into(), kind: Default::default() });
-        e.areas.push(Area { start: 2.0, end: 4.0, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
-        e.areas.push(Area { start: 5.0, end: 5.5, remove: false, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
-        e.areas.push(Area { start: 6.0, end: 7.0, remove: false, kind: MarkKind::Review, label: "Sam".into(), edited: true, tr: None });
+        e.markers.push(super::super::Marker { id: 0, t: 8.0, name: "m".into(), kind: Default::default() });
+        e.areas.push(Area { id: 0, start: 2.0, end: 4.0, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
+        e.areas.push(Area { id: 0, start: 5.0, end: 5.5, remove: false, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
+        e.areas.push(Area { id: 0, start: 6.0, end: 7.0, remove: false, kind: MarkKind::Review, label: "Sam".into(), edited: true, tr: None });
         // Recommendations unticked: they stay (moved along with the cut).
         e.finish_kinds = [true, true, false, false];
         let f = e.finish_areas(None);
@@ -1083,7 +1086,7 @@ mod tests {
         let free = e.add_track(super::super::TrackKind::Audio, "Rain");
         e.tracks[free].follow = super::super::Follow::Never;
         e.clips = vec![clip(1, free, 4.0, 2.0, 7)];
-        e.areas.push(Area { start: 2.0, end: 3.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        e.areas.push(Area { id: 0, start: 2.0, end: 3.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
         assert_eq!(e.to_play(e.fold(free).edit(4.0)).round(), e.played_clips()[0].start);
         e.areas[0].remove = false;
         assert_eq!(e.fold(free).edit(4.0), 4.0, "an open area tears nothing");
@@ -1103,7 +1106,7 @@ mod tests {
             e.tracks[t].levels.push((6.0, 0.5));
             e.tracks[t].fx.push(crate::app::fxregion::FxRegion::new("x", 5.0, 2.0, crate::app::fxregion::RegionFx::Audio(Default::default())));
         }
-        e.areas.push(Area { start: 2.0, end: 4.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        e.areas.push(Area { id: 0, start: 2.0, end: 4.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
         let of = |e: &Editor| (e.track_mixes(true).iter().map(|m| (m.points.clone(), m.ducks.iter().map(|d| (d.start, d.end)).collect::<Vec<_>>())).collect::<Vec<_>>(), e.played_regions().iter().map(|r| r.iter().map(|g| (g.start, g.end)).collect::<Vec<_>>()).collect::<Vec<_>>());
         let before = of(&e);
         e.finish_areas(None);
@@ -1114,9 +1117,9 @@ mod tests {
     fn confirm_quiet_also_clears_the_kept_ones() {
         let mut e = Editor::default();
         e.clips = vec![clip(1, 1, 0.0, 10.0, 7)];
-        e.areas.push(Area { start: 2.0, end: 4.0, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
-        e.areas.push(Area { start: 5.0, end: 5.5, remove: false, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
-        e.areas.push(Area { start: 6.0, end: 7.0, remove: false, kind: MarkKind::Review, label: String::new(), edited: true, tr: None });
+        e.areas.push(Area { id: 0, start: 2.0, end: 4.0, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
+        e.areas.push(Area { id: 0, start: 5.0, end: 5.5, remove: false, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
+        e.areas.push(Area { id: 0, start: 6.0, end: 7.0, remove: false, kind: MarkKind::Review, label: String::new(), edited: true, tr: None });
         let f = e.confirm_quiet();
         assert_eq!((f.cuts, f.dismissed), (1, 1));
         assert_eq!(e.areas.len(), 1, "only the recommendation is left");
@@ -1127,7 +1130,7 @@ mod tests {
     fn smooth_cuts_put_transitions_on_the_joins() {
         let mut e = Editor::default();
         e.clips = vec![clip(1, 1, 0.0, 10.0, 7)];
-        e.areas.push(Area { start: 2.0, end: 4.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        e.areas.push(Area { id: 0, start: 2.0, end: 4.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
         e.smooth.enabled = true;
         e.smooth.kind = "wipe_left".into();
         let p = e.played_clips();
@@ -1227,7 +1230,7 @@ mod tests {
         let mut e = Editor::default();
         e.clips = vec![clip(1, 1, 0.0, 10.0, 7)];
         let tr = Transition { kind: "wind_left".into(), dur: 0.8, sound: Some("Whoosh.wav".into()), sound_db: -3.0, align: 0, auto: 0 };
-        e.areas.push(Area { start: 2.0, end: 4.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: Some(tr.clone()) });
+        e.areas.push(Area { id: 0, start: 2.0, end: 4.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: Some(tr.clone()) });
         // Plays with it (no "Add transitions to the cuts" needed)...
         let p = e.played_clips();
         assert_eq!(p.iter().find(|c| (c.start - 2.0).abs() < 1e-9).unwrap().tin.as_ref(), Some(&tr));
@@ -1240,7 +1243,7 @@ mod tests {
     #[test]
     fn a_recheck_keeps_your_choices() {
         let mut e = Editor::default();
-        let q = |a: f64, b: f64| Area { start: a, end: b, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None };
+        let q = |a: f64, b: f64| Area { id: 0, start: a, end: b, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None };
         e.set_quiet_result(vec![q(1.0, 3.0), q(5.0, 8.0), q(10.0, 12.0)]);
         e.toggle_area(0); // kept
         e.delete_area(2); // not valid

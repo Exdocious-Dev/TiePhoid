@@ -54,6 +54,56 @@ pub struct Subject {
     /// Where a framing (Vertical / Zoom) by it starts and ends (source
     /// times; None: the path's own start / end). Start here / End here.
     pub span: (Option<f64>, Option<f64>),
+    /// The stretch of the timeline its tracking and framing keep to (None:
+    /// the whole clip). Refers to marks by their numbers, so it moves with them.
+    pub range: Option<TrackRange>,
+}
+
+/// Area `q` in words: "Cut area at 0:00:12:00 (note)".
+pub fn area_name(q: &super::editor::areas::Area, ed: &Editor) -> String {
+    let what = q.kind.what();
+    let mut c = what.chars();
+    let head = c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default();
+    let mut n = format!("{head} area at {}", ed.timecode(q.start));
+    if !q.label.trim().is_empty() {
+        n += &format!(" ({})", q.label.trim());
+    }
+    n
+}
+
+/// Where tracking and a framing may happen, by what marks it on the
+/// timeline: a Social from its in to its out, an area from its start to its
+/// end, or from one marker (or chapter) to another. Kept by the marks'
+/// numbers: moving a mark moves the range; deleting one lets it go.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackRange {
+    Social(u64),
+    Area(u64),
+    /// From marker to marker (either may come first on the timeline).
+    Marks(u64, u64),
+}
+
+impl TrackRange {
+    /// For the project file.
+    pub fn to_text(self) -> String {
+        match self {
+            TrackRange::Social(a) => format!("social:{a}"),
+            TrackRange::Area(a) => format!("area:{a}"),
+            TrackRange::Marks(a, b) => format!("marks:{a}:{b}"),
+        }
+    }
+
+    /// From [`TrackRange::to_text`] (None for anything else).
+    pub fn from_text(t: &str) -> Option<TrackRange> {
+        let v: Vec<&str> = t.split(':').collect();
+        let n = |i: usize| v.get(i).and_then(|x| x.parse::<u64>().ok()).filter(|&x| x > 0);
+        match v.first().copied()? {
+            "social" => Some(TrackRange::Social(n(1)?)),
+            "area" => Some(TrackRange::Area(n(1)?)),
+            "marks" => Some(TrackRange::Marks(n(1)?, n(2)?)),
+            _ => None,
+        }
+    }
 }
 
 /// A point's patch (shares of the picture's width / height): a small spot around it.
@@ -151,11 +201,25 @@ pub struct TrackSettings {
     pub clarity: u8,
     /// Leave room ahead of a moving subject (the frame leads the way it goes).
     pub lead: bool,
+    /// Lock straight onto the subject where the framing starts (no easing in
+    /// from the plain picture; `ease_in` is kept for when this is off).
+    pub lock_on: bool,
 }
+
+impl TrackSettings {
+    /// The easing in a framing gets now (none when locking straight on).
+    pub fn ease_in_now(&self) -> f32 {
+        if self.lock_on { 0.0 } else { self.ease_in }
+    }
+}
+
+/// Seconds a framing eases in and out by default: it starts from the plain
+/// picture (no zoom, nothing moved) and glides onto the subject.
+pub const EASE: f32 = 0.8;
 
 impl Default for TrackSettings {
     fn default() -> Self {
-        TrackSettings { smooth: 0.5, dead: 0.005, reach: REACH, size: false, rate: RATE as f32, turn: false, ease_in: 0.0, ease_out: 0.0, clarity: 1, lead: false }
+        TrackSettings { smooth: 0.5, dead: 0.005, reach: REACH, size: false, rate: RATE as f32, turn: false, ease_in: EASE, ease_out: EASE, clarity: 1, lead: false, lock_on: false }
     }
 }
 
@@ -212,12 +276,15 @@ pub struct FrameOpts {
     pub to_edit: bool,
     /// Only this stretch of the path (source times), the rest of its stretch let go.
     pub span: (Option<f64>, Option<f64>),
+    /// The range it keeps to (source times): keys outside it stay as they are
+    /// (e.g. another Social's framing on the same clip).
+    pub window: Option<(f64, f64)>,
 }
 
 impl FrameOpts {
     /// Straight onto the path: no easing, no clarity limit, blue keys.
     #[cfg(test)]
-    pub const RAW: FrameOpts = FrameOpts { ease_in: 0.0, ease_out: 0.0, max_enlarge: f32::INFINITY, lead: false, to_edit: false, span: (None, None) };
+    pub const RAW: FrameOpts = FrameOpts { ease_in: 0.0, ease_out: 0.0, max_enlarge: f32::INFINITY, lead: false, to_edit: false, span: (None, None), window: None };
 }
 
 /// How a clip's picture sits in a framing: `fit_scale` covers the window at
@@ -521,7 +588,9 @@ impl Editor {
         self.record_edit(if point { "Add a point to track" } else { "Add a subject to track" });
         let n = self.subjects.iter().filter(|s| s.clip == clip && s.point == point).count() + 1;
         let id = self.new_id();
-        self.subjects.push(Subject { id, clip, name: format!("{} {n}", if point { "Point" } else { "Subject" }), point, at, t0, path: Vec::new(), span: (None, None) });
+        // (A range picked before there was a subject is its range.)
+        let range = self.track_range;
+        self.subjects.push(Subject { id, clip, name: format!("{} {n}", if point { "Point" } else { "Subject" }), point, at, t0, path: Vec::new(), span: (None, None), range });
         self.subject_sel = id;
         id
     }
@@ -665,11 +734,23 @@ impl Editor {
             None => return "Drag a box around the subject (or click a point) on the tracking preview first".into(),
         };
         let t = if t >= b.start && t < b.end() { t } else { b.start };
+        // A range: tracking keeps inside it (from its edge when the playhead is outside).
+        let sub = self.subjects.iter().find(|s| s.id == sid).cloned();
+        let window = sub.as_ref().and_then(|s| self.subject_window(s));
+        let t = match window {
+            Some((a, z)) if z - a < 0.1 => return "The range doesn't cover enough of this clip: pick another range, or the whole clip".into(),
+            // (A box drawn outside the range is where the subject was then, not at the range's edge.)
+            Some((a, z)) if sub.as_ref().is_some_and(|s| s.path.is_empty() && !(a - 1e-3..=z + 1e-3).contains(&s.t0)) => {
+                return "The subject was boxed outside the range: box it again inside the range (the panel's scrubber keeps to it)".into()
+            }
+            Some((a, z)) => t.clamp(b.t_at(a), b.t_at(z) - 1e-3),
+            None => t,
+        };
         let (mode, target) = match self.drive_target(&b, t) {
             Ok(v) => v,
             Err(e) => return e,
         };
-        self.spawn_track(target, mode, &b, sid, t, backwards)
+        self.spawn_track_in(target, mode, &b, sid, t, backwards, window)
     }
 
     /// Applies the panel's subject's path again (without tracking) to what
@@ -678,7 +759,10 @@ impl Editor {
         let Some(b) = self.subject_base(t) else { return "Select a clip first".into() };
         let Some(s) = self.active_subject().filter(|s| s.clip == b.id && s.path.len() >= 2).cloned() else { return "Track the subject first (its path is what gets applied)".into() };
         match self.drive_target(&b, t) {
-            Ok((mode, target)) => self.apply_mode(mode, target, &s.path, s.span),
+            Ok((mode, target)) => {
+                let w = self.subject_window(&s);
+                self.apply_mode(mode, target, &s.path, s.span, w)
+            }
             Err(e) => e,
         }
     }
@@ -741,6 +825,12 @@ impl Editor {
     /// back to its start), from where the subject is at `t` (on its path, else
     /// where it was picked); the result drives `mode` on clip `target`.
     fn spawn_track(&mut self, target: u64, mode: TrackMode, src: &Clip, sid: u64, t: f64, backwards: bool) -> String {
+        self.spawn_track_in(target, mode, src, sid, t, backwards, None)
+    }
+
+    /// `spawn_track` kept inside `window` (source times).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_track_in(&mut self, target: u64, mode: TrackMode, src: &Clip, sid: u64, t: f64, backwards: bool, window: Option<(f64, f64)>) -> String {
         if self.tracking.is_some() {
             return "Something is already being tracked".into();
         }
@@ -748,10 +838,16 @@ impl Editor {
         let Some(m) = self.media_item(src.media) else { return String::new() };
         let Some(v) = m.info.video().cloned() else { return "That clip has no picture".into() };
         let s0 = src.src_at(t);
-        let (from, to) = if backwards { (src.in_point, s0) } else { (s0, src.src_end()) };
+        let (lo, hi) = window.map_or((src.in_point, src.src_end()), |(a, b)| (a.max(src.in_point), b.min(src.src_end())));
+        let (from, to) = if backwards { (lo, s0.min(hi)) } else { (s0.max(lo), hi) };
         let rate = self.track_set.rate.clamp(4.0, 60.0) as f64;
         if to - from < 2.0 / rate {
-            return if backwards { "The playhead is at the clip's start: nothing to track back to".into() } else { "Too little of the clip left to track".into() };
+            return match (backwards, window.is_some()) {
+                (true, true) => "The playhead is at the range's start: nothing to track back to".into(),
+                (false, true) => "The playhead is at the range's end: nothing left to track".into(),
+                (true, false) => "The playhead is at the clip's start: nothing to track back to".into(),
+                (false, false) => "Too little of the clip left to track".into(),
+            };
         }
         // Where it starts: on its path at the playhead if it was tracked there, else as picked.
         let (x, y, _, size) = if sub.path.is_empty() { (sub.at.0, sub.at.1, 1.0, 1.0) } else { sub.at_time(s0) };
@@ -845,14 +941,15 @@ impl Editor {
             return "Too little of the clip to track".into();
         }
         let lost = new.iter().filter(|q| q.sure < super::tracker::LOST).count();
-        let (full, span) = match self.subjects.iter_mut().find(|s| s.id == job.subject) {
+        let (full, span, window) = match self.subjects.iter_mut().find(|s| s.id == job.subject) {
             Some(s) => {
                 s.merge(&new);
-                (s.path.clone(), s.span)
+                let s = s.clone();
+                (s.path.clone(), s.span, self.subject_window(&s))
             }
-            None => (new, (None, None)),
+            None => (new, (None, None), None),
         };
-        let m = self.apply_mode(job.mode, job.clip, &full, span);
+        let m = self.apply_mode(job.mode, job.clip, &full, span, window);
         if lost > 0 { format!("{m} ({lost} looks unsure: shown red on the strip; fix them by dragging the subject there)") } else { m }
     }
 
@@ -918,13 +1015,15 @@ impl Editor {
             // A framing eases in from the one before by itself (the keys
             // before the playhead stay; it starts from where they leave it).
             let keep = self.track_set;
-            (self.track_set.ease_in, self.track_set.ease_out) = (ease as f32, 0.0);
-            let msg = self.apply_mode(mode, target, &from, (None, sub.span.1));
+            (self.track_set.ease_in, self.track_set.ease_out, self.track_set.lock_on) = (ease as f32, 0.0, false);
+            let w = self.subject_window(&sub);
+            let msg = self.apply_mode(mode, target, &from, (None, sub.span.1), w);
             self.track_set = keep;
             return format!("Switched to {} from the playhead: {msg}", sub.name);
         }
         let was = keyed(&before, t);
-        let msg = self.apply_mode(mode, target, &from, (None, None));
+        let w = self.subject_window(&sub);
+        let msg = self.apply_mode(mode, target, &from, (None, None), w);
         // Eased in from where it was (a whip from one subject to the next).
         if let Some(i) = self.clips.iter().position(|c| c.id == target) {
             let c = self.clips[i].clone();
@@ -951,15 +1050,16 @@ impl Editor {
     /// A framing (Frame) keeps to the subject's `span` and eases in and out
     /// by the panel's settings; overlays, masks and titles follow the span's
     /// part of the path.
-    pub fn apply_mode(&mut self, mode: TrackMode, target: u64, raw: &[TrackPt], span: (Option<f64>, Option<f64>)) -> String {
+    pub fn apply_mode(&mut self, mode: TrackMode, target: u64, raw: &[TrackPt], span: (Option<f64>, Option<f64>), window: Option<(f64, f64)>) -> String {
         if let TrackMode::Frame { kind, z0, z1 } = mode {
             let (path, sizes, _) = self.eased_path(raw);
-            let o = self.frame_opts(kind, span);
+            let o = self.frame_opts(kind, span, window);
             return self.apply_frame_with(target, &path, &sizes, kind, z0, z1, &o);
         }
-        let inside: Vec<TrackPt> = raw.iter().copied().filter(|q| span.0.is_none_or(|a| q.t >= a - 1e-6) && span.1.is_none_or(|b| q.t <= b + 1e-6)).collect();
+        let in_window = |s: f64| window.is_none_or(|(a, b)| s >= a - 1e-6 && s <= b + 1e-6);
+        let inside: Vec<TrackPt> = raw.iter().copied().filter(|q| in_window(q.t) && span.0.is_none_or(|a| q.t >= a - 1e-6) && span.1.is_none_or(|b| q.t <= b + 1e-6)).collect();
         if inside.len() < 2 {
-            return "Too little of the path between the start and end set (Start here / End here)".into();
+            return if window.is_some() { "Too little of the path inside the range and the start / end set".into() } else { "Too little of the path between the start and end set (Start here / End here)".into() };
         }
         let (path, sizes, turns) = self.eased_path(&inside);
         match mode {
@@ -1009,10 +1109,92 @@ impl Editor {
         Some(FrameGeom { kind, fit_scale, fit_w, fit_h, wv: view / seq, zmax })
     }
 
-    /// The panel's framing options for `kind` with a subject's `span`.
-    pub fn frame_opts(&self, kind: u8, span: (Option<f64>, Option<f64>)) -> FrameOpts {
+    /// The panel's framing options for `kind` with a subject's `span` and range `window`.
+    pub fn frame_opts(&self, kind: u8, span: (Option<f64>, Option<f64>), window: Option<(f64, f64)>) -> FrameOpts {
         let s = self.track_set;
-        FrameOpts { ease_in: s.ease_in, ease_out: s.ease_out, max_enlarge: clarity_limit(s.clarity, kind), lead: s.lead, to_edit: self.track_to_edit && kind == 2, span }
+        FrameOpts { ease_in: s.ease_in_now(), ease_out: s.ease_out, max_enlarge: clarity_limit(s.clarity, kind), lead: s.lead, to_edit: self.track_to_edit && kind == 2, span, window }
+    }
+
+    /// Range `r`'s stretch of the timeline (start, end), while what marks it is there.
+    pub fn range_times(&self, r: TrackRange) -> Option<(f64, f64)> {
+        let (a, b) = match r {
+            TrackRange::Social(id) => self.shots.iter().find(|s| s.id == id).map(|s| (s.start, s.end))?,
+            TrackRange::Area(id) => self.areas.iter().find(|q| q.id == id).map(|q| (q.start, q.end))?,
+            TrackRange::Marks(m, n) => {
+                let at = |id: u64| self.markers.iter().find(|k| k.id == id).map(|k| k.t);
+                let (a, b) = (at(m)?, at(n)?);
+                (a.min(b), a.max(b))
+            }
+        };
+        (b - a > 1e-3).then_some((a, b))
+    }
+
+    /// Range `r` in words: "Social 1", "Cut area at 0:00:12:00", "Intro to Marker 2".
+    pub fn range_name(&self, r: TrackRange) -> String {
+        let mark = |id: u64| self.markers.iter().find(|k| k.id == id).map_or_else(|| "(gone)".to_string(), |k| if k.name.is_empty() { k.kind.label().to_string() } else { k.name.clone() });
+        match r {
+            TrackRange::Social(id) => self.shots.iter().find(|s| s.id == id).map_or_else(|| "Social (gone)".into(), |s| s.name.clone()),
+            TrackRange::Area(id) => self.areas.iter().find(|q| q.id == id).map_or_else(|| "Area (gone)".into(), |q| area_name(q, self)),
+            TrackRange::Marks(a, b) => format!("{} to {}", mark(a), mark(b)),
+        }
+    }
+
+    /// The range the panel works in: its subject's (on clip `base`), else
+    /// the one picked before there was a subject.
+    pub fn panel_range(&self, base: Option<u64>) -> Option<TrackRange> {
+        match self.active_subject().filter(|s| Some(s.clip) == base) {
+            Some(s) => s.range,
+            None => self.track_range,
+        }
+    }
+
+    /// The panel's range on clip `c` (timeline start, end, inside the clip),
+    /// while what marks it is there and it overlaps the clip.
+    pub fn range_on(&self, c: &Clip, r: Option<TrackRange>) -> Option<(f64, f64)> {
+        let (a, b) = self.range_times(r?)?;
+        let (a, b) = (a.max(c.start), b.min(c.end()));
+        (b - a > 1e-3).then_some((a, b))
+    }
+
+    /// Subject `sub`'s range on its clip as source times. None: no range (or
+    /// its marks are gone); a range that misses the clip is an empty one.
+    pub fn subject_window(&self, sub: &Subject) -> Option<(f64, f64)> {
+        let r = sub.range?;
+        let c = self.clip(sub.clip)?;
+        let (a, b) = self.range_times(r)?;
+        let (a, b) = (a.clamp(c.start, c.end()), b.clamp(c.start, c.end()));
+        Some((c.src_at(a), c.src_at(b.max(a))))
+    }
+
+    /// Picks the range the panel's subject (and the next one boxed) keeps
+    /// to; a tracked framing is written again inside it. One undo step.
+    pub fn set_track_range(&mut self, r: Option<TrackRange>, t: f64) -> String {
+        self.track_range = r;
+        let base = self.subject_base(t).map(|b| b.id);
+        let sid = self.subject_sel;
+        let Some(sub) = self.subjects.iter().find(|s| s.id == sid && Some(s.clip) == base).cloned() else {
+            return match r {
+                Some(r) => format!("Range: {}. The subject boxed next keeps to it", self.range_name(r)),
+                None => "Range: the whole clip".into(),
+            };
+        };
+        if sub.range == r {
+            return String::new();
+        }
+        self.record_edit("Tracking range");
+        if let Some(q) = self.subjects.iter_mut().find(|q| q.id == sid) {
+            q.range = r;
+        }
+        let what = match r {
+            Some(r) => format!("Range: {}", self.range_name(r)),
+            None => "Range: the whole clip".into(),
+        };
+        if sub.path.len() >= 2 && self.track_live && matches!(self.track_drive, 2 | 4) {
+            let msg = self.apply_subject(t);
+            self.fold_last_edit();
+            return format!("{what}. {msg}");
+        }
+        what
     }
 
     /// A tracked path eased by the panel's settings: (time, x, y), sizes and turns.
@@ -1032,20 +1214,17 @@ impl Editor {
     #[allow(clippy::too_many_arguments)]
     pub fn frame_plan(&self, c: &Clip, path: &[(f64, f32, f32)], sizes: &[f32], kind: u8, z0: f32, z1: f32, o: &FrameOpts) -> Result<FramePlan, String> {
         let Some(g) = self.frame_geom(c, kind, o.max_enlarge) else { return Err("That clip has no picture".into()) };
-        // When a shot is the tracking source, only keys inside that span.
-        let shot = if o.to_edit { None } else { self.shot_sel.and_then(|sid| self.shots.iter().find(|s| s.id == sid)) };
+        // With a range (a Social, an area, between markers), only inside it:
+        // keys outside it stay as they are.
         let mut whole: Vec<((f64, f32, f32), f32)> = path
             .iter()
             .copied()
             .zip(sizes.iter().copied().chain(std::iter::repeat(1.0)))
-            .filter(|&((s, _, _), _)| {
-                let t = c.t_at(s);
-                shot.is_none_or(|sh| t >= sh.start - 1e-6 && t <= sh.end + 1e-6)
-            })
+            .filter(|&((s, _, _), _)| o.window.is_none_or(|(a, b)| s >= a - 1e-6 && s <= b + 1e-6))
             .collect();
         whole.sort_by(|p, q| p.0 .0.total_cmp(&q.0 .0));
         if whole.len() < 2 {
-            return Err("Too little of a path to frame by".into());
+            return Err(if o.window.is_some() { "Too little of the tracked path inside the range: track inside it (Track both ways keeps to it)".into() } else { "Too little of a path to frame by".into() });
         }
         let (lo, hi) = (whole[0].0 .0, whole[whole.len() - 1].0 .0);
         let (a0, b0) = (o.span.0.unwrap_or(f64::MIN), o.span.1.unwrap_or(f64::MAX));
@@ -1143,7 +1322,7 @@ impl Editor {
         }
         let c = self.clip(sub.clip)?;
         let (path, sizes, _) = self.eased_path(&sub.path);
-        self.frame_plan(c, &path, &sizes, kind, self.track_zoom, self.track_zoom_end, &self.frame_opts(kind, sub.span)).ok()
+        self.frame_plan(c, &path, &sizes, kind, self.track_zoom, self.track_zoom_end, &self.frame_opts(kind, sub.span, self.subject_window(sub))).ok()
     }
 
     /// Start here / End here: the panel's subject's framing starts (or ends)
@@ -1822,6 +2001,8 @@ mod tests {
         e.selected = vec![c.id];
         e.track_drive = 4;
         (e.track_zoom, e.track_zoom_end) = (1.5, 1.5);
+        // (No easing set: a mid-shot start brings its own.)
+        (e.track_set.ease_in, e.track_set.ease_out) = (0.0, 0.0);
         let a = e.pick_subject(c.id, c.in_point, (0.3, 0.5, 0.1, 0.1), false);
         e.subjects.iter_mut().find(|q| q.id == a).unwrap().path = pts(&(0..=96).map(|k| (c.in_point + k as f64 / 12.0, 0.3, 0.5)).collect::<Vec<_>>());
         assert!(e.apply_subject(c.start + 1.0).contains("keyframes"));
@@ -1893,5 +2074,151 @@ mod tests {
         assert_eq!(s.feel(), None, "tuned by hand");
         s.set_feel(3);
         assert_eq!((s.feel(), s.reach), (Some(3), 18));
+    }
+
+    /// A framing starts from the plain picture (no zoom, nothing moved: a key
+    /// of its own) and glides onto the subject; Lock on at start goes
+    /// straight onto it.
+    #[test]
+    fn a_framing_starts_plain_unless_it_locks_on() {
+        use super::super::compose::with_social_keys;
+        assert!(TrackSettings::default().ease_in > 0.0 && !TrackSettings::default().lock_on, "eased in by default");
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        e.selected = vec![c.id];
+        e.track_drive = 4;
+        (e.track_zoom, e.track_zoom_end) = (1.5, 1.5);
+        let a = e.pick_subject(c.id, c.in_point, (0.3, 0.5, 0.1, 0.1), false);
+        e.subjects.iter_mut().find(|q| q.id == a).unwrap().path = pts(&(0..=48).map(|k| (c.in_point + 1.0 + k as f64 / 12.0, 0.3, 0.5)).collect::<Vec<_>>());
+        e.apply_subject(c.start + 2.0);
+        let cl = e.clip(c.id).unwrap().clone();
+        let first = cl.social_keys.first().unwrap();
+        assert!((first.src - (c.in_point + 1.0)).abs() < 1e-6 && (first.scale - 1.0).abs() < 1e-4 && first.x.abs() < 1e-4 && first.y.abs() < 1e-4, "a plain start key: {first:?}");
+        let at = |cl: &Clip, t: f64| with_social_keys(true, || keyed(cl, c.start + t));
+        assert!((at(&cl, 3.0).scale - 1.5).abs() < 1e-3, "on the subject once eased in");
+        e.track_set.lock_on = true;
+        e.apply_subject(c.start + 2.0);
+        let cl = e.clip(c.id).unwrap().clone();
+        assert!((cl.social_keys[0].scale - 1.5).abs() < 1e-3, "locked straight on: {:?}", cl.social_keys[0]);
+    }
+
+    /// A range between two markers: tracking and the framing keep inside it
+    /// (keys outside stay), it moves with the markers, lets go when one is
+    /// deleted, and is saved with the project with the markers' numbers.
+    #[test]
+    fn a_range_keeps_the_framing_between_markers() {
+        use super::super::compose::with_social_keys;
+        use super::super::editor::MarkerKind;
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        e.selected = vec![c.id];
+        e.track_drive = 4;
+        (e.track_zoom, e.track_zoom_end) = (1.5, 1.5);
+        e.toggle_marker(c.start + 2.0);
+        e.push_marker(c.start + 6.0, "Part 2", MarkerKind::Chapter);
+        let (m1, m2) = (e.markers[0].id, e.markers[1].id);
+        assert!(m1 != 0 && m2 != 0 && m1 != m2, "each marker has its own number");
+        let a = e.pick_subject(c.id, c.in_point, (0.3, 0.5, 0.1, 0.1), false);
+        e.subjects.iter_mut().find(|q| q.id == a).unwrap().path = pts(&(0..=108).map(|k| (c.in_point + k as f64 / 12.0, 0.3, 0.5)).collect::<Vec<_>>());
+        // Another framing further on (e.g. another Social's) stays as it is.
+        let mut far = keyed(&c, c.start + 8.5);
+        far.scale = 2.0;
+        e.clips.iter_mut().find(|q| q.id == c.id).unwrap().social_keys.push(XfKey::of(c.in_point + 8.5, &far, &c.vfx));
+        let undo_before = e.history.len();
+        let msg = e.set_track_range(Some(TrackRange::Marks(m1, m2)), c.start + 3.0);
+        assert!(msg.starts_with("Range: Marker 1 to Part 2") && msg.contains("keyframes"), "{msg}");
+        assert_eq!(e.history.len(), undo_before + 1, "one undo step");
+        let cl = e.clip(c.id).unwrap().clone();
+        let at = |cl: &Clip, t: f64| with_social_keys(true, || keyed(cl, c.start + t));
+        assert!((at(&cl, 1.0).scale - 1.0).abs() < 1e-3, "before the range: as it was");
+        assert!((at(&cl, 2.0).scale - 1.0).abs() < 1e-3, "the range starts from the plain picture");
+        assert!((at(&cl, 4.0).scale - 1.5).abs() < 1e-3 && at(&cl, 4.0).x > 0.1, "inside: framed {:?}", at(&cl, 4.0));
+        assert!(cl.social_keys.iter().any(|k| (k.src - (c.in_point + 8.5)).abs() < 1e-6 && (k.scale - 2.0).abs() < 1e-6), "keys outside the range stay");
+        assert!(!cl.social_keys.iter().any(|k| k.src > c.in_point + 6.0 + 1e-6 && k.src < c.in_point + 8.4), "nothing written past the range");
+        // Tracking keeps to it: forward from past its end has nothing left.
+        let m = e.start_subject(c.start + 8.0, false);
+        assert!(m.contains("range's end"), "{m}");
+        // The markers move: so does the range.
+        let i = e.markers.iter().position(|q| q.id == m2).unwrap();
+        e.markers[i].t = c.start + 7.0;
+        assert_eq!(e.range_times(TrackRange::Marks(m1, m2)), Some((c.start + 2.0, c.start + 7.0)));
+        assert_eq!(e.range_times(TrackRange::Marks(m2, m1)), Some((c.start + 2.0, c.start + 7.0)), "either way round");
+        // Saved with the project, the markers' numbers too.
+        let mut back = Editor::default();
+        back.load_project_text(&e.project_text(None, false), None).unwrap();
+        assert_eq!(back.subjects.iter().find(|q| q.id == a).unwrap().range, Some(TrackRange::Marks(m1, m2)));
+        assert_eq!(back.range_times(TrackRange::Marks(m1, m2)), Some((c.start + 2.0, c.start + 7.0)));
+        let n = back.new_id();
+        assert!(n > m1.max(m2), "new numbers go above the loaded ones");
+        // A marker deleted: the range lets go.
+        e.markers.retain(|q| q.id != m2);
+        assert_eq!(e.range_times(TrackRange::Marks(m1, m2)), None);
+        let sub = e.subjects.iter().find(|q| q.id == a).unwrap().clone();
+        assert_eq!(e.subject_window(&sub), None);
+        // Undo takes the range back off the subject.
+        e.undo();
+        assert_eq!(e.subjects.iter().find(|q| q.id == a).unwrap().range, None);
+    }
+
+    /// Socials and areas as ranges; the range picked before there is a
+    /// subject goes to the next one boxed; ranges read back from text.
+    #[test]
+    fn socials_and_areas_are_ranges() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        e.selected = vec![c.id];
+        let sid = e.add_shot(c.start + 1.0, c.start + 4.0).unwrap();
+        e.areas.push(super::super::editor::areas::Area { id: 0, start: c.start + 5.0, end: c.start + 7.0, remove: false, kind: super::super::editor::areas::MarkKind::Review, label: "Sam".into(), edited: true, tr: None });
+        e.ensure_mark_ids();
+        let aid = e.areas[0].id;
+        assert!(aid != 0 && aid != sid);
+        assert_eq!(e.range_times(TrackRange::Social(sid)), Some((c.start + 1.0, c.start + 4.0)));
+        assert_eq!(e.range_times(TrackRange::Area(aid)), Some((c.start + 5.0, c.start + 7.0)));
+        assert!(e.range_name(TrackRange::Area(aid)).starts_with("Reviewer's cut area at") && e.range_name(TrackRange::Area(aid)).ends_with("(Sam)"));
+        assert!(e.set_track_range(Some(TrackRange::Social(sid)), c.start).contains("boxed next"));
+        let a = e.pick_subject(c.id, c.in_point, (0.3, 0.5, 0.1, 0.1), false);
+        let sub = e.subjects.iter().find(|q| q.id == a).unwrap().clone();
+        assert_eq!(sub.range, Some(TrackRange::Social(sid)));
+        let w = e.subject_window(&sub).unwrap();
+        assert!((w.0 - c.src_at(c.start + 1.0)).abs() < 1e-9 && (w.1 - c.src_at(c.start + 4.0)).abs() < 1e-9);
+        assert_eq!(e.panel_range(Some(c.id)), Some(TrackRange::Social(sid)));
+        // Boxed outside the range (at the clip's start): box it again inside.
+        e.track_drive = 4;
+        assert!(e.start_subject(c.start + 2.0, false).contains("boxed outside the range"));
+        for r in [TrackRange::Social(3), TrackRange::Area(9), TrackRange::Marks(4, 12)] {
+            assert_eq!(TrackRange::from_text(&r.to_text()), Some(r));
+        }
+        assert_eq!(TrackRange::from_text("marks:4"), None);
+        assert_eq!(TrackRange::from_text("social:0"), None);
+    }
+
+    /// Every marker and area gets a number of its own: new ones, ones from
+    /// projects saved before they had numbers, and copies that share one.
+    #[test]
+    fn marks_get_numbers_of_their_own() {
+        use super::super::editor::{Marker, MarkerKind};
+        let mut e = Editor::default();
+        e.markers.push(Marker { id: 0, t: 1.0, name: "a".into(), kind: MarkerKind::Editor });
+        e.markers.push(Marker { id: 0, t: 2.0, name: "b".into(), kind: MarkerKind::Chapter });
+        e.ensure_mark_ids();
+        let mut copy = e.markers[0].clone();
+        copy.t = 3.0;
+        e.markers.push(copy);
+        e.ensure_mark_ids();
+        let mut ids: Vec<u64> = e.markers.iter().map(|m| m.id).collect();
+        assert!(ids.iter().all(|&i| i != 0));
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3, "all different");
+        assert_eq!(e.markers[0].id, ids[0], "the first keeps its number; the copy gets a new one");
+        // An old project (no numbers): they get them on loading.
+        let text = e.project_text(None, false).lines().map(|l| if l.starts_with("marker") { l.replace(&format!("id={} ", e.markers.iter().find(|m| l.contains(&m.name)).map_or(0, |m| m.id)), "") } else { l.to_string() }).collect::<Vec<_>>().join("\n");
+        let mut back = Editor::default();
+        back.load_project_text(&text, None).unwrap();
+        assert_eq!(back.markers.len(), 3);
+        let mut ids: Vec<u64> = back.markers.iter().map(|m| m.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert!(ids.len() == 3 && ids[0] != 0, "{ids:?}");
     }
 }

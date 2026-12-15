@@ -2591,7 +2591,7 @@ mod tests {
     fn area_strips_toggle_move_and_delete() {
         use crate::app::editor::areas::{Area, MarkKind};
         let mut h = Harness::new();
-        h.ed.areas.push(Area { start: 1.0, end: 3.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        h.ed.areas.push(Area { id: 0, start: 1.0, end: 3.0, remove: true, kind: MarkKind::Cut, label: String::new(), edited: true, tr: None });
         h.frame();
         let y = strip_y(&h);
         // Click: the flag opens (kept).
@@ -3144,7 +3144,7 @@ mod tests {
         // As the app draws it (run this test alone: the text mode is global).
         crate::gfx::font::set_smooth(std::env::var("TIEPHOID_SNAP_PIXEL").is_err());
         let mut h = Harness::new();
-        let q = |a: f64, b: f64, remove: bool, kind: MarkKind, label: &str| Area { start: a, end: b, remove, kind, label: label.into(), edited: false, tr: None };
+        let q = |a: f64, b: f64, remove: bool, kind: MarkKind, label: &str| Area { id: 0, start: a, end: b, remove, kind, label: label.into(), edited: false, tr: None };
         h.ed.areas = vec![q(0.0, 1.5, true, MarkKind::Quiet, ""), q(2.0, 3.5, false, MarkKind::Quiet, ""), q(4.5, 5.5, true, MarkKind::Cut, ""), q(7.0, 9.0, false, MarkKind::Review, "Sam")];
         let b = h.video(6.0).id;
         for c in h.ed.clips.iter_mut() {

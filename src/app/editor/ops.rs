@@ -26,6 +26,8 @@ pub enum Edge {
 
 #[derive(Clone, Debug)]
 pub struct Marker {
+    /// Its own number, never reused in the project (ranges refer to it).
+    pub id: u64,
     pub t: f64,
     pub name: String,
     pub kind: MarkerKind,
@@ -1228,7 +1230,8 @@ impl Editor {
             return false;
         }
         let name = format!("Marker {}", self.markers.len() + 1);
-        self.markers.push(Marker { t, name, kind: MarkerKind::Editor });
+        let id = self.new_id();
+        self.markers.push(Marker { id, t, name, kind: MarkerKind::Editor });
         self.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
         true
     }
@@ -1240,7 +1243,8 @@ impl Editor {
         if self.markers.iter().any(|m| (m.t - t).abs() <= half && m.kind == kind) {
             return;
         }
-        self.markers.push(Marker { t, name: name.to_string(), kind });
+        let id = self.new_id();
+        self.markers.push(Marker { id, t, name: name.to_string(), kind });
         self.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
     }
 
@@ -1437,13 +1441,13 @@ mod tests {
         assert!(e.insert_media(a, 0.0, None));
         assert!(e.insert_media(b, 10.0, None));
         let atrack = e.clips.iter().find(|c| c.kind == TrackKind::Audio && c.media == b).unwrap().track;
-        let area = |kind, s: f64, en: f64| Area { start: s, end: en, remove: true, kind, label: String::new(), edited: false, tr: None };
+        let area = |kind, s: f64, en: f64| Area { id: 0, start: s, end: en, remove: true, kind, label: String::new(), edited: false, tr: None };
         e.areas = vec![area(MarkKind::Quiet, 2.0, 3.0), area(MarkKind::Quiet, 12.0, 13.0), area(MarkKind::Cut, 15.0, 16.0)];
         e.markers = vec![
-            Marker { t: 0.0, name: "Intro".into(), kind: MarkerKind::Chapter },
-            Marker { t: 11.0, name: "Foul".into(), kind: MarkerKind::Foul },
-            Marker { t: 14.0, name: "Part 2".into(), kind: MarkerKind::Chapter },
-            Marker { t: 17.0, name: "Look".into(), kind: MarkerKind::Editor },
+            Marker { id: 0, t: 0.0, name: "Intro".into(), kind: MarkerKind::Chapter },
+            Marker { id: 0, t: 11.0, name: "Foul".into(), kind: MarkerKind::Foul },
+            Marker { id: 0, t: 14.0, name: "Part 2".into(), kind: MarkerKind::Chapter },
+            Marker { id: 0, t: 17.0, name: "Look".into(), kind: MarkerKind::Editor },
         ];
         e.highlights.push(crate::app::highlights::Highlight { id: 1, name: "H".into(), clips: Vec::new(), len: 1.0, start: 18.0, end: 19.0 });
         e.shots.push(crate::app::shots::Shot { id: 2, name: "S".into(), start: 17.0, end: 18.5 });
@@ -1877,7 +1881,7 @@ mod tests {
         assert!(n > 0);
         assert_eq!((e.shots[0].start, e.shots[0].end), (3.0, 5.0));
         e.undo();
-        e.areas.push(crate::app::editor::areas::Area { start: 2.0, end: 5.0, remove: true, kind: crate::app::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
+        e.areas.push(crate::app::editor::areas::Area { id: 0, start: 2.0, end: 5.0, remove: true, kind: crate::app::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
         e.finish_areas(None);
         assert_eq!((e.shots[0].start, e.shots[0].end), (3.0, 5.0));
         e.undo();

@@ -361,7 +361,7 @@ pub fn quiet_spans(talking: &[(f64, f64)], duration: f64, s: &QuietSettings) -> 
     let mut push = |a: f64, b: f64| {
         let shortest = if a <= 0.0 { super::editor::areas::MIN_SPAN } else { s.min_quiet };
         if b - a >= shortest {
-            out.push(Area { start: a, end: b, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
+            out.push(Area { id: 0, start: a, end: b, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
         }
     };
     for &(a, b) in talking {

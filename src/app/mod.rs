@@ -871,6 +871,8 @@ impl Tiephoid {
         if let Some(m) = self.editor.poll_track() {
             self.status = m;
         }
+        // Markers and areas made this frame get their numbers.
+        self.editor.ensure_mark_ids();
         if let Some(m) = self.editor.poll_reframe() {
             self.status = m;
         }
@@ -4553,9 +4555,9 @@ mod tests {
         sam.prefs.user_name = "Sam".into();
         sam.open_path(&p);
         use crate::app::editor::{Marker, MarkerKind};
-        sam.editor.markers.push(Marker { t: 3.0, name: "Sam's".into(), kind: MarkerKind::default() });
+        sam.editor.markers.push(Marker { id: 0, t: 3.0, name: "Sam's".into(), kind: MarkerKind::default() });
         sam.save(None);
-        jo.editor.markers.push(Marker { t: 8.0, name: "Jo's".into(), kind: MarkerKind::default() });
+        jo.editor.markers.push(Marker { id: 0, t: 8.0, name: "Jo's".into(), kind: MarkerKind::default() });
         jo.editor.program.position = 2.5;
         jo.save(None);
         let q = jo.ask.take().expect("asks");
@@ -4571,7 +4573,7 @@ mod tests {
         assert!(saved.contains("Sam's") && saved.contains("Jo's"));
         assert!(std::fs::read_dir(p.parent().unwrap().join("Backups")).unwrap().count() >= 1, "Sam's save kept");
         // Jo saving again now asks nothing (the merge is what Jo has).
-        jo.editor.markers.push(Marker { t: 9.0, name: "more".into(), kind: MarkerKind::default() });
+        jo.editor.markers.push(Marker { id: 0, t: 9.0, name: "more".into(), kind: MarkerKind::default() });
         jo.save(None);
         assert!(jo.ask.is_none());
         jo.end_session();
@@ -5082,6 +5084,15 @@ mod tests {
                     }
                     if let Some(at) = std::env::var("TIEPHOID_SHOT_TRACKP_AT").ok().and_then(|v| v.parse::<f64>().ok()) {
                         app.editor.program.position = c.start + at;
+                    }
+                    // TIEPHOID_SHOT_TRACKP_RANGE=1: a marker, a chapter and a Social; the range between the markers.
+                    if std::env::var_os("TIEPHOID_SHOT_TRACKP_RANGE").is_some() {
+                        app.editor.toggle_marker(c.start + 1.5);
+                        app.editor.push_marker(c.start + 6.5, "Part 2", crate::app::editor::MarkerKind::Chapter);
+                        let _ = app.editor.add_shot(c.start + 0.5, c.start + 2.5);
+                        let at = |t: f64| app.editor.markers.iter().find(|m| (m.t - t).abs() < 0.02).map_or(0, |m| m.id);
+                        let (m1, m2) = (at(c.start + 1.5), at(c.start + 6.5));
+                        let _ = app.editor.set_track_range(Some(crate::app::track::TrackRange::Marks(m1, m2)), app.editor.program.position);
                     }
                     let _ = app.editor.apply_subject(app.editor.program.position);
                 }
