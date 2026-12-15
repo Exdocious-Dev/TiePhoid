@@ -898,13 +898,26 @@ fn export_test(args: &[String]) -> i32 {
     ed.audio.poll();
     println!("audio ready in {:.1} s", t0.elapsed().as_secs_f64());
     let end = (start + secs).min(ed.program_duration());
-    let job = match ExportJob::from_editor(&ed, out.into(), (start, end), ed.width as usize, ed.height as usize, Quality::Medium) {
+    let mut job = match ExportJob::from_editor(&ed, out.into(), (start, end), ed.width as usize, ed.height as usize, Quality::Medium) {
         Ok(j) => j,
         Err(e) => {
             println!("error: {e}");
             return 1;
         }
     };
+    // TIEPHOID_CODEC=h264 | hevc | av1 | auto (the format Automatic picks for this PC).
+    if let Ok(c) = std::env::var("TIEPHOID_CODEC") {
+        use platform::hwenc::VideoCodec;
+        let codec = match c.to_ascii_lowercase().as_str() {
+            "hevc" => VideoCodec::Hevc,
+            "av1" => VideoCodec::Av1,
+            "auto" => app::encpick::auto_codec(false, true),
+            _ => VideoCodec::H264,
+        };
+        job.settings.codec = codec;
+        job.settings.video_bitrate = codec.bitrate_for(job.settings.video_bitrate);
+        println!("format: {}", codec.label());
+    }
     println!("exporting {:.1} s at {}x{} {}/{} fps, {:.1} Mbit/s", end - start, job.settings.width, job.settings.height, job.settings.fps_num, job.settings.fps_den, job.settings.video_bitrate as f64 / 1e6);
     let p = job.start();
     loop {
@@ -1786,6 +1799,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        std::process::exit(0);
+    }
+    if args.first().map(|a| a == "--export-check").unwrap_or(false) {
+        attach_console();
+        // --export-check [--run]: the graphics card's encoders, what Automatic
+        // picks, and (--run) a fresh half-second trial of each hardware format.
+        print!("{}", app::encpick::report(args.get(1).is_some_and(|a| a == "--run")));
         std::process::exit(0);
     }
     if args.first().map(|a| a == "--probe").unwrap_or(false) {

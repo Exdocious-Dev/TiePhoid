@@ -275,6 +275,7 @@ impl PrefsDialog {
             }
             4 => {
                 p.export_quality = d.export_quality;
+                p.export_format = d.export_format;
                 p.export_size = d.export_size;
                 p.export_folder = d.export_folder;
                 p.export_notice = d.export_notice;
@@ -537,6 +538,13 @@ impl PrefsDialog {
                 th.text_faint,
             );
             *y += 2 * ui.m.row_h + 4 * s;
+        }
+        {
+            let auto = super::encpick::why(false, p.hw_encode);
+            let desc = format!(
+                "The video format a new export starts with. Automatic picks for this PC: {auto}. Socials are always H.264 (every app and phone plays it). The first export in a format made by the graphics card is tried on half a second first; if the card can't make it, the export is H.264 and says so."
+            );
+            choice(ui, r, y, "Format", &desc, "p-fmt", &["Automatic", "H.264", "HEVC", "AV1"], &mut p.export_format);
         }
         choice(ui, r, y, "Quality", "Starting bitrate / file-size trade-off in the Export window (High looks best; Small file is for drafts and uploads with a tight limit).", "p-q", &["High", "Medium", "Small file"], &mut p.export_quality);
         // Indices match ExportDialog::SIZES (Sequence, 1080p, 720p, 480p, 4K, Vertical, Square, Portrait).

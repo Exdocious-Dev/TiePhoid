@@ -304,6 +304,51 @@ fn live_apply(ui: &Ui, ed: &mut Editor, active: Option<&Subject>, kind: u8, out:
     }
 }
 
+/// The file the panel's sizes are kept in (the side column's share, the
+/// picture's share when stacked).
+fn sizes_file() -> Option<std::path::PathBuf> {
+    super::prefs::config_dir().map(|d| d.join("tracking-areas.txt"))
+}
+
+/// The panel's sizes as last left: (side column, picture), shares of the panel.
+pub fn load_sizes() -> (f32, f32) {
+    let mut v = (0.34f32, 0.55f32);
+    if let Some(t) = sizes_file().and_then(|f| std::fs::read_to_string(f).ok()) {
+        let n: Vec<f32> = t.split_whitespace().filter_map(|x| x.parse().ok()).collect();
+        if let [a, b, ..] = n[..] {
+            v = (a.clamp(0.15, 0.75), b.clamp(0.2, 0.9));
+        }
+    }
+    v
+}
+
+fn save_sizes(v: (f32, f32)) {
+    if let Some(f) = sizes_file() {
+        let _ = std::fs::write(f, format!("{:.3} {:.3}", v.0, v.1));
+    }
+}
+
+/// A gap that drags (between the picture and the side column, or under the
+/// picture): a grip in it, orange while hot. Returns the mouse while held.
+fn grip(ui: &mut Ui, wid: u64, r: Rect, across: bool) -> Option<(i32, i32)> {
+    let th = ui.th;
+    let s = ui.s();
+    let b = ui.behave(wid, r);
+    let hot = b.hovered || b.held;
+    if hot {
+        ui.st.cursor = if across { crate::platform::Cursor::ResizeH } else { crate::platform::Cursor::ResizeV };
+    }
+    let col = if hot { th.orange } else { th.text_faint };
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    if across {
+        ui.c.fill_round_rect(Rect::new(cx - s, cy - 14 * s, (2 * s).max(2), 28 * s), s, col);
+    } else {
+        ui.c.fill_round_rect(Rect::new(cx - 14 * s, cy - s, 28 * s, (2 * s).max(2)), s, col);
+    }
+    ui.tip(r, if across { "Drag: a wider picture or a wider column of settings" } else { "Drag: a taller or shorter picture" });
+    b.held.then_some((ui.inp.mx, ui.inp.my))
+}
+
 pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let th = ui.th;
     let s = ui.s();
@@ -327,30 +372,41 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         _ => Vec::new(),
     };
 
-    // ---- what goes under the picture, measured first (the picture gets the rest)
+    // Wide: the picture with what reads it (scrubber, sureness, zoom curve)
+    // and the track buttons on the left, the steps and the cards in a column
+    // of their own at the right (it scrolls by itself); the gap between drags.
+    // Narrow: one column; the gap under the picture drags its height.
+    let split = 10 * s;
+    let (min_side, min_pic) = (250 * s, 300 * s);
+    let wide = inner.w >= min_side + min_pic + split;
+    let side_w = if wide { ((inner.w as f32 * ed.track_sizes.0) as i32).clamp(min_side, inner.w - min_pic - split) } else { 0 };
+    let left = Rect::new(inner.x, inner.y, if wide { inner.w - side_w - split } else { inner.w }, inner.h);
+
+    // ---- what goes under the picture, measured first
     let curve_h = if plan.is_some() && base.is_some() { 34 * s } else { 0 };
     let scrub_h = if base.is_some() { rh } else { 0 };
     let strip_h = 6 * s;
     let step = step_of(ed, base.as_ref(), active.as_ref(), kind);
     let hint = hint_of(ed, base.is_some(), step, kind);
-    let hint_h = ui.wrap_h(inner.w, &hint);
-    let steps_h = rh + 2 * s + hint_h;
-    let (cards, cards_h) = lay_cards(ui, ed, inner.w, kind, base.as_ref());
     let acts = actions(ed, base.as_ref(), active.as_ref(), kind);
     let labels: Vec<&str> = acts.iter().map(|a| a.1).collect();
-    let (btns, btns_h) = if ed.tracking.is_some() { (Vec::new(), rh) } else { lay_buttons(ui, &labels, inner.w) };
-    let below = gap + scrub_h + s + strip_h + gap + if curve_h > 0 { curve_h + gap } else { 0 } + steps_h + gap + cards_h + gap + btns_h;
-    // At least a usable picture; past that the panel scrolls.
-    let pv_h = (inner.h - below).max(150 * s);
-    let pv = Rect::new(inner.x, inner.y, inner.w, pv_h);
+    let (btns, btns_h) = if ed.tracking.is_some() { (Vec::new(), rh) } else { lay_buttons(ui, &labels, left.w) };
+    let under = gap + scrub_h + s + strip_h + gap + if curve_h > 0 { curve_h + gap } else { 0 };
+    let pv_h = if wide {
+        // The picture gets the rest (at least a usable one; past that the panel scrolls).
+        (left.h - under - btns_h).max(150 * s)
+    } else {
+        ((inner.h as f32 * ed.track_sizes.1) as i32).max(150 * s)
+    };
+    let pv = Rect::new(left.x, left.y, left.w, pv_h);
     let mut y = pv.bottom() + gap;
     // The scrubber over the clip with how sure the track was just under it,
     // then the zoom's curve (all three across the same stretch: the clip).
-    let scrub_r = Rect::new(inner.x, y, inner.w, scrub_h);
+    let scrub_r = Rect::new(left.x, y, left.w, scrub_h);
     y += scrub_h + s;
-    let strip_r = Rect::new(inner.x, y, inner.w, strip_h);
+    let strip_r = Rect::new(left.x, y, left.w, strip_h);
     y += strip_h + gap;
-    let curve_r = Rect::new(inner.x, y, inner.w, curve_h);
+    let curve_r = Rect::new(left.x, y, left.w, curve_h);
     if curve_h > 0 {
         y += curve_h + gap;
     }
@@ -375,35 +431,81 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
     }
 
-    // ---- the steps
-    steps(ui, Rect::new(inner.x, y, inner.w, steps_h), step, &hint);
-    y += steps_h + gap;
+    // ---- the buttons (or the progress while tracking), right under what they work on
+    track_buttons(ui, ed, Rect::new(left.x, y, left.w, btns_h), &acts, &btns, base.as_ref(), out);
+    y += btns_h + gap;
 
-    // ---- the cards
+    // ---- the steps and the cards: beside the picture, or under it
+    if wide {
+        let gr = Rect::new(left.right(), inner.y, split, inner.h);
+        if let Some((mx, _)) = grip(ui, id("trk-split"), gr, true) {
+            ed.track_sizes.0 = ((inner.right() - mx - split / 2) as f32 / inner.w.max(1) as f32).clamp(0.15, 0.75);
+            ed.track_sizes_dirty = true;
+        }
+        let side = Rect::new(inner.right() - side_w, inner.y, side_w, inner.h);
+        ui.overflow(id("trk-side"), side, |ui, sr| {
+            settings(ui, ed, sr, base.as_ref(), plan.as_ref(), kind, step, &hint, out);
+        });
+    } else {
+        // The gap under the buttons drags the picture's height.
+        let gr = Rect::new(inner.x, y - gap, inner.w, gap + 4 * s);
+        if let Some((_, my)) = grip(ui, id("trk-split-v"), gr, false) {
+            let want = my - inner.y - (y - gap - pv.bottom());
+            ed.track_sizes.1 = (want as f32 / inner.h.max(1) as f32).clamp(0.2, 0.9);
+            ed.track_sizes_dirty = true;
+        }
+        y += 4 * s;
+        settings(ui, ed, Rect::new(inner.x, y, inner.w, 0), base.as_ref(), plan.as_ref(), kind, step, &hint, out);
+    }
+    // Sizes kept for next time once the drag ends.
+    if ed.track_sizes_dirty && !ui.inp.down[0] {
+        ed.track_sizes_dirty = false;
+        save_sizes(ed.track_sizes);
+    }
+}
+
+/// The steps and the cards from the top of `r` (its height is not used: what
+/// is under them is the caller's).
+#[allow(clippy::too_many_arguments)]
+fn settings(ui: &mut Ui, ed: &mut Editor, r: Rect, base: Option<&Clip>, plan: Option<&FramePlan>, kind: u8, step: usize, hint: &str, out: &mut Vec<Action>) {
+    let s = ui.s();
+    let gap = 6 * s;
+    let rh = ui.m.row_h;
+    let steps_h = rh + 2 * s + ui.wrap_h(r.w, hint);
+    steps(ui, Rect::new(r.x, r.y, r.w, steps_h), step, hint);
+    let y = r.y + steps_h + gap;
+    let (cards, _) = lay_cards(ui, ed, r.w, kind, base);
     for (c, cr) in &cards {
-        let cr = Rect::new(inner.x + cr.x, y + cr.y, cr.w, cr.h);
+        let cr = Rect::new(r.x + cr.x, y + cr.y, cr.w, cr.h);
         let body = card_box(ui, cr, c.title());
         match c {
-            Card::Follow => card_follow(ui, ed, body, base.as_ref(), out),
-            Card::Range => card_range(ui, ed, body, base.as_ref(), out),
-            Card::Framing => card_framing(ui, ed, body, base.as_ref(), plan.as_ref(), kind),
+            Card::Follow => card_follow(ui, ed, body, base, out),
+            Card::Range => card_range(ui, ed, body, base, out),
+            Card::Framing => card_framing(ui, ed, body, base, plan, kind),
             Card::Feel => card_feel(ui, ed, body),
         }
     }
-    y += cards_h + gap;
+}
 
-    // ---- the buttons (or the progress while tracking)
+/// The track buttons laid out in `r` (`btns` relative to it), or the
+/// progress and Stop while tracking.
+#[allow(clippy::too_many_arguments)]
+fn track_buttons(ui: &mut Ui, ed: &mut Editor, r: Rect, acts: &[(u8, &str, &str, bool)], btns: &[Rect], base: Option<&Clip>, out: &mut Vec<Action>) {
+    let th = ui.th;
+    let s = ui.s();
+    let rh = ui.m.row_h;
+    let t = ed.program.position;
     if let Some(j) = &ed.tracking {
         let done = j.done.load(std::sync::atomic::Ordering::Relaxed).min(j.total);
         let sw = ui.measure("Stop") + 24 * s;
         let label = format!("Tracking... {done} / {} looks", j.total);
-        let lw = ui.measure(&label) + 8 * s;
-        ui.text_left(Rect::new(inner.x, y, lw, rh), &label, th.text);
-        let bar = Rect::new(inner.x + lw + 4 * s, y + rh / 2 - 3 * s, (inner.w - lw - sw - 12 * s).max(0), 6 * s);
+        let lw = (ui.measure(&label) + 8 * s).min((r.w - sw - 4 * s).max(0));
+        ui.text_left(Rect::new(r.x, r.y, lw, rh), &label, th.text);
+        let bar = Rect::new(r.x + lw + 4 * s, r.y + rh / 2 - 3 * s, (r.w - lw - sw - 12 * s).max(0), 6 * s);
         if bar.w > 10 * s {
             ui.progress_bar(bar, done as f32 / j.total.max(1) as f32, false);
         }
-        let sb = Rect::new(inner.right() - sw, y, sw, rh);
+        let sb = Rect::new(r.right() - sw, r.y, sw, rh);
         ui.tip(sb, "Stop here: what was followed so far is kept");
         if ui.button(id("trk-stop"), sb, "Stop") {
             out.push(Action::Notify(ed.stop_track()));
@@ -411,8 +513,8 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         ui.st.animating = true;
         return;
     }
-    for ((code, name, tip, primary), br) in acts.iter().zip(&btns) {
-        let br = Rect::new(inner.x + br.x, y + br.y, br.w, br.h);
+    for ((code, name, tip, primary), br) in acts.iter().zip(btns) {
+        let br = Rect::new(r.x + br.x, r.y + br.y, br.w, br.h);
         ui.tip(br, tip);
         let wid = id_n("trk-go", *code as usize);
         let clicked = if *primary { ui.accent_button(wid, br, name) } else { ui.button(wid, br, name) };
@@ -426,7 +528,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                 5 => ed.set_frame_span(t, true, false),
                 6 => ed.set_frame_span(t, false, true),
                 7 => ed.switch_subject(t, 0.5),
-                _ => base.as_ref().map(|c| ed.clear_social_keys(c.id)).unwrap_or_else(|| "Select a video clip".into()),
+                _ => base.map(|c| ed.clear_social_keys(c.id)).unwrap_or_else(|| "Select a video clip".into()),
             };
             // (What was just written isn't a change to write again.)
             ed.track_seen = Some((ed.track_set, ed.track_zoom, ed.track_zoom_end, ed.track_drive, ed.track_to_edit));

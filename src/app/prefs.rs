@@ -526,6 +526,9 @@ pub struct Prefs {
     // Export
     /// 0 High, 1 Medium, 2 Small.
     pub export_quality: u8,
+    /// The video format a new export starts with: 0 Automatic (picked for
+    /// this PC: see `encpick`), 1 H.264, 2 HEVC, 3 AV1.
+    pub export_format: u8,
     /// Index into Export dialog sizes: Sequence, 1080p, 720p, 480p, 4K, Vertical 9:16, Square 1:1, Portrait 4:5.
     pub export_size: u8,
     /// false = next to the first clip's file, true = the Videos folder.
@@ -635,6 +638,7 @@ impl Default for Prefs {
             import_tracks: "1".into(),
             import_ask: true,
             export_quality: 0,
+            export_format: 0,
             export_size: 0,
             export_folder: 2,
             export_notice: true,
@@ -843,6 +847,7 @@ impl Prefs {
                 "import.tracks" => p.import_tracks = v.to_string(),
                 "import.ask" => p.import_ask = b(v),
                 "export.quality" => p.export_quality = num(2).map(|n| n as u8).unwrap_or(p.export_quality),
+                "export.format" => p.export_format = num(3).map(|n| n as u8).unwrap_or(p.export_format),
                 "export.size" => p.export_size = num(7).map(|n| n as u8).unwrap_or(p.export_size),
                 // (older settings files)
                 "export.to_videos" => p.export_folder = if b(v) { 1 } else { 0 },
@@ -971,6 +976,7 @@ impl Prefs {
         kv("import.tracks", self.import_tracks.clone());
         kv("import.ask", self.import_ask.to_string());
         kv("export.quality", self.export_quality.to_string());
+        kv("export.format", self.export_format.to_string());
         kv("export.size", self.export_size.to_string());
         kv("export.folder", self.export_folder.to_string());
         kv("export.notice", self.export_notice.to_string());

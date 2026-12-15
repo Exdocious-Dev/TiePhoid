@@ -59,6 +59,11 @@ impl VideoCodec {
             VideoCodec::Av1 => (h264 as f64 * 0.55) as u32,
         }
     }
+    /// The H.264 bit rate a bit rate for this format stands for ([`VideoCodec::bitrate_for`] undone).
+    pub fn h264_bitrate(self, own: u32) -> u32 {
+        let k = self.bitrate_for(1_000_000) as f64 / 1_000_000.0;
+        (own as f64 / k).round() as u32
+    }
     /// Whether this PC has a hardware encoder for it (H.264 always works: Windows has a software one).
     pub fn available(self) -> bool {
         let want = match self {

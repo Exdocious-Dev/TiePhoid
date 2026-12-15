@@ -645,7 +645,7 @@ impl ExportJob {
                 10f64.powf(gain / 20.0) as f32
             })
             .collect();
-        *p.note.lock().unwrap_or_else(|e| e.into_inner()) = format!("; loudness {}", notes.join(", "));
+        p.note.lock().unwrap_or_else(|e| e.into_inner()).push_str(&format!("; loudness {}", notes.join(", ")));
         gains
     }
 
@@ -745,7 +745,16 @@ impl ExportJob {
         if self.is_wav() {
             return self.run_wav(p);
         }
-        let s = &self.settings;
+        // A format made by the graphics card is tried once per PC first; one
+        // that doesn't work here becomes H.264 (and the message says so).
+        let mut settings = self.settings.clone();
+        if let Err(why) = super::encpick::ensure(settings.codec) {
+            let was = settings.codec;
+            settings.video_bitrate = was.h264_bitrate(settings.video_bitrate);
+            settings.codec = crate::platform::hwenc::VideoCodec::H264;
+            p.note.lock().unwrap_or_else(|e| e.into_inner()).push_str(&format!("; made in H.264: {} doesn't work on this PC's graphics card ({why})", was.label()));
+        }
+        let s = &settings;
         let writer = Mp4Writer::create(&self.path, s)?;
         let (num, den) = (s.fps_num as u128, s.fps_den as u128);
         let (a, b) = self.range;

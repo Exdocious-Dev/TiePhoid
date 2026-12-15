@@ -5,6 +5,7 @@
 use super::editor::{timecode, Editor};
 use super::export::{ExportJob, ExportProgress, Quality};
 use crate::gfx::{font, with_alpha, Rect};
+use crate::platform::hwenc::VideoCodec;
 use crate::ui::form::{self, FormCol};
 use crate::ui::textfield::TextField;
 use crate::ui::{id, id_n, Ui};
@@ -22,8 +23,8 @@ const SIZES: [(&str, usize, usize); 8] = [("Sequence", 0, 0), ("1080p", 0, 1080)
 
 /// One-click settings per platform: (name, what it sets, size, sound only, loudness).
 const PRESETS: [(&str, &str, usize, bool, Option<f64>); 5] = [
-    ("YouTube 1080p", "1920 x 1080, high quality, H.264, sound at -14 LUFS (where YouTube plays it)", 1, false, Some(-14.0)),
-    ("YouTube 4K", "3840 x 2160, high quality, H.264, sound at -14 LUFS", 4, false, Some(-14.0)),
+    ("YouTube 1080p", "1920 x 1080, high quality, the format picked for this PC (AV1 where the graphics card makes it, else H.264), sound at -14 LUFS (where YouTube plays it)", 1, false, Some(-14.0)),
+    ("YouTube 4K", "3840 x 2160, high quality, the format picked for this PC (AV1 where the graphics card makes it, else H.264), sound at -14 LUFS", 4, false, Some(-14.0)),
     ("Shorts / Reels / TikTok", "1080 x 1920 vertical (the frame filled), high quality, H.264, sound at -14 LUFS", 5, false, Some(-14.0)),
     ("Instagram feed", "1080 x 1350 portrait 4:5 (the frame filled), high quality, H.264, sound at -14 LUFS", 7, false, Some(-14.0)),
     ("Podcast (WAV)", "The sound only, as a WAV file, at -16 LUFS (where podcast apps play it)", 0, true, Some(-16.0)),
@@ -46,6 +47,10 @@ pub struct ExportDialog {
     codec: crate::platform::hwenc::VideoCodec,
     /// H.264 by Tiephoid's own encoder (not the graphics card's / Windows').
     own_encoder: bool,
+    /// The format follows what suits this PC (Preferences: Automatic): a
+    /// Social goes H.264, other media back to the pick.
+    auto_format: bool,
+    hw_encode: bool,
     /// Sound only: a WAV file instead of a video.
     wav: bool,
     /// The mix brought to this loudness (LUFS) when exporting; None = as mixed.
@@ -325,7 +330,15 @@ impl ExportDialog {
             path: default_path(ed, p.export_folder, &p.export_dir),
             size: (p.export_size as usize).min(SIZES.len() - 1),
             quality: Quality::ALL[(p.export_quality as usize).min(2)],
-            codec: Default::default(),
+            codec: match p.export_format {
+                1 => VideoCodec::H264,
+                2 if VideoCodec::Hevc.available() => VideoCodec::Hevc,
+                3 if VideoCodec::Av1.available() => VideoCodec::Av1,
+                0 => super::encpick::auto_codec(false, p.hw_encode),
+                _ => VideoCodec::H264,
+            },
+            auto_format: p.export_format == 0,
+            hw_encode: p.hw_encode,
             own_encoder: false,
             wav: false,
             loudness: None,
@@ -448,6 +461,9 @@ impl ExportDialog {
     /// Pick a shot for social export (vertical + fill + blue keys).
     fn select_shot(&mut self, ed: &Editor, id: u64) {
         self.media = MediaSel::Shot(id);
+        if self.auto_format {
+            self.codec = VideoCodec::H264;
+        }
         self.size = 5; // Vertical 9:16
         self.fill = true;
         self.wav = false;
@@ -461,6 +477,16 @@ impl ExportDialog {
             // ("Social 1" gives "_Social_1", not "_Social_Social_1".)
             let safe = safe.strip_prefix("Social_").unwrap_or(&safe);
             self.path = parent.join(format!("{base}_Social_{safe}.mp4"));
+        }
+    }
+
+    /// The format a preset of output `size` gives: H.264 for social shapes
+    /// (vertical, portrait), else the format picked for this PC (Automatic) or H.264.
+    fn preset_codec(&self, size: usize) -> VideoCodec {
+        if self.auto_format && !matches!(size, 5..=7) {
+            super::encpick::auto_codec(false, self.hw_encode)
+        } else {
+            VideoCodec::H264
         }
     }
 
@@ -633,7 +659,6 @@ impl ExportDialog {
             }
         } else {
             // Settings view: right-aligned labels, compact selects for multi-option rows.
-            use crate::platform::hwenc::VideoCodec;
             let form = FormCol::new(ui, body.x, body.w, &["File", "Preset", "Size", "Loudness", "Quality", "Format", "Range", "Captions", "Sound", "Queue", "Cropped"]);
             let mut y = body.y;
             let step = rh + 6 * s;
@@ -662,7 +687,7 @@ impl ExportDialog {
                 let labels: Vec<&str> = PRESETS.iter().map(|(n, ..)| *n).collect();
                 let tips: Vec<&str> = PRESETS.iter().map(|(_, t, ..)| *t).collect();
                 let cur = PRESETS.iter().position(|(_, _, size, wav, loud)| {
-                    self.loudness == *loud && if *wav { self.wav } else { !self.wav && self.size == *size && self.quality == Quality::High && self.codec == VideoCodec::H264 }
+                    self.loudness == *loud && if *wav { self.wav } else { !self.wav && self.size == *size && self.quality == Quality::High && self.codec == self.preset_codec(*size) }
                 });
                 let face = if cur.is_none() { Some("Custom") } else { None };
                 let sel = cur.unwrap_or(0);
@@ -676,7 +701,7 @@ impl ExportDialog {
                         self.wav = true;
                         self.path.set_extension("wav");
                     } else {
-                        (self.size, self.quality, self.codec, self.wav) = (size, Quality::High, VideoCodec::H264, false);
+                        (self.size, self.quality, self.codec, self.wav) = (size, Quality::High, self.preset_codec(size), false);
                         self.fill = SIZES[size].1 > 0 && SIZES[size].2 > SIZES[size].1;
                         self.path.set_extension("mp4");
                     }
@@ -756,7 +781,7 @@ impl ExportDialog {
                 for c in VideoCodec::ALL.iter() {
                     labels.push(c.label());
                     tips.push(match c {
-                        VideoCodec::H264 => "H.264: plays everywhere (phones, browsers, every editor)",
+                        VideoCodec::H264 => "H.264: plays everywhere (phones, browsers, every editor). Socials use it",
                         VideoCodec::Hevc => "HEVC: about a third smaller at the same look; needs a hardware encoder; most new devices play it",
                         VideoCodec::Av1 => "AV1: about half the size at the same look; needs a hardware encoder (Intel Arc, AMD RX 7000, NVIDIA RTX 40); YouTube and modern browsers play it",
                     });
@@ -771,6 +796,12 @@ impl ExportDialog {
                     VideoCodec::ALL.iter().position(|c| *c == self.codec).unwrap_or(0)
                 };
                 let sw = form::select_w(ui, labels[cur], (r.w - 120 * s).max(80 * s));
+                if self.auto_format && !self.wav {
+                    let why = super::encpick::why(self.exporting_shot(), self.hw_encode);
+                    if super::encpick::auto_codec(self.exporting_shot(), self.hw_encode) == self.codec {
+                        ui.tip(Rect::new(r.x, r.y, sw, rh), &format!("Picked for this PC: {why} (Preferences > Export > Format)"));
+                    }
+                }
                 if let Some(i) = form::select_tips(ui, id("exp-format"), Rect::new(r.x, r.y, sw, rh), &labels, &tips, cur, &enabled) {
                     if i == labels.len() - 1 {
                         self.wav = true;
@@ -825,7 +856,13 @@ impl ExportDialog {
                 } else if let Some(i) = form::select_tips(ui, id("exp-range"), Rect::new(r.x, r.y, sw, rh), &label_refs, &tip_refs, cur, &[]) {
                     match kinds[i] {
                         MediaSel::Shot(id) => self.select_shot(ed, id),
-                        other => self.media = other,
+                        other => {
+                            // (From a Social back to the format picked for this PC.)
+                            if self.auto_format && self.exporting_shot() {
+                                self.codec = super::encpick::auto_codec(false, self.hw_encode);
+                            }
+                            self.media = other;
+                        }
                     }
                 }
                 ui.tip(r, "Whole / In–Out leave blue social keys unused. A Social range uses them and defaults to vertical 9:16 with Fill.");

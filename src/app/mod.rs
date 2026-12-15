@@ -28,6 +28,7 @@ pub mod passphrase;
 pub mod browser;
 pub mod dock;
 pub mod editor;
+pub mod encpick;
 pub mod effects_panel;
 pub mod export;
 pub mod export_dialog;
@@ -809,6 +810,10 @@ impl Tiephoid {
             1 => format!("Imported {}", self.editor.media_item(ids[0]).map(|m| m.info.file_name()).unwrap_or_default()),
             n => format!("Imported {n} files"),
         };
+        // A heavy file this PC can't decode on its graphics card: say how to keep editing smooth.
+        if let Some(n) = ids.iter().filter_map(|i| self.editor.media_item(*i)).find_map(|m| encpick::import_note(&m.info, self.prefs.hw_decode).map(|n| (m.info.file_name(), n))) {
+            self.status = format!("{} - {}: {}", self.status, n.0, n.1);
+        }
         // Replace media > Choose a file: the clip plays the file just imported.
         if let (Some(cid), Some(&m)) = (self.replace_target.take(), ids.first()) {
             self.status = self.editor.replace_media(cid, m).unwrap_or_else(|e| e);

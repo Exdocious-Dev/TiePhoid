@@ -688,6 +688,10 @@ pub struct Editor {
     /// The panel's scrubber was taken past the range with Alt held: it goes
     /// back inside when Alt is let go.
     pub track_free: bool,
+    /// The tracking panel's sizes (side column, picture: shares of the
+    /// panel), kept for next time; changed by a drag not yet saved.
+    pub track_sizes: (f32, f32),
+    pub track_sizes_dirty: bool,
     /// A clip being reframed for vertical.
     pub reframe: Option<super::reframe::ReframeJob>,
     /// A colour match being worked out (Match colours).
@@ -1066,6 +1070,8 @@ impl Default for Editor {
             track_ease_drag: None,
             track_range: None,
             track_free: false,
+            track_sizes: super::tracking_panel::load_sizes(),
+            track_sizes_dirty: false,
             multicam: Vec::new(),
             compounds: Vec::new(),
             multicam_view: false,
