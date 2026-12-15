@@ -670,12 +670,19 @@ pub struct Editor {
     pub track_drag: Option<(f32, f32)>,
     /// A subject being dragged to correct its path (its id).
     pub track_fix: Option<u64>,
-    /// What the tracking panel's preview shows of the framing around the
-    /// subject (0 off, 1 vertical 9:16, 2 zoom) and the zoom (1 = the whole height).
-    pub track_frame: u8,
+    /// The zoom where a Vertical / Zoom framing starts (1 = the whole height).
     pub track_zoom: f32,
     /// The zoom at the end of the tracked stretch (a push-in when larger).
     pub track_zoom_end: f32,
+    /// A Zoom writes the edit's own (orange) keys instead of blue social ones.
+    pub track_to_edit: bool,
+    /// The tracking panel: fine-tune settings shown; changes to the framing
+    /// written straight away (Apply as you change); the settings last frame
+    /// (to see a change); an ease handle being dragged on its curve (0 in, 1 out).
+    pub track_tune: bool,
+    pub track_live: bool,
+    pub track_seen: Option<(super::track::TrackSettings, f32, f32, u8, bool)>,
+    pub track_ease_drag: Option<u8>,
     /// A clip being reframed for vertical.
     pub reframe: Option<super::reframe::ReframeJob>,
     /// A colour match being worked out (Match colours).
@@ -1045,9 +1052,13 @@ impl Default for Editor {
             track_set: Default::default(),
             track_drag: None,
             track_fix: None,
-            track_frame: 1,
             track_zoom: 1.0,
             track_zoom_end: 1.0,
+            track_to_edit: false,
+            track_tune: false,
+            track_live: true,
+            track_seen: None,
+            track_ease_drag: None,
             multicam: Vec::new(),
             compounds: Vec::new(),
             multicam_view: false,
@@ -1482,6 +1493,15 @@ impl Editor {
 
     pub fn record_edit(&mut self, label: &str) {
         self.begin_edit(label);
+    }
+
+    /// The last recorded edit becomes part of the one before it (one undo
+    /// step for an edit that calls another that records itself).
+    pub fn fold_last_edit(&mut self) {
+        if self.undo.len() >= 2 {
+            self.undo.pop();
+            self.history.pop();
+        }
     }
 
     /// Record the current state before an edit.

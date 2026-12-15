@@ -103,7 +103,6 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
             let Some(c) = app.editor.clips.iter().find(|c| c.kind == crate::app::editor::TrackKind::Video).cloned() else { return };
             app.editor.selected = vec![c.id];
             app.editor.track_drive = 4;
-            app.editor.track_frame = 2;
             app.editor.subjects.clear();
             app.editor.subject_sel = 0;
             let a = app.editor.pick_subject(c.id, c.in_point, (0.3, 0.5, 0.12, 0.2), false);

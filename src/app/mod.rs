@@ -5058,7 +5058,8 @@ mod tests {
                 if let Some(c) = app.editor.clips.iter().find(|c| c.kind == crate::app::editor::TrackKind::Video).cloned() {
                     app.editor.selected = vec![c.id];
                     app.editor.track_drive = 4;
-                    (app.editor.track_zoom, app.editor.track_zoom_end, app.editor.track_frame) = (1.5, 2.5, 2);
+                    (app.editor.track_zoom, app.editor.track_zoom_end) = (1.5, 2.5);
+                    (app.editor.track_set.ease_in, app.editor.track_set.ease_out) = (1.0, 0.8);
                     let u = c.in_point;
                     let a = app.editor.pick_subject(c.id, u, (0.3, 0.5, 0.12, 0.2), false);
                     app.editor.subject_sel = 0;
@@ -5076,6 +5077,13 @@ mod tests {
                     }
                     app.editor.subject_sel = a;
                     app.editor.program.position = c.start + 3.0;
+                    if std::env::var_os("TIEPHOID_SHOT_TRACKP_TUNE").is_some() {
+                        app.editor.track_tune = true;
+                    }
+                    if let Some(at) = std::env::var("TIEPHOID_SHOT_TRACKP_AT").ok().and_then(|v| v.parse::<f64>().ok()) {
+                        app.editor.program.position = c.start + at;
+                    }
+                    let _ = app.editor.apply_subject(app.editor.program.position);
                 }
             }
             // TIEPHOID_SHOT_TORN=1: two closed areas, and music that isn't cut with them.

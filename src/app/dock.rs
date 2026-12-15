@@ -841,7 +841,7 @@ pub fn builtin_about(name: &str) -> &'static str {
         "Editing" => "everything for cutting: media, preview, inspector, tools, timeline and mixer",
         "Colour" => "the picture big, looks and colour beside it, the timeline below; captions and areas out of the way",
         "Subtitles" => "the preview and the Transcript side by side, the timeline with only its Captions lane",
-        "Tracking" => "the preview big with Subject / tracking and the Inspector stacked beside it",
+        "Tracking" => "Subject / tracking big (its own picture, the framing's curve, its settings), the edit's preview and the Inspector beside it",
         "Social clipping" => "areas, highlights and the transcript to find moments, the preview, socials on the timeline",
         "Assembly" => "a rough cut: the Media Library wide, source and edit previews side by side",
         "Audio mix" => "a tall timeline with a wide Mixer; the preview small",
@@ -1025,16 +1025,18 @@ impl Dock {
                 Some(d)
             }
             "Tracking" => {
-                // The preview big (the subject is boxed on it), Subject /
-                // tracking with the Inspector under it, tools and the timeline below.
+                // Subject / tracking big in the middle (it has its own picture
+                // to box the subject on, the framing's curve and its cards),
+                // the edit's preview over the Inspector beside it, tools and
+                // the timeline below.
                 let mut d = Dock::empty();
-                d.put(Slot::Center, &[PanelId::TimelinePreview]);
-                d.put_parts(Slot::Right, false, &[(&[PanelId::Tracking], 0.6), (&[PanelId::Inspector, PanelId::History], 0.4)]);
+                d.put(Slot::Center, &[PanelId::Tracking]);
+                d.put_parts(Slot::Right, false, &[(&[PanelId::TimelinePreview], 0.45), (&[PanelId::Inspector, PanelId::History], 0.55)]);
                 d.put(Slot::BottomLeft, &[PanelId::Tools]);
                 d.put(Slot::BottomCenter, &[PanelId::Timeline]);
-                d.home[PanelId::MediaPreview.index()] = Place::of(Slot::Center);
-                d.weights = [0.16, 0.64, 0.36, 0.12, 0.88, 0.16];
-                d.upper_frac = 0.68;
+                d.home[PanelId::MediaPreview.index()] = Place::of(Slot::Right);
+                d.weights = [0.16, 0.6, 0.4, 0.12, 0.88, 0.16];
+                d.upper_frac = 0.72;
                 d.lanes = Some([false, false, false, false]);
                 Some(d)
             }

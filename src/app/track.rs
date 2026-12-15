@@ -51,6 +51,9 @@ pub struct Subject {
     pub t0: f64,
     /// The tracked looks (source time order).
     pub path: Vec<TrackPt>,
+    /// Where a framing (Vertical / Zoom) by it starts and ends (source
+    /// times; None: the path's own start / end). Start here / End here.
+    pub span: (Option<f64>, Option<f64>),
 }
 
 /// A point's patch (shares of the picture's width / height): a small spot around it.
@@ -138,11 +141,240 @@ pub struct TrackSettings {
     pub rate: f32,
     /// Follow the subject turning (overlays turn with it).
     pub turn: bool,
+    /// Seconds a framing (Vertical / Zoom) takes to ease from the picture
+    /// before it into following the subject, and back out at its end.
+    pub ease_in: f32,
+    pub ease_out: f32,
+    /// How far a framing may enlarge the source (0 any, 1 clear, 2 sharp:
+    /// see [`clarity_limit`]); past it the zoom holds and the subject may
+    /// sit off centre instead.
+    pub clarity: u8,
+    /// Leave room ahead of a moving subject (the frame leads the way it goes).
+    pub lead: bool,
 }
 
 impl Default for TrackSettings {
     fn default() -> Self {
-        TrackSettings { smooth: 0.5, dead: 0.005, reach: REACH, size: false, rate: RATE as f32, turn: false }
+        TrackSettings { smooth: 0.5, dead: 0.005, reach: REACH, size: false, rate: RATE as f32, turn: false, ease_in: 0.0, ease_out: 0.0, clarity: 1, lead: false }
+    }
+}
+
+/// Ready-made feels for following: name, what it suits, then smoothness,
+/// still zone, search and looks a second. Balanced is the default.
+pub const FEELS: [(&str, &str, f32, f32, i32, f32); 4] = [
+    ("Steady", "Talks and interviews: calm, holds still through small moves", 0.8, 0.015, 10, 12.0),
+    ("Balanced", "Most shots: follows without snapping", 0.5, 0.005, REACH, RATE as f32),
+    ("Lively", "Sport, pets, anything fast: keeps up and looks further", 0.3, 0.003, 28, 24.0),
+    ("Exact", "Masks, stickers and titles: sticks to every move", 0.1, 0.0, 18, 30.0),
+];
+
+/// Clarity choices for a framing: name and what it does.
+pub const CLARITY: [(&str, &str); 3] = [
+    ("Any", "Zoom as far as asked, however soft the picture gets"),
+    ("Clear", "Never enlarge the source more than 1.5x (2x for a vertical short): past that the zoom holds"),
+    ("Sharp", "Never enlarge the source's pixels: the zoom holds where the picture would go soft"),
+];
+
+/// The most a framing may enlarge the source's pixels at `clarity` (a
+/// vertical short, `kind` 1, is measured against a 1920-tall picture).
+pub fn clarity_limit(clarity: u8, kind: u8) -> f32 {
+    match clarity {
+        0 => f32::INFINITY,
+        1 if kind == 1 => 2.0,
+        1 => 1.5,
+        _ => 1.0,
+    }
+}
+
+impl TrackSettings {
+    /// Which of [`FEELS`] these settings are (None: tuned by hand).
+    pub fn feel(&self) -> Option<usize> {
+        FEELS.iter().position(|&(_, _, sm, dead, reach, rate)| (self.smooth - sm).abs() < 1e-3 && (self.dead - dead).abs() < 1e-4 && self.reach == reach && (self.rate - rate).abs() < 1e-3)
+    }
+
+    pub fn set_feel(&mut self, i: usize) {
+        let (_, _, sm, dead, reach, rate) = FEELS[i.min(FEELS.len() - 1)];
+        (self.smooth, self.dead, self.reach, self.rate) = (sm, dead, reach, rate);
+    }
+}
+
+/// How a framing (Vertical / Zoom) is written.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameOpts {
+    /// Seconds (timeline) of easing from the framing before into following, and back out.
+    pub ease_in: f32,
+    pub ease_out: f32,
+    /// The most the source's pixels may be enlarged (INFINITY: no limit).
+    pub max_enlarge: f32,
+    /// Room ahead of a moving subject.
+    pub lead: bool,
+    /// Orange keys (the edit itself) instead of blue social keys. Zoom only.
+    pub to_edit: bool,
+    /// Only this stretch of the path (source times), the rest of its stretch let go.
+    pub span: (Option<f64>, Option<f64>),
+}
+
+impl FrameOpts {
+    /// Straight onto the path: no easing, no clarity limit, blue keys.
+    #[cfg(test)]
+    pub const RAW: FrameOpts = FrameOpts { ease_in: 0.0, ease_out: 0.0, max_enlarge: f32::INFINITY, lead: false, to_edit: false, span: (None, None) };
+}
+
+/// How a clip's picture sits in a framing: `fit_scale` covers the window at
+/// zoom 1, the picture is then `fit_w` frames wide and `fit_h` high, the window
+/// `wv` of the frame's width; `zmax` the zoom the clarity allows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameGeom {
+    pub kind: u8,
+    pub fit_scale: f32,
+    pub fit_w: f32,
+    pub fit_h: f32,
+    pub wv: f32,
+    pub zmax: f32,
+}
+
+impl FrameGeom {
+    /// `x` placed for zoom `z` with the window's middle at (`cu`, `cv`) on the
+    /// picture (shares), kept from showing past the picture's edges.
+    pub fn place(&self, z: f32, cu: f32, cv: f32, x: &mut super::compose::Transform) {
+        let (w, h) = (self.fit_w * z, self.fit_h * z);
+        x.scale = self.fit_scale * z;
+        x.crop = [0.0; 4];
+        let (rx, ry) = (((w - self.wv) / 2.0).max(0.0), ((h - 1.0) / 2.0).max(0.0));
+        x.x = ((0.5 - cu) * w).clamp(-rx, rx);
+        x.y = ((0.5 - cv) * h).clamp(-ry, ry);
+    }
+
+    /// The zoom and window middle a placement gives (the other way round from `place`).
+    pub fn read(&self, x: &super::compose::Transform) -> (f32, f32, f32) {
+        let z = (x.scale / self.fit_scale.max(1e-4)).max(0.01);
+        let (w, h) = (self.fit_w * z, self.fit_h * z);
+        (z, 0.5 - x.x / w.max(1e-4), 0.5 - x.y / h.max(1e-4))
+    }
+}
+
+/// One key of a framing: source time, zoom, the window's middle on the
+/// picture (shares), how far it is into following (0 the framing before /
+/// after, 1 following) and whether the clarity limit held the zoom back.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameKey {
+    pub s: f64,
+    pub z: f32,
+    pub cu: f32,
+    pub cv: f32,
+    pub k: f32,
+    pub held: bool,
+}
+
+/// 0..1 eased with a gentle start and end (smootherstep).
+fn ease(u: f64) -> f32 {
+    let u = u.clamp(0.0, 1.0) as f32;
+    u * u * u * (u * (u * 6.0 - 15.0) + 10.0)
+}
+
+/// A framing's keys along `path` (source time, x, y; eased already) with
+/// `sizes`: zoom `z0` at its start to `z1` at its end, the subject in the
+/// middle (the zoom growing near the picture's edges so the frame stays
+/// filled, that growth eased so it doesn't pump), held to `g.zmax`; easing
+/// from `from` and back to `to` (zoom, window middle) over the opts' seconds
+/// (`tl`: source time to timeline time).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_frame(path: &[(f64, f32, f32)], sizes: &[f32], g: &FrameGeom, z0: f32, z1: f32, o: &FrameOpts, tl: &dyn Fn(f64) -> f64, from: (f32, f32, f32), to: (f32, f32, f32)) -> Vec<FrameKey> {
+    let n = path.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let (a, b) = (path[0].0, path[n - 1].0);
+    let span = (b - a).max(1e-6);
+    // The zoom asked for, and what the edges add on top so the subject can sit in the middle.
+    let want: Vec<f32> = path.iter().enumerate().map(|(k, &(s, _, _))| ((z0 + (z1 - z0) * ((s - a) / span) as f32) / sizes.get(k).copied().unwrap_or(1.0).max(0.2)).max(1.0)).collect();
+    let extra: Vec<f32> = path.iter().zip(&want).map(|(&(_, u, v), &w)| (center_fill_zoom(u, v, g.fit_w, g.fit_h, g.wv) - w).max(0.0)).collect();
+    // Eased: the most over a quarter second each side, then the mean of that
+    // (it starts growing a little before it's needed instead of pumping).
+    let window = |vals: &[f32], f: &dyn Fn(&[f32]) -> f32| -> Vec<f32> {
+        (0..n)
+            .map(|i| {
+                let t = path[i].0;
+                let lo = path.partition_point(|q| q.0 < t - 0.25);
+                let hi = path.partition_point(|q| q.0 <= t + 0.25).max(lo + 1);
+                f(&vals[lo..hi.min(n)])
+            })
+            .collect()
+    };
+    let extra = window(&extra, &|v| v.iter().copied().fold(0.0, f32::max));
+    let extra = window(&extra, &|v| v.iter().sum::<f32>() / v.len().max(1) as f32);
+    let (ta, tb) = (tl(a), tl(b));
+    let tspan = (tb - ta).max(0.0);
+    let (mut ein, mut eout) = (o.ease_in.max(0.0) as f64, o.ease_out.max(0.0) as f64);
+    if ein + eout > tspan && ein + eout > 0.0 {
+        let k = tspan / (ein + eout);
+        ein *= k;
+        eout *= k;
+    }
+    let lnz = |z: f32| z.max(0.01).ln();
+    (0..n)
+        .map(|i| {
+            let (s, u, v) = path[i];
+            let z = (want[i] + extra[i]).min(16.0);
+            let held = z > g.zmax + 1e-4;
+            let z = z.min(g.zmax.max(1.0));
+            let (mut cu, mut cv) = (u, v);
+            if o.lead && n > 2 {
+                // Ahead of where it's going: as far as it gets in 0.6 s, at most 15% of the window.
+                let (p, q) = (path[i.saturating_sub(1)], path[(i + 1).min(n - 1)]);
+                let dt = (tl(q.0) - tl(p.0)).max(1e-3) as f32;
+                let (ws, hs) = (g.wv / (g.fit_w * z).max(1e-4), 1.0 / (g.fit_h * z).max(1e-4));
+                cu += ((q.1 - p.1) / dt * 0.6).clamp(-0.15 * ws, 0.15 * ws);
+                cv += ((q.2 - p.2) / dt * 0.6).clamp(-0.08 * hs, 0.08 * hs);
+            }
+            let t = tl(s);
+            let ki = if ein > 0.0 { ease((t - ta) / ein) } else { 1.0 };
+            let ko = if eout > 0.0 { ease((tb - t) / eout) } else { 1.0 };
+            let mut lz = lnz(from.0) + (lnz(z) - lnz(from.0)) * ki;
+            cu = from.1 + (cu - from.1) * ki;
+            cv = from.2 + (cv - from.2) * ki;
+            lz = lnz(to.0) + (lz - lnz(to.0)) * ko;
+            cu = to.1 + (cu - to.1) * ko;
+            cv = to.2 + (cv - to.2) * ko;
+            FrameKey { s, z: lz.exp(), cu, cv, k: ki.min(ko), held }
+        })
+        .collect()
+}
+
+/// A framing worked out for a clip, not yet written: its keys, the clip's
+/// keys it leaves alone (outside the path's stretch), the placement before
+/// and after it, and what it was built from.
+#[derive(Clone, Debug)]
+pub struct FramePlan {
+    pub geom: FrameGeom,
+    pub keys: Vec<FrameKey>,
+    pub kept: Vec<XfKey>,
+    pub from: super::compose::Transform,
+    pub to: super::compose::Transform,
+}
+
+impl FramePlan {
+    /// Zoom, window middle and how far into following at source time `s`
+    /// (before the first key: the framing before; after the last: after).
+    pub fn at(&self, s: f64) -> (f32, f32, f32, f32) {
+        let ks = &self.keys;
+        let i = ks.partition_point(|q| q.s < s);
+        if ks.is_empty() {
+            let (z, u, v) = self.geom.read(&self.from);
+            return (z, u, v, 0.0);
+        }
+        if i == 0 || i >= ks.len() {
+            let q = ks[i.min(ks.len() - 1)];
+            return (q.z, q.cu, q.cv, q.k);
+        }
+        let (p, q) = (ks[i - 1], ks[i]);
+        let k = if q.s > p.s { ((s - p.s) / (q.s - p.s)) as f32 } else { 0.0 };
+        ((p.z.ln() + (q.z.ln() - p.z.ln()) * k).exp(), p.cu + (q.cu - p.cu) * k, p.cv + (q.cv - p.cv) * k, p.k + (q.k - p.k) * k)
+    }
+
+    /// Whether the clarity limit held the zoom back anywhere.
+    pub fn held(&self) -> bool {
+        self.keys.iter().any(|k| k.held)
     }
 }
 
@@ -289,7 +521,7 @@ impl Editor {
         self.record_edit(if point { "Add a point to track" } else { "Add a subject to track" });
         let n = self.subjects.iter().filter(|s| s.clip == clip && s.point == point).count() + 1;
         let id = self.new_id();
-        self.subjects.push(Subject { id, clip, name: format!("{} {n}", if point { "Point" } else { "Subject" }), point, at, t0, path: Vec::new() });
+        self.subjects.push(Subject { id, clip, name: format!("{} {n}", if point { "Point" } else { "Subject" }), point, at, t0, path: Vec::new(), span: (None, None) });
         self.subject_sel = id;
         id
     }
@@ -446,7 +678,7 @@ impl Editor {
         let Some(b) = self.subject_base(t) else { return "Select a clip first".into() };
         let Some(s) = self.active_subject().filter(|s| s.clip == b.id && s.path.len() >= 2).cloned() else { return "Track the subject first (its path is what gets applied)".into() };
         match self.drive_target(&b, t) {
-            Ok((mode, target)) => self.apply_mode(mode, target, &s.path),
+            Ok((mode, target)) => self.apply_mode(mode, target, &s.path, s.span),
             Err(e) => e,
         }
     }
@@ -613,14 +845,14 @@ impl Editor {
             return "Too little of the clip to track".into();
         }
         let lost = new.iter().filter(|q| q.sure < super::tracker::LOST).count();
-        let full = match self.subjects.iter_mut().find(|s| s.id == job.subject) {
+        let (full, span) = match self.subjects.iter_mut().find(|s| s.id == job.subject) {
             Some(s) => {
                 s.merge(&new);
-                s.path.clone()
+                (s.path.clone(), s.span)
             }
-            None => new,
+            None => (new, (None, None)),
         };
-        let m = self.apply_mode(job.mode, job.clip, &full);
+        let m = self.apply_mode(job.mode, job.clip, &full, span);
         if lost > 0 { format!("{m} ({lost} looks unsure: shown red on the strip; fix them by dragging the subject there)") } else { m }
     }
 
@@ -682,17 +914,21 @@ impl Editor {
             return "The subject's path doesn't go on past the playhead".into();
         }
         let Some(before) = self.clip(target).cloned() else { return String::new() };
-        let social = matches!(mode, TrackMode::Frame { .. });
-        let was = if social {
-            super::compose::with_social_keys(true, || keyed(&before, t))
-        } else {
-            keyed(&before, t)
-        };
-        let msg = self.apply_mode(mode, target, &from);
+        if matches!(mode, TrackMode::Frame { .. }) {
+            // A framing eases in from the one before by itself (the keys
+            // before the playhead stay; it starts from where they leave it).
+            let keep = self.track_set;
+            (self.track_set.ease_in, self.track_set.ease_out) = (ease as f32, 0.0);
+            let msg = self.apply_mode(mode, target, &from, (None, sub.span.1));
+            self.track_set = keep;
+            return format!("Switched to {} from the playhead: {msg}", sub.name);
+        }
+        let was = keyed(&before, t);
+        let msg = self.apply_mode(mode, target, &from, (None, None));
         // Eased in from where it was (a whip from one subject to the next).
         if let Some(i) = self.clips.iter().position(|c| c.id == target) {
             let c = self.clips[i].clone();
-            let keys = if social { &mut self.clips[i].social_keys } else { &mut self.clips[i].keys };
+            let keys = &mut self.clips[i].keys;
             for key in keys.iter_mut() {
                 let d = c.t_at(key.src) - t;
                 if (0.0..ease).contains(&d) {
@@ -712,17 +948,25 @@ impl Editor {
     }
 
     /// Writes a path (eased by the panel's settings) as what `mode` moves on clip `target`.
-    pub fn apply_mode(&mut self, mode: TrackMode, target: u64, raw: &[TrackPt]) -> String {
-        let mut path: Vec<(f64, f32, f32)> = raw.iter().map(|q| (q.t, q.x, q.y)).collect();
-        let set = self.track_set;
-        smooth_path(&mut path, &set);
-        let sizes = if set.size { smooth_sizes(raw) } else { vec![1.0; raw.len()] };
-        let turns = if set.turn { smooth_turns(raw) } else { vec![0.0; raw.len()] };
+    /// A framing (Frame) keeps to the subject's `span` and eases in and out
+    /// by the panel's settings; overlays, masks and titles follow the span's
+    /// part of the path.
+    pub fn apply_mode(&mut self, mode: TrackMode, target: u64, raw: &[TrackPt], span: (Option<f64>, Option<f64>)) -> String {
+        if let TrackMode::Frame { kind, z0, z1 } = mode {
+            let (path, sizes, _) = self.eased_path(raw);
+            let o = self.frame_opts(kind, span);
+            return self.apply_frame_with(target, &path, &sizes, kind, z0, z1, &o);
+        }
+        let inside: Vec<TrackPt> = raw.iter().copied().filter(|q| span.0.is_none_or(|a| q.t >= a - 1e-6) && span.1.is_none_or(|b| q.t <= b + 1e-6)).collect();
+        if inside.len() < 2 {
+            return "Too little of the path between the start and end set (Start here / End here)".into();
+        }
+        let (path, sizes, turns) = self.eased_path(&inside);
         match mode {
             TrackMode::Mask => self.apply_track_sized(target, &path, &sizes, &turns),
             TrackMode::Follow { base } => self.apply_follow_sized(target, base, &path, &sizes, &turns),
             TrackMode::Title { index } => self.apply_title_follow(index, target, &path, &turns),
-            TrackMode::Frame { kind, z0, z1 } => self.apply_frame(target, &path, &sizes, kind, z0, z1),
+            TrackMode::Frame { .. } => unreachable!(),
         }
     }
 
@@ -741,69 +985,223 @@ impl Editor {
 
     /// The clip framed around the subject (source time, x, y as shares of its
     /// picture): `kind` 1 a vertical 9:16 crop, 2 a zoom in the sequence's own
-    /// shape. Writes **social (blue)** keys only — normal export ignores them;
-    /// exporting a shot compounds orange + blue. The subject is always centred;
-    /// when it sits near the edge the zoom grows so the frame stays filled
-    /// (no letterbox bars). One undo step.
+    /// shape, straight onto the path ([`FrameOpts::RAW`]). Writes **social
+    /// (blue)** keys only: normal export ignores them; exporting a shot
+    /// compounds orange + blue. One undo step.
+    #[cfg(test)]
     pub fn apply_frame(&mut self, id: u64, path: &[(f64, f32, f32)], sizes: &[f32], kind: u8, z0: f32, z1: f32) -> String {
-        let Some(i) = self.clips.iter().position(|c| c.id == id) else { return "The clip went while it was being tracked".into() };
-        let c = self.clips[i].clone();
-        let Some(v) = self.media_item(c.media).and_then(|m| m.info.video()).cloned() else { return "That clip has no picture".into() };
-        // When a shot is the tracking source, only keys inside that span.
-        let owned: Vec<(f64, f32, f32)>;
-        let path: &[(f64, f32, f32)] = if let Some(sh) = self.shot_sel.and_then(|sid| self.shots.iter().find(|s| s.id == sid)).cloned() {
-            owned = path
-                .iter()
-                .copied()
-                .filter(|&(s, _, _)| {
-                    let t = c.t_at(s);
-                    t >= sh.start - 1e-6 && t <= sh.end + 1e-6
-                })
-                .collect();
-            &owned
-        } else {
-            path
-        };
-        if path.len() < 2 {
-            return "Too little of a path to frame by".into();
-        }
+        self.apply_frame_with(id, path, sizes, kind, z0, z1, &FrameOpts::RAW)
+    }
+
+    /// How clip `c`'s picture sits in a framing of `kind`, with the zoom held
+    /// where the source would be enlarged past `max_enlarge`.
+    pub fn frame_geom(&self, c: &Clip, kind: u8, max_enlarge: f32) -> Option<FrameGeom> {
+        let v = self.media_item(c.media).and_then(|m| m.info.video())?;
         let seq = self.width as f32 / self.height.max(1) as f32;
         let ca = v.width as f32 / v.height.max(1) as f32;
-        // Vertical: always a 9:16 window (crop; never preserve a wide frame with bars).
+        // Vertical: always a 9:16 window (crop; never a wide frame with bars).
         let view = if kind == 1 { super::reframe::VERTICAL.min(seq) } else { seq };
         let (fit_scale, fit_w, _) = super::reframe::framing(ca, seq, view);
         let fit_h = fit_w * seq / ca;
-        let (a, b) = (path[0].0.min(path[path.len() - 1].0), path[0].0.max(path[path.len() - 1].0));
-        let mut keys: Vec<XfKey> = c.social_keys.iter().filter(|k| k.src < a - 1e-6 || k.src > b + 1e-6).cloned().collect();
-        let fx = c.vfx.clone();
-        let span = (b - a).max(1e-6);
-        let wv = view / seq;
-        for (k, &(s, u, vv)) in path.iter().enumerate() {
-            let tl = c.t_at(s);
+        // Enlargement at zoom z: the output's height over the source rows it keeps.
+        let out_h = if kind == 1 { 1920.0 } else { self.height.max(1) as f32 };
+        let zmax = if max_enlarge.is_finite() { (max_enlarge * v.height.max(1) as f32 / (out_h * fit_h.max(1e-4))).clamp(1.0, 16.0) } else { 16.0 };
+        Some(FrameGeom { kind, fit_scale, fit_w, fit_h, wv: view / seq, zmax })
+    }
+
+    /// The panel's framing options for `kind` with a subject's `span`.
+    pub fn frame_opts(&self, kind: u8, span: (Option<f64>, Option<f64>)) -> FrameOpts {
+        let s = self.track_set;
+        FrameOpts { ease_in: s.ease_in, ease_out: s.ease_out, max_enlarge: clarity_limit(s.clarity, kind), lead: s.lead, to_edit: self.track_to_edit && kind == 2, span }
+    }
+
+    /// A tracked path eased by the panel's settings: (time, x, y), sizes and turns.
+    pub fn eased_path(&self, raw: &[TrackPt]) -> (Vec<(f64, f32, f32)>, Vec<f32>, Vec<f32>) {
+        let mut path: Vec<(f64, f32, f32)> = raw.iter().map(|q| (q.t, q.x, q.y)).collect();
+        let set = self.track_set;
+        smooth_path(&mut path, &set);
+        let sizes = if set.size { smooth_sizes(raw) } else { vec![1.0; raw.len()] };
+        let turns = if set.turn { smooth_turns(raw) } else { vec![0.0; raw.len()] };
+        (path, sizes, turns)
+    }
+
+    /// Works a framing out (nothing written): see [`plan_frame`]. The clip's
+    /// keys over the path's whole stretch give way; with a span, outside it
+    /// the clip goes back to the framing before / after (its own placement
+    /// when there is none), eased in and out over the opts' seconds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_plan(&self, c: &Clip, path: &[(f64, f32, f32)], sizes: &[f32], kind: u8, z0: f32, z1: f32, o: &FrameOpts) -> Result<FramePlan, String> {
+        let Some(g) = self.frame_geom(c, kind, o.max_enlarge) else { return Err("That clip has no picture".into()) };
+        // When a shot is the tracking source, only keys inside that span.
+        let shot = if o.to_edit { None } else { self.shot_sel.and_then(|sid| self.shots.iter().find(|s| s.id == sid)) };
+        let mut whole: Vec<((f64, f32, f32), f32)> = path
+            .iter()
+            .copied()
+            .zip(sizes.iter().copied().chain(std::iter::repeat(1.0)))
+            .filter(|&((s, _, _), _)| {
+                let t = c.t_at(s);
+                shot.is_none_or(|sh| t >= sh.start - 1e-6 && t <= sh.end + 1e-6)
+            })
+            .collect();
+        whole.sort_by(|p, q| p.0 .0.total_cmp(&q.0 .0));
+        if whole.len() < 2 {
+            return Err("Too little of a path to frame by".into());
+        }
+        let (lo, hi) = (whole[0].0 .0, whole[whole.len() - 1].0 .0);
+        let (a0, b0) = (o.span.0.unwrap_or(f64::MIN), o.span.1.unwrap_or(f64::MAX));
+        let part: Vec<((f64, f32, f32), f32)> = whole.iter().copied().filter(|&((s, _, _), _)| s >= a0 - 1e-6 && s <= b0 + 1e-6).collect();
+        if part.len() < 2 {
+            return Err("The framing's start and end leave too little of the path (Start here / End here)".into());
+        }
+        let lane = if o.to_edit { &c.keys } else { &c.social_keys };
+        let kept: Vec<XfKey> = lane.iter().filter(|k| k.src < lo - 1e-6 || k.src > hi + 1e-6).cloned().collect();
+        // The placement on the lane at t: with `keys`, or the clip's own.
+        let look = |keys: &[XfKey], t: f64| {
+            let mut tmp = c.clone();
+            if o.to_edit {
+                tmp.keys = keys.to_vec();
+            } else {
+                tmp.social_keys = keys.to_vec();
+            }
+            super::compose::with_social_keys(!o.to_edit, || keyed(&tmp, t))
+        };
+        let (a, b) = (part[0].0 .0, part[part.len() - 1].0 .0);
+        let before: Vec<XfKey> = kept.iter().filter(|k| k.src < lo).cloned().collect();
+        let after: Vec<XfKey> = kept.iter().filter(|k| k.src > hi).cloned().collect();
+        let from = look(&before, c.t_at(a));
+        let to = look(&after, c.t_at(b));
+        let pts: Vec<(f64, f32, f32)> = part.iter().map(|p| p.0).collect();
+        let szs: Vec<f32> = part.iter().map(|p| p.1).collect();
+        let keys = plan_frame(&pts, &szs, &g, z0, z1, o, &|s| c.t_at(s), g.read(&from), g.read(&to));
+        Ok(FramePlan { geom: g, keys, kept, from, to })
+    }
+
+    /// `apply_frame` with easing, a clarity limit, lead room, a span and the
+    /// lane to write (see [`FrameOpts`]). One undo step.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_frame_with(&mut self, id: u64, path: &[(f64, f32, f32)], sizes: &[f32], kind: u8, z0: f32, z1: f32, o: &FrameOpts) -> String {
+        let Some(i) = self.clips.iter().position(|c| c.id == id) else { return "The clip went while it was being tracked".into() };
+        let c = self.clips[i].clone();
+        let plan = match self.frame_plan(&c, path, sizes, kind, z0, z1, o) {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        let mut keys = plan.kept.clone();
+        let (a, b) = (plan.keys[0].s, plan.keys[plan.keys.len() - 1].s);
+        for fk in &plan.keys {
+            let tl = c.t_at(fk.s);
             let mut x = keyed(&c, tl);
-            let z_want = ((z0 + (z1 - z0) * ((s - a) / span) as f32) / sizes.get(k).copied().unwrap_or(1.0).max(0.2)).max(1.0);
-            // Zoom up until the subject can sit dead-centre with the window still filled.
-            let z = z_want.max(center_fill_zoom(u, vv, fit_w, fit_h, wv)).min(16.0);
-            let (w, h) = (fit_w * z, fit_h * z);
-            x.scale = fit_scale * z;
-            x.crop = [0.0; 4];
-            x.x = (0.5 - u) * w;
-            x.y = (0.5 - vv) * h;
-            // Safety: if still short of coverage (extreme edge), clamp without bars.
-            let (rx, ry) = (((w - wv) / 2.0).max(0.0), ((h - 1.0) / 2.0).max(0.0));
-            x.x = x.x.clamp(-rx, rx);
-            x.y = x.y.clamp(-ry, ry);
-            keys.push(XfKey::of(s, &x, &fx));
+            if fk.k <= 0.0 {
+                // Fully the framing before / after: exactly it.
+                x = if fk.s - a <= b - fk.s { plan.from } else { plan.to };
+            } else {
+                plan.geom.place(fk.z, fk.cu, fk.cv, &mut x);
+            }
+            let fx = if o.to_edit { super::compose::keyed_fx(&c, tl) } else { c.vfx.clone() };
+            keys.push(XfKey::of(fk.s, &x, &fx));
         }
         keys.sort_by(|p, q| p.src.total_cmp(&q.src));
-        let n = path.len();
-        self.record_edit(if kind == 1 { "Vertical crop follows the subject (social)" } else { "Zoom follows the subject (social)" });
-        self.clips[i].social_keys = keys;
-        format!(
-            "{} follows the subject over {:.1} s: {n} social (blue) keyframes — export a shot / social area to use them; normal export ignores them; one undo takes them back",
-            if kind == 1 { "The vertical crop" } else { "The zoom" },
-            b - a
-        )
+        let n = plan.keys.len();
+        let what = if kind == 1 { "The vertical crop" } else { "The zoom" };
+        self.record_edit(match (kind, o.to_edit) {
+            (1, _) => "Vertical crop follows the subject (social)",
+            (_, true) => "Zoom follows the subject",
+            _ => "Zoom follows the subject (social)",
+        });
+        if o.to_edit {
+            self.clips[i].keys = keys;
+        } else {
+            self.clips[i].social_keys = keys;
+        }
+        let mut msg = if o.to_edit {
+            format!("{what} follows the subject over {:.1} s: {n} keyframes in the edit; one undo takes them back", c.t_at(b) - c.t_at(a))
+        } else {
+            format!(
+                "{what} follows the subject over {:.1} s: {n} social (blue) keyframes — export a shot / social area to use them; normal export ignores them; one undo takes them back",
+                c.t_at(b) - c.t_at(a)
+            )
+        };
+        if o.ease_in > 0.0 || o.ease_out > 0.0 {
+            msg += &format!(" (eased in {:.1} s, out {:.1} s)", o.ease_in, o.ease_out);
+        }
+        if plan.held() {
+            msg += &format!("; the zoom holds at {:.1}x to keep the picture clear", plan.geom.zmax);
+        }
+        msg
+    }
+
+    /// The framing the panel's subject `sub` would get now (for the panel's
+    /// preview and curve): Vertical / Zoom drives with a tracked path only.
+    pub fn frame_preview(&self, sub: &Subject) -> Option<FramePlan> {
+        let kind = match self.track_drive {
+            2 => 1,
+            4 => 2,
+            _ => return None,
+        };
+        if sub.path.len() < 2 {
+            return None;
+        }
+        let c = self.clip(sub.clip)?;
+        let (path, sizes, _) = self.eased_path(&sub.path);
+        self.frame_plan(c, &path, &sizes, kind, self.track_zoom, self.track_zoom_end, &self.frame_opts(kind, sub.span)).ok()
+    }
+
+    /// Start here / End here: the panel's subject's framing starts (or ends)
+    /// at the playhead, eased in from (out to) the picture around it, and is
+    /// written again. `clear`: back to the path's own start (end). One undo step.
+    pub fn set_frame_span(&mut self, t: f64, end: bool, clear: bool) -> String {
+        let Some(b) = self.subject_base(t) else { return "Select the video clip first".into() };
+        let sid = self.subject_sel;
+        let Some(sub) = self.subjects.iter().find(|s| s.id == sid && s.clip == b.id && s.path.len() >= 2).cloned() else { return "Track the subject first".into() };
+        let s = b.src_at(t);
+        let (first, last) = (sub.path[0].t, sub.path[sub.path.len() - 1].t);
+        if !clear && (s <= first + 1e-3 || s >= last - 1e-3) {
+            return "Put the playhead inside the subject's tracked stretch".into();
+        }
+        self.record_edit(match (end, clear) {
+            (false, false) => "Framing starts here",
+            (true, false) => "Framing ends here",
+            _ => "Framing over the whole track",
+        });
+        let mut eased = false;
+        if let Some(q) = self.subjects.iter_mut().find(|q| q.id == sid) {
+            match (end, clear) {
+                (_, true) => q.span = (None, None),
+                (false, _) => {
+                    q.span.0 = Some(s);
+                    if q.span.1.is_some_and(|e| e <= s + 0.1) {
+                        q.span.1 = None;
+                    }
+                }
+                (true, _) => {
+                    q.span.1 = Some(s);
+                    if q.span.0.is_some_and(|a| a >= s - 0.1) {
+                        q.span.0 = None;
+                    }
+                }
+            }
+        }
+        // A framing that starts or ends mid-shot eases (a cut into a zoom jars).
+        if !clear && matches!(self.track_drive, 2 | 4) {
+            let e = if end { &mut self.track_set.ease_out } else { &mut self.track_set.ease_in };
+            if *e <= 0.0 {
+                *e = 0.6;
+                eased = true;
+            }
+        }
+        let msg = self.apply_subject(t);
+        // The apply was part of this step.
+        self.fold_last_edit();
+        let what = match (end, clear) {
+            (false, false) => "The framing starts at the playhead",
+            (true, false) => "The framing ends at the playhead",
+            _ => "The framing covers the whole track again",
+        };
+        if eased {
+            format!("{what}, easing over 0.6 s ({}): {msg}", if end { "Ease out" } else { "Ease in" })
+        } else {
+            format!("{what}: {msg}")
+        }
     }
 
     /// `apply_track` with the shape growing and shrinking with the subject,
@@ -1364,5 +1762,136 @@ mod tests {
         assert!((l.state(1.0).rot - 0.0).abs() < 1e-3, "start rot kept: {}", l.state(1.0).rot);
         assert!((l.state(3.0).rot - 90.0).abs() < 1e-3, "end rot kept: {}", l.state(3.0).rot);
         assert!((l.state(2.0).rot - 45.0).abs() < 1e-2, "mid rot kept: {}", l.state(2.0).rot);
+    }
+
+    /// A framing eases in from the whole picture and back out over the set
+    /// seconds (zoom on a log scale, the window gliding), and is exactly the
+    /// clip's own placement at its ends.
+    #[test]
+    fn a_framing_eases_in_and_out() {
+        use super::super::compose::with_social_keys;
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let path: Vec<(f64, f32, f32)> = (0..=48).map(|k| (1.0 + k as f64 / 12.0, 0.35, 0.5)).collect();
+        let o = FrameOpts { ease_in: 1.0, ease_out: 0.5, ..FrameOpts::RAW };
+        e.apply_frame_with(c.id, &path, &[1.0; 49], 2, 2.0, 2.0, &o);
+        let cl = e.clip(c.id).unwrap().clone();
+        let at = |t: f64| with_social_keys(true, || keyed(&cl, cl.t_at(t)));
+        let (a, b) = (at(1.0), at(5.0));
+        assert!((a.scale - 1.0).abs() < 1e-3 && a.x.abs() < 1e-3, "starts as the whole picture: {a:?}");
+        assert!((b.scale - 1.0).abs() < 1e-3 && b.x.abs() < 1e-3, "ends as the whole picture: {b:?}");
+        let mid = at(3.0);
+        assert!((mid.scale - 2.0).abs() < 0.01 && mid.x > 0.2, "follows in between: {mid:?}");
+        // Easing in: the zoom only grows, smoothly (no step bigger than a fifth of the way).
+        let zs: Vec<f32> = (0..=12).map(|k| at(1.0 + k as f64 / 12.0).scale).collect();
+        assert!(zs.windows(2).all(|w| w[1] >= w[0] - 1e-4 && w[1] - w[0] < 0.2), "{zs:?}");
+        assert!((zs[12] - 2.0).abs() < 0.01, "followed after the easing: {}", zs[12]);
+    }
+
+    /// Clarity holds the zoom where the source would go soft (a 1080 source in
+    /// a 1080 edit: 1.5x at Clear, 1x at Sharp), and says so.
+    #[test]
+    fn clarity_holds_the_zoom() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let h = e.media_item(c.media).and_then(|m| m.info.video()).map(|v| v.height).unwrap();
+        assert_eq!(h, e.height, "the test picture fills the edit");
+        let g = e.frame_geom(&c, 2, clarity_limit(1, 2)).unwrap();
+        assert!((g.zmax - 1.5).abs() < 1e-3, "{}", g.zmax);
+        assert!((e.frame_geom(&c, 2, clarity_limit(2, 2)).unwrap().zmax - 1.0).abs() < 1e-3);
+        assert!(e.frame_geom(&c, 2, clarity_limit(0, 2)).unwrap().zmax >= 16.0);
+        let path: Vec<(f64, f32, f32)> = (0..13).map(|k| (1.0 + k as f64 / 12.0, 0.5, 0.5)).collect();
+        let o = FrameOpts { max_enlarge: clarity_limit(1, 2), ..FrameOpts::RAW };
+        let msg = e.apply_frame_with(c.id, &path, &[1.0; 13], 2, 3.0, 3.0, &o);
+        assert!(msg.contains("holds at 1.5x"), "{msg}");
+        assert!(e.clip(c.id).unwrap().social_keys.iter().all(|k| k.scale <= 1.5 + 1e-3));
+        // Near the edge too: held, the subject off centre rather than a soft 16x.
+        let edge: Vec<(f64, f32, f32)> = (0..13).map(|k| (1.0 + k as f64 / 12.0, 0.99, 0.5)).collect();
+        e.apply_frame_with(c.id, &edge, &[1.0; 13], 2, 1.0, 1.0, &o);
+        let k = &e.clip(c.id).unwrap().social_keys;
+        assert!(k.iter().all(|q| q.scale <= 1.5 + 1e-3 && q.x.abs() <= (q.scale - 1.0) / 2.0 + 1e-3), "{:?}", k.iter().map(|q| (q.scale, q.x)).collect::<Vec<_>>());
+    }
+
+    /// Start here / End here: the framing keeps to the span (the plain picture
+    /// outside it, eased), is saved with the project, and is one undo step.
+    #[test]
+    fn the_framing_starts_and_ends_at_the_playhead() {
+        use super::super::compose::with_social_keys;
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        e.selected = vec![c.id];
+        e.track_drive = 4;
+        (e.track_zoom, e.track_zoom_end) = (1.5, 1.5);
+        let a = e.pick_subject(c.id, c.in_point, (0.3, 0.5, 0.1, 0.1), false);
+        e.subjects.iter_mut().find(|q| q.id == a).unwrap().path = pts(&(0..=96).map(|k| (c.in_point + k as f64 / 12.0, 0.3, 0.5)).collect::<Vec<_>>());
+        assert!(e.apply_subject(c.start + 1.0).contains("keyframes"));
+        let undo_before = e.history.len();
+        let msg = e.set_frame_span(c.start + 2.0, false, false);
+        assert!(msg.starts_with("The framing starts at the playhead, easing over 0.6 s"), "{msg}");
+        assert_eq!(e.history.len(), undo_before + 1, "one undo step");
+        assert!((e.track_set.ease_in - 0.6).abs() < 1e-6, "an ease comes with a mid-shot start");
+        e.set_frame_span(c.start + 6.0, true, false);
+        let cl = e.clip(c.id).unwrap().clone();
+        let at = |t: f64| with_social_keys(true, || keyed(&cl, c.start + t));
+        assert!((at(1.0).scale - 1.0).abs() < 1e-3, "before the start: the whole picture {:?}", at(1.0));
+        assert!((at(4.0).scale - 1.5).abs() < 1e-3 && at(4.0).x > 0.1, "inside: framed {:?}", at(4.0));
+        assert!((at(7.5).scale - 1.0).abs() < 1e-3, "after the end: the whole picture {:?}", at(7.5));
+        let sub = e.subjects.iter().find(|q| q.id == a).unwrap().clone();
+        assert!(sub.span.0.is_some() && sub.span.1.is_some());
+        // Kept in the project.
+        let mut back = Editor::default();
+        back.load_project_text(&e.project_text(None, false), None).unwrap();
+        let q = back.subjects.iter().find(|q| q.id == a).unwrap();
+        assert!((q.span.0.unwrap() - sub.span.0.unwrap()).abs() < 1e-3 && (q.span.1.unwrap() - sub.span.1.unwrap()).abs() < 1e-3, "{:?}", q.span);
+        // Whole track again; undo takes it back.
+        e.set_frame_span(c.start + 3.0, false, true);
+        assert_eq!(e.subjects.iter().find(|q| q.id == a).unwrap().span, (None, None));
+        e.undo();
+        assert_eq!(e.subjects.iter().find(|q| q.id == a).unwrap().span, sub.span);
+        // Outside the tracked stretch: refused.
+        assert!(e.set_frame_span(c.start + 9.5, false, false).contains("inside"));
+    }
+
+    /// A zoom can go into the edit itself (orange keys), leaving the blue ones alone.
+    #[test]
+    fn a_zoom_can_write_the_edit() {
+        let mut e = Editor::default();
+        let c = subject_clip(&mut e);
+        let path: Vec<(f64, f32, f32)> = (0..13).map(|k| (1.0 + k as f64 / 12.0, 0.4, 0.5)).collect();
+        e.apply_frame(c.id, &path, &[1.0; 13], 2, 1.5, 1.5);
+        let blue = e.clip(c.id).unwrap().social_keys.clone();
+        let msg = e.apply_frame_with(c.id, &path, &[1.0; 13], 2, 1.5, 1.5, &FrameOpts { to_edit: true, ..FrameOpts::RAW });
+        assert!(msg.contains("in the edit"), "{msg}");
+        let cl = e.clip(c.id).unwrap();
+        assert_eq!(cl.social_keys, blue, "blue keys untouched");
+        assert_eq!(cl.keys.len(), 13);
+        let x = keyed(cl, cl.t_at(1.5));
+        assert!((x.scale - 1.5).abs() < 1e-3 && x.x > 0.1, "the edit itself zooms: {x:?}");
+    }
+
+    /// Lead room puts the window ahead of a moving subject.
+    #[test]
+    fn lead_room_looks_ahead() {
+        let g = FrameGeom { kind: 2, fit_scale: 1.0, fit_w: 1.0, fit_h: 1.0, wv: 1.0, zmax: 16.0 };
+        let path: Vec<(f64, f32, f32)> = (0..25).map(|k| (k as f64 / 12.0, 0.3 + k as f32 * 0.01, 0.5)).collect();
+        let still = plan_frame(&path, &[1.0; 25], &g, 2.0, 2.0, &FrameOpts::RAW, &|s| s, (1.0, 0.5, 0.5), (1.0, 0.5, 0.5));
+        let lead = plan_frame(&path, &[1.0; 25], &g, 2.0, 2.0, &FrameOpts { lead: true, ..FrameOpts::RAW }, &|s| s, (1.0, 0.5, 0.5), (1.0, 0.5, 0.5));
+        let (a, b) = (still[12], lead[12]);
+        assert!((a.cu - path[12].1).abs() < 1e-5, "centred without");
+        assert!(b.cu > a.cu + 0.02 && b.cu - a.cu <= 0.15 * 0.5 + 1e-4, "ahead (to the right), at most 15% of the window: {} {}", a.cu, b.cu);
+    }
+
+    /// The feels: Balanced is the default; a feel is recognised, and set.
+    #[test]
+    fn feels_are_ready_made_settings() {
+        let mut s = TrackSettings::default();
+        assert_eq!(s.feel(), Some(1), "Balanced is the default");
+        s.set_feel(0);
+        assert_eq!(s.feel(), Some(0));
+        assert!((s.smooth - 0.8).abs() < 1e-6);
+        s.smooth = 0.65;
+        assert_eq!(s.feel(), None, "tuned by hand");
+        s.set_feel(3);
+        assert_eq!((s.feel(), s.reach), (Some(3), 18));
     }
 }
