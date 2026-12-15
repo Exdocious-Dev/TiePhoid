@@ -119,6 +119,7 @@ extern "system" {
     fn ShowWindow(h: HWND, cmd: i32) -> i32;
     fn FlashWindowEx(info: *const FLASHWINFO) -> i32;
     fn SetForegroundWindow(h: HWND) -> i32;
+    fn GetForegroundWindow() -> HWND;
     fn IsIconic(h: HWND) -> i32;
     fn GetMessageW(msg: *mut MSG, h: HWND, min: u32, max: u32) -> i32;
     fn TranslateMessage(msg: *const MSG) -> i32;
@@ -799,6 +800,10 @@ unsafe fn sync_popups(st: &mut State, want: &[super::PopupSpec]) {
             k += 1;
         } else {
             let p = st.popups.remove(k);
+            // (The one being used goes away: on to the main window, never to another program's.)
+            if GetForegroundWindow() == p.hwnd {
+                SetForegroundWindow(st.hwnd);
+            }
             DestroyWindow(p.hwnd);
         }
     }

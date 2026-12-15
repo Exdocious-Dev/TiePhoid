@@ -1074,7 +1074,7 @@ impl Tiephoid {
                 }
                 continue;
             }
-            if let Some(d) = self.export_dialog.as_ref().filter(|_| !self.pop_windows || self.browser.is_some()) {
+            if let Some(d) = self.export_dialog.as_ref().filter(|_| !self.pop_windows && self.browser.is_none()) {
                 if k == Key::Escape && !d.is_running() {
                     self.export_dialog = None;
                 }
@@ -2067,8 +2067,9 @@ impl Tiephoid {
             self.editor.cap_burn = d.burn;
             d.apply_sound(&mut self.editor);
         }
-        if self.pop_windows && (self.export_dialog.is_some() || self.prefs_dialog.is_some()) {
-            // In their own windows: the editor stays dimmed and waits for them.
+        if self.pop_windows && (self.export_dialog.is_some() || self.prefs_dialog.is_some()) && self.browser.is_none() {
+            // In their own windows: the editor stays dimmed and waits for them. (Not while a
+            // file is picked for them: the file window is drawn here already, with its own dimming.)
             ui.c.fill_rect(full, with_alpha(0, 110));
         }
         if let Some(d) = self.export_dialog.as_mut().filter(|_| self.browser.is_none() && !self.pop_windows) {
@@ -4780,6 +4781,43 @@ mod tests {
         app.apply(Action::OpenQuiet);
         app.quiet_win.as_mut().unwrap().pin = 2;
         assert!(app.popup_specs(full, &m).iter().any(|s| s.id == POP_QUIET && s.on_top));
+    }
+
+    /// A file picked for Preferences or Export: the file window is as bright as
+    /// anywhere else (the dimming for their own windows once lay over it), and
+    /// Esc closes it alone.
+    #[test]
+    fn a_file_picked_for_a_dialog_is_in_front() {
+        let shot = |dialog: u8, browse: bool| {
+            let mut app = Tiephoid::new(Vec::new());
+            app.pop_windows = true;
+            app.home = None;
+            if dialog == 1 {
+                app.prefs_dialog = Some(PrefsDialog::new(&app.prefs));
+                app.editor.ext.ui.browse = browse;
+            } else if dialog == 2 {
+                app.export_dialog = Some(ExportDialog::new(&app.editor, &app.prefs));
+            }
+            if dialog != 1 && browse {
+                app.browser = Some(FileBrowser::open_with_ext(app.last_dir.clone(), "json"));
+            }
+            let mut c = Canvas::new(1440, 860);
+            app.frame(&mut c);
+            let out = app.frame(&mut c);
+            (app, out.popups.len(), c.pixels().to_vec())
+        };
+        let (_, _, plain) = shot(0, true);
+        for dialog in [1, 2] {
+            let (mut app, windows, with) = shot(dialog, true);
+            assert!(app.browser.is_some() && windows == 0, "the dialog's window is away while a file is picked");
+            let row = 430 * 1440;
+            assert_eq!(with[row + 300..row + 1140], plain[row + 300..row + 1140], "not dimmed");
+            app.on_event(Event::KeyDown { key: Key::Escape, mods: Default::default() });
+            let out = app.frame(&mut Canvas::new(1440, 860));
+            assert!(app.browser.is_none() && (app.prefs_dialog.is_some() || app.export_dialog.is_some()), "Esc closes the file window only");
+            assert!(out.popups.len() == 1 || app.frame(&mut Canvas::new(1440, 860)).popups.len() == 1, "and the dialog is back");
+            assert_ne!(shot(dialog, false).2, plain);
+        }
     }
 
     /// The Title designer keeps changing its own title when the timeline
