@@ -64,7 +64,37 @@ impl PanelId {
             PanelId::Tracking => "Subject / tracking",
         }
     }
+
+    /// What the panel is for, in a few words (menus and tips).
+    pub fn about(self) -> &'static str {
+        match self {
+            PanelId::MediaLibrary => "your imported files and the libraries",
+            PanelId::Effects => "looks, colour and effects for clips",
+            PanelId::TimelinePreview => "the edit as it plays",
+            PanelId::MediaPreview => "a file before it goes on the timeline",
+            PanelId::Inspector => "the selected clip's settings",
+            PanelId::History => "every change, to step back to",
+            PanelId::Tools => "select, razor, crop, keyframe and the rest",
+            PanelId::Timeline => "the channels and clips",
+            PanelId::AudioMeters => "levels and faders for each channel",
+            PanelId::Transcript => "the words spoken, captions and their style",
+            PanelId::Transitions => "transitions between clips",
+            PanelId::Titles => "titles and the Title designer",
+            PanelId::Areas => "cuts, quiet times, highlights and socials",
+            PanelId::Tracking => "follow a subject: framing that tracks it",
+        }
+    }
 }
+
+/// The panels in groups by the work they do (View > Panels shows a dropdown
+/// for each). One table, so a panel can change group in one place.
+pub const PANEL_GROUPS: [(&str, &[PanelId]); 5] = [
+    ("Editing", &[PanelId::Tools, PanelId::Timeline, PanelId::TimelinePreview, PanelId::MediaPreview, PanelId::Inspector, PanelId::History]),
+    ("Media and looks", &[PanelId::MediaLibrary, PanelId::Effects, PanelId::Transitions, PanelId::Titles]),
+    ("Captions and review", &[PanelId::Transcript, PanelId::Areas]),
+    ("Tracking", &[PanelId::Tracking]),
+    ("Sound", &[PanelId::AudioMeters]),
+];
 
 /// TIEPHOID_PANEL_PROF=1: time spent per panel, printed every 120 frames (profiling).
 pub fn draw(ui: &mut Ui, ed: &mut Editor, p: PanelId, r: Rect, out: &mut Vec<Action>) {
@@ -661,24 +691,20 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
     if full {
         return;
     }
-    // Scrub bar
-    let tr = if program { &mut ed.program } else { &mut ed.source };
+    // Scrub bar: the time where the mouse is shown over it; on the Timeline
+    // Preview the markers along it.
     let bar = scrub.shrink_xy(pad, 0);
-    let track = Rect::new(bar.x, bar.cy() - 2 * s, bar.w, 4 * s);
-    let b = ui.behave(id(&format!("{tag}-scrub")), bar);
-    ui.tip(bar, "Drag to move through the video");
-    ui.c.fill_round_rect(track, 2 * s, th.button);
-    if dur > 0.0 {
-        let fx = track.x + ((tr.position / dur).clamp(0.0, 1.0) * track.w as f64) as i32;
-        ui.c.fill_round_rect(Rect::new(track.x, track.y, fx - track.x, track.h), 2 * s, th.accent);
-        ui.c.circle(fx as f32, track.cy() as f32, 5.0 * s as f32, 0.0, if b.hovered || b.held { th.text } else { th.text_dim });
-        if b.held && track.w > 0 {
-            tr.playing = false;
-            let t = (ui.inp.mx - track.x) as f64 / track.w as f64 * dur;
-            tr.position = ((t.clamp(0.0, dur) * fps).round()) / fps;
-            if program {
-                ed.scrubbing = true;
-            }
+    ui.tip(bar, "Drag to move through the video (the time under the mouse shows over the bar)");
+    let marks: Vec<(f32, u32)> = if program && dur > 0.0 { ed.markers.iter().map(|m| ((m.t / dur) as f32, m.kind.color())).collect() } else { Vec::new() };
+    let label = |u: f32| timecode(u as f64 * dur, fps);
+    let look = crate::ui::ScrubLook { marks: &marks, label: (dur > 0.0).then_some(&label as &dyn Fn(f32) -> String), ..Default::default() };
+    let tr = if program { &mut ed.program } else { &mut ed.source };
+    let pos = if dur > 0.0 { (tr.position / dur) as f32 } else { 0.0 };
+    if let (Some(u), true) = (ui.scrubber(id(&format!("{tag}-scrub")), bar, pos, &look), dur > 0.0) {
+        tr.playing = false;
+        tr.position = ((u as f64 * dur).clamp(0.0, dur) * fps).round() / fps;
+        if program {
+            ed.scrubbing = true;
         }
     }
 
@@ -935,20 +961,18 @@ fn full_controls(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool) -> bool {
     let bar = Rect::new(r.cx() - bar_w / 2, r.bottom() - r.h * 9 / 100, bar_w, 4 * s);
     let grab = Rect::new(bar.x - 8 * s, bar.y - 10 * s, bar.w + 16 * s, bar.h + 20 * s);
     hit(grab, ui);
-    let b = ui.behave(id("fs-scrub"), grab);
+    // The same scrubber as the previews', see-through over the picture.
+    let marks: Vec<(f32, u32)> = if program && dur > 0.0 { ed.markers.iter().map(|m| ((m.t / dur) as f32, m.kind.color())).collect() } else { Vec::new() };
+    let label = |u: f32| timecode(u as f64 * dur, fps);
+    let look = crate::ui::ScrubLook { marks: &marks, label: (dur > 0.0).then_some(&label as &dyn Fn(f32) -> String), alpha, over_picture: true };
     let tr = if program { &mut ed.program } else { &mut ed.source };
-    ui.c.fill_round_rect(bar, 2 * s, a(0x99FF_FFFF, 0.5));
-    if dur > 0.0 {
-        let fx = bar.x + ((tr.position / dur).clamp(0.0, 1.0) * bar.w as f64) as i32;
-        ui.c.fill_round_rect(Rect::new(bar.x, bar.y, (fx - bar.x).max(1), bar.h), 2 * s, a(ui.th.accent, 1.0));
-        ui.c.circle(fx as f32, bar.cy() as f32, if b.hovered || b.held { 8.0 } else { 6.0 } * s as f32, 0.0, a(white, 1.0));
-        if b.held && bar.w > 0 {
-            tr.playing = false;
-            let t = (ui.inp.mx - bar.x) as f64 / bar.w as f64 * dur;
-            tr.position = ((t.clamp(0.0, dur) * fps).round()) / fps;
-            if program {
-                ed.scrubbing = true;
-            }
+    let pos = if dur > 0.0 { (tr.position / dur) as f32 } else { 0.0 };
+    let r_bar = Rect::new(bar.x, grab.y, bar.w, grab.h);
+    if let (Some(u), true) = (ui.scrubber(id("fs-scrub"), r_bar, pos, &look), dur > 0.0) {
+        tr.playing = false;
+        tr.position = ((u as f64 * dur).clamp(0.0, dur) * fps).round() / fps;
+        if program {
+            ed.scrubbing = true;
         }
     }
     let tr = if program { &mut ed.program } else { &mut ed.source };

@@ -15,6 +15,24 @@ use super::{
 };
 
 impl Tiephoid {
+    /// Shows panel `p`; with "Panels follow their work" on, the timeline lane
+    /// that goes with it turns on and a panel that works on the picture opens
+    /// beside the Timeline Preview rather than over it.
+    fn show_panel(&mut self, p: PanelId) {
+        if !self.prefs.smart_panels {
+            self.dock.show(p);
+            return;
+        }
+        if self.dock.show_beside_picture(p) {
+            self.status = format!("{} opened beside the Timeline Preview, so the picture stays in view", p.title());
+        }
+        match p {
+            PanelId::Transcript => self.editor.cap_timeline = true,
+            PanelId::Areas => self.editor.area_timeline = true,
+            _ => {}
+        }
+    }
+
     pub(super) fn apply(&mut self, a: Action) {
         match a {
             Action::NewProject => self.guard(Then::New),
@@ -436,8 +454,41 @@ impl Tiephoid {
                     self.prefs_dialog = Some(PrefsDialog::new(&self.prefs));
                 }
             }
-            Action::TogglePanel(p) => self.dock.toggle(p),
-            Action::ShowPanel(p) => self.dock.show(p),
+            Action::TogglePanel(p) => {
+                if self.dock.is_shown(p) {
+                    self.dock.hide(p);
+                } else {
+                    self.show_panel(p);
+                }
+            }
+            Action::ShowPanel(p) => self.show_panel(p),
+            Action::ShowPanelGroup(g) => {
+                if let Some((name, ps)) = panels::PANEL_GROUPS.get(g) {
+                    for p in ps.iter() {
+                        if !self.dock.is_shown(*p) {
+                            self.dock.show(*p);
+                        }
+                    }
+                    self.status = format!("Showing every {name} panel");
+                }
+            }
+            Action::HidePanelGroup(g) => {
+                if let Some((name, ps)) = panels::PANEL_GROUPS.get(g) {
+                    for p in ps.iter() {
+                        self.dock.hide(*p);
+                    }
+                    self.status = format!("The {name} panels are hidden (View > Panels brings them back)");
+                }
+            }
+            Action::ToggleLane(i) => {
+                let on = !self.editor.lanes().get(i).copied().unwrap_or(true);
+                self.editor.set_lane(i, on);
+            }
+            Action::ToggleSmartPanels => {
+                self.prefs.smart_panels = !self.prefs.smart_panels;
+                let _ = self.prefs.save();
+                self.status = if self.prefs.smart_panels { "Panels follow their work: on".into() } else { "Panels follow their work: off (panels open where they were, lanes as you set them)".into() };
+            }
             Action::ShowAllPanels => {
                 for p in PanelId::ALL {
                     if !self.dock.is_shown(p) {
@@ -451,10 +502,21 @@ impl Tiephoid {
             }
             Action::UseWorkstation(name) => match dock::workstation(&name) {
                 Some(d) => {
+                    // Its timeline lanes too (captions only for Subtitles, every lane for Social clipping...).
+                    if let Some(l) = d.lanes {
+                        for (i, on) in l.iter().enumerate() {
+                            self.editor.set_lane(i, *on);
+                        }
+                    }
+                    // The Effects panel on the tab it's for (Colour opens on Colour).
+                    if let Some(f) = d.fx_tab {
+                        self.editor.fx_tab = f;
+                    }
                     self.dock = d;
-                    self.status = format!("Workstation: {name}");
+                    let about = dock::builtin_about(&name);
+                    self.status = if about.is_empty() { format!("Workspace: {name}") } else { format!("Workspace: {name} ({about})") };
                 }
-                None => self.status = format!("The workstation \"{name}\" isn't there any more"),
+                None => self.status = format!("The workspace \"{name}\" isn't there any more"),
             },
             Action::SaveWorkstation => {
                 let mut f = crate::ui::textfield::TextField { focused: true, ..Default::default() };
@@ -508,7 +570,7 @@ impl Tiephoid {
             }
             Action::DeleteWorkstation(name) => {
                 self.status = match dock::delete_workstation(&name) {
-                    Ok(()) => format!("Deleted the workstation \"{name}\" (the layout stays as it is)"),
+                    Ok(()) => format!("Deleted the workspace \"{name}\" (the layout stays as it is)"),
                     Err(e) => format!("Couldn't delete it: {e}"),
                 };
             }
@@ -692,5 +754,49 @@ impl Tiephoid {
                 self.status = if n > 0 { format!("{n} transition(s) on the cuts ({what}, {:.1} s). Ctrl+Z to undo.", ed.smooth.dur) } else { "No cuts without a transition here".into() };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    /// Choosing a workspace sets its layout and its timeline lanes (Subtitles:
+    /// only captions); a lane toggles from the View menu. With "Panels follow
+    /// their work" on, showing the Transcript turns the Captions lane on and
+    /// Subject / tracking opens beside the preview; off, neither happens.
+    #[test]
+    fn workspaces_and_panels_that_follow_their_work() {
+        let mut app = Tiephoid::new(Vec::new());
+        app.apply(Action::UseWorkstation("Subtitles".into()));
+        assert_eq!(app.editor.lanes(), [true, false, false, false]);
+        assert_eq!(dock::current_name(&app.dock).as_deref(), Some("Subtitles"));
+        assert!(app.status.starts_with("Workspace: Subtitles"));
+        app.apply(Action::ToggleLane(2));
+        assert_eq!(app.editor.lanes(), [true, false, true, false]);
+        app.apply(Action::UseWorkstation("Colour".into()));
+        assert_eq!(app.editor.fx_tab, 1, "Colour opens the Effects panel on Colour");
+        app.apply(Action::UseWorkstation("Editing".into()));
+        assert_eq!(app.editor.lanes(), [true; 4]);
+        assert_eq!(app.editor.fx_tab, 0);
+        // Smart panels on (the default).
+        assert!(app.prefs.smart_panels);
+        app.editor.cap_timeline = false;
+        app.apply(Action::TogglePanel(PanelId::Transcript)); // shown in Editing: hides it
+        app.apply(Action::TogglePanel(PanelId::Transcript));
+        assert!(app.dock.is_shown(PanelId::Transcript) && app.editor.cap_timeline, "the Captions lane with the Transcript");
+        app.apply(Action::ShowPanel(PanelId::Tracking));
+        assert_ne!(app.dock.find(PanelId::Tracking), app.dock.find(PanelId::TimelinePreview));
+        // Off: panels open where they were, lanes as they are.
+        app.apply(Action::UseWorkstation("Editing".into()));
+        app.prefs.smart_panels = false;
+        app.editor.cap_timeline = false;
+        app.apply(Action::HidePanelGroup(2));
+        assert!(!app.dock.is_shown(PanelId::Transcript) && !app.dock.is_shown(PanelId::Areas));
+        app.apply(Action::ShowPanelGroup(2));
+        assert!(app.dock.is_shown(PanelId::Transcript) && app.dock.is_shown(PanelId::Areas));
+        assert!(!app.editor.cap_timeline);
+        app.apply(Action::ShowPanel(PanelId::Tracking));
+        assert_eq!(app.dock.find(PanelId::Tracking), app.dock.find(PanelId::TimelinePreview));
     }
 }

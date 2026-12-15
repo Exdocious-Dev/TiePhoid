@@ -881,7 +881,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                     if let Some(f) = ed.proxy_progress(*mid) {
                         let bar = Rect::new(img.x, img.bottom() - 4 * s, img.w, 4 * s);
                         ui.c.fill_rect(bar, with_alpha(0, 170));
-                        ui.c.fill_rect(Rect::new(bar.x, bar.y, (bar.w as f32 * f) as i32, bar.h), th.accent_hover);
+                        ui.c.hline_fade(bar.x, bar.x + (bar.w as f32 * f) as i32, bar.y, bar.h, th.accent, th.orange, 255);
                         let h = ed.proxy_jobs.iter().find(|j| j.media == *mid).map(|j| j.height).unwrap_or(super::proxy::height());
                         ui.tip(img, &format!("Making a {h}p proxy: {:.0}%", f * 100.0));
                         let lbl = format!("{h}p…");

@@ -1399,6 +1399,85 @@ Put the file back, or use Replace media."));
     let mods = ui.inp.mods;
     let snap_tol = if ed.snapping && !mods.shift { ed.view.snap_px * s as f64 / pxps } else { 0.0 };
 
+    // Keyframe diamonds (along a clip's foot): drag one to move it along its
+    // clip; Ctrl+drag leaves it and puts a copy where it is let go (Select and
+    // Keyframe tools; the Keyframe tool picks them up at any height).
+    let kd = (3 * s).max(2);
+    let diamond_at = |ed: &Editor, mx: i32, my: i32, any_y: bool| -> Option<(u64, bool, f64)> {
+        let tr = track_at(my)?;
+        let (lr, _) = geo.row(tr)?;
+        let yk = lr.bottom() - 4 * s - kd;
+        if !any_y && (my - yk).abs() > kd + 3 * s {
+            return None;
+        }
+        let fold = folds.get(tr)?;
+        for c in ed.clips.iter().filter(|c| c.track == tr) {
+            for (social, keys) in [(true, &c.social_keys), (false, &c.keys)] {
+                for k in keys.iter() {
+                    let t = c.t_at(k.src);
+                    if t >= c.start - 1e-6 && t <= c.end() + 1e-6 && (t2x(fold.edit(t)) - mx).abs() <= kd + 2 * s {
+                        return Some((c.id, social, k.src));
+                    }
+                }
+            }
+        }
+        None
+    };
+    let took_key = pressed && !mods.alt && matches!(ed.tool, Tool::Select | Tool::Keyframe) && ed.key_drag.is_none() && {
+        match diamond_at(ed, mx, my, ed.tool == Tool::Keyframe) {
+            Some((clip, social, src)) => {
+                ed.key_drag = Some(super::editor::KeyDrag { clip, social, src, mx0: mx, moved: false });
+                if let Some(c) = ed.clip(clip) {
+                    ed.program.position = c.t_at(src);
+                }
+                true
+            }
+            None => false,
+        }
+    };
+    let pressed = pressed && !took_key;
+    if let Some(mut g) = ed.key_drag {
+        let fold = ed.clip(g.clip).and_then(|c| folds.get(c.track)).cloned().unwrap_or_default();
+        let row = ed.clip(g.clip).and_then(|c| geo.row(c.track)).map(|(r, _)| r);
+        if (mx - g.mx0).abs() > 3 * s {
+            g.moved = true;
+        }
+        let copy = mods.ctrl;
+        if g.moved {
+            if let Some(lr) = row {
+                // Where it would land (on its clip), and whether it is a copy.
+                let (yk, x) = (lr.bottom() - 4 * s - kd, mx);
+                let col = if g.social { th.keyframe_social } else { th.keyframe };
+                let dd = kd + s;
+                ui.c.push_clip(lanes);
+                ui.c.fill_triangle([(x, yk - dd), (x + dd, yk), (x - dd, yk)], with_alpha(col, 200));
+                ui.c.fill_triangle([(x - dd, yk), (x + dd, yk), (x, yk + dd)], with_alpha(col, 200));
+                let tag = if copy { "copy here" } else { "move here" };
+                let tw = ui.measure(tag) + 8 * s;
+                let tr = Rect::new(x - tw / 2, yk - dd - ui.m.text_h() - 6 * s, tw, ui.m.text_h() + 2 * s);
+                ui.c.fill_round_rect(tr, 3 * s, with_alpha(0, 170));
+                ui.text_center(tr, tag, th.text);
+                ui.c.pop_clip();
+            }
+            ui.st.cursor = Cursor::Move;
+        }
+        if ui.inp.down[0] {
+            ed.key_drag = Some(g);
+        } else {
+            ed.key_drag = None;
+            if g.moved {
+                let to = fold.play(x2t(mx).max(0.0));
+                ed.record_edit(if copy { "Copy keyframe" } else { "Move keyframe" });
+                if let Some(src) = ed.move_key(g.clip, g.social, g.src, to, copy) {
+                    if let Some(c) = ed.clip(g.clip) {
+                        ed.program.position = c.t_at(src);
+                    }
+                    out.push(Action::Notify(if copy { "Keyframe copied (the original stays)".into() } else { "Keyframe moved".into() }));
+                }
+            }
+        }
+    }
+
     // Closable gaps: a red X in each (click its arms to close the gap).
     let mut gap_hot = None;
     if ed.drag.is_none() && matches!(ed.tool, Tool::Select | Tool::Ripple | Tool::Slip | Tool::Crop) {

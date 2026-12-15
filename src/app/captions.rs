@@ -1563,8 +1563,7 @@ impl CaptionsWindow {
         if let Some(j) = &ed.speech {
             // Progress, as in the Transcript panel.
             let pct = (j.progress.load(std::sync::atomic::Ordering::Relaxed) / 10).min(100) as i32;
-            ui.c.fill_round_rect(auto, 3 * s, th.panel_alt);
-            ui.c.fill_round_rect(Rect::new(auto.x, auto.y, auto.w * pct / 100, auto.h), 3 * s, with_alpha(th.accent, 150));
+            ui.progress_bar(auto, pct as f32 / 100.0, false);
             ui.text_center(auto, &format!("Listening... {pct}%"), th.text);
             if ui.button(id("cc-speech-stop"), Rect::new(auto.right() + 6 * s, yy, 80 * s, rh), "Cancel") {
                 j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);

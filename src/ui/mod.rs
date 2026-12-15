@@ -223,6 +223,24 @@ pub fn id_n(s: &str, n: usize) -> u64 {
     h
 }
 
+/// How a scrubber looks beyond its position (see `Ui::scrubber`).
+pub struct ScrubLook<'a> {
+    /// Ticks along it: (position 0..1, colour), e.g. markers.
+    pub marks: &'a [(f32, u32)],
+    /// The text shown over the bar where the mouse is (e.g. that timecode).
+    pub label: Option<&'a dyn Fn(f32) -> String>,
+    /// 1 shown, down to 0 faded out (full screen's controls fade).
+    pub alpha: f32,
+    /// Drawn over a picture: a light bar and a white knob.
+    pub over_picture: bool,
+}
+
+impl Default for ScrubLook<'_> {
+    fn default() -> Self {
+        ScrubLook { marks: &[], label: None, alpha: 1.0, over_picture: false }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Btn {
     pub hovered: bool,
@@ -850,18 +868,11 @@ impl<'a> Ui<'a> {
     }
 
     /// Horizontal slider for a value in `0..=1`. Returns true while changed.
+    /// (The scrubbers' look: see `scrubber`.)
     pub fn slider(&mut self, wid: u64, r: Rect, v: &mut f32) -> bool {
         let b = self.behave(wid, r);
-        let th = self.th;
-        let s = self.m.s;
-        let track = Rect::new(r.x, r.cy() - 2 * s, r.w, 4 * s);
-        self.c.fill_round_rect(track, 2 * s, if th.dark { th.button } else { th.border });
-        let fx = r.x + (r.w as f32 * v.clamp(0.0, 1.0)) as i32;
-        self.c.fill_round_rect(Rect::new(r.x, track.y, fx - r.x, track.h), 2 * s, th.accent);
-        // Knob: a filled circle with a green ring, orange while held or hovered.
-        let (cx, cy, kr) = (fx as f32, r.cy() as f32, 6.0 * s as f32);
-        self.c.circle(cx, cy, kr, 0.0, if b.held { th.button_press } else { th.button });
-        self.c.circle(cx, cy, kr, 1.5 * s as f32, if b.held || b.hovered { th.orange } else { th.accent });
+        let hot = b.held || b.hovered;
+        self.scrub_track(r, v.clamp(0.0, 1.0), hot, b.held, &[], 255, false);
         if b.held && r.w > 0 {
             let nv = ((self.inp.mx - r.x) as f32 / r.w as f32).clamp(0.0, 1.0);
             if (nv - *v).abs() > f32::EPSILON {
@@ -870,6 +881,87 @@ impl<'a> Ui<'a> {
             }
         }
         false
+    }
+
+    /// A position bar (the previews', full screen's): `r` is where it can be
+    /// grabbed, the bar runs along its middle. The part played in the
+    /// green-to-orange fade, a ringed knob, the bar thicker under the mouse,
+    /// `look.marks` along it, and (`look.label`) the time where the mouse is
+    /// in a bubble over it. The new position (0..1) while it is dragged.
+    pub fn scrubber(&mut self, wid: u64, r: Rect, pos: f32, look: &ScrubLook) -> Option<f32> {
+        let b = self.behave(wid, r);
+        let hot = b.held || b.hovered;
+        let alpha = (look.alpha.clamp(0.0, 1.0) * 255.0) as u32;
+        self.scrub_track(r, pos.clamp(0.0, 1.0), hot, b.held, look.marks, alpha, look.over_picture);
+        let at = |x: i32| if r.w > 0 { ((x - r.x) as f32 / r.w as f32).clamp(0.0, 1.0) } else { 0.0 };
+        if hot && alpha > 0 {
+            if let Some(label) = look.label {
+                // The time under the mouse (where it is held: there).
+                let u = at(self.inp.mx);
+                let text = label(u);
+                let s = self.m.s;
+                let w = self.measure(&text) + 12 * s;
+                let h = self.m.text_h() + 6 * s;
+                let x = (r.x + (r.w as f32 * u) as i32 - w / 2).clamp(r.x - 4 * s, r.right() - w + 4 * s);
+                let br = Rect::new(x, r.cy() - 8 * s - h, w, h);
+                self.c.fill_round_rect(br, h / 2, crate::gfx::with_alpha(0, (200 * alpha / 255) as u8));
+                self.text_center(br, &text, crate::gfx::with_alpha(0xFF_FFFF, alpha as u8));
+            }
+        }
+        b.held.then(|| at(self.inp.mx))
+    }
+
+    /// A scrubber's or slider's bar in `r` at `pos` (0..1): `hot` thickens it
+    /// and turns the knob's ring orange, `held` darkens the knob; marks
+    /// (position, colour) as ticks across it; `alpha` for fading controls;
+    /// `over_picture`: a light bar and a white knob that read over any video.
+    fn scrub_track(&mut self, r: Rect, pos: f32, hot: bool, held: bool, marks: &[(f32, u32)], alpha: u32, over_picture: bool) {
+        if alpha == 0 || r.w <= 0 {
+            return;
+        }
+        let th = self.th;
+        let s = self.m.s;
+        let a = |c: u32| crate::gfx::with_alpha(c, (((c >> 24) & 255).max(1) * alpha / 255) as u8);
+        let t = if hot { 6 * s } else { 4 * s };
+        let track = Rect::new(r.x, r.cy() - t / 2, r.w, t);
+        let bg = if over_picture {
+            0x66FF_FFFF
+        } else if th.dark {
+            crate::gfx::with_alpha(th.text_dim, 0x40)
+        } else {
+            th.border | 0xFF00_0000
+        };
+        self.c.fill_round_rect(track, t / 2, a(bg));
+        let fx = r.x + (r.w as f32 * pos) as i32;
+        if fx > track.x {
+            // Played: green, warming to orange at the knob (the outlines' fade).
+            self.c.fill_round_rect(Rect::new(track.x, track.y, (fx - track.x).min(t), t), t / 2, a(th.accent | 0xFF00_0000));
+            self.c.hline_fade(track.x + t / 2, fx, track.y, t, th.accent, th.orange, alpha);
+        }
+        for (m, col) in marks {
+            let mx = r.x + (r.w as f32 * m.clamp(0.0, 1.0)) as i32;
+            self.c.fill_rect(Rect::new(mx - s / 2, track.y - 2 * s, s.max(1), t + 4 * s), a(*col | 0xFF00_0000));
+        }
+        // The knob: filled, with a ring (orange while hovered or held).
+        let kr = if hot { 7.5 } else { 6.0 } * s as f32;
+        let (cx, cy) = (fx as f32, r.cy() as f32);
+        let fill = if over_picture { 0xFFFF_FFFF } else if held { th.button_press | 0xFF00_0000 } else { th.button | 0xFF00_0000 };
+        self.c.circle(cx, cy, kr, 0.0, a(fill));
+        self.c.circle(cx, cy, kr, 1.5 * s as f32, a((if hot { th.orange } else { th.accent }) | 0xFF00_0000));
+    }
+
+    /// A progress bar in `r` (`frac` done): rounded, the done part in the
+    /// green-to-orange fade, brighter while `hot` (it can be clicked).
+    pub fn progress_bar(&mut self, r: Rect, frac: f32, hot: bool) {
+        let th = self.th;
+        let rad = (r.h / 2).max(1);
+        self.c.fill_round_rect(r, rad, if hot { th.button_hover } else { th.panel_alt });
+        let w = (r.w as f32 * frac.clamp(0.0, 1.0)) as i32;
+        if w > 0 {
+            self.c.fill_round_rect(Rect::new(r.x, r.y, w.min(r.h), r.h), rad, th.accent);
+            self.c.hline_fade(r.x + rad, r.x + w, r.y, r.h, th.accent, th.orange, 255);
+        }
+        self.outline(r, rad, hot);
     }
 
     /// Section header with a disclosure chevron.
@@ -1219,6 +1311,41 @@ mod scroll_tests {
         let before = scroll;
         frame(&inp, &mut st, &mut scroll);
         assert_eq!(scroll, before - 40);
+    }
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::*;
+
+    /// A scrubber reports where it is held, nothing when only hovered,
+    /// and follows a drag past its ends without leaving 0..1.
+    #[test]
+    fn scrubbers_seek_where_held() {
+        let mut c = Canvas::new(300, 60);
+        let mut st = UiState::default();
+        let bar = Rect::new(50, 20, 200, 20);
+        let label = |u: f32| format!("{u:.2}");
+        let look = ScrubLook { marks: &[(0.25, 0xFF00_FF00)], label: Some(&label), ..Default::default() };
+        let mut frame = |inp: &Input, st: &mut UiState| {
+            let mut ui = Ui { c: &mut c, inp, st, th: &theme::DARK, m: Metrics::new(1), blocked: false };
+            ui.scrubber(id("t-scrub"), bar, 0.1, &look)
+        };
+        let hover = Input { mx: 150, my: 30, inside: true, ..Default::default() };
+        assert_eq!(frame(&hover, &mut st), None, "hovering doesn't seek");
+        let mut inp = Input { mx: 150, my: 30, inside: true, ..Default::default() };
+        inp.down[0] = true;
+        inp.pressed[0] = true;
+        let at = frame(&inp, &mut st).expect("a press seeks");
+        assert!((at - 0.5).abs() < 0.01, "{at}");
+        inp.pressed[0] = false;
+        inp.mx = 400;
+        assert_eq!(frame(&inp, &mut st), Some(1.0), "dragged past the end: the end");
+        inp.mx = -20;
+        assert_eq!(frame(&inp, &mut st), Some(0.0));
+        inp.down[0] = false;
+        inp.released[0] = true;
+        assert_eq!(frame(&inp, &mut st), None, "let go: no more seeking");
     }
 }
 

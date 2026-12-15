@@ -467,6 +467,11 @@ pub struct Prefs {
     pub ui_scale: u8,
     /// Smooth interface text (the system font, anti-aliased) or the pixel font.
     pub smooth_text: bool,
+    /// Panels follow their work: showing the Transcript turns the Captions
+    /// lane on, the Areas panel the Areas bar; a panel that works on the
+    /// picture (tracking, effects, captions, areas) gets a section of its own
+    /// beside the Timeline Preview instead of covering it as a tab.
+    pub smart_panels: bool,
     pub undo_steps: usize,
     /// Autosave interval in minutes (0 = off).
     pub autosave_min: u8,
@@ -599,6 +604,7 @@ impl Default for Prefs {
             licence_accepted: String::new(),
             ui_scale: 0,
             smooth_text: true,
+            smart_panels: true,
             undo_steps: 200,
             autosave_min: 2,
             recent: Vec::new(),
@@ -797,6 +803,7 @@ impl Prefs {
                 // (The status bar can't be hidden any more: an old setting is ignored.)
                 "general.status_bar" => {}
                 "general.smooth_text" => p.smooth_text = b(v),
+                "general.smart_panels" => p.smart_panels = b(v),
                 "general.undo_steps" => p.undo_steps = num(10_000).map(|n| (n as usize).max(10)).unwrap_or(p.undo_steps),
                 "general.autosave_min" => p.autosave_min = num(60).map(|n| n as u8).unwrap_or(p.autosave_min),
                 "recent" => {
@@ -929,6 +936,7 @@ impl Prefs {
         kv("general.licence_accepted", self.licence_accepted.clone());
         kv("general.ui_scale", self.ui_scale.to_string());
         kv("general.smooth_text", self.smooth_text.to_string());
+        kv("general.smart_panels", self.smart_panels.to_string());
         kv("general.undo_steps", self.undo_steps.to_string());
         kv("general.autosave_min", self.autosave_min.to_string());
         for r in &self.recent {

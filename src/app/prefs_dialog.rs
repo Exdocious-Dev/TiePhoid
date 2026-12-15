@@ -241,6 +241,7 @@ impl PrefsDialog {
                 self.offices_field.set(&d.offices_dir);
                 p.ui_scale = d.ui_scale;
                 p.smooth_text = d.smooth_text;
+                p.smart_panels = d.smart_panels;
                 p.undo_steps = d.undo_steps;
                 p.autosave_min = d.autosave_min;
                 p.lib_zoom = d.lib_zoom;
@@ -345,6 +346,7 @@ impl PrefsDialog {
                 p.smooth_text = t == 0;
             }
         }
+        toggle(ui, r, y, "Panels follow their work", "Showing the Transcript turns the timeline's Captions lane on, the Areas panel its Areas bar; a panel that works on the picture (tracking, effects, captions, areas) opens in a section of its own beside the Timeline Preview instead of covering it. Also in the Workspace menu.", "p-smartpanels", &mut p.smart_panels);
         let steps = [50usize, 100, 200, 500, 1000];
         let mut i = steps.iter().position(|v| *v == p.undo_steps).unwrap_or(2) as u8;
         if choice(ui, r, y, "Undo steps", "How many edits Undo can go back.", "p-undo", &["50", "100", "200", "500", "1000"], &mut i) {

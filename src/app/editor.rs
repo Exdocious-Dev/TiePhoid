@@ -554,6 +554,26 @@ pub enum DragKind {
     Box { base: Vec<u64> },
 }
 
+/// The timeline's optional lanes (View > Timeline lanes, the chips on the
+/// timeline, and what a workspace turns on): name and what it shows.
+pub const LANES: [(&str, &str); 4] = [
+    ("Captions", "the captions lane between video and audio"),
+    ("Areas", "the Areas bar under the ruler (cuts, quiet times, review)"),
+    ("Highlights", "highlight strips in the Areas bar"),
+    ("Socials", "social strips in the Areas bar"),
+];
+
+/// A keyframe diamond held on the timeline: its clip, which lane (social),
+/// its source time at the press, the mouse x then, and whether it has moved.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KeyDrag {
+    pub clip: u64,
+    pub social: bool,
+    pub src: f64,
+    pub mx0: i32,
+    pub moved: bool,
+}
+
 /// A timeline drag in progress.
 #[derive(Clone, Debug)]
 pub struct EditDrag {
@@ -687,6 +707,9 @@ pub struct Editor {
     /// a built-in one), the title, and whether it opened this frame.
     pub titles_menu: Option<(i32, i32, Option<std::path::PathBuf>, Box<super::design::Design>, bool)>,
     pub drag: Option<EditDrag>,
+    /// A keyframe diamond being dragged along its clip (Ctrl: a copy is put
+    /// where it is let go, the original stays).
+    pub key_drag: Option<KeyDrag>,
     /// Markers on the sequence (sorted by time).
     pub markers: Vec<Marker>,
     pub mark_in: Option<f64>,
@@ -1045,6 +1068,7 @@ impl Default for Editor {
             title_new_drag: None,
             titles_menu: None,
             drag: None,
+            key_drag: None,
             markers: Vec::new(),
             mark_in: None,
             mark_out: None,
@@ -2532,6 +2556,48 @@ impl Editor {
         self.delete_clips(&sel)
     }
 
+    /// The timeline's optional lanes, in `LANES` order: captions, areas,
+    /// highlights, socials (shown or not).
+    pub fn lanes(&self) -> [bool; 4] {
+        [self.cap_timeline, self.area_timeline, self.hl_timeline, self.shot_timeline]
+    }
+
+    /// Shows or hides optional lane `i` (`LANES` order).
+    pub fn set_lane(&mut self, i: usize, on: bool) {
+        match i {
+            0 => self.cap_timeline = on,
+            1 => self.area_timeline = on,
+            2 => self.hl_timeline = on,
+            _ => self.shot_timeline = on,
+        }
+    }
+
+    /// Moves keyframe `(clip, social, from)` (its source time) to timeline
+    /// time `to` (kept on the clip, on a frame), or with `copy` puts a copy of
+    /// it there and leaves it. A key already at that frame is replaced. The
+    /// key's new source time, or None (no such key / clip).
+    pub fn move_key(&mut self, clip: u64, social: bool, from: f64, to: f64, copy: bool) -> Option<f64> {
+        let half = 0.5 / self.fps.max(1.0);
+        let t = self.snap_frame(to);
+        let c = self.clips.iter_mut().find(|c| c.id == clip)?;
+        let t = t.clamp(c.start, c.end());
+        let dst = c.src_at(t);
+        let keys = if social { &mut c.social_keys } else { &mut c.keys };
+        let i = keys.iter().position(|k| (k.src - from).abs() <= half)?;
+        if (dst - keys[i].src).abs() <= half {
+            return Some(keys[i].src); // the same frame: nothing changes
+        }
+        let mut k = keys[i].clone();
+        k.src = dst;
+        if !copy {
+            keys.remove(i);
+        }
+        keys.retain(|o| (o.src - dst).abs() > half);
+        keys.push(k);
+        keys.sort_by(|a, b| a.src.total_cmp(&b.src));
+        Some(dst)
+    }
+
     /// Whether keyframe `(clip, social, src)` is in the Area-tool selection.
     pub fn key_is_selected(&self, clip: u64, social: bool, src: f64) -> bool {
         let half = 0.5 / self.fps.max(1.0);
@@ -3167,6 +3233,38 @@ mod tests {
         e.clips[ci].keys.push(crate::app::compose::XfKey::of(1.5, &xf, &fx));
         assert!(e.remove_key_at(id, false, 1.5));
         assert!(e.clips[ci].keys.is_empty());
+    }
+
+    /// A keyframe dragged along its clip moves (onto a frame, kept on the
+    /// clip); Ctrl+drag leaves it and puts a copy with the same look there,
+    /// replacing a key already at that frame.
+    #[test]
+    fn keyframes_move_and_copy_along_their_clip() {
+        let mut e = Editor::default();
+        let m = super::tests_support::add(&mut e, 1, 10.0);
+        assert!(e.insert_media(m, 0.0, None));
+        let ci = e.clips.iter().position(|c| c.kind == TrackKind::Video).unwrap();
+        let id = e.clips[ci].id;
+        let mut xf = e.clips[ci].xf;
+        let fx = e.clips[ci].vfx.clone();
+        xf.scale = 1.7;
+        e.clips[ci].keys.push(crate::app::compose::XfKey::of(1.0, &xf, &fx));
+        xf.scale = 1.0;
+        e.clips[ci].keys.push(crate::app::compose::XfKey::of(5.0, &xf, &fx));
+        // Copy the 1 s key to 3 s: both there, the copy with its look.
+        let to = e.move_key(id, false, 1.0, 3.0, true).unwrap();
+        let k = &e.clips[ci].keys;
+        assert_eq!(k.len(), 3);
+        assert!((to - 3.0).abs() < 1e-6 && (k[1].src - 3.0).abs() < 1e-6 && (k[1].scale - 1.7).abs() < 1e-6);
+        // Move it on to 5 s: it replaces the key there.
+        e.move_key(id, false, 3.0, 5.0, false).unwrap();
+        let k = &e.clips[ci].keys;
+        assert_eq!(k.len(), 2);
+        assert!((k[1].src - 5.0).abs() < 1e-6 && (k[1].scale - 1.7).abs() < 1e-6);
+        // Past the clip's end: kept on the clip, on a frame.
+        let to = e.move_key(id, false, 5.0, 50.0, false).unwrap();
+        assert!(to <= 10.0 + 1e-6 && ((to * e.fps).round() / e.fps - to).abs() < 1e-6);
+        assert!(e.move_key(id, false, 7.7, 2.0, false).is_none(), "no key there");
     }
 
     /// Alt = cut at the drop point and make room; Ctrl = free / new track.

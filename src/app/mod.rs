@@ -1775,6 +1775,7 @@ impl Tiephoid {
                 keys: &self.prefs.keys,
                 recent: &self.prefs.recent,
                 has_project: self.project_path.is_some() || !self.editor.clips.is_empty(),
+                smart_panels: self.prefs.smart_panels,
             };
             ui.blocked = false;
             if let Some(a) = menu::popup(&mut ui, &mut self.menu, menu_r, &cx) {
@@ -1799,7 +1800,7 @@ impl Tiephoid {
             let (head, sub, hint) = if tpl {
                 ("Save the selection as a template", "Library > Use puts it at the playhead of any episode (its files are referenced).", "Name, e.g. Intro")
             } else {
-                ("Save this layout as a workstation", "Which panels show, where they are and how big. View > Workstations switches.", "Name, e.g. Colour grading")
+                ("Save this layout as a workspace", "Which panels show, where they are and how big, and the timeline lanes shown. The Workspace menu switches.", "Name, e.g. Colour grading")
             };
             ui.text_left(Rect::new(inner.x, inner.y, inner.w, rh), head, ui.th.text);
             ui.text_left(Rect::new(inner.x, inner.y + rh + 4 * s, inner.w, rh), sub, ui.th.text_faint);
@@ -1839,9 +1840,9 @@ impl Tiephoid {
                         }
                         Err(e) => *err = e,
                     }
-                } else { match dock::save_workstation(&name, &self.dock) {
+                } else { self.dock.lanes = Some(self.editor.lanes()); self.dock.fx_tab = Some(self.editor.fx_tab.min(1)); match dock::save_workstation(&name, &self.dock) {
                     Ok(()) => {
-                        self.status = format!("Saved the workstation \"{name}\" (View > Workstations)");
+                        self.status = format!("Saved the workspace \"{name}\" (Workspace menu)");
                         self.ws_prompt = None;
                     }
                     Err(e) => *err = e,
@@ -2126,11 +2127,7 @@ impl Tiephoid {
                 ui.blocked = self.export_dialog.is_some() || self.prefs_dialog.is_some() || self.browser.is_some();
                 let b = ui.behave(id("export-bar"), bar);
                 ui.blocked = was;
-                ui.c.fill_round_rect(bar, 3 * s, if b.hovered { th.button_hover } else { th.panel_alt });
-                ui.c.fill_round_rect(Rect::new(bar.x, bar.y, (bar.w as f64 * pct / 100.0) as i32, bar.h), 3 * s, th.accent);
-                if b.hovered {
-                    ui.c.stroke_rect(bar, 1, th.accent_hover);
-                }
+                ui.progress_bar(bar, (pct / 100.0) as f32, b.hovered);
                 let label = if total > 1 { format!("Export {index}/{total} {pct:.0}%  -  show") } else { format!("Export {pct:.0}%  -  show") };
                 ui.text_center(bar, &label, th.text);
                 if b.clicked {
@@ -2900,6 +2897,7 @@ fn draw_field(ui: &mut Ui, dock: &mut Dock, ed: &mut Editor, slot: Place, fr: Re
         }
         let label_r = Rect::new(tr.x + 10 * s, tr.y, tr.w - 16 * s - cs, tr.h);
         ui.text_left(label_r, panel.title(), if active { th.text } else { th.text_dim });
+        ui.tip(label_r, &format!("{}: {} (drag the tab to move it; onto a field's edge for a section of its own)", panel.title(), panel.about()));
 
         let mut over_close = false;
         if active || hovered {
@@ -5033,6 +5031,18 @@ mod tests {
                 app.dock.split_panel(PanelId::Effects, Place { slot: Slot::Left, part: 1 }, true);
                 app.dock.split_panel(PanelId::History, Place { slot: Slot::Right, part: 1 }, false);
                 app.dock.split_panel(PanelId::Areas, Place { slot: Slot::Right, part: 2 }, false);
+            }
+            // TIEPHOID_SHOT_WS=<name>: that workspace. TIEPHOID_SHOT_MENU=<menu>[,<row>]:
+            // that menu open (and the list beside row <row>).
+            if let Ok(w) = std::env::var("TIEPHOID_SHOT_WS") {
+                app.apply(Action::UseWorkstation(w));
+            }
+            if let Ok(m) = std::env::var("TIEPHOID_SHOT_MENU") {
+                let mut it = m.split(',').filter_map(|x| x.trim().parse::<usize>().ok());
+                if let Some(n) = it.next() {
+                    app.menu.open = Some(n);
+                    app.menu.sub = it.next().map(|r| (n, r));
+                }
             }
             // TIEPHOID_SHOT_AUTOTR=1: the Transitions panel with Auto transitions open and on.
             if std::env::var_os("TIEPHOID_SHOT_AUTOTR").is_some() {

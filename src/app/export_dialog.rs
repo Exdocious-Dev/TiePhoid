@@ -591,9 +591,7 @@ impl ExportDialog {
             let what = if bt.total > 1 { format!("Export {} of {}: writing {}", bt.index, bt.total, bt.path.display()) } else { format!("Writing {}", bt.path.display()) };
             ui.text_left(Rect::new(body.x, body.y + 6 * s, body.w, 18 * s), &what, th.text_dim);
             let bar = Rect::new(body.x, body.y + 40 * s, body.w, 18 * s);
-            ui.c.fill_round_rect(bar, 4 * s, th.panel_alt);
-            let fill = Rect::new(bar.x, bar.y, ((bar.w as f64) * frac) as i32, bar.h);
-            ui.c.fill_round_rect(fill, 4 * s, th.accent);
+            ui.progress_bar(bar, frac as f32, false);
             ui.text_center(bar, &format!("{:.0}%", frac * 100.0), th.text);
             ui.text_left(
                 Rect::new(body.x, bar.bottom() + 10 * s, body.w, 18 * s),

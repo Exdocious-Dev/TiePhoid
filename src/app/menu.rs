@@ -103,8 +103,15 @@ pub enum Action {
     /// Shows a panel (and brings it to the front of its group).
     ShowPanel(PanelId),
     ShowAllPanels,
+    /// Shows / hides every panel of a group (`panels::PANEL_GROUPS` index).
+    ShowPanelGroup(usize),
+    HidePanelGroup(usize),
+    /// Shows or hides one of the timeline's optional lanes (`editor::LANES` index).
+    ToggleLane(usize),
+    /// Panels follow their work (see `Prefs::smart_panels`) on / off.
+    ToggleSmartPanels,
     ResetLayout,
-    /// Switch to a workstation (a saved layout), built-in or yours.
+    /// Switch to a workspace (a saved layout), built-in or yours.
     UseWorkstation(String),
     /// Ask for a name and save the layout as a workstation.
     SaveWorkstation,
@@ -174,6 +181,9 @@ pub enum Entry {
     Item { label: String, shortcut: String, action: Action, check: Option<bool>, enabled: bool },
     Separator,
     Header(&'static str),
+    /// A row that opens a list beside it (hovered): its label, a note on the
+    /// right (e.g. "3 of 6"), and its entries.
+    Sub { label: String, note: String, entries: Vec<Entry> },
 }
 
 fn item(label: &str, shortcut: impl Into<String>, action: Action) -> Entry {
@@ -183,7 +193,7 @@ fn check(label: &str, shortcut: impl Into<String>, action: Action, on: bool) -> 
     Entry::Item { label: label.into(), shortcut: shortcut.into(), action, check: Some(on), enabled: true }
 }
 
-pub const MENUS: [&str; 5] = ["File", "Edit", "Options", "View", "About"];
+pub const MENUS: [&str; 6] = ["File", "Edit", "Options", "View", "Workspace", "About"];
 
 pub struct MenuCtx<'a> {
     pub dock: &'a Dock,
@@ -194,6 +204,8 @@ pub struct MenuCtx<'a> {
     pub recent: &'a [std::path::PathBuf],
     /// A project or unsaved work is open (File > Close Project).
     pub has_project: bool,
+    /// Panels follow their work (Workspace menu).
+    pub smart_panels: bool,
 }
 
 fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
@@ -289,23 +301,49 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             item("Preferences...", k(Cmd::Preferences), Action::Preferences),
         ],
         3 => {
+            // The panels in groups by the work they do, each a list beside it.
             let mut v = vec![Entry::Header("Panels")];
-            for p in PanelId::ALL {
-                v.push(check(p.title(), "", Action::TogglePanel(p), cx.dock.is_shown(p)));
+            for (g, (name, ps)) in super::panels::PANEL_GROUPS.iter().enumerate() {
+                let shown = ps.iter().filter(|p| cx.dock.is_shown(**p)).count();
+                let mut sub: Vec<Entry> = ps.iter().map(|p| check(p.title(), "", Action::TogglePanel(*p), cx.dock.is_shown(*p))).collect();
+                if ps.len() > 1 {
+                    sub.push(Entry::Separator);
+                    sub.push(Entry::Item { label: format!("Show every {} panel", name.to_lowercase()), shortcut: String::new(), action: Action::ShowPanelGroup(g), check: None, enabled: shown < ps.len() });
+                    sub.push(Entry::Item { label: format!("Hide every {} panel", name.to_lowercase()), shortcut: String::new(), action: Action::HidePanelGroup(g), check: None, enabled: shown > 0 });
+                }
+                v.push(Entry::Sub { label: name.to_string(), note: format!("{shown} of {}", ps.len()), entries: sub });
             }
-            v.push(Entry::Separator);
             v.push(item("Show All Panels", "", Action::ShowAllPanels));
             v.push(item("Reset Layout", "", Action::ResetLayout));
-            v.push(Entry::Header("Workstations"));
+            v.push(Entry::Separator);
+            // The timeline's optional lanes.
+            let lanes = cx.editor.lanes();
+            let sub: Vec<Entry> = super::editor::LANES.iter().enumerate().map(|(i, (n, _))| check(n, "", Action::ToggleLane(i), lanes[i])).collect();
+            v.push(Entry::Sub { label: "Timeline lanes".into(), note: format!("{} of 4", lanes.iter().filter(|l| **l).count()), entries: sub });
+            v
+        }
+        4 => {
+            // Workspaces: the layouts made for a kind of work, then yours.
             let cur = super::dock::current_name(cx.dock);
-            for name in super::dock::BUILTIN.iter().map(|s| s.to_string()).chain(super::dock::user_workstations()) {
-                let on = cur.as_deref() == Some(name.as_str());
-                v.push(check(&name, "", Action::UseWorkstation(name.clone()), on));
+            let mut v = vec![Entry::Header("Workspaces")];
+            for name in super::dock::BUILTIN {
+                v.push(check(name, "", Action::UseWorkstation(name.to_string()), cur.as_deref() == Some(name)));
             }
-            v.push(item("Save Layout as Workstation...", "", Action::SaveWorkstation));
+            let mine = super::dock::user_workstations();
+            if !mine.is_empty() {
+                v.push(Entry::Header("Yours"));
+                for name in mine {
+                    let on = cur.as_deref() == Some(name.as_str());
+                    v.push(check(&name, "", Action::UseWorkstation(name.clone()), on));
+                }
+            }
+            v.push(Entry::Separator);
+            v.push(item("Save Layout as Workspace...", "", Action::SaveWorkstation));
             if let Some(c) = cur.filter(|c| !super::dock::BUILTIN.contains(&c.as_str())) {
-                v.push(item(&format!("Delete Workstation \"{c}\""), "", Action::ConfirmDelete(format!("the workstation \"{c}\""), Box::new(Action::DeleteWorkstation(c)))));
+                v.push(item(&format!("Delete Workspace \"{c}\""), "", Action::ConfirmDelete(format!("the workspace \"{c}\""), Box::new(Action::DeleteWorkstation(c)))));
             }
+            v.push(Entry::Separator);
+            v.push(check("Panels Follow Their Work", "", Action::ToggleSmartPanels, cx.smart_panels));
             v
         }
         _ => {
@@ -325,6 +363,9 @@ pub struct MenuState {
     pub open: Option<usize>,
     /// Popup rect of the open menu (from the last frame) for hit blocking.
     pub popup: Option<Rect>,
+    /// The list open beside it (the menu and the row's index in it) and where it is.
+    pub sub: Option<(usize, usize)>,
+    pub sub_popup: Option<Rect>,
 }
 
 impl MenuState {
@@ -334,6 +375,8 @@ impl MenuState {
     pub fn close(&mut self) {
         self.open = None;
         self.popup = None;
+        self.sub = None;
+        self.sub_popup = None;
     }
 }
 
@@ -476,61 +519,77 @@ pub fn bar(
     BarLayout { menus_end, buttons_x, height: bar.h }
 }
 
-/// Draw the open drop-down (on top of everything). Returns the chosen action.
-pub fn popup(ui: &mut Ui, st: &mut MenuState, bar: Rect, cx: &MenuCtx) -> Option<Action> {
-    let menu = st.open?;
-    let th = ui.th;
-    let s = ui.s();
-    let rects = title_rects(ui, bar);
-    let anchor = rects[menu];
-    let list = entries(menu, cx);
+/// A menu row's height and a separator's (unscaled).
+const ROW_H: i32 = 22;
+const SEP_H: i32 = 7;
 
-    let row_h = 22 * s;
-    let sep_h = 7 * s;
+/// The size a list of entries needs (w, h).
+fn list_size(list: &[Entry], s: i32) -> (i32, i32) {
     let mut w = 160 * s;
-    for e in &list {
-        if let Entry::Item { label, shortcut, .. } = e {
-            w = w.max(font::measure(label, s) + font::measure(shortcut, s) + 70 * s);
+    for e in list {
+        match e {
+            Entry::Item { label, shortcut, .. } => w = w.max(font::measure(label, s) + font::measure(shortcut, s) + 70 * s),
+            Entry::Sub { label, note, .. } => w = w.max(font::measure(label, s) + font::measure(note, s) + 90 * s),
+            _ => {}
         }
     }
-    let h: i32 = list
-        .iter()
-        .map(|e| match e {
-            Entry::Separator => sep_h,
-            _ => row_h,
+    (w, row_rects(list, Rect::new(0, 0, w, 0), s).last().map_or(0, |r| r.bottom()) + 4 * s)
+}
+
+/// Where each entry of `list` goes in popup `pr`.
+fn row_rects(list: &[Entry], pr: Rect, s: i32) -> Vec<Rect> {
+    let mut y = pr.y + 4 * s;
+    list.iter()
+        .map(|e| {
+            let h = if matches!(e, Entry::Separator) { SEP_H * s } else { ROW_H * s };
+            let r = Rect::new(pr.x + 4 * s, y, pr.w - 8 * s, h);
+            y += h;
+            r
         })
-        .sum::<i32>()
-        + 8 * s;
-    let x = anchor.x.min(ui.c.width() - w - 2 * s).max(0);
-    let pr = Rect::new(x, bar.bottom() - 2 * s, w, h);
-    st.popup = Some(pr);
+        .collect()
+}
 
-    // Shadow, body and the fade outline.
-    ui.popup_box(pr);
-
+/// Draws `list` in popup `pr` (`key` keeps its widget ids apart; `open`: the
+/// row whose list is open beside it). The action clicked, the Sub row under
+/// the mouse, and whether a plain item is under it.
+fn draw_list(ui: &mut Ui, list: &[Entry], pr: Rect, key: usize, open: Option<usize>) -> (Option<Action>, Option<usize>, bool) {
+    let th = ui.th;
+    let s = ui.s();
     let (mx, my) = ui.mouse();
     let mut chosen = None;
-    let mut y = pr.y + 4 * s;
-    for (i, e) in list.iter().enumerate() {
+    let mut over_sub = None;
+    let mut over_item = false;
+    for (i, (e, r)) in list.iter().zip(row_rects(list, pr, s)).enumerate() {
         match e {
-            Entry::Separator => {
-                ui.c.hline(pr.x + 10 * s, pr.right() - 10 * s, y + sep_h / 2, 1, th.border);
-                y += sep_h;
-            }
-            Entry::Header(t) => {
-                let r = Rect::new(pr.x + 12 * s, y, pr.w - 24 * s, row_h);
-                ui.text_left(r, t, th.text_faint);
-                y += row_h;
+            Entry::Separator => ui.c.hline(pr.x + 10 * s, pr.right() - 10 * s, r.cy(), 1, th.border),
+            Entry::Header(t) => ui.text_left(Rect::new(pr.x + 12 * s, r.y, pr.w - 24 * s, r.h), t, th.text_faint),
+            Entry::Sub { label, note, .. } => {
+                let hovered = ui.inp.inside && r.contains(mx, my);
+                if hovered {
+                    over_sub = Some(i);
+                }
+                if hovered || open == Some(i) {
+                    ui.c.fill_round_rect(r, ui.radius(), th.menu_hover);
+                    ui.outline(r, ui.radius(), true);
+                }
+                ui.text_left(Rect::new(r.x + 26 * s, r.y, r.w - 30 * s, r.h), label, th.text);
+                // The note, then an arrow: a list opens to the side.
+                let a = 4 * s;
+                let (ax, ay) = (r.right() - 10 * s, r.cy());
+                ui.c.fill_triangle([(ax - a, ay - a), (ax, ay), (ax - a, ay + a)], th.text_dim);
+                ui.text_right(Rect::new(r.x, r.y, r.w - 22 * s, r.h), note, th.text_faint);
             }
             Entry::Item { label, shortcut, action, check, enabled } => {
-                let r = Rect::new(pr.x + 4 * s, y, pr.w - 8 * s, row_h);
                 let hovered = ui.inp.inside && r.contains(mx, my) && *enabled;
+                if ui.inp.inside && r.contains(mx, my) {
+                    over_item = true;
+                }
                 if hovered {
                     ui.c.fill_round_rect(r, ui.radius(), th.menu_hover);
                     ui.outline(r, ui.radius(), true);
                 }
                 if let Some(on) = check {
-                    let ir = Rect::new(r.x + 4 * s, r.y, row_h, row_h).shrink(3 * s);
+                    let ir = Rect::new(r.x + 4 * s, r.y, r.h, r.h).shrink(3 * s);
                     if *on {
                         ui.icon(ir, Icon::Check, th.text);
                     }
@@ -540,20 +599,71 @@ pub fn popup(ui: &mut Ui, st: &mut MenuState, bar: Rect, cx: &MenuCtx) -> Option
                 if !shortcut.is_empty() {
                     ui.text_right(Rect::new(r.x, r.y, r.w - 10 * s, r.h), shortcut, th.text_dim);
                 }
-                let wid = id_n("menu-item", menu * 100 + i);
+                let wid = id_n("menu-item", key + i);
                 if hovered && ui.inp.released[0] && (ui.st.active == 0 || ui.st.active == wid) {
                     chosen = Some(action.clone());
                 }
                 if hovered && ui.inp.pressed[0] {
                     ui.st.active = wid;
                 }
-                y += row_h;
+            }
+        }
+    }
+    (chosen, over_sub, over_item)
+}
+
+/// Draw the open drop-down (on top of everything), and a list beside it when
+/// a row that has one is hovered. Returns the chosen action.
+pub fn popup(ui: &mut Ui, st: &mut MenuState, bar: Rect, cx: &MenuCtx) -> Option<Action> {
+    let menu = st.open?;
+    let s = ui.s();
+    let rects = title_rects(ui, bar);
+    let anchor = rects[menu];
+    let list = entries(menu, cx);
+    let (w, h) = list_size(&list, s);
+    let x = anchor.x.min(ui.c.width() - w - 2 * s).max(0);
+    let pr = Rect::new(x, bar.bottom() - 2 * s, w, h);
+    st.popup = Some(pr);
+    // (A list left open from another menu goes.)
+    if st.sub.is_some_and(|(m, _)| m != menu) {
+        st.sub = None;
+    }
+
+    // Shadow, body and the fade outline.
+    ui.popup_box(pr);
+    let open = st.sub.map(|(_, i)| i);
+    let (mut chosen, over_sub, over_item) = draw_list(ui, &list, pr, menu * 10_000, open);
+    // Hovering a row with a list opens it; another item closes it (the list
+    // itself keeps it open while the mouse crosses over to it).
+    if let Some(i) = over_sub {
+        st.sub = Some((menu, i));
+    } else if over_item {
+        st.sub = None;
+    }
+    st.sub_popup = None;
+    if let Some((_, i)) = st.sub {
+        if let (Some(Entry::Sub { entries, .. }), Some(row)) = (list.get(i), row_rects(&list, pr, s).get(i).copied()) {
+            let (sw, sh) = list_size(entries, s);
+            // To the right of the menu; to the left when there's no room.
+            let mut sx = pr.right() - 4 * s;
+            if sx + sw > ui.c.width() {
+                sx = (pr.x - sw + 4 * s).max(0);
+            }
+            let sy = (row.y - 4 * s).min(ui.c.height() - sh).max(0);
+            let sr = Rect::new(sx, sy, sw, sh);
+            st.sub_popup = Some(sr);
+            ui.popup_box(sr);
+            let (c, _, _) = draw_list(ui, entries, sr, menu * 10_000 + (i + 1) * 100, None);
+            if c.is_some() {
+                chosen = c;
             }
         }
     }
 
-    // Click outside both popup and bar closes the menu.
-    if ui.inp.pressed[0] && !pr.contains(mx, my) && !bar.contains(mx, my) {
+    // Click outside the menu, its open list and the bar closes the menu.
+    let (mx, my) = ui.mouse();
+    let in_sub = st.sub_popup.is_some_and(|r| r.contains(mx, my));
+    if ui.inp.pressed[0] && !pr.contains(mx, my) && !bar.contains(mx, my) && !in_sub {
         st.close();
     }
     if chosen.is_some() {
@@ -569,4 +679,78 @@ pub fn logo(n: usize) -> std::sync::Arc<Vec<u32>> {
     static CACHE: OnceLock<Mutex<HashMap<usize, Arc<Vec<u32>>>>> = OnceLock::new();
     let mut c = CACHE.get_or_init(Default::default).lock().unwrap_or_else(|p| p.into_inner());
     c.entry(n).or_insert_with(|| Arc::new(crate::icon::icon_pixels(n))).clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One frame of an open menu with this input; the action chosen.
+    fn frame(st: &mut MenuState, uist: &mut crate::ui::UiState, inp: &mut crate::ui::Input, cx: &MenuCtx) -> Option<Action> {
+        let mut c = crate::gfx::Canvas::new(1440, 860);
+        let r;
+        {
+            let mut ui = Ui { c: &mut c, inp, st: uist, th: &crate::ui::theme::DARK, m: crate::ui::Metrics::new(1), blocked: false };
+            r = popup(&mut ui, st, Rect::new(0, 0, 1440, 30), cx);
+            if inp.released[0] {
+                ui.st.active = 0;
+            }
+        }
+        inp.end_frame();
+        r
+    }
+
+    /// View > Panels: a row for each group of panels with how many show; the
+    /// mouse on one opens its list beside the menu, crossing over to it keeps
+    /// it open, and a click there toggles that panel. Workspace lists the
+    /// built-in workspaces with the one in use ticked.
+    #[test]
+    fn panel_groups_open_lists_beside_the_menu() {
+        let dock = Dock::default();
+        let editor = Editor::default();
+        let keys = super::super::prefs::Keymap::default();
+        let cx = MenuCtx { dock: &dock, editor: &editor, scale: 1, auto_scale: false, keys: &keys, recent: &[], has_project: false, smart_panels: true };
+        let list = entries(3, &cx);
+        let groups: Vec<(&str, &str)> = list.iter().filter_map(|e| if let Entry::Sub { label, note, .. } = e { Some((label.as_str(), note.as_str())) } else { None }).collect();
+        assert_eq!(groups.len(), super::super::panels::PANEL_GROUPS.len() + 1, "{groups:?}");
+        assert_eq!(groups[0], ("Editing", "6 of 6"));
+        assert!(groups.iter().any(|g| g.0 == "Timeline lanes"));
+        // Every panel is in exactly one group.
+        for p in PanelId::ALL {
+            assert_eq!(super::super::panels::PANEL_GROUPS.iter().filter(|(_, ps)| ps.contains(&p)).count(), 1, "{}", p.title());
+        }
+        let mut st = MenuState { open: Some(3), ..Default::default() };
+        let mut uist = crate::ui::UiState::default();
+        let mut inp = crate::ui::Input { inside: true, mx: 1400, my: 800, ..Default::default() };
+        frame(&mut st, &mut uist, &mut inp, &cx);
+        let pr = st.popup.unwrap();
+        let i = list.iter().position(|e| matches!(e, Entry::Sub { label, .. } if label == "Media and looks")).unwrap();
+        let row = row_rects(&list, pr, 1)[i];
+        (inp.mx, inp.my) = (row.cx(), row.cy());
+        frame(&mut st, &mut uist, &mut inp, &cx);
+        assert_eq!(st.sub, Some((3, i)));
+        let sr = st.sub_popup.expect("its list beside the menu");
+        assert!(sr.x >= pr.right() - 8, "to the right: {sr:?} {pr:?}");
+        // Across to the list (over its first row: Media Library) and click.
+        let Entry::Sub { entries: sub, .. } = &list[i] else { unreachable!() };
+        let first = row_rects(sub, sr, 1)[0];
+        (inp.mx, inp.my) = (first.cx(), first.cy());
+        frame(&mut st, &mut uist, &mut inp, &cx);
+        assert!(st.sub.is_some(), "still open over the list");
+        inp.pressed[0] = true;
+        inp.down[0] = true;
+        assert!(frame(&mut st, &mut uist, &mut inp, &cx).is_none());
+        inp.down[0] = false;
+        inp.released[0] = true;
+        let a = frame(&mut st, &mut uist, &mut inp, &cx);
+        assert!(matches!(a, Some(Action::TogglePanel(PanelId::MediaLibrary))), "{a:?}");
+        assert!(!st.is_open(), "closed after choosing");
+        // The Workspace menu.
+        let ws = entries(4, &cx);
+        let ticked: Vec<&str> = ws.iter().filter_map(|e| if let Entry::Item { label, check: Some(true), .. } = e { Some(label.as_str()) } else { None }).collect();
+        assert_eq!(ticked, vec!["Editing", "Panels Follow Their Work"]);
+        for b in super::super::dock::BUILTIN {
+            assert!(ws.iter().any(|e| matches!(e, Entry::Item { label, .. } if label == b)), "{b}");
+        }
+    }
 }

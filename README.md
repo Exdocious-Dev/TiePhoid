@@ -38,7 +38,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 | **Built for series work** | **Offices** keep episodes, media, sounds, backups and exports together. Shared drives: saves that merge instead of overwrite, who’s on which episode, work orders and notes. |
 | **Edit the way you talk** | Captions from speech, cut fillers, edit by deleting words in the transcript, Quiet times, Finish when the cut list is ready. |
 | **Made for shorts too** | Subject tracking with Zoom / vertical 9:16 follow, reframe, compound clips, platform export presets (YouTube, Shorts / Reels / TikTok, Instagram, Podcast). |
-| **Comfortable on any PC** | Neon Dark / Neon Light, dockable panels, workstations, proxies, OpenGL or CPU drawing. Every shortcut can be changed. |
+| **Comfortable on any PC** | Neon Dark / Neon Light, dockable panels split into sections, workspaces for each kind of work (editing, colour, subtitles, tracking, social clipping and more), proxies, OpenGL or CPU drawing. Every shortcut can be changed. |
 
 ---
 
@@ -89,7 +89,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 - Export MP4 (H.264 / HEVC / AV1) · own AAC + MP4 writer · platform presets · background queue  
 
 ### Look and feel
-- Neon Dark / Neon Light · dockable panels · **Workstations** · usable at every window size  
+- Neon Dark / Neon Light · dockable panels in sections · **Workspaces** · usable at every window size  
 - Proxies · preview quality · OpenGL 2.1 or CPU · popups as their own windows  
 
 ---
@@ -97,7 +97,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 ## A closer look
 
 <img src="docs/images/editor-light.png" alt="Tiephoid in Neon Light" width="100%">
-<sub><b>Neon Light</b> — same edit; panels move, close, return, and save as a workstation</sub>
+<sub><b>Neon Light</b> — same edit; panels move, close, return, and save as a workspace</sub>
 
 <table>
 <tr>

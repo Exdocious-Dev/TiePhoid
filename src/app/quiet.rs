@@ -886,8 +886,7 @@ impl QuietWindow {
         match running {
             Some((d, t)) => {
                 let bar = Rect::new(inner.x, y, inner.w - 90 * s, rh);
-                ui.c.fill_round_rect(bar, 3 * s, th.panel_alt);
-                ui.c.fill_round_rect(Rect::new(bar.x, bar.y, (bar.w as f64 * d as f64 / t.max(1) as f64) as i32, bar.h), 3 * s, th.accent);
+                ui.progress_bar(bar, d as f32 / t.max(1) as f32, false);
                 ui.text_center(bar, &format!("Listening... {d}/{t} clips"), th.text);
                 if ui.button(id("quiet-cancel"), Rect::new(bar.right() + 8 * s, y, 82 * s, rh), "Cancel") {
                     ed.quiet.job = None;

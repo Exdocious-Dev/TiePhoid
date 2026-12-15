@@ -47,6 +47,11 @@ impl Slot {
     }
 }
 
+/// Panels used while watching the picture (tracking boxes on it, colour,
+/// captions over it, reviewing cuts): with "Panels follow their work" on they
+/// never open as a tab covering the Timeline Preview.
+pub const WORKS_ON_PICTURE: [PanelId; 4] = [PanelId::Tracking, PanelId::Effects, PanelId::Transcript, PanelId::Areas];
+
 /// The most sections one field can be divided into.
 pub const MAX_PARTS: usize = 6;
 
@@ -228,6 +233,11 @@ pub struct Dock {
     pub drag: Option<TabDrag>,
     pub split_drag: Option<SplitDrag>,
     pub focus: Place,
+    /// The timeline lanes this layout turns on when it is chosen
+    /// (`editor::LANES` order; None: left as they are).
+    pub lanes: Option<[bool; 4]>,
+    /// The Effects panel's tab it opens on (0 Effects, 1 Colour; None: as it is).
+    pub fx_tab: Option<u8>,
 }
 
 impl Dock {
@@ -237,11 +247,30 @@ impl Dock {
             regions: Default::default(),
             weights: [0.20, 0.58, 0.22, 0.16, 0.68, 0.16],
             upper_frac: 0.62,
-            home: [Place::of(Slot::Center); PanelId::COUNT],
+            home: default_homes(),
             drag: None,
             split_drag: None,
             focus: Place::of(Slot::Center),
+            lanes: None,
+            fx_tab: None,
         }
+    }
+
+    /// Field `s` in sections (`across`: side by side, else stacked), each its
+    /// panels and its share of the field.
+    fn put_parts(&mut self, s: Slot, across: bool, parts: &[(&[PanelId], f32)]) {
+        let r = &mut self.regions[s.index()];
+        r.parts.clear();
+        r.weights.clear();
+        r.across = across;
+        for (i, (ps, w)) in parts.iter().enumerate() {
+            r.parts.push(Field { tabs: ps.to_vec(), active: 0 });
+            r.weights.push(*w);
+            for p in ps.iter() {
+                self.home[p.index()] = Place { slot: s, part: i };
+            }
+        }
+        r.tidy();
     }
 
     /// Puts `ps` in field `s`'s first section.
@@ -356,12 +385,33 @@ impl Dock {
         self.focus = q;
     }
 
-    pub fn toggle(&mut self, p: PanelId) {
-        if self.is_shown(p) {
-            self.hide(p)
-        } else {
-            self.show(p)
+    /// Shows `p`, and (a panel that works on the picture) if that put it as a
+    /// tab over the Timeline Preview, gives it a section of its own beside the
+    /// preview instead, so the picture stays in view. True when it did.
+    pub fn show_beside_picture(&mut self, p: PanelId) -> bool {
+        self.show(p);
+        if !WORKS_ON_PICTURE.contains(&p) {
+            return false;
         }
+        let (Some(at), Some(pv)) = (self.find(p), self.find(PanelId::TimelinePreview)) else { return false };
+        let r = self.region(at.slot);
+        if at != pv || r.parts.len() >= MAX_PARTS {
+            return false;
+        }
+        let across = if r.parts.len() < 2 { true } else { r.across };
+        self.split_panel(p, Place { slot: at.slot, part: at.part + 1 }, across);
+        // The preview in front in its own section again.
+        if let Some(q) = self.find(PanelId::TimelinePreview) {
+            if let Some(f) = self.field_mut(q) {
+                if let Some(i) = f.tabs.iter().position(|t| *t == PanelId::TimelinePreview) {
+                    f.active = i;
+                }
+            }
+        }
+        if let Some(q) = self.find(p) {
+            self.focus = q;
+        }
+        true
     }
 
     pub fn activate(&mut self, q: Place, p: PanelId) {
@@ -782,7 +832,42 @@ impl Dock {
 // the fields' sizes and sections, and the split between the rows).
 
 /// Built-in workstations (the first is the default layout).
-pub const BUILTIN: [&str; 2] = ["Editing", "Review & captions"];
+pub const BUILTIN: [&str; 8] = ["Editing", "Colour", "Subtitles", "Tracking", "Social clipping", "Assembly", "Audio mix", "Review & captions"];
+
+/// What each built-in workspace is for (the Workspace menu's tips and the
+/// status line when one is chosen).
+pub fn builtin_about(name: &str) -> &'static str {
+    match name {
+        "Editing" => "everything for cutting: media, preview, inspector, tools, timeline and mixer",
+        "Colour" => "the picture big, looks and colour beside it, the timeline below; captions and areas out of the way",
+        "Subtitles" => "the preview and the Transcript side by side, the timeline with only its Captions lane",
+        "Tracking" => "the preview big with Subject / tracking and the Inspector stacked beside it",
+        "Social clipping" => "areas, highlights and the transcript to find moments, the preview, socials on the timeline",
+        "Assembly" => "a rough cut: the Media Library wide, source and edit previews side by side",
+        "Audio mix" => "a tall timeline with a wide Mixer; the preview small",
+        "Review & captions" => "a big preview with the Transcript and Areas beside it",
+        _ => "",
+    }
+}
+
+/// Where each panel lives in Editing (a panel a workspace leaves out comes
+/// back there when shown).
+fn default_homes() -> [Place; PanelId::COUNT] {
+    let mut h = [Place::of(Slot::Center); PanelId::COUNT];
+    for (s, ps) in [
+        (Slot::Left, &[PanelId::MediaLibrary, PanelId::Effects, PanelId::Transitions, PanelId::Titles][..]),
+        (Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview, PanelId::Tracking][..]),
+        (Slot::Right, &[PanelId::Inspector, PanelId::History, PanelId::Transcript, PanelId::Areas][..]),
+        (Slot::BottomLeft, &[PanelId::Tools][..]),
+        (Slot::BottomCenter, &[PanelId::Timeline][..]),
+        (Slot::BottomRight, &[PanelId::AudioMeters][..]),
+    ] {
+        for p in ps {
+            h[p.index()] = Place::of(s);
+        }
+    }
+    h
+}
 
 impl Dock {
     /// The layout as text: one line per section ("field=<slot>[.<section>]|<active>|<panel>,<panel>..."),
@@ -807,6 +892,13 @@ impl Dock {
         }
         let w: Vec<String> = self.weights.iter().map(|v| format!("{v:.4}")).collect();
         t += &format!("weights={}\nupper={:.4}\n", w.join(","), self.upper_frac);
+        if let Some(l) = self.lanes {
+            let l: Vec<&str> = l.iter().map(|on| if *on { "1" } else { "0" }).collect();
+            t += &format!("lanes={}\n", l.join(","));
+        }
+        if let Some(f) = self.fx_tab {
+            t += &format!("fx_tab={f}\n");
+        }
         t
     }
 
@@ -861,6 +953,13 @@ impl Dock {
                         d.weights.copy_from_slice(&w);
                     }
                 }
+                "fx_tab" => d.fx_tab = v.trim().parse::<u8>().ok().filter(|f| *f < 2),
+                "lanes" => {
+                    let l: Vec<bool> = v.split(',').map(|x| x.trim() == "1").collect();
+                    if l.len() == 4 {
+                        d.lanes = Some([l[0], l[1], l[2], l[3]]);
+                    }
+                }
                 "upper" => {
                     if let Ok(u) = v.trim().parse::<f32>() {
                         d.upper_frac = u.clamp(0.15, 0.9);
@@ -897,7 +996,88 @@ impl Dock {
     /// A built-in workstation by name.
     pub fn builtin(name: &str) -> Option<Dock> {
         match name {
-            "Editing" => Some(Dock::default()),
+            "Editing" => Some(Dock { lanes: Some([true; 4]), fx_tab: Some(0), ..Dock::default() }),
+            "Colour" => {
+                // The picture as big as it gets with looks and colour (Effects)
+                // beside it, the clip's settings and history stacked right.
+                let mut d = Dock::empty();
+                d.put(Slot::Left, &[PanelId::Effects, PanelId::MediaLibrary]);
+                d.put(Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview]);
+                d.put_parts(Slot::Right, false, &[(&[PanelId::Inspector], 0.68), (&[PanelId::History], 0.32)]);
+                d.put(Slot::BottomLeft, &[PanelId::Tools]);
+                d.put(Slot::BottomCenter, &[PanelId::Timeline]);
+                d.weights = [0.24, 0.52, 0.24, 0.12, 0.88, 0.16];
+                d.upper_frac = 0.7;
+                d.lanes = Some([false, false, false, false]);
+                d.fx_tab = Some(1);
+                Some(d)
+            }
+            "Subtitles" => {
+                // The preview and the Transcript (words, captions, their style)
+                // side by side; the timeline with only its Captions lane.
+                let mut d = Dock::empty();
+                d.put(Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview]);
+                d.put(Slot::Right, &[PanelId::Transcript, PanelId::Titles, PanelId::History]);
+                d.put(Slot::BottomCenter, &[PanelId::Timeline]);
+                d.weights = [0.16, 0.6, 0.4, 0.16, 0.68, 0.16];
+                d.upper_frac = 0.66;
+                d.lanes = Some([true, false, false, false]);
+                Some(d)
+            }
+            "Tracking" => {
+                // The preview big (the subject is boxed on it), Subject /
+                // tracking with the Inspector under it, tools and the timeline below.
+                let mut d = Dock::empty();
+                d.put(Slot::Center, &[PanelId::TimelinePreview]);
+                d.put_parts(Slot::Right, false, &[(&[PanelId::Tracking], 0.6), (&[PanelId::Inspector, PanelId::History], 0.4)]);
+                d.put(Slot::BottomLeft, &[PanelId::Tools]);
+                d.put(Slot::BottomCenter, &[PanelId::Timeline]);
+                d.home[PanelId::MediaPreview.index()] = Place::of(Slot::Center);
+                d.weights = [0.16, 0.64, 0.36, 0.12, 0.88, 0.16];
+                d.upper_frac = 0.68;
+                d.lanes = Some([false, false, false, false]);
+                Some(d)
+            }
+            "Social clipping" => {
+                // Finding moments: areas (highlights, socials) over the
+                // transcript, the preview, the clip's settings and titles; the
+                // timeline with every lane.
+                let mut d = Dock::empty();
+                d.put_parts(Slot::Left, false, &[(&[PanelId::Areas], 0.5), (&[PanelId::Transcript], 0.5)]);
+                d.put(Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview]);
+                d.put(Slot::Right, &[PanelId::Inspector, PanelId::Titles, PanelId::History]);
+                d.put(Slot::BottomLeft, &[PanelId::Tools]);
+                d.put(Slot::BottomCenter, &[PanelId::Timeline]);
+                d.weights = [0.26, 0.48, 0.26, 0.12, 0.88, 0.16];
+                d.upper_frac = 0.62;
+                d.lanes = Some([true, true, true, true]);
+                Some(d)
+            }
+            "Assembly" => {
+                // A rough cut: the files wide, a file and the edit side by side.
+                let mut d = Dock::empty();
+                d.put(Slot::Left, &[PanelId::MediaLibrary, PanelId::Titles]);
+                d.put_parts(Slot::Center, true, &[(&[PanelId::MediaPreview], 0.5), (&[PanelId::TimelinePreview], 0.5)]);
+                d.put(Slot::BottomLeft, &[PanelId::Tools]);
+                d.put(Slot::BottomCenter, &[PanelId::Timeline]);
+                d.weights = [0.28, 0.72, 0.22, 0.12, 0.88, 0.16];
+                d.upper_frac = 0.58;
+                d.lanes = Some([false, true, false, false]);
+                Some(d)
+            }
+            "Audio mix" => {
+                // Sound first: a tall timeline and a wide Mixer, the preview small.
+                let mut d = Dock::empty();
+                d.put(Slot::Left, &[PanelId::MediaLibrary]);
+                d.put(Slot::Center, &[PanelId::TimelinePreview]);
+                d.put(Slot::Right, &[PanelId::Inspector, PanelId::History]);
+                d.put(Slot::BottomCenter, &[PanelId::Timeline]);
+                d.put(Slot::BottomRight, &[PanelId::AudioMeters]);
+                d.weights = [0.22, 0.5, 0.28, 0.12, 0.6, 0.4];
+                d.upper_frac = 0.42;
+                d.lanes = Some([false, false, false, false]);
+                Some(d)
+            }
             "Review & captions" => {
                 // A big preview with the Transcript and Areas beside it; the
                 // timeline below, no Tools or Mixer.
@@ -913,6 +1093,7 @@ impl Dock {
                 d.home[PanelId::AudioMeters.index()] = Place::of(Slot::BottomRight);
                 d.weights = [0.16, 0.56, 0.28, 0.16, 0.68, 0.16];
                 d.upper_frac = 0.7;
+                d.lanes = Some([true, true, false, false]);
                 Some(d)
             }
             _ => None,
@@ -974,10 +1155,10 @@ pub fn workstation(name: &str) -> Option<Dock> {
 pub fn save_workstation(name: &str, dock: &Dock) -> Result<(), String> {
     let name = name.trim().replace(['[', ']', '\n'], " ");
     if name.trim().is_empty() {
-        return Err("Give the workstation a name".into());
+        return Err("Give the workspace a name".into());
     }
     if BUILTIN.iter().any(|b| b.eq_ignore_ascii_case(&name)) {
-        return Err("That is a built-in workstation's name: pick another".into());
+        return Err("That is a built-in workspace's name: pick another".into());
     }
     let mut v = read_all();
     v.retain(|(n, _)| !n.eq_ignore_ascii_case(&name));
@@ -1150,5 +1331,73 @@ mod section_tests {
         d.split_drag = None;
         let a1 = lay(&d).rect(Place { slot: Slot::Left, part: 0 }).unwrap().h;
         assert!((a1 - a0 - 100).abs() <= 2, "{a0} -> {a1}");
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+
+    /// Every built-in workspace: each panel in it at most once, something in
+    /// the upper and lower rows, its sections and lanes surviving a save, the
+    /// menu recognising it, no two the same, and every panel it leaves out
+    /// coming back when shown.
+    #[test]
+    fn built_in_workspaces_are_sound() {
+        let all: Vec<Dock> = BUILTIN.iter().map(|n| Dock::builtin(n).unwrap_or_else(|| panic!("{n}"))).collect();
+        for (name, d) in BUILTIN.iter().zip(&all) {
+            let mut seen = [0; PanelId::COUNT];
+            for p in d.places() {
+                for t in &d.field(p).tabs {
+                    seen[t.index()] += 1;
+                }
+            }
+            assert!(seen.iter().all(|n| *n <= 1), "{name}: a panel twice");
+            assert!(d.is_shown(PanelId::TimelinePreview) && d.is_shown(PanelId::Timeline), "{name}: the preview and the timeline");
+            assert!(d.lanes.is_some() && !builtin_about(name).is_empty(), "{name}: lanes and a description");
+            let back = Dock::from_text(&d.to_text()).unwrap();
+            assert!(back.same_layout(d) && back.lanes == d.lanes && back.fx_tab == d.fx_tab, "{name}: saved and read back");
+            assert_eq!(current_name(d).as_deref(), Some(*name));
+            for p in PanelId::ALL {
+                let mut e = Dock::from_text(&d.to_text()).unwrap();
+                e.show(p);
+                assert!(e.is_shown(p), "{name}: {} comes back", p.title());
+            }
+        }
+        for i in 0..all.len() {
+            for j in i + 1..all.len() {
+                assert!(!all[i].same_layout(&all[j]), "{} and {} are the same", BUILTIN[i], BUILTIN[j]);
+            }
+        }
+        // What each is for shows in it.
+        let sub = &all[BUILTIN.iter().position(|n| *n == "Subtitles").unwrap()];
+        assert_eq!(sub.lanes, Some([true, false, false, false]), "Subtitles: only the Captions lane");
+        assert!(sub.is_shown(PanelId::Transcript));
+        let tr = &all[BUILTIN.iter().position(|n| *n == "Tracking").unwrap()];
+        assert_ne!(tr.find(PanelId::Tracking), tr.find(PanelId::TimelinePreview), "tracking beside the picture");
+    }
+
+    /// A panel that works on the picture shown as a tab over the Timeline
+    /// Preview gets a section of its own beside it; the preview stays in front.
+    /// Other panels open where they were.
+    #[test]
+    fn panels_that_work_on_the_picture_open_beside_it() {
+        let mut d = Dock::default();
+        // In Editing, Subject / tracking is a tab behind the preview.
+        assert_eq!(d.find(PanelId::Tracking), d.find(PanelId::TimelinePreview));
+        assert!(d.show_beside_picture(PanelId::Tracking));
+        let (t, p) = (d.find(PanelId::Tracking).unwrap(), d.find(PanelId::TimelinePreview).unwrap());
+        assert_eq!((t.slot, p.slot), (Slot::Center, Slot::Center));
+        assert_ne!(t, p);
+        assert!(d.region(Slot::Center).across, "side by side");
+        assert_eq!(d.field(p).active_panel(), Some(PanelId::TimelinePreview));
+        assert_eq!(d.focus, t);
+        // Already beside it: nothing more.
+        assert!(!d.show_beside_picture(PanelId::Tracking));
+        // Not a picture panel, or elsewhere: as before.
+        let mut d = Dock::default();
+        assert!(!d.show_beside_picture(PanelId::MediaPreview));
+        assert!(!d.show_beside_picture(PanelId::Effects));
+        assert_eq!(d.find(PanelId::Effects), Some(Place::of(Slot::Left)));
     }
 }
