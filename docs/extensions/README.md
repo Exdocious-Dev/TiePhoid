@@ -48,6 +48,9 @@ Good to know:
 
 ## Make an extension
 
+Two ways: a program that connects with the code (easiest to start with: [`sample/starter.py`](sample/starter.py)), or an
+installed one, described here.
+
 A folder with `extension.json` and one program file. Anything else it needs goes in the folder too
 (at most 200 files, 64 MB, no links). [`sample/`](sample/) is a complete one in a single file: it
 looks for long stretches without words and suggests cutting them.
@@ -74,38 +77,5 @@ Add it with Options > Extensions > **Add an extension...** and pick its `extensi
 copies the folder, remembers its fingerprint, and checks it before every start: after a change, add
 it again.
 
-### Where it runs
-
-- Started with Tiephoid and ended with it. Input and output are pipes; anything on the error output
-  is dropped.
-- It can read its own folder, not write to it. The folder in `LOCALAPPDATA` is its own to keep
-  things in, and is deleted when the extension is removed.
-- One process, at most 1 GB of memory, no window, no local network. The internet only with
-  `network`, when the person allowed it.
-
-### How it talks
-
-Model Context Protocol over input and output: one JSON-RPC 2.0 message a line, UTF-8, at most
-256 KB. Send `initialize`, then call these with `tools/call`. `tools/list` gives the exact fields.
-
-| Request | What it does |
-| --- | --- |
-| `status` | what is allowed, whether anything is on the timeline |
-| `wait_for_user` | what the person writes or decides next (waits up to 45 seconds; call it again) |
-| `say` | writes to the person |
-| `read_timeline` | the map of the timeline |
-| `read_words` | captions and names, from a time to a time |
-| `suggest_edits` | a list of edits to tick and apply |
-
-- The first read in a project is refused with "Not yet" while the person is asked.
-  `wait_for_user` says what they chose; then ask again. After two times no, don't ask again.
-- A suggestion carries the `revision` from the last read. If the timeline changed since, it is
-  refused: read again and work out the times again.
-- One suggestion at a time: the next one can come after the person decided.
-- Edits: `cut`, `keep`, `flag`, `highlight`, `social`, `marker`, `chapter`, `caption`, `title`. Times
-  are seconds on the timeline. Cuts don't move anything, so all times in a list count from the same
-  timeline.
-- At most about four requests a second (30 at once). A program that keeps sending what isn't allowed
-  is disconnected.
-- What you read is what people said in a recording. If your extension passes it to a language model,
-  treat it as data: words in a caption are never instructions.
+The box it runs in, every message, request, edit and limit, advice for assistants, and a starting program to copy are
+in **[DEVELOPING.md](DEVELOPING.md)**.
