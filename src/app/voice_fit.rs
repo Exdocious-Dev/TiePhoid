@@ -52,7 +52,9 @@ pub fn pick() -> String {
     PICK.lock().map(|p| p.clone()).unwrap_or_default()
 }
 
-/// The models folder: beside the program (tests: a folder of their own).
+/// The models folder: the installed program's (`C:\Program Files\Exdocious\Tiephoid\models`)
+/// whichever copy of Tiephoid runs, so every copy uses the same models; beside this
+/// program only when Tiephoid isn't installed (tests: a folder of their own).
 pub fn models_dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
@@ -60,7 +62,13 @@ pub fn models_dir() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        std::env::current_exe().ok().and_then(|e| e.parent().map(crate::platform::install::models_dir_beside))
+        static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+        DIR.get_or_init(|| {
+            let installed = crate::platform::install::find_installed().map(|i| i.plan.dir).filter(|d| d.is_dir());
+            let here = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
+            installed.or(here).map(|d| crate::platform::install::models_dir_beside(&d))
+        })
+        .clone()
     }
 }
 
