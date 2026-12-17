@@ -373,14 +373,15 @@ pub enum Asked {
 /// administrator rights first and the outcome comes back in a file; else it
 /// is done at once).
 /// Install `plan`, first removing the install `old` (a clean reinstall),
-/// moving its Data folder along when `migrate`. One administrator prompt
-/// covers both when either is for everyone.
-pub fn request_replace(plan: &Plan, old: Option<&Plan>, migrate: bool) -> Asked {
+/// moving its Data folder along when `migrate`. Other copies of Tiephoid are
+/// removed only when `remove_others` (the user ticked it). One administrator
+/// prompt covers it all when the install is for everyone.
+pub fn request_replace(plan: &Plan, old: Option<&Plan>, migrate: bool, remove_others: bool) -> Asked {
     #[cfg(windows)]
     if plan.everyone || old.is_some_and(|o| o.everyone) {
         // This user's own copies and registration, from here (the copy with
         // administrator rights may run as another account).
-        if plan.everyone {
+        if plan.everyone && remove_others {
             let mine: Vec<Found> = find_copies().into_iter().filter(|c| !c.everyone).collect();
             gather(plan, &mine, true);
         }
@@ -393,22 +394,29 @@ pub fn request_replace(plan: &Plan, old: Option<&Plan>, migrate: bool) -> Asked 
                 args += " --migrate";
             }
         }
+        if remove_others {
+            args += " --remove-others";
+        }
         return match win::run_elevated(&args) {
             Ok(()) => Asked::Waiting(out),
             Err(e) => Asked::Done(Err(e)),
         };
     }
-    Asked::Done(install_replacing(plan, old, migrate))
+    Asked::Done(install_replacing(plan, old, migrate, remove_others))
 }
 
 /// A clean reinstall: the old install's registration, shortcuts, program and
 /// record go (its Data folder moved to the new place when `migrate`), then
-/// `plan` is installed.
-pub fn install_replacing(plan: &Plan, old: Option<&Plan>, migrate: bool) -> Result<String, String> {
-    // Every other copy goes first (one Tiephoid, in one place).
+/// `plan` is installed. Other copies go first only when `remove_others`.
+pub fn install_replacing(plan: &Plan, old: Option<&Plan>, migrate: bool, remove_others: bool) -> Result<String, String> {
+    // Other copies only when the user asked (one Tiephoid, in one place).
     // (The one being replaced is handled below, its Data folder as asked.)
-    let others: Vec<Found> = find_copies().into_iter().filter(|c| old.is_none_or(|o| o.dir != c.dir)).collect();
-    let gathered = gather(plan, &others, true);
+    let gathered = if remove_others {
+        let others: Vec<Found> = find_copies().into_iter().filter(|c| old.is_none_or(|o| o.dir != c.dir)).collect();
+        gather(plan, &others, true)
+    } else {
+        String::new()
+    };
     let mut moved = String::new();
     if let Some(o) = old {
         let data = o.dir.join("Data");
@@ -552,15 +560,6 @@ fn install_files(plan: &Plan, me: &Path) -> Result<PathBuf, String> {
     if !same {
         std::fs::copy(me, &exe).map_err(|e| format!("copying to {}: {e}", exe.display()))?;
     }
-    // The speech models folder; under Program Files only the installing user (and
-    // administrators) may use it, so they can add versions without administrator rights.
-    let models = models_dir_beside(dir);
-    let everyone = Place::Everyone.base().is_some_and(|b| dir.starts_with(b));
-    if everyone {
-        set_up_models(&models, None)?;
-    } else {
-        std::fs::create_dir_all(&models).map_err(|e| format!("{}: {e}", models.display()))?;
-    }
     if plan.data_beside {
         // The user's settings so far come along (a portable install starts as they were).
         carry_settings(&dir.join("Data"))?;
@@ -656,39 +655,10 @@ fn type_title(kind: &str) -> String {
     c.next().map(|f| f.to_ascii_uppercase().to_string() + c.as_str()).unwrap_or_default()
 }
 
-/// The speech models folder of the program in `exe_dir` (every model there can be picked).
-pub fn models_dir_beside(exe_dir: &Path) -> PathBuf {
+/// Where older versions kept the speech models: beside the program in `exe_dir`
+/// (they are now in the user's own settings folder; found there once and moved).
+pub fn old_models_dir_beside(exe_dir: &Path) -> PathBuf {
     exe_dir.join("models")
-}
-
-/// The models folder made, and (Windows) open to the user with the string SID `sid`,
-/// Administrators and the system only: their voices stay theirs, and they can add
-/// new versions without administrator rights. Run with administrator rights for
-/// a folder under Program Files.
-pub fn set_up_models(dir: &Path, sid: Option<&str>) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    #[cfg(windows)]
-    {
-        let sid = match sid {
-            Some(s) => s.to_string(),
-            None => win::current_user_sid().ok_or("could not tell who you are")?,
-        };
-        win::private_to(dir, &sid)?;
-    }
-    #[cfg(not(windows))]
-    let _ = sid;
-    Ok(())
-}
-
-/// Ask for administrator rights (the Windows prompt) to set up the models folder for this user.
-pub fn request_models_setup() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        let sid = win::current_user_sid().ok_or("could not tell who you are")?;
-        win::run_elevated(&format!("--setup-models {sid}"))
-    }
-    #[cfg(not(windows))]
-    Err("Make the models folder beside the program writable for your user.".into())
 }
 
 #[cfg(windows)]
@@ -728,75 +698,7 @@ mod win {
     #[link(name = "kernel32")]
     extern "system" {
         fn MoveFileExW(from: *const u16, to: *const u16, flags: u32) -> i32;
-        fn GetCurrentProcess() -> *mut c_void;
-        fn CloseHandle(h: *mut c_void) -> i32;
-        fn LocalFree(p: *mut c_void) -> *mut c_void;
     }
-    #[link(name = "advapi32")]
-    extern "system" {
-        fn OpenProcessToken(p: *mut c_void, access: u32, out: *mut *mut c_void) -> i32;
-        fn GetTokenInformation(t: *mut c_void, class: u32, info: *mut c_void, len: u32, ret: *mut u32) -> i32;
-        fn ConvertSidToStringSidW(sid: *mut c_void, out: *mut *mut u16) -> i32;
-        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(s: *const u16, rev: u32, sd: *mut *mut c_void, len: *mut u32) -> i32;
-        fn SetFileSecurityW(path: *const u16, info: u32, sd: *mut c_void) -> i32;
-    }
-
-    /// The string SID ("S-1-5-21-...") of the user this program runs as.
-    pub fn current_user_sid() -> Option<String> {
-        const TOKEN_QUERY: u32 = 8;
-        const TOKEN_USER: u32 = 1;
-        // SAFETY: the token handle and buffers live through the calls; the SID string is freed with LocalFree.
-        unsafe {
-            let mut t = null_mut();
-            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t) == 0 {
-                return None;
-            }
-            let mut buf = vec![0u64; 64]; // (8-byte aligned, 512 bytes: TOKEN_USER and its SID)
-            let mut len = 0u32;
-            let ok = GetTokenInformation(t, TOKEN_USER, buf.as_mut_ptr() as *mut c_void, 512, &mut len);
-            CloseHandle(t);
-            if ok == 0 {
-                return None;
-            }
-            let sid = *(buf.as_ptr() as *const *mut c_void); // TOKEN_USER.User.Sid
-            let mut out: *mut u16 = null_mut();
-            if ConvertSidToStringSidW(sid, &mut out) == 0 || out.is_null() {
-                return None;
-            }
-            let mut n = 0;
-            while *out.add(n) != 0 {
-                n += 1;
-            }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(out, n));
-            LocalFree(out as *mut c_void);
-            Some(s)
-        }
-    }
-
-    /// `dir` and what goes in it: full control for `sid`, Administrators and the
-    /// system, nobody else (not inherited from Program Files).
-    pub fn private_to(dir: &Path, sid: &str) -> Result<(), String> {
-        if !sid.starts_with("S-1-") || !sid[4..].chars().all(|c| c.is_ascii_digit() || c == '-') {
-            return Err("not a user id".into());
-        }
-        const DACL: u32 = 4;
-        const PROTECTED_DACL: u32 = 0x8000_0000;
-        let sddl = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{sid})");
-        // SAFETY: the descriptor is made by the system from the string, used, then freed with LocalFree.
-        unsafe {
-            let mut sd = null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(w(&sddl).as_ptr(), 1, &mut sd, null_mut()) == 0 {
-                return Err("could not make the folder's permissions".into());
-            }
-            let ok = SetFileSecurityW(wp(dir).as_ptr(), DACL | PROTECTED_DACL, sd);
-            LocalFree(sd);
-            if ok == 0 {
-                return Err(format!("could not set who may use {} (administrator rights needed)", dir.display()));
-            }
-        }
-        Ok(())
-    }
-
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
@@ -1262,21 +1164,6 @@ mod plan_tests {
 
     /// The file part of an install: the program, its record and (portable) the
     /// Data folder, in the chosen folder.
-    /// The models folder made private to the user running this (the test), who can
-    /// still put files there; a made-up id is refused.
-    #[cfg(windows)]
-    #[test]
-    fn a_models_folder_is_set_up_for_its_user() {
-        let dir = std::env::temp_dir().join(format!("tiephoid-models-acl-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        set_up_models(&dir, None).unwrap();
-        std::fs::write(dir.join("v.tiem"), b"x").unwrap();
-        assert_eq!(std::fs::read(dir.join("v.tiem")).unwrap(), b"x");
-        assert!(set_up_models(&dir, Some("S-1-5-21; rm")).is_err());
-        assert!(win::current_user_sid().is_some_and(|s| s.starts_with("S-1-5-")));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn install_files_puts_the_program_and_its_record_there() {
         let d = std::env::temp_dir().join(format!("tiephoid-install-{}", std::process::id()));
@@ -1294,6 +1181,8 @@ mod plan_tests {
         assert_eq!(back, p);
         assert!(rec.contains("accepted"));
         assert!(p.dir.join("Data").is_dir());
+        // No models folder and no permissions changed: the models live in the user's own settings.
+        assert!(!p.dir.join("models").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

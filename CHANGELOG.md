@@ -4,6 +4,10 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** speech models are kept in your own settings folder (%APPDATA%\Tiephoid\models), which Windows keeps private to you, instead of beside the program. Models from where they were before move there by themselves. Tiephoid no longer changes any folder's permissions (Set up the folder is gone), which can look like tampering to security software.
+- **Changed:** Install, Update and Repair no longer remove other copies of Tiephoid by themselves: they are listed, with a Remove these copies box that is off unless you tick it.
+- **Fixed:** a model is only taken as already there when it is the same byte for byte (the same size was enough before).
+
 ## [0.4.1] (pre-release)
 
 - **Added:** a tick on each line in the Transcript panel: click it when the line is right (correct it first if not) and it turns green, confirmed; click again to take that back (one undo step). Confirmed N / M beside it counts them and confirms every line at once.

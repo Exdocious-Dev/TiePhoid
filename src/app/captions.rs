@@ -489,7 +489,7 @@ impl Editor {
 
 /// Where to put a speech model, in words (for the messages when there is none).
 pub fn models_where() -> String {
-    super::voice_fit::models_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the models folder beside tiephoid.exe".into())
+    super::voice_fit::models_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the models folder in your settings".into())
 }
 
 /// The model picked in Preferences, read; when it can't be (gone, damaged), the
@@ -1573,7 +1573,7 @@ impl CaptionsWindow {
                 Ok(m) | Err(m) => m,
             });
         }
-        ui.tip(auto, if have { "Listens to the channels marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet." } else { "Needs Tiephoid's speech model: put a speech.tiem in the models folder beside tiephoid.exe (Preferences > Training shows where). None is there yet." });
+        ui.tip(auto, if have { "Listens to the channels marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet." } else { "Needs Tiephoid's speech model: put a speech.tiem in the models folder in your settings (Preferences > Training shows where). None is there yet." });
         if ed.captions.is_empty() {
             ui.c.fill_round_rect(cr, 4 * s, with_alpha(th.button, 110));
             ui.text_center(cr, clear, th.text_faint);

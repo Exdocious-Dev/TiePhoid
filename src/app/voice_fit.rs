@@ -1,9 +1,9 @@
 //! Speech models (Preferences > Training, the Transcript panel): which one
 //! transcribes, and training one on the user's own confirmed speech.
 //!
-//! Every model is a `.tiem` file in the installed program's models folder
-//! (`C:\Program Files\Exdocious\Tiephoid\models`), shown by its file name; any of
-//! them can be picked. Training a model (`speech.tiem`): it is copied and the copy
+//! Every model is a `.tiem` file in the models folder of the user's own settings
+//! (`%APPDATA%\Tiephoid\models`: only they and the system can use it, as Windows
+//! keeps every user folder), shown by its file name; any of them can be picked. Training a model (`speech.tiem`): it is copied and the copy
 //! checked byte for byte, then the original is renamed with the date and time
 //! (`speech-17-12-2026_14-05-33.tiem`, never written to again) and the copy takes
 //! the model's name. The run learns from every `*.tielist` in the training folder
@@ -52,9 +52,9 @@ pub fn pick() -> String {
     PICK.lock().map(|p| p.clone()).unwrap_or_default()
 }
 
-/// The models folder: the installed program's (`C:\Program Files\Exdocious\Tiephoid\models`)
-/// whichever copy of Tiephoid runs, so every copy uses the same models; beside this
-/// program only when Tiephoid isn't installed (tests: a folder of their own).
+/// The models folder: `models` in the user's own settings folder (a portable copy's
+/// Data folder), private to them the way Windows keeps every user folder, so no
+/// permissions are ever changed (tests: a folder of their own).
 pub fn models_dir() -> Option<PathBuf> {
     #[cfg(test)]
     {
@@ -62,14 +62,25 @@ pub fn models_dir() -> Option<PathBuf> {
     }
     #[cfg(not(test))]
     {
-        static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
-        DIR.get_or_init(|| {
-            let installed = crate::platform::install::find_installed().map(|i| i.plan.dir).filter(|d| d.is_dir());
-            let here = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf));
-            installed.or(here).map(|d| crate::platform::install::models_dir_beside(&d))
-        })
-        .clone()
+        super::prefs::config_dir().map(|d| d.join("models"))
     }
+}
+
+/// Where models were kept before: loose in the settings folder, and beside the
+/// program (the installed one and this one). Gathered into `models_dir()` at start.
+pub fn old_model_places() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    if let Some(d) = super::prefs::config_dir() {
+        v.push(d);
+    }
+    if let Some(i) = crate::platform::install::find_installed() {
+        v.push(crate::platform::install::old_models_dir_beside(&i.plan.dir));
+    }
+    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)) {
+        v.push(crate::platform::install::old_models_dir_beside(&d));
+    }
+    v.dedup();
+    v
 }
 
 /// The models folder's list, read again at most every two seconds (for panels drawn each frame).
@@ -252,6 +263,9 @@ pub fn writable(dir: &Path) -> bool {
 /// written to). A file with the same name and size there already: the extra copy
 /// goes; a different one keeps both ("name (moved).tiem"). Returns how many moved.
 pub fn gather_models(settings: &Path, models: &Path) -> usize {
+    if settings == models {
+        return 0;
+    }
     let Ok(rd) = std::fs::read_dir(settings) else { return 0 };
     let found: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("tiem"))).collect();
     if found.is_empty() || !writable(models) {
@@ -260,10 +274,10 @@ pub fn gather_models(settings: &Path, models: &Path) -> usize {
     let mut n = 0;
     for from in found {
         let Some(name) = from.file_name().and_then(|f| f.to_str()).map(str::to_string) else { continue };
-        let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
         let mut to = models.join(&name);
         if to.exists() {
-            if len(&to) == len(&from) {
+            // Only an exact copy (byte for byte) counts as already there.
+            if same_bytes(&to, &from) {
                 let _ = std::fs::remove_file(&from);
                 continue;
             }
@@ -272,9 +286,9 @@ pub fn gather_models(settings: &Path, models: &Path) -> usize {
                 continue;
             }
         }
-        // Same drive: a rename. Otherwise copied, checked, and only then removed.
+        // Same drive: a rename. Otherwise copied, checked byte for byte, and only then removed.
         if std::fs::rename(&from, &to).is_err() {
-            if std::fs::copy(&from, &to).is_ok() && len(&to) == len(&from) {
+            if std::fs::copy(&from, &to).is_ok() && same_bytes(&to, &from) {
                 let _ = std::fs::remove_file(&from);
             } else {
                 let _ = std::fs::remove_file(&to);
@@ -1041,14 +1055,20 @@ mod tests {
         std::fs::write(settings.join(STANDARD), b"standard").unwrap();
         std::fs::write(settings.join("own.tiem"), b"own").unwrap();
         std::fs::write(settings.join("same.tiem"), b"same").unwrap();
-        std::fs::write(models.join("same.tiem"), b"SAME").unwrap();
+        std::fs::write(models.join("same.tiem"), b"same").unwrap();
+        // The same size is not the same model: kept as a model of its own.
+        std::fs::write(settings.join("look.tiem"), b"AAAA").unwrap();
+        std::fs::write(models.join("look.tiem"), b"BBBB").unwrap();
         std::fs::write(settings.join("other.tiem"), b"one").unwrap();
         std::fs::write(models.join("other.tiem"), b"different").unwrap();
         std::fs::write(settings.join("preferences.tiepref"), b"keep").unwrap();
-        assert_eq!(gather_models(&settings, &models), 3);
+        assert_eq!(gather_models(&settings, &models), 4);
+        assert_eq!(std::fs::read(models.join("look.tiem")).unwrap(), b"BBBB");
+        assert_eq!(std::fs::read(models.join("look (moved).tiem")).unwrap(), b"AAAA");
+        assert_eq!(gather_models(&models, &models), 0);
         assert_eq!(std::fs::read(models.join(STANDARD)).unwrap(), b"standard");
         assert_eq!(std::fs::read(models.join("own.tiem")).unwrap(), b"own");
-        assert_eq!(std::fs::read(models.join("same.tiem")).unwrap(), b"SAME");
+        assert_eq!(std::fs::read(models.join("same.tiem")).unwrap(), b"same");
         assert_eq!(std::fs::read(models.join("other.tiem")).unwrap(), b"different");
         assert_eq!(std::fs::read(models.join("other (moved).tiem")).unwrap(), b"one");
         assert!(settings.join("preferences.tiepref").exists());

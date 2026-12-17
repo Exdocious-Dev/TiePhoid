@@ -1674,7 +1674,7 @@ fn main() {
             let plan = args.get(1).and_then(|a| platform::install::Plan::from_arg(a)).unwrap_or_else(|| platform::install::Plan::new(true));
             // A clean reinstall: the old install to remove first (and its data to move).
             let old = args.iter().position(|a| a == "--replace").and_then(|i| args.get(i + 1)).and_then(|a| platform::install::Plan::from_arg(a));
-            platform::install::install_replacing(&plan, old.as_ref(), args.iter().any(|a| a == "--migrate"))
+            platform::install::install_replacing(&plan, old.as_ref(), args.iter().any(|a| a == "--migrate"), args.iter().any(|a| a == "--remove-others"))
         } else {
             platform::install::uninstall()
         };
@@ -1701,16 +1701,6 @@ fn main() {
     if args.first().map(|a| a == "--prep-speech-train").unwrap_or(false) {
         attach_console();
         std::process::exit(prep_speech_train(&args[1..]));
-    }
-    if args.first().map(|a| a == "--setup-models").unwrap_or(false) {
-        // (Asked for by Preferences > Training, with administrator rights: the models
-        // folder beside this program, for the user whose id is given.)
-        let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(platform::install::models_dir_beside));
-        let r = dir.ok_or_else(|| "no program folder".to_string()).and_then(|d| platform::install::set_up_models(&d, args.get(1).map(|s| s.as_str())));
-        if let Err(e) = &r {
-            show_message(&format!("Tiephoid could not set up its models folder: {e}"), false);
-        }
-        std::process::exit(if r.is_ok() { 0 } else { 1 });
     }
     if args.first().map(|a| a == "--train-voice").unwrap_or(false) {
         // (Started by the editor, Preferences > Training; talks over its output.)

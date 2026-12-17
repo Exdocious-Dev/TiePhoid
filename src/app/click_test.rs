@@ -5,7 +5,7 @@ use super::*;
 type Setup = Box<dyn Fn(&mut Tiephoid)>;
 
 /// Every state of the window the UI tests look at.
-pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots"];
+pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots"];
 
 /// Closes whatever an earlier state opened.
 pub(super) fn clear(app: &mut Tiephoid) {
@@ -268,6 +268,8 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
             app.lib_prompt = Some(((1..=4).map(|i| (PathBuf::from(format!("C:/Music/Theme song {i}.mp3")), i % 2 == 1)).collect(), libstore::Scope::Global, 0));
         })),
         "install-existing" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome().on_existing()))),
+        "install-others" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome().with_others()))),
+        "install-others-existing" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome().with_others().on_existing()))),
         "install-browse" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::from_help().on_browse()))),
         "install-licence" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome().on_licence()))),
         "install" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::from_help()))),

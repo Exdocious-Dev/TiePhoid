@@ -407,13 +407,14 @@ impl Tiephoid {
     /// defaults (snapping, follow, volume, loop).
     fn apply_prefs(&mut self, startup: bool) {
         let p = self.prefs.clone();
-        // The speech model picked (Preferences > Training), and models left in the
-        // settings folder moved to the models folder once it can take them.
+        // The speech model picked (Preferences > Training), and models where older
+        // versions kept them moved to the models folder in the settings.
         voice_fit::set_pick(&p.speech_model);
         // (Not in tests: the speech tests put their own model in the settings folder.)
         if startup && !cfg!(test) {
-            if let (Some(settings), Some(models)) = (prefs::config_dir(), voice_fit::models_dir()) {
-                let n = voice_fit::gather_models(&settings, &models);
+            if let Some(models) = voice_fit::models_dir() {
+                // (From where older versions kept them: the settings folder, beside the program.)
+                let n: usize = voice_fit::old_model_places().iter().map(|from| voice_fit::gather_models(from, &models)).sum();
                 if n > 0 {
                     self.status = format!("{n} speech model(s) moved to {}", models.display());
                 }

@@ -137,8 +137,10 @@ pub struct InstallDialog {
     error: Option<String>,
     /// An installed Tiephoid found on the computer.
     installed: Option<Installed>,
-    /// The other copies found (installing gathers them into one place).
+    /// The other copies found (left alone unless `remove_others` is ticked).
     others: Vec<install::Found>,
+    /// The user ticked "Remove these copies" (off unless they do).
+    remove_others: bool,
     /// Opened from Help > Install (else: the window Tiephoid starts with).
     in_app: bool,
     /// Its own title bar (the small first window): (height, where its buttons start).
@@ -172,6 +174,7 @@ impl InstallDialog {
             error: None,
             installed,
             others,
+            remove_others: false,
             in_app: false,
             caption: None,
             replace: None,
@@ -195,8 +198,14 @@ impl InstallDialog {
         let n = self.others.len();
         (n > 0).then(|| {
             let dirs: Vec<String> = self.others.iter().map(|c| c.dir.display().to_string()).collect();
-            format!("{} other {} found ({}): installing removes {} and brings the settings along, so Tiephoid is in one place.", n, if n == 1 { "copy" } else { "copies" }, dirs.join("; "), if n == 1 { "it" } else { "them" })
+            format!("{} other {} of Tiephoid found: {}. {} left as {} unless you tick below.", n, if n == 1 { "copy" } else { "copies" }, dirs.join("; "), if n == 1 { "It is" } else { "They are" }, if n == 1 { "it is" } else { "they are" })
         })
+    }
+
+    /// The choice to remove the other copies found (off unless ticked).
+    fn remove_others_box(&mut self, ui: &mut Ui, r: Rect) {
+        ui.tip(r, "Removes the other copies listed (their programs, shortcuts and registration); settings kept beside them come along. Off: they are left exactly as they are");
+        ui.checkbox(id("inst-remove-others"), r, "Remove these copies", &mut self.remove_others);
     }
 
     /// Help > Install Tiephoid... (running portable: the licence was accepted).
@@ -226,6 +235,14 @@ impl InstallDialog {
         self
     }
 
+    /// Two other copies found (the usability audit looks at their list and its box).
+    #[cfg(test)]
+    pub fn with_others(mut self) -> InstallDialog {
+        let f = |d: &str| install::Found { dir: d.into(), everyone: false, registered: true, has_exe: true, listed_version: None };
+        self.others = vec![f("C:/Users/Someone/Tools/Tiephoid"), f("D:/Portable/Tiephoid old copy")];
+        self
+    }
+
     /// The folder picker (the usability audit looks at it).
     #[cfg(test)]
     pub fn on_browse(mut self) -> InstallDialog {
@@ -243,10 +260,10 @@ impl InstallDialog {
     /// window is only this dialog (and its title bar).
     pub fn wanted_size(&self, s: i32, bar_h: i32) -> (i32, i32) {
         let (w, h) = match self.page {
-            Page::Welcome if !self.others.is_empty() => (560, 360),
+            Page::Welcome if !self.others.is_empty() => (560, 400),
             Page::Welcome | Page::Working { .. } | Page::Done(..) | Page::Removed(_) => (560, 300),
             Page::Uninstall { .. } => (640, 400),
-            Page::Existing { .. } => (640, if self.others.is_empty() { 400 } else { 450 }),
+            Page::Existing { .. } => (640, if self.others.is_empty() { 400 } else { 490 }),
             _ => (780, 640),
         };
         (w * s, h * s + bar_h)
@@ -292,7 +309,7 @@ impl InstallDialog {
     /// administrator copy.
     fn start(&mut self, plan: Plan) {
         let exe = Self::program_exe(&plan);
-        self.page = match install::request_replace(&plan, self.replace.as_ref(), self.migrate) {
+        self.page = match install::request_replace(&plan, self.replace.as_ref(), self.migrate, self.remove_others && !self.others.is_empty()) {
             Asked::Done(r) => {
                 let ok = r.is_ok();
                 Page::Done(r, ok.then_some(exe))
@@ -321,7 +338,7 @@ impl InstallDialog {
             ui.c.fill_rect(full, with_alpha(0, 140));
             let small = matches!(self.page, Page::Welcome | Page::Working { .. } | Page::Done(..) | Page::Removed(_) | Page::Uninstall { .. });
             let w = (if small { 560 } else { 760 } * s).min(full.w - 30 * s);
-            let more = if matches!(self.page, Page::Welcome) && !self.others.is_empty() { 60 } else { 0 };
+            let more = if matches!(self.page, Page::Welcome) && !self.others.is_empty() { 100 } else { 0 };
             let h = ((if small { 300 + more } else { 620 }) * s).min(full.h - 30 * s);
             full.center_sized(w, h)
         } else {
@@ -403,7 +420,8 @@ impl InstallDialog {
                     y += 2 * rh;
                 }
                 if let Some(o) = self.others_note() {
-                    ui.text_wrap(Rect::new(inner.x, y, inner.w, 3 * rh), &o, th.text_faint);
+                    y += ui.text_wrap(Rect::new(inner.x, y, inner.w, 3 * rh), &o, th.text_faint) + 2 * s;
+                    self.remove_others_box(ui, Rect::new(inner.x, y, inner.w, rh));
                 }
                 ui.tip(left, "Run Tiephoid as it is, from here (e.g. a flash drive): nothing is installed, and its settings stay in a Data folder beside it");
                 if ui.button(id("inst-portable"), left, "Run portable") {
@@ -494,8 +512,9 @@ impl InstallDialog {
                 }
                 if let Some(o) = &others {
                     ui.text_left(Rect::new(inner.x, y, 90 * s, rh), "Also", th.text_dim);
-                    ui.text_wrap(Rect::new(inner.x + 90 * s, y, inner.w - 90 * s, 3 * rh), o, th.text_faint);
-                    y += 2 * rh + 2 * s;
+                    y += ui.text_wrap(Rect::new(inner.x + 90 * s, y, inner.w - 90 * s, 3 * rh), o, th.text_faint) + 2 * s;
+                    self.remove_others_box(ui, Rect::new(inner.x + 90 * s, y, inner.w - 90 * s, rh));
+                    y += rh + 2 * s;
                 }
                 y += 10 * s;
                 let keep_label = format!("Keep it as it is: {} it in place (the same folder and options)", if action == "Update" { "update" } else { "repair" });
@@ -972,6 +991,8 @@ mod tests {
     fn choices_start_from_their_defaults() {
         let d = InstallDialog::welcome();
         assert!(d.desktop && d.start_menu);
+        // Other copies are never removed unless the user ticks it.
+        assert!(!d.remove_others);
         // For everyone by default on Windows (Program Files\Exdocious\Tiephoid).
         assert_eq!(d.place, if cfg!(windows) { Place::Everyone } else { Place::JustMe });
         assert_eq!(d.rest.text, d.place.default_rest());

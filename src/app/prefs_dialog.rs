@@ -45,12 +45,10 @@ pub struct PrefsDialog {
     pub(super) project_lines: (usize, usize, bool),
     /// Asks the editor for its file window: 0 the recording, 1 its transcription.
     pub browse: Option<u8>,
-    /// The models folder as last read (when the page opens, a run ends, or it is set up).
+    /// The models folder as last read (when the page opens or a run ends).
     models: Option<ModelsSeen>,
     /// The model a run starts from (None: the one picked for transcription).
     train_from: Option<String>,
-    /// The models folder's set-up was asked for (Windows permission prompt) at this time.
-    setup_asked: Option<std::time::Instant>,
     /// A run was going last frame (its end refreshes `fit_info`).
     fit_was_running: bool,
     /// Last message from the model switch.
@@ -81,7 +79,6 @@ struct ModelsSeen {
     writable: bool,
     /// A stopped run: (steps done, steps in all).
     stopped: Option<(usize, usize, String)>,
-    read: std::time::Instant,
 }
 
 pub enum PrefsResult {
@@ -123,7 +120,6 @@ impl PrefsDialog {
             browse: None,
             models: None,
             train_from: None,
-            setup_asked: None,
             fit_was_running: false,
             fit_note: None,
             tracks_field: {
@@ -993,7 +989,7 @@ impl PrefsDialog {
     /// Open on the Keyboard page (Help > Keyboard Shortcuts).
     /// A recording is being checked (Training page): the window must keep drawing.
     pub fn checking(&self) -> bool {
-        self.train_job.is_some() || super::voice_fit::running() || self.setup_asked.is_some()
+        self.train_job.is_some() || super::voice_fit::running()
     }
 
     /// A file picked in the editor's file window for the Training page.
@@ -1159,30 +1155,15 @@ impl PrefsDialog {
         self.train_section(ui, r, y, mins);
     }
 
-    /// The models folder (read again when it was forgotten, and each second while
-    /// its set-up is waiting for the permission prompt).
+    /// The models folder (read again when it was forgotten).
     fn models_seen(&mut self) -> &ModelsSeen {
         use super::voice_fit as fit;
-        if let Some(t) = self.setup_asked {
-            if self.models.as_ref().is_some_and(|m| m.read.elapsed().as_millis() > 1000) {
-                self.models = None;
-            }
-            if t.elapsed().as_secs() > 180 {
-                self.setup_asked = None;
-            }
-        }
         if self.models.is_none() {
             let dir = fit::models_dir();
             let writable = dir.as_deref().is_some_and(fit::writable);
-            if writable && self.setup_asked.take().is_some() {
-                // Set up just now: the models in the settings folder go there.
-                if let (Some(settings), Some(d)) = (super::prefs::config_dir(), dir.as_deref()) {
-                    fit::gather_models(&settings, d);
-                }
-            }
             let list = dir.as_deref().map(fit::list_models).unwrap_or_default();
             let stopped = super::voice_train::training_dir().and_then(|d| fit::stopped_run(&d));
-            self.models = Some(ModelsSeen { dir, list, writable, stopped, read: std::time::Instant::now() });
+            self.models = Some(ModelsSeen { dir, list, writable, stopped });
         }
         self.models.as_ref().expect("read above")
     }
@@ -1229,37 +1210,25 @@ impl PrefsDialog {
         *y += 6 * s;
     }
 
-    /// Where the models are, and its one-time set-up when it can't be written to.
+    /// Where the models are (and a warning when it can't be written to).
     fn models_folder(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
         let s = ui.s();
         let th = ui.th;
-        let rh = ui.m.row_h;
         let tw = r.w - 10 * s;
         let (dir, writable) = {
             let m = self.models_seen();
             (m.dir.clone(), m.writable)
         };
-        let shown = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "beside tiephoid.exe".into());
+        let shown = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "in your settings folder".into());
         ui.text_wrap(Rect::new(r.x, *y, tw, 2 * ui.m.text_h()), &format!("Models folder: {shown}"), th.text_dim);
         *y += 2 * ui.m.text_h() + 4 * s;
         if !writable {
             ui.text_wrap(
-                Rect::new(r.x, *y, tw, 3 * ui.m.text_h()),
-                "Tiephoid can't save new versions in this folder yet. Set it up once: Windows asks for permission, then only you (and administrators) can use it, so your voice models stay yours.",
+                Rect::new(r.x, *y, tw, 2 * ui.m.text_h()),
+                "Tiephoid can't save in this folder (is the drive full or read-only?), so training can't keep a new version.",
                 th.caution_text,
             );
-            *y += 3 * ui.m.text_h() + 4 * s;
-            let br = Rect::new(r.x, *y, 180 * s, rh);
-            if self.setup_asked.is_some() {
-                ui.text_left(br, "Waiting for Windows...", th.text_dim);
-            } else if ui.button(id("p-models-setup"), br, "Set up the folder") {
-                match crate::platform::install::request_models_setup() {
-                    Ok(()) => self.setup_asked = Some(std::time::Instant::now()),
-                    Err(e) => self.fit_note = Some(e),
-                }
-            }
-            ui.tip(br, "Makes the models folder yours (one Windows permission prompt), and moves your models there");
-            *y += rh + 8 * s;
+            *y += 2 * ui.m.text_h() + 8 * s;
         }
     }
 
