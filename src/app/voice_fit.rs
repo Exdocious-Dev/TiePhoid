@@ -429,7 +429,7 @@ pub fn stopped_run(dir: &Path) -> Option<(usize, usize, String)> {
 pub fn fit(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event)) -> Result<Fit, String> {
     let lists = lists_in(&o.dir);
     if lists.is_empty() {
-        return Err("No training material yet. Add some from a project (Transcript panel) or from files above.".into());
+        return Err("No training material yet. Confirm lines in a saved project (the tick on each line in the Transcript panel), or add a recording from files above.".into());
     }
     say(Event::Note("Reading the material...".into()));
     let log = |_: &str| {};
@@ -437,7 +437,7 @@ pub fn fit(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event)) -> 
     let secs: f64 = utts.iter().map(|u| u.t as f64 / 100.0).sum();
     if utts.len() < o.min_pieces || secs < o.min_secs {
         return Err(format!(
-            "Too little to train on yet: {} usable line(s), {:.0} seconds. It needs at least {} confirmed lines and {:.0} seconds of speech.",
+            "Too little to train on yet: {} confirmed line(s) can be used, {:.0} seconds of speech. Training needs at least {} lines and {:.0} seconds: confirm more lines (the tick on each line in the Transcript panel).",
             utts.len(),
             secs,
             o.min_pieces,

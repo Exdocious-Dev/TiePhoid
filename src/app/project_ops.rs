@@ -203,6 +203,7 @@ impl Tiephoid {
 
     /// The session ends normally: its autosaves and the marker go.
     pub(super) fn end_session(&mut self) {
+        self.sync_training();
         // Off the episode: our working file goes (others stop seeing us on it).
         if let Some(p) = self.team.here_for.take() {
             team::leave(&p, &self.editor.user_name);
@@ -398,6 +399,7 @@ impl Tiephoid {
                 self.project_path = Some(p.to_path_buf());
                 self.mark_saved();
                 self.remember_recent(p);
+                self.sync_training();
                 if let Some(a) = self.autosave_file.take().and_then(|f| AutoSave::read(&f)) {
                     a.delete(); // nothing unsaved any more
                 }
@@ -549,6 +551,35 @@ impl Tiephoid {
         }
         self.last_autosave = Instant::now();
         self.write_autosave();
+    }
+
+    /// The open project's confirmed lines are its voice-training material: looked at
+    /// every two seconds, written only when they changed.
+    pub(super) fn training_tick(&mut self) {
+        if !self.session || self.train_synced.elapsed() < Duration::from_secs(2) {
+            return;
+        }
+        self.train_synced = Instant::now();
+        self.sync_training();
+    }
+
+    /// The open project's lines: confirmed, all (with words), and whether it is saved.
+    pub(super) fn project_lines(ed: &Editor, project: Option<&Path>) -> (usize, usize, bool) {
+        let caps = &ed.captions;
+        (super::captions::training_material(caps).len(), caps.iter().filter(|c| !c.text.trim().is_empty()).count(), project.is_some())
+    }
+
+    /// The open (saved) project's training list made the same as its confirmed lines.
+    pub(super) fn sync_training(&mut self) {
+        if !self.session {
+            return;
+        }
+        let (Some(project), Some(dir)) = (self.project_path.clone(), super::voice_train::training_dir()) else { return };
+        if let Ok((_, true)) = super::voice_train::sync_project_list(&self.editor, &dir, &project) {
+            if let Some(d) = self.prefs_dialog.as_mut() {
+                d.train_mins = None;
+            }
+        }
     }
 
     /// The session is ending (logout / shutdown): unsaved work goes to an

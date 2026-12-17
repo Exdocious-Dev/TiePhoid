@@ -40,7 +40,9 @@ pub struct PrefsDialog {
     /// A recording being checked on its own thread.
     train_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Minutes in the training lists (read when the page opens and after adding).
-    train_mins: Option<f64>,
+    pub(super) train_mins: Option<f64>,
+    /// The open project's lines: confirmed, all, and whether it is saved (set by the app).
+    pub(super) project_lines: (usize, usize, bool),
     /// Asks the editor for its file window: 0 the recording, 1 its transcription.
     pub browse: Option<u8>,
     /// The models folder as last read (when the page opens, a run ends, or it is set up).
@@ -117,6 +119,7 @@ impl PrefsDialog {
             train_note: None,
             train_job: None,
             train_mins: None,
+            project_lines: (0, 0, false),
             browse: None,
             models: None,
             train_from: None,
@@ -1022,12 +1025,21 @@ impl PrefsDialog {
         let th = ui.th;
         let rh = ui.m.row_h;
         heading(ui, r, y, "Voice training");
-        ui.text_wrap(
-            Rect::new(r.x, *y, r.w - 10 * s, 3 * ui.m.text_h() + 4 * s),
-            "Gathers speech for Tiephoid to learn your voice from, and trains on it. Everything stays on this PC. From a project: Transcript panel, Add to training list.",
+        let tw = r.w - 10 * s;
+        *y += ui.text_wrap(
+            Rect::new(r.x, *y, tw, 0),
+            "Tiephoid learns your voice from your own speech, and only from lines you have checked. Everything stays on this PC.",
             th.text_faint,
-        );
-        *y += 3 * ui.m.text_h() + 12 * s;
+        ) + 6 * s;
+        for step in [
+            "1. Transcribe a project (Transcript panel, Transcribe speech) and save it.",
+            "2. Go through the whole transcript line by line. When a line is wrong, correct it (double-click its text); when it is right, click its tick. The tick turns green: the line is confirmed.",
+            "3. Confirmed lines are training material straight away; there is nothing to add. Take a tick back and that line is no longer used. Lines that aren't confirmed are never used.",
+            "4. Train (below) when there is enough: a few minutes of confirmed speech.",
+        ] {
+            *y += ui.text_wrap(Rect::new(r.x + 8 * s, *y, tw - 8 * s, 0), step, th.text_dim) + 2 * s;
+        }
+        *y += 10 * s;
         self.model_picker(ui, r, y);
         if let Some(r) = self.train_job.as_ref().and_then(|j| match j.try_recv() {
             Ok(r) => Some(r),
@@ -1048,10 +1060,25 @@ impl PrefsDialog {
         let mins = *self.train_mins.get_or_insert_with(|| super::voice_train::training_dir().map(|d| super::voice_train::training_minutes(&d)).unwrap_or(0.0));
         let people_n = self.draft.voice_people.len();
         heading(ui, r, y, "Material");
+        let (done, all, saved) = self.project_lines;
+        let (line, col) = if all == 0 {
+            ("This project has no transcript lines yet.".to_string(), th.text_dim)
+        } else if !saved {
+            (format!("This project: {done} of {all} lines confirmed. Save the project so they can be used."), th.caution_text)
+        } else if done == all {
+            (format!("This project: all {all} lines confirmed and in use."), th.text)
+        } else {
+            (format!("This project: {done} of {all} lines confirmed and in use; {} still to check.", all - done), th.text)
+        };
+        *y += ui.text_wrap(Rect::new(r.x, *y, r.w - 10 * s, 0), &line, col) + 2 * s;
         ui.text_left(
             Rect::new(r.x, *y, r.w - 10 * s, rh),
-            &format!("{people_n} person(s) · {mins:.1} minute(s) on disk"),
+            &format!("In all (every project and file): {mins:.1} minute(s) of speech · {people_n} person(s)"),
             th.text,
+        );
+        ui.tip(
+            Rect::new(r.x, *y, r.w - 10 * s, rh),
+            "A few confirmed lines may not be used: ones with numbers or (inaudible), longer than 16 seconds, shorter than half a second, or where two people talk at once.",
         );
         *y += rh + 4 * s;
         if mins < 2.0 {

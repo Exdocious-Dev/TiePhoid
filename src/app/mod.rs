@@ -197,6 +197,8 @@ pub struct Tiephoid {
     /// Real session (autosave on); false in tests.
     session: bool,
     last_autosave: std::time::Instant,
+    /// When the project's training list was last looked at.
+    train_synced: std::time::Instant,
     autosaved_text: String,
     /// This run's id (autosaves and the crash marker use it).
     session_id: String,
@@ -281,6 +283,7 @@ impl Tiephoid {
             close_requested: false,
             session: false,
             last_autosave: std::time::Instant::now(),
+            train_synced: std::time::Instant::now(),
             autosaved_text: String::new(),
             session_id: String::new(),
             autosave_file: None,
@@ -1241,6 +1244,7 @@ impl Tiephoid {
             self.guard(Then::Quit);
         }
         self.autosave_tick();
+        self.training_tick();
         self.team_tick();
         let title = self.project_title();
         self.handle_keys(&mut actions);
@@ -2002,11 +2006,11 @@ impl Tiephoid {
                         self.editor.record_edit("Import captions");
                         let n = caps.len();
                         // Stage 1: imports stay unconfirmed until the user types/Enter
-                        // or chooses Transcript → Confirm all lines.
+                        // or confirms them in the Transcript panel.
                         self.editor.captions.extend(caps);
                         self.editor.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
                         self.status = format!(
-                            "{n} caption(s) imported (not confirmed for training yet — Transcript → Confirm all lines if you trust them, or Enter on each)"
+                            "{n} caption(s) imported (not confirmed for training yet — Transcript → Confirmed (confirms all) if you trust them, or the tick on each line)"
                         );
                     }
                 }
@@ -2090,8 +2094,10 @@ impl Tiephoid {
                 }
             }
         }
+        let lines = Self::project_lines(&self.editor, self.project_path.as_deref());
         if let Some(d) = self.prefs_dialog.as_mut().filter(|_| self.browser.is_none() && !self.pop_windows) {
             ui.blocked = ui.st.select.is_some();
+            d.project_lines = lines;
             match d.draw(&mut ui, &self.prefs) {
                 PrefsResult::None => {}
                 PrefsResult::Apply(p) => actions.push(Action::ApplyPrefs(Box::new(p), false)),
@@ -3508,8 +3514,10 @@ impl App for Tiephoid {
                     }
                 }
                 POP_PREFS => {
+                    let lines = Self::project_lines(&self.editor, self.project_path.as_deref());
                     if let Some(d) = self.prefs_dialog.as_mut() {
                         d.detached = true;
+                        d.project_lines = lines;
                         ui.blocked = ui.st.select.is_some();
                         match d.draw(&mut ui, &self.prefs) {
                             PrefsResult::None => {}
@@ -3771,6 +3779,9 @@ mod tests {
             }
             for i in 0..6 {
                 app.editor.add_caption(i as f64 * 2.0, &format!("Line number {} of the talk", i + 1));
+            }
+            for i in [0, 1, 3] {
+                app.editor.captions[i].confirmed = true;
             }
             app.editor.program.position = 4.5;
             // TIEPHOID_SHOT_TRANSCRIPT=style: the Caption style tab, the Karaoke preset.

@@ -366,16 +366,6 @@ fn skip_summary(skips: &[TrainSkip]) -> String {
     out
 }
 
-/// Add the timeline's pieces to a `.tielist` in `dir` (creates the folder). Returns path + skip summary.
-pub fn write_timeline_list(ed: &Editor, dir: &Path, name: &str) -> Result<(PathBuf, usize, usize, String), String> {
-    let (pieces, skips) = pieces_from_timeline(ed);
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let path = dir.join(if name.ends_with(".tielist") { name.to_string() } else { format!("{name}.tielist") });
-    append_pieces(&path, &pieces)?;
-    let summary = format!("{} piece(s){}", pieces.len(), skip_summary(&skips));
-    Ok((path, pieces.len(), skips.len(), summary))
-}
-
 /// Add pieces to a `.tielist` (made if it isn't there). A line already in it for the same
 /// stretch of the same sound is replaced; everything else (other projects') is kept.
 pub fn append_pieces(path: &Path, pieces: &[TrainPiece]) -> Result<(), String> {
@@ -383,6 +373,13 @@ pub fn append_pieces(path: &Path, pieces: &[TrainPiece]) -> Result<(), String> {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let old = if path.exists() { std::fs::read_to_string(path).map_err(|e| e.to_string())? } else { String::new() };
+    let mut body = lines_not_in(&old, pieces);
+    body.push_str(&to_tielist(pieces));
+    crate::app::safe_write::write_atomic(path, body).map_err(|e| e.to_string())
+}
+
+/// The rows of a `.tielist` text that are not for a stretch of sound one of `pieces` covers.
+fn lines_not_in(old: &str, pieces: &[TrainPiece]) -> String {
     let mut body = String::new();
     for line in old.lines() {
         let f: Vec<&str> = line.split('\t').collect();
@@ -396,8 +393,55 @@ pub fn append_pieces(path: &Path, pieces: &[TrainPiece]) -> Result<(), String> {
             body.push('\n');
         }
     }
-    body.push_str(&to_tielist(pieces));
-    crate::app::safe_write::write_atomic(path, body).map_err(|e| e.to_string())
+    body
+}
+
+/// The training list of one project: `project-<16 hex digits of its path>.tielist`.
+pub fn project_list_name(project: &Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in project.display().to_string().to_lowercase().bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("project-{h:016x}.tielist")
+}
+
+/// Keep a project's training list the same as its confirmed lines: the whole file is
+/// made again from them (a line no longer confirmed leaves it), written only when it
+/// changed, and removed when nothing is confirmed. The same stretches leave the older
+/// `from-timeline.tielist`, so nothing counts twice. Returns how many pieces it holds and
+/// whether anything on disk changed.
+pub fn sync_project_list(ed: &Editor, dir: &Path, project: &Path) -> Result<(usize, bool), String> {
+    let (pieces, _) = pieces_from_timeline(ed);
+    let path = dir.join(project_list_name(project));
+    let body = to_tielist(&pieces);
+    let old = std::fs::read_to_string(&path).ok();
+    let mut changed = false;
+    if pieces.is_empty() {
+        if old.is_some() {
+            std::fs::remove_file(&path).map_err(|e| e.to_string())?;
+            changed = true;
+        }
+    } else if old.as_deref() != Some(body.as_str()) {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        crate::app::safe_write::write_atomic(&path, body).map_err(|e| e.to_string())?;
+        changed = true;
+    }
+    let older = dir.join("from-timeline.tielist");
+    if !pieces.is_empty() {
+        if let Ok(text) = std::fs::read_to_string(&older) {
+            let kept = lines_not_in(&text, &pieces);
+            if kept.lines().count() != text.lines().count() {
+                if kept.trim().is_empty() {
+                    std::fs::remove_file(&older).map_err(|e| e.to_string())?;
+                } else {
+                    crate::app::safe_write::write_atomic(&older, kept).map_err(|e| e.to_string())?;
+                }
+                changed = true;
+            }
+        }
+    }
+    Ok((pieces.len(), changed))
 }
 
 /// Total minutes of source audio listed under `dir` (`*.tielist`).
@@ -656,6 +700,42 @@ mod tests {
         let t = std::fs::read_to_string(&list).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(t.contains("other project") && t.contains("second") && t.contains("put right") && !t.contains("first"), "{t}");
+    }
+
+    #[test]
+    fn a_projects_list_follows_its_confirmed_lines() {
+        let dir = std::env::temp_dir().join(format!("tie-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ed = Editor::default();
+        let t = (0..ed.tracks.len()).find(|&i| ed.tracks[i].kind == TrackKind::Audio).unwrap();
+        ed.tracks[t].cc = true;
+        audio_clip(&mut ed, t, 0.0, 8.0, 0.0, 1.0);
+        add_wav(&mut ed, 1, "mic.wav");
+        ed.clips[0].media = 1;
+        let cap = |a: f64, text: &str| Caption { start: a, end: a + 1.5, text: text.into(), top: false, color: 0, check: false, confirmed: true, who: String::new() };
+        ed.captions = vec![cap(0.5, "first line"), cap(4.0, "second line")];
+        // An older list from "Add to training list": the same stretch goes, another stays.
+        std::fs::create_dir_all(&dir).unwrap();
+        let older = dir.join("from-timeline.tielist");
+        std::fs::write(&older, "mic.wav\t0\t0.5\t2\t0\tfirst line\nother.wav\t0\t1\t2\t0\tkept\n").unwrap();
+        let project = Path::new("C:/Projects/Talk.tie");
+        let list = dir.join(project_list_name(project));
+        assert_eq!(sync_project_list(&ed, &dir, project).unwrap(), (2, true));
+        assert_eq!(std::fs::read_to_string(&list).unwrap().lines().count(), 2);
+        let old_left = std::fs::read_to_string(&older).unwrap();
+        assert!(old_left.contains("kept") && !old_left.contains("first line"), "{old_left}");
+        // Nothing changed: nothing written.
+        assert_eq!(sync_project_list(&ed, &dir, project).unwrap(), (2, false));
+        // A line taken back leaves the list; none left removes it.
+        ed.captions[1].confirmed = false;
+        assert_eq!(sync_project_list(&ed, &dir, project).unwrap(), (1, true));
+        assert!(!std::fs::read_to_string(&list).unwrap().contains("second line"));
+        ed.captions[0].confirmed = false;
+        assert_eq!(sync_project_list(&ed, &dir, project).unwrap(), (0, true));
+        assert!(!list.exists());
+        assert_ne!(project_list_name(project), project_list_name(Path::new("C:/Projects/Other.tie")));
+        assert_eq!(project_list_name(project), project_list_name(Path::new("c:/projects/talk.tie")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

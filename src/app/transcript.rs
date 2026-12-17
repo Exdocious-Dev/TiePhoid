@@ -279,6 +279,10 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let foul_label = format!("Foul words ({})", foul.len());
     let unsure: Vec<usize> = ed.captions.iter().enumerate().filter(|(_, c)| super::captions::needs_check(c)).map(|(i, _)| i).collect();
     let unsure_label = format!("Check words ({})", unsure.len());
+    let lines_n = ed.captions.iter().filter(|c| !c.text.trim().is_empty()).count();
+    let confirmed_n = super::captions::training_material(&ed.captions).len();
+    let confirm_label = format!("Confirmed {confirmed_n} / {lines_n}");
+    let confirm_tip = format!("{confirmed_n} of {lines_n} lines are confirmed. Click to confirm every line at once (for a whole import you trust, or after you have checked them all); one line at a time: the tick on each line. Only confirmed lines are used for voice training. One undo step");
     let speech_tip = "Listens only to the audio channels marked CC Captions (right-click a channel's name to mark it) with Tiephoid's own recogniser and adds lines where there are none. With no channel marked, it doesn't run.";
     // The models to transcribe with (beside the button).
     let models = super::voice_fit::models_now();
@@ -301,22 +305,13 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             (
                 "Check",
                 &[
-                    (7, &unsure_label, "Go to the next line to check (marked orange): \"(inaudible)\" where a word couldn't be made out, or a word the recogniser wasn't sure of. Retype it (double-click), or press Enter on it if it's right; it then leaves the list and counts as confirmed for voice training", false),
-                    (9, "Confirm all lines", "Mark every caption as confirmed by you (for a whole import you trust, or after you have checked them). Only confirmed lines will be used as voice-training material. One undo step", false),
+                    (7, &unsure_label, "Go to the next line to check (marked orange): \"(inaudible)\" where a word couldn't be made out, or a word the recogniser wasn't sure of. Retype it (double-click), or press Enter on it if it's right; it is then confirmed (its tick turns green)", false),
+                    (9, &confirm_label, &confirm_tip, false),
                     (4, &foul_label, "Go to the next line with a foul word (they're marked red in the list), to keep the video within YouTube's rules", false),
                     (5, "Censor", "Mask foul words in the lines (\"f***\") and mute them on the CC channels (one undo step)", false),
                     (6, "Find retakes", "Flag lines said again soon after (the earlier take, to cut) and lines with foul words, as suggestions on the timeline (one undo step)", false),
                     (8, "Cut fillers", "Cut filler words (\"um\", \"uh\") as areas; silences are left to Quiet times (one undo step; the Areas panel can keep any). Exact with captions from speech; from an .srt they're suggestions to look at. The word list: Preferences > Captions", false),
                 ],
-            ),
-            (
-                "Training",
-                &[(
-                    10,
-                    "Add to training list",
-                    "Writes confirmed lines as source-timed pieces into the settings folder (training/from-timeline.tielist), following cuts and speed. Skips reversed clips, numbers, (inaudible), and overlapping speakers. Does not start training.",
-                    false,
-                )],
             ),
         ],
         (!models.is_empty()).then_some((0, pick_w)),
@@ -400,22 +395,6 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         Some(6) => {
             let (r, f) = ed.flag_retakes_and_foul();
             out.push(Action::Notify(if r + f == 0 { "No new retakes or foul words found in the captions".into() } else { format!("Flagged {r} retake(s) and {f} line(s) with foul words (blue suggestions on the timeline; Areas panel lists them)") }));
-        }
-        Some(10) => {
-            let msg = match super::prefs::config_dir() {
-                Some(dir) => match super::voice_train::write_timeline_list(ed, &dir.join("training"), "from-timeline") {
-                    Ok((path, n, _sk, summary)) => {
-                        if n == 0 {
-                            format!("No training pieces yet ({summary})")
-                        } else {
-                            format!("Training list updated ({summary}) → {}", path.display())
-                        }
-                    }
-                    Err(e) => format!("Could not write the training list: {e}"),
-                },
-                None => "No settings folder for the training list".into(),
-            };
-            out.push(Action::Notify(msg));
         }
         _ => {}
     }
@@ -572,6 +551,25 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             }
             bx -= bw + 3 * s;
         }
+        // Confirmed by you: green with a tick; to check: faint orange.
+        {
+            let b = Rect::new(bx, top.y + s, bw, rh - 2 * s);
+            let bb = ui.behave(id_n("tr-ok", i), b);
+            let col = ui.chip_face(b, ui.radius().min(b.h / 3), c.confirmed, bb.hovered);
+            ui.icon(b.shrink(2 * s), crate::ui::Icon::Check, col);
+            ui.tip(
+                b,
+                if c.confirmed {
+                    "Confirmed: this line is right, so voice training can learn from it. Click to take that back"
+                } else {
+                    "Not confirmed yet: when the words are right (correct them first: double-click the text), click to confirm the line"
+                },
+            );
+            if bb.clicked {
+                action = Some((i, 8));
+            }
+            bx -= bw + 3 * s;
+        }
         // Who says it: one speaker → that name (auto); several → compact dropdown (like Caption style font).
         let wx = tr.right() + 60 * s;
         let room = bx + bw - 3 * s - wx;
@@ -716,6 +714,14 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             6 => {
                 ed.record_edit("Caption at the top");
                 ed.captions[i].top = !ed.captions[i].top;
+            }
+            8 => {
+                let on = !ed.captions[i].confirmed;
+                ed.record_edit(if on { "Confirm line" } else { "Take back the line's confirmation" });
+                ed.captions[i].confirmed = on;
+                if on {
+                    ed.captions[i].check = false;
+                }
             }
             7 => {
                 // Speaker colours in turn, then back to the style's.
