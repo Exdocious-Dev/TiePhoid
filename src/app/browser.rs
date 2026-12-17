@@ -87,6 +87,8 @@ pub struct FileBrowser {
     pub for_library: Option<super::libstore::Scope>,
     /// Finding moved media files (the folder of the file picked is searched).
     pub for_relink: bool,
+    /// Picking a file for Preferences > Training (0 the recording, 1 its transcription).
+    pub for_training: Option<u8>,
 }
 
 fn human_size(b: u64) -> String {
@@ -148,6 +150,7 @@ impl FileBrowser {
             for_designer: false,
             for_library: None,
             for_relink: false,
+            for_training: None,
         };
         b.load();
         b
@@ -165,6 +168,10 @@ impl FileBrowser {
 
     /// The file has the type this Save writes.
     fn is_target(&self, p: &Path) -> bool {
+        // "media": any recording Tiephoid reads (sound or video).
+        if self.save_ext == "media" {
+            return crate::media::is_media_file(p);
+        }
         // "png" also takes JPEG pictures (the Title designer's picture layers).
         p.extension().is_some_and(|e| {
             e.eq_ignore_ascii_case(self.save_ext)
@@ -425,6 +432,8 @@ impl FileBrowser {
         let (title, rest) = inner.take_top(font::line_height(2 * s) + 8 * s);
         let title_txt = match self.mode {
             BrowseMode::Import => "Import Media",
+            BrowseMode::Open if self.save_ext == "media" => "Pick a Recording",
+            BrowseMode::Open if self.save_ext == "srt" && self.for_training.is_some() => "Pick its Transcription",
             BrowseMode::Open if self.save_ext == "srt" => "Import Captions",
             BrowseMode::Open if self.save_ext == "png" => "Add a Picture",
             BrowseMode::Open if self.save_ext == "sound" => "Add a Sound",
@@ -507,6 +516,7 @@ impl FileBrowser {
                 }
                 let hint = match self.save_ext {
                     "srt" => "Captions (.srt, .vtt)  -  type to find",
+                    "media" => "Recordings (sound or video)  -  type to find",
                     "png" => "Pictures (.png, .jpg)  -  double-click one to add it  -  type to find",
                     "sound" => "Sounds (.wav, .mp3, .flac, .aiff, .m4a...)  -  double-click one to add it",
                     "cube" => "Colour tables (.cube)  -  type to find",
@@ -582,6 +592,7 @@ impl FileBrowser {
                 (BrowseMode::Open, "png") => "No folders or pictures here",
                 (BrowseMode::Open, "sound") => "No folders or sound files here",
                 (BrowseMode::Open, "srt") => "No folders or caption files here",
+                (BrowseMode::Open, "media") => "No folders or recordings here",
                 (BrowseMode::Open, "cube") => "No folders or colour tables here",
                 _ if self.is_export() => "No folders or MP4 files here",
                 _ => "No folders or projects here",

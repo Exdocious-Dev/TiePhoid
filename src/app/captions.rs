@@ -502,16 +502,10 @@ pub fn load_model() -> Result<crate::media::speech::Model, String> {
     }
 }
 
-/// A speech.tiem placed by the user (settings folder, then beside tiephoid.exe).
+/// The model in use: the personal one (Preferences > Training) when it is on, else a
+/// speech.tiem placed by the user (settings folder, then beside tiephoid.exe).
 pub fn model_path() -> Option<std::path::PathBuf> {
-    let mut c = Vec::new();
-    if let Some(d) = super::prefs::config_dir() {
-        c.push(d.join("speech.tiem"));
-    }
-    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
-        c.push(d.join("speech.tiem"));
-    }
-    c.into_iter().find(|p| p.exists())
+    super::voice_fit::model_in(super::prefs::config_dir().as_deref())
 }
 
 /// Words into caption lines: a new line after a pause (0.7 s), at about 42

@@ -4,7 +4,9 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Fixed:** the window to pick a file from Preferences or Export was darkened and hard to read. Esc now closes that window only.
+- **Added:** voice training in the program (Preferences > Training > Train): it learns your voice from your confirmed material (project captions added to the training list, and recordings added from files), on the graphics card when it can. About one line in six is set aside to check it; the result is used only if it gets more of those lines right, otherwise nothing changes. It can be stopped and continued, and you can keep editing meanwhile. The standard model is never changed: "Use the standard model" goes back in one click, and "Use my model" again.
+- **Added:** Browse buttons on Preferences > Training for the recording and its transcription (the .srt / .vtt beside a recording is filled in by itself).
+- **Fixed:** the window to pick a file from Export was darkened and hard to read. Esc now closes that window only.
 
 ## [0.4.0] (pre-release)
 

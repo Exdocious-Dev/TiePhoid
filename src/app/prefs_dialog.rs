@@ -41,6 +41,14 @@ pub struct PrefsDialog {
     train_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Minutes in the training lists (read when the page opens and after adding).
     train_mins: Option<f64>,
+    /// Asks the editor for its file window: 0 the recording, 1 its transcription.
+    pub browse: Option<u8>,
+    /// The personal model and a stopped run (read when the page opens and when a run ends).
+    fit_info: Option<(super::voice_fit::Mine, Option<(usize, usize)>)>,
+    /// A run was going last frame (its end refreshes `fit_info`).
+    fit_was_running: bool,
+    /// Last message from the model switch.
+    fit_note: Option<String>,
     /// The audio tracks ticked at first ("1", "5, 14, 38", "Microphone").
     tracks_field: crate::ui::textfield::TextField,
     /// The offices folder being typed.
@@ -95,6 +103,10 @@ impl PrefsDialog {
             train_note: None,
             train_job: None,
             train_mins: None,
+            browse: None,
+            fit_info: None,
+            fit_was_running: false,
+            fit_note: None,
             tracks_field: {
                 let mut f = crate::ui::textfield::TextField::default();
                 f.set(&p.import_tracks);
@@ -962,12 +974,25 @@ impl PrefsDialog {
     /// Open on the Keyboard page (Help > Keyboard Shortcuts).
     /// A recording is being checked (Training page): the window must keep drawing.
     pub fn checking(&self) -> bool {
-        self.train_job.is_some()
+        self.train_job.is_some() || super::voice_fit::running()
+    }
+
+    /// A file picked in the editor's file window for the Training page.
+    pub fn picked_for_training(&mut self, which: u8, p: &std::path::Path) {
+        let field = if which == 0 { &mut self.train_media } else { &mut self.train_srt };
+        field.set(&p.display().to_string());
+        // The transcription usually sits beside the recording with the same name.
+        if which == 0 && self.train_srt.text.trim().is_empty() {
+            if let Some(t) = ["srt", "vtt"].iter().map(|e| p.with_extension(e)).find(|t| t.exists()) {
+                self.train_srt.set(&t.display().to_string());
+            }
+        }
     }
 
     pub fn set_page(&mut self, page: usize) {
         self.page = page.min(PAGES.len() - 1);
         self.train_mins = None;
+        self.fit_info = None;
         self.scroll = 0;
     }
 
@@ -975,7 +1000,7 @@ impl PrefsDialog {
         self.set_page(PAGES.len() - 1);
     }
 
-    /// Voice training: the material so far, adding recordings. (Training runs come later.)
+    /// Voice training: the material so far, adding recordings, and training on them.
     fn page_training(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
         let s = ui.s();
         let th = ui.th;
@@ -983,7 +1008,7 @@ impl PrefsDialog {
         heading(ui, r, y, "Voice training");
         ui.text_wrap(
             Rect::new(r.x, *y, r.w - 10 * s, 3 * ui.m.text_h() + 4 * s),
-            "Gathers speech for Tiephoid to learn your voice from. Everything stays on this PC. From a project: Transcript panel, Add to training list. Training itself comes in a later version.",
+            "Gathers speech for Tiephoid to learn your voice from, and trains on it. Everything stays on this PC. From a project: Transcript panel, Add to training list.",
             th.text_faint,
         );
         *y += 3 * ui.m.text_h() + 12 * s;
@@ -1028,10 +1053,21 @@ impl PrefsDialog {
             th.text_faint,
         );
         *y += 2 * ui.m.text_h() + 8 * s;
-        let mw = (r.w - 10 * s).clamp(120 * s, 520 * s);
-        let ev_m = self.train_media.ui(ui, Rect::new(r.x, *y, mw, rh), "Media path (wav / video)");
+        let bw = 90 * s;
+        let mw = (r.w - 10 * s - bw - 6 * s).clamp(120 * s, 520 * s);
+        let ev_m = self.train_media.ui(ui, Rect::new(r.x, *y, mw, rh), "Recording (sound or video)");
+        let br = Rect::new(r.x + mw + 6 * s, *y, bw, rh);
+        if ui.button(id("p-tr-bm"), br, "Browse...") {
+            self.browse = Some(0);
+        }
+        ui.tip(br, "Pick the recording");
         *y += rh + 4 * s;
         let ev_s = self.train_srt.ui(ui, Rect::new(r.x, *y, mw, rh), "Transcription (.srt / .vtt)");
+        let br = Rect::new(r.x + mw + 6 * s, *y, bw, rh);
+        if ui.button(id("p-tr-bs"), br, "Browse...") {
+            self.browse = Some(1);
+        }
+        ui.tip(br, "Pick its transcription");
         *y += rh + 6 * s;
         if !self.draft.voice_people.is_empty() {
             let names: Vec<&str> = self.draft.voice_people.iter().map(|p| p.name.as_str()).collect();
@@ -1053,7 +1089,7 @@ impl PrefsDialog {
                         let media = self.train_media.text.trim();
                         let srt = self.train_srt.text.trim();
                         if media.is_empty() || srt.is_empty() {
-                            self.train_note = Some("Type both a media path and a transcription path".into());
+                            self.train_note = Some("Pick both a recording and its transcription".into());
                         } else if self.train_job.is_none() {
                             let (media, srt) = (std::path::PathBuf::from(media), std::path::PathBuf::from(srt));
                             let (tx, rx) = std::sync::mpsc::channel();
@@ -1075,6 +1111,105 @@ impl PrefsDialog {
         if let Some(n) = &self.train_note {
             ui.text_wrap(Rect::new(r.x, *y, r.w - 10 * s, 4 * ui.m.text_h()), n, th.text);
             *y += 4 * ui.m.text_h() + 8 * s;
+        }
+        self.train_section(ui, r, y, mins);
+    }
+
+    /// Training on the material, and the personal model it makes.
+    fn train_section(&mut self, ui: &mut Ui, r: Rect, y: &mut i32, mins: f64) {
+        use super::voice_fit::{self as fit, Mine};
+        let s = ui.s();
+        let th = ui.th;
+        let rh = ui.m.row_h;
+        let tw = r.w - 10 * s;
+        let settings = super::prefs::config_dir();
+        let st = fit::status();
+        let running = st.as_ref().is_some_and(|j| j.running);
+        if self.fit_was_running && !running {
+            self.fit_info = None; // (a run ended: the model and the stopped run changed)
+        }
+        self.fit_was_running = running;
+        let (mine, stopped) = *self.fit_info.get_or_insert_with(|| match &settings {
+            Some(d) => (fit::mine_state(d), fit::stopped_run(&d.join("training"))),
+            None => (Mine::None, None),
+        });
+        *y += 6 * s;
+        heading(ui, r, y, "Train");
+        ui.text_wrap(
+            Rect::new(r.x, *y, tw, 3 * ui.m.text_h()),
+            "Learns from the material above, starting from the standard model. About one line in six is set aside to check it: the result is used only if it gets more of those right. Uses the graphics card when it can; you can keep editing meanwhile.",
+            th.text_faint,
+        );
+        *y += 3 * ui.m.text_h() + 8 * s;
+        let bw = 120 * s;
+        if running {
+            let j = st.as_ref().expect("running");
+            let pw = (tw - bw - 10 * s).clamp(80 * s, 400 * s);
+            let frac = if j.total > 0 { j.done as f32 / j.total as f32 } else { 0.0 };
+            ui.progress_bar(Rect::new(r.x, *y + (rh - 10 * s) / 2, pw, 10 * s), frac, false);
+            let sr = Rect::new(r.x + pw + 10 * s, *y, bw, rh);
+            if j.stopping {
+                ui.text_left(sr, "Stopping...", th.text_dim);
+            } else if ui.button(id("p-fit-stop"), sr, "Stop") {
+                fit::stop();
+            }
+            ui.tip(sr, "Stop and keep the place: Continue carries on from there");
+            *y += rh + 4 * s;
+            ui.text_left(Rect::new(r.x, *y, tw, rh), &j.note, th.text);
+            *y += rh + 8 * s;
+        } else {
+            let start = |fresh: bool, note: &mut Option<String>| {
+                if let Err(e) = fit::start(fresh) {
+                    *note = Some(e);
+                }
+            };
+            let b1 = Rect::new(r.x, *y, bw, rh);
+            if let Some((done, total)) = stopped {
+                if ui.accent_button(id("p-fit-go"), b1, "Continue") {
+                    start(false, &mut self.fit_note);
+                }
+                ui.tip(b1, &format!("Carry on from step {done} of {total}"));
+                let b2 = Rect::new(b1.right() + 8 * s, *y, bw, rh);
+                if ui.button(id("p-fit-new"), b2, "Start again") {
+                    start(true, &mut self.fit_note);
+                }
+                ui.tip(b2, "Drop the stopped run and start from the beginning");
+            } else {
+                if ui.accent_button(id("p-fit-go"), b1, "Train") {
+                    start(true, &mut self.fit_note);
+                }
+                ui.tip(b1, "Train on the material now (a few minutes on a graphics card)");
+            }
+            *y += rh + 6 * s;
+            if mins < 1.0 {
+                ui.text_wrap(Rect::new(r.x, *y, tw, 2 * ui.m.text_h()), "Training needs at least a minute of confirmed speech.", th.caution_text);
+                *y += 2 * ui.m.text_h() + 4 * s;
+            }
+            if let Some((ok, msg)) = st.as_ref().and_then(|j| j.end.clone()) {
+                ui.text_wrap(Rect::new(r.x, *y, tw, 3 * ui.m.text_h()), &msg, if ok { th.text } else { th.caution_text });
+                *y += 3 * ui.m.text_h() + 6 * s;
+            }
+        }
+        // The model in use, and one click back.
+        let (line, button) = match mine {
+            Mine::On => ("Your own model is in use.", Some(("Use the standard model", false))),
+            Mine::Off => ("The standard model is in use; yours is kept.", Some(("Use my model", true))),
+            Mine::None => ("The standard model is in use (no model of your own yet).", None),
+        };
+        ui.text_left(Rect::new(r.x, *y, tw, rh), line, th.text);
+        *y += rh + 4 * s;
+        if let (Some((label, on)), Some(d)) = (button, settings.as_ref()) {
+            let br = Rect::new(r.x, *y, 180 * s, rh);
+            if !running && ui.button(id("p-fit-switch"), br, label) {
+                self.fit_note = fit::switch_mine(d, on).err().map(|e| format!("Could not switch: {e}"));
+                self.fit_info = None;
+            }
+            ui.tip(br, if on { "Transcribe with the model trained on your voice" } else { "Transcribe with the standard model again (yours is kept)" });
+            *y += rh + 6 * s;
+        }
+        if let Some(n) = &self.fit_note {
+            ui.text_wrap(Rect::new(r.x, *y, tw, 2 * ui.m.text_h()), n, th.caution_text);
+            *y += 2 * ui.m.text_h() + 6 * s;
         }
     }
 

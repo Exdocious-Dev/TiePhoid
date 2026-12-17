@@ -67,6 +67,7 @@ mod timeline_popups;
 pub mod transcript;
 pub mod voice_people;
 pub mod voice_train;
+pub mod voice_fit;
 pub mod transitions;
 pub mod titles;
 pub mod video;
@@ -910,6 +911,12 @@ impl Tiephoid {
         if let Some(m) = self.editor.poll_proxies() {
             self.status = m;
         }
+        // Preferences > Training asked for a file (the recording or its transcription).
+        if let Some(k) = self.prefs_dialog.as_mut().and_then(|d| d.browse.take()) {
+            let mut b = FileBrowser::open_with_ext(self.last_dir.clone(), if k == 0 { "media" } else { "srt" });
+            b.for_training = Some(k);
+            self.browser = Some(b);
+        }
         if let Some(d) = self.prefs_dialog.as_mut().filter(|d| d.proxies_cleared) {
             d.proxies_cleared = false;
             let n = proxy::usage().0;
@@ -1049,7 +1056,7 @@ impl Tiephoid {
             }
             // (A dialog in its own window reads that window's keys; the main
             // window's keys work the editor.)
-            if let Some(d) = self.prefs_dialog.as_ref().filter(|_| !self.pop_windows) {
+            if let Some(d) = self.prefs_dialog.as_ref().filter(|_| !self.pop_windows && self.browser.is_none()) {
                 // Keys belong to the window (it captures new shortcuts itself).
                 if k == Key::Escape && d.capture.is_none() {
                     self.prefs_dialog = None;
@@ -1930,7 +1937,14 @@ impl Tiephoid {
             let for_relink = b.for_relink;
             let for_sound = b.save_ext == "sound";
             let for_cube = b.save_ext == "cube";
+            let for_training = b.for_training;
             match b.draw(&mut ui) {
+                BrowserResult::Open(p) if for_training.is_some() => {
+                    self.browser = None;
+                    if let Some(d) = self.prefs_dialog.as_mut() {
+                        d.picked_for_training(for_training.unwrap_or(0), &p);
+                    }
+                }
                 BrowserResult::Open(p) if for_cube => {
                     self.browser = None;
                     let path = p.to_string_lossy().into_owned();
@@ -2064,7 +2078,7 @@ impl Tiephoid {
                 }
             }
         }
-        if let Some(d) = self.prefs_dialog.as_mut().filter(|_| !self.pop_windows) {
+        if let Some(d) = self.prefs_dialog.as_mut().filter(|_| self.browser.is_none() && !self.pop_windows) {
             ui.blocked = ui.st.select.is_some();
             match d.draw(&mut ui, &self.prefs) {
                 PrefsResult::None => {}
@@ -2631,7 +2645,8 @@ impl Tiephoid {
             let sz = w.popup_size(s, m.row_h, n_quiet);
             v.push(spec(POP_QUIET, "Quiet times", full.right() - sz.0 - 30 * s, full.y + 80 * s, sz, w.pin == 2));
         }
-        if let Some(d) = self.prefs_dialog.as_mut() {
+        // (Away while a file is picked for it.)
+        if let Some(d) = self.prefs_dialog.as_mut().filter(|_| self.browser.is_none()) {
             d.detached = true;
             let sz = PrefsDialog::popup_size(s);
             v.push(spec(POP_PREFS, "Preferences", full.cx() - sz.0 / 2, full.cy() - sz.1 / 2, sz, d.on_top));
@@ -4770,12 +4785,15 @@ mod tests {
             app.home = None;
             if dialog == 1 {
                 app.prefs_dialog = Some(PrefsDialog::new(&app.prefs));
-                app.editor.ext.ui.browse = browse;
-            } else if dialog == 2 {
+                app.prefs_dialog.as_mut().unwrap().browse = browse.then_some(0);
+            }
+            if dialog == 2 {
                 app.export_dialog = Some(ExportDialog::new(&app.editor, &app.prefs));
             }
-            if dialog != 1 && browse {
-                app.browser = Some(FileBrowser::open_with_ext(app.last_dir.clone(), "json"));
+            if browse && dialog != 1 {
+                let mut b = FileBrowser::open_with_ext(app.last_dir.clone(), "media");
+                b.for_training = Some(0);
+                app.browser = Some(b);
             }
             let mut c = Canvas::new(1440, 860);
             app.frame(&mut c);

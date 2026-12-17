@@ -1702,6 +1702,10 @@ fn main() {
         attach_console();
         std::process::exit(prep_speech_train(&args[1..]));
     }
+    if args.first().map(|a| a == "--train-voice").unwrap_or(false) {
+        // (Started by the editor, Preferences > Training; talks over its output.)
+        std::process::exit(app::voice_fit::cli(&args[1..]));
+    }
     if args.first().map(|a| a == "--train-speech").unwrap_or(false) {
         attach_console();
         std::process::exit(train_speech(&args[1..]));
