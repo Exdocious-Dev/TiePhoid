@@ -3762,6 +3762,13 @@ mod tests {
         // TIEPHOID_SHOT_TRANSCRIPT=1: the Transcript panel with a few lines.
         if std::env::var("TIEPHOID_SHOT_TRANSCRIPT").is_ok() {
             app.dock.show(crate::app::panels::PanelId::Transcript);
+            // (Models to pick from beside Transcribe.)
+            if let Some(m) = voice_fit::models_dir() {
+                let _ = std::fs::create_dir_all(&m);
+                for f in [voice_fit::STANDARD, "My voice v1.tiem"] {
+                    let _ = std::fs::write(m.join(f), b"x");
+                }
+            }
             for i in 0..6 {
                 app.editor.add_caption(i as f64 * 2.0, &format!("Line number {} of the talk", i + 1));
             }
@@ -4784,6 +4791,24 @@ mod tests {
         app.apply(Action::OpenQuiet);
         app.quiet_win.as_mut().unwrap().pin = 2;
         assert!(app.popup_specs(full, &m).iter().any(|s| s.id == POP_QUIET && s.on_top));
+    }
+
+    /// The model picked beside Transcribe: used at once, kept in the settings, and
+    /// shown in Preferences when it is open.
+    #[test]
+    fn the_model_picked_beside_transcribe_is_used_and_kept() {
+        let mut app = Tiephoid::new(Vec::new());
+        app.prefs_dialog = Some(PrefsDialog::new(&app.prefs));
+        // (Other tests start apps meanwhile, which set the shared pick from their settings,
+        // so this one looks at its own app: its settings, Preferences and the status.)
+        app.apply(Action::PickSpeechModel("My voice v1.tiem".into()));
+        assert_eq!(app.prefs.speech_model, "My voice v1.tiem");
+        assert_eq!(app.prefs_dialog.as_ref().unwrap().draft.speech_model, "My voice v1.tiem");
+        assert_eq!(app.status, "Transcribing with My voice v1", "used, and saved without a problem");
+        assert!(app.prefs.to_text().contains("voice.model") && app.prefs.to_text().contains("My voice v1.tiem"));
+        app.apply(Action::PickSpeechModel(String::new()));
+        assert_eq!(app.prefs.speech_model, "");
+        assert_eq!(app.status, "Transcribing with Standard");
     }
 
     /// A file picked for Preferences or Export: the file window is as bright as

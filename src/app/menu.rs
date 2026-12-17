@@ -161,6 +161,8 @@ pub enum Action {
     /// Save / load the captions as SubRip.
     ExportSrt,
     ImportSrt,
+    /// Transcribe with this speech model (a file in the models folder; empty: Standard). Saved.
+    PickSpeechModel(String),
     /// Choose a .cube colour table for the selected video clips.
     PickLut,
     /// Conclude every flag (cut closed ones, dismiss open ones).

@@ -218,7 +218,8 @@ fn button_row(ui: &mut Ui, key: &str, r: Rect, labels: &[(&str, &str, bool)]) ->
 /// name goes on its own line when the panel is narrow. `(index, label, tip,
 /// accent)`: the index is what comes back when that button is clicked.
 type GroupButton<'a> = (usize, &'a str, &'a str, bool);
-fn grouped_rows(ui: &mut Ui, key: &str, r: Rect, groups: &[(&str, &[GroupButton])]) -> (Option<usize>, i32) {
+/// `room`: (group, width) kept free after that group's buttons; its place comes back.
+fn grouped_rows(ui: &mut Ui, key: &str, r: Rect, groups: &[(&str, &[GroupButton])], room: Option<(usize, i32)>) -> (Option<usize>, i32, Option<Rect>) {
     let th = ui.th;
     let s = ui.s();
     let rh = ui.m.row_h;
@@ -226,7 +227,8 @@ fn grouped_rows(ui: &mut Ui, key: &str, r: Rect, groups: &[(&str, &[GroupButton]
     let side = r.w >= name_w + 160 * s;
     let mut y = r.y;
     let mut hit = None;
-    for (name, list) in groups {
+    let mut kept = None;
+    for (gi, (name, list)) in groups.iter().enumerate() {
         let mut x = r.x;
         if side {
             ui.text_left(Rect::new(r.x, y, name_w, rh), name, th.text_faint);
@@ -250,9 +252,17 @@ fn grouped_rows(ui: &mut Ui, key: &str, r: Rect, groups: &[(&str, &[GroupButton]
             }
             x += w + 6 * s;
         }
+        if let Some((_, w)) = room.filter(|(g, _)| *g == gi) {
+            let w = w.min(r.right() - left);
+            if x + w > r.right() && x > left {
+                x = left;
+                y += rh + 4 * s;
+            }
+            kept = Some(Rect::new(x, y, w, rh));
+        }
         y += rh + 4 * s;
     }
-    (hit, y - 4 * s)
+    (hit, y - 4 * s, kept)
 }
 
 fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out: &mut Vec<Action>) {
@@ -270,7 +280,18 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let unsure: Vec<usize> = ed.captions.iter().enumerate().filter(|(_, c)| super::captions::needs_check(c)).map(|(i, _)| i).collect();
     let unsure_label = format!("Check words ({})", unsure.len());
     let speech_tip = "Listens only to the audio channels marked CC Captions (right-click a channel's name to mark it) with Tiephoid's own recogniser and adds lines where there are none. With no channel marked, it doesn't run.";
-    let (hit, mut y) = grouped_rows(
+    // The models to transcribe with (beside the button).
+    let models = super::voice_fit::models_now();
+    let picked = super::voice_fit::pick();
+    let picked_file = if picked.is_empty() { super::voice_fit::STANDARD.to_string() } else { picked.clone() };
+    let mut names: Vec<String> = models.iter().map(|m| m.name.clone()).collect();
+    let mut at = models.iter().position(|m| m.file.eq_ignore_ascii_case(&picked_file));
+    if at.is_none() && !models.is_empty() {
+        names.push(format!("{} (missing)", super::voice_fit::display_name(&picked_file)));
+        at = Some(names.len() - 1);
+    }
+    let pick_w = names.iter().map(|n| crate::ui::form::select_w(ui, n, 220 * s)).max().unwrap_or(0);
+    let (hit, mut y, pick_r) = grouped_rows(
         ui,
         "tr-act",
         r,
@@ -298,7 +319,20 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                 )],
             ),
         ],
+        (!models.is_empty()).then_some((0, pick_w)),
     );
+    if let Some(pr) = pick_r {
+        let opts: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+        if let Some(k) = crate::ui::form::select(ui, id("tr-model"), pr, &opts, at.unwrap_or(0)) {
+            if let Some(m) = models.get(k) {
+                let f = if m.file.eq_ignore_ascii_case(super::voice_fit::STANDARD) { String::new() } else { m.file.clone() };
+                if f != picked {
+                    out.push(Action::PickSpeechModel(f));
+                }
+            }
+        }
+        ui.tip(pr, if at.is_some_and(|a| a >= models.len()) { "The model picked is not in the models folder any more, so Standard is used: pick another" } else { "The speech model Transcribe uses: Standard, or a version trained on your voice (Preferences > Training). Kept for next time." });
+    }
     match hit {
         Some(0) => {
             if let Some(j) = &ed.speech {

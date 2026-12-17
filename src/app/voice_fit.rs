@@ -64,6 +64,16 @@ pub fn models_dir() -> Option<PathBuf> {
     }
 }
 
+/// The models folder's list, read again at most every two seconds (for panels drawn each frame).
+pub fn models_now() -> Vec<ModelFile> {
+    static SEEN: Mutex<Option<(std::time::Instant, Vec<ModelFile>)>> = Mutex::new(None);
+    let Ok(mut g) = SEEN.lock() else { return Vec::new() };
+    if g.as_ref().is_none_or(|(t, _)| t.elapsed().as_secs() >= 2) {
+        *g = Some((std::time::Instant::now(), models_dir().as_deref().map(list_models).unwrap_or_default()));
+    }
+    g.as_ref().map(|(_, v)| v.clone()).unwrap_or_default()
+}
+
 /// A model that can be picked.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelFile {

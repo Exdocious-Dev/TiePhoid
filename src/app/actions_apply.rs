@@ -586,6 +586,18 @@ impl Tiephoid {
                 let base = self.project_path.clone().unwrap_or_else(|| self.last_dir.join("Captions.tieproj")).with_extension("srt");
                 self.browser = Some(FileBrowser::save_with_ext(&base, "srt"));
             }
+            Action::PickSpeechModel(f) => {
+                self.prefs.speech_model = f.clone();
+                super::voice_fit::set_pick(&f);
+                if let Some(d) = self.prefs_dialog.as_mut() {
+                    d.draft.speech_model = f.clone();
+                }
+                let name = super::voice_fit::display_name(&f);
+                self.status = match self.prefs.save() {
+                    Ok(_) => format!("Transcribing with {name}"),
+                    Err(e) => format!("Transcribing with {name} (could not save the choice: {e})"),
+                };
+            }
             Action::ImportSrt => {
                 self.browser = Some(FileBrowser::open_with_ext(self.last_dir.clone(), "srt"));
             }
