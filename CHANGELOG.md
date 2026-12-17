@@ -4,7 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-## [0.4.1]
+## [0.4.1] (pre-release)
 
 - **Added:** a tick on each line in the Transcript panel: click it when the line is right (correct it first if not) and it turns green, confirmed; click again to take that back (one undo step). Confirmed N / M beside it counts them and confirms every line at once.
 - **Changed:** a project's confirmed lines are its voice-training material by themselves, kept up to date while you work (only saved projects; nothing is written when nothing changed). A line no longer confirmed is no longer used, and unconfirmed lines never are. "Add to training list" is gone; Preferences > Training explains the steps and shows how many of the open project's lines are confirmed.
