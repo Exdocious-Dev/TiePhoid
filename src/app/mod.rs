@@ -1313,7 +1313,10 @@ impl Tiephoid {
         let preview_menu_open = self.editor.preview_menu;
         let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet || form_sel_open || preview_menu_open };
 
-        // --- splitters ---------------------------------------------------------
+        // --- splitters (none while the home screen covers the fields) ----------
+        if self.home.is_some() {
+            self.dock.split_drag = None;
+        }
         if self.dock.split_drag.is_some() {
             if self.input.down[0] {
                 self.dock.update_split((self.input.mx, self.input.my), &m);
@@ -1323,7 +1326,7 @@ impl Tiephoid {
         }
         let lay = if self.dock.split_drag.is_some() { self.dock.layout(ws, &m) } else { lay };
         let splitting = self.dock.split_drag.is_some();
-        for sp in &lay.splitters {
+        for sp in lay.splitters.iter().filter(|_| self.home.is_none()) {
             let horizontal_bar = sp.kind.horizontal_bar();
             let hit = if horizontal_bar { sp.rect.shrink_xy(0, -s) } else { sp.rect.shrink_xy(-s, 0) };
             let hovered = !ui.blocked && !splitting && ui.hover(hit);
@@ -3340,6 +3343,11 @@ impl App for Tiephoid {
                 let (projects, media): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| browser::is_project(p));
                 if let Some(p) = projects.first() {
                     self.guard(project_ops::Then::OpenPath(p.clone()));
+                } else if self.home.is_some() && !media.is_empty() {
+                    // On the home screen: a new project with the files, and the editor opens
+                    // (after "save changes?" when the project open has unsaved changes).
+                    self.guard(project_ops::Then::NewWith(media));
+                    return true;
                 }
                 if !media.is_empty() {
                     self.import_paths(&media, Some((x, y)));
@@ -4719,6 +4727,90 @@ mod tests {
         assert!(p.exists(), "Cancel keeps it");
         app.answer(q, 0);
         assert!(!p.exists(), "Delete deletes it");
+    }
+
+    /// The home screen covers the fields: their dividers show no resize cursor and can't be dragged.
+    #[test]
+    fn the_home_screen_has_no_field_dividers() {
+        let mut app = Tiephoid::new(Vec::new());
+        app.home = None;
+        let mut c = Canvas::new(1440, 860);
+        let y = 300;
+        let resize = |app: &Tiephoid| matches!(app.ui.cursor, Cursor::ResizeH | Cursor::ResizeV);
+        // A divider between fields, found along a line across the editor.
+        let mut at = None;
+        for x in 1..1440 {
+            app.on_event(Event::MouseMove { x, y });
+            app.frame(&mut c);
+            if resize(&app) {
+                at = Some(x);
+                break;
+            }
+        }
+        let x = at.expect("a divider between the fields");
+        app.on_event(Event::MouseMove { x: 5, y: 5 });
+        app.frame(&mut c);
+        let mut h = home::Home::default();
+        h.refresh();
+        app.home = Some(h);
+        app.on_event(Event::MouseMove { x, y });
+        app.frame(&mut c);
+        assert!(!resize(&app), "no resize cursor over the home screen");
+        app.on_event(Event::MouseDown { button: crate::platform::MouseButton::Left, x, y, mods: Default::default() });
+        app.frame(&mut c);
+        assert!(app.dock.split_drag.is_none(), "no divider dragged under the home screen");
+        app.on_event(Event::MouseUp { button: crate::platform::MouseButton::Left, x, y });
+        app.frame(&mut c);
+    }
+
+    /// A file dropped on the home screen: a new project with it, and the editor opens;
+    /// with unsaved changes open, "save changes?" is asked first (nothing added to them).
+    #[test]
+    fn a_file_dropped_on_home_starts_a_new_project() {
+        let dir = scratch("home-drop");
+        let wav = dir.join("tone.wav");
+        let n: u32 = 8000;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + n * 2).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        for v in [16u32] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [1u16, 1u16] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [8000u32, 16000u32] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [2u16, 16u16] {
+            w.extend_from_slice(&v.to_le_bytes());
+        }
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(n * 2).to_le_bytes());
+        w.resize(w.len() + n as usize * 2, 0);
+        std::fs::write(&wav, &w).unwrap();
+        let mut c = Canvas::new(1440, 860);
+        // Nothing unsaved: straight into a new project with the file.
+        let mut app = Tiephoid::new(Vec::new());
+        assert!(app.home.is_some());
+        app.on_event(Event::FilesDropped { paths: vec![wav.clone()], x: 700, y: 400 });
+        app.frame(&mut c);
+        assert!(app.home.is_none(), "the editor opens");
+        assert!(app.ask.is_none());
+        assert!(app.editor.media.iter().any(|m| m.info.file_name() == "tone.wav"), "imported into the new project");
+        // Unsaved changes open: asked first, and the file isn't added to that project.
+        let mut app = app_with_edit();
+        let clips = app.editor.clips.len();
+        let mut h = home::Home::default();
+        h.refresh();
+        app.home = Some(h);
+        app.on_event(Event::FilesDropped { paths: vec![wav.clone()], x: 700, y: 400 });
+        app.frame(&mut c);
+        assert!(app.ask.is_some(), "save changes? first");
+        assert_eq!(app.editor.clips.len(), clips);
+        assert!(!app.editor.media.iter().any(|m| m.info.file_name() == "tone.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

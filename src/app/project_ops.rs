@@ -25,6 +25,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub enum Then {
     Quit,
     New,
+    /// A new project with these files imported (dropped on the home screen).
+    NewWith(Vec<PathBuf>),
     /// Close the open project and show the home screen (empty editor).
     CloseProject,
     OpenBrowse,
@@ -299,6 +301,12 @@ impl Tiephoid {
             Then::New => {
                 self.project_activity();
                 self.new_project();
+            }
+            Then::NewWith(files) => {
+                self.project_activity();
+                self.new_project();
+                self.import_paths(&files, None);
+                self.ask_library(&files);
             }
             Then::CloseProject => {
                 self.project_activity();
@@ -831,7 +839,7 @@ fn ask_text(ask: &Ask, title: &str) -> (String, Vec<String>, Vec<&'static str>) 
         Ask::SaveChanges(then) => {
             let what = match then {
                 Then::Quit => "before closing",
-                Then::New => "before starting a new project",
+                Then::New | Then::NewWith(_) => "before starting a new project",
                 Then::CloseProject => "before closing the project",
                 _ => "before opening another project",
             };
