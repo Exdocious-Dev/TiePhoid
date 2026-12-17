@@ -4729,6 +4729,44 @@ mod tests {
         assert!(!p.exists(), "Delete deletes it");
     }
 
+    /// The timeline's wheel: Ctrl zooms, Shift goes through time, a plain (or Alt)
+    /// wheel only goes up and down, never sideways, even when there is nothing to scroll.
+    #[test]
+    fn a_plain_wheel_on_the_timeline_never_goes_sideways() {
+        let mut app = app_with_edit();
+        app.home = None;
+        app.editor.zoom = 40.0;
+        let mut c = Canvas::new(1440, 860);
+        app.frame(&mut c);
+        let wheel = |app: &mut Tiephoid, c: &mut Canvas, x: i32, y: i32, mods: Mods| {
+            app.on_event(Event::MouseMove { x, y });
+            app.on_event(Event::Wheel { delta: 1.0, horizontal: false, mods });
+            app.input.mods = mods;
+            app.frame(c);
+            app.input.mods = Mods::default();
+        };
+        // The timeline's lanes: where Ctrl+wheel zooms.
+        let x = 900;
+        let mut at = None;
+        for y in (300..860).step_by(8) {
+            let z = app.editor.zoom;
+            wheel(&mut app, &mut c, x, y, Mods { ctrl: true, ..Default::default() });
+            if app.editor.zoom != z {
+                at = Some(y);
+                app.editor.zoom = 40.0;
+                break;
+            }
+        }
+        let y = at.expect("the timeline's lanes");
+        app.editor.scroll = 0.0;
+        wheel(&mut app, &mut c, x, y, Mods::default());
+        assert_eq!(app.editor.scroll, 0.0, "a plain wheel doesn't go through time");
+        wheel(&mut app, &mut c, x, y, Mods { alt: true, ..Default::default() });
+        assert_eq!(app.editor.scroll, 0.0, "nor does Alt+wheel");
+        wheel(&mut app, &mut c, x, y, Mods { shift: true, ..Default::default() });
+        assert!(app.editor.scroll > 0.0, "Shift+wheel goes through time");
+    }
+
     /// The home screen covers the fields: their dividers show no resize cursor and can't be dragged.
     #[test]
     fn the_home_screen_has_no_field_dividers() {

@@ -467,8 +467,8 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         }
     }
 
-    // ---- wheel: Ctrl = zoom, Shift / tilt = through time, plain = the
-    // section under the pointer (through time when it all fits)
+    // ---- wheel: Ctrl = zoom, Shift / tilt = through time, plain = up and down
+    // in the section under the pointer only (never sideways, even when it all fits)
     let pxps0 = ed.zoom * s as f64;
     let visible0 = lanes.w.max(1) as f64 / pxps0;
     if ui.hover(body) && !ui.blocked {
@@ -479,7 +479,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
             let mt = ed.scroll + (ui.inp.mx - lanes.x) as f64 / pxps0;
             ed.zoom = (ed.zoom * 1.25f64.powf(wheel)).clamp(0.5, 4000.0);
             ed.scroll = mt - (ui.inp.mx - lanes.x) as f64 / (ed.zoom * s as f64);
-        } else if hwheel != 0.0 || (wheel != 0.0 && (ui.inp.mods.shift || geo.max_v[k] == 0)) {
+        } else if hwheel != 0.0 || (wheel != 0.0 && ui.inp.mods.shift) {
             // Through time (direction and speed from Preferences).
             let h = if hwheel != 0.0 { hwheel } else { -wheel };
             let dir = if ed.view.invert_h { 1.0 } else { -1.0 };

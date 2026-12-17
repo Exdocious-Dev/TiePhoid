@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** on the timeline a plain mouse wheel only scrolls up and down, never sideways (it used to go through time when there was nothing to scroll). Shift+wheel goes through time, Ctrl+wheel zooms.
 - **Fixed:** on the home screen, the dividers between the fields behind it no longer show a resize cursor or move.
 - **Changed:** a video (or other media) dropped on the home screen starts a new project with it and opens the editor (asking to save changes first if the open project has any), instead of adding it to the project behind the home screen.
 - **Changed:** speech models are kept in your own settings folder (%APPDATA%\Tiephoid\models), which Windows keeps private to you, instead of beside the program. Models from where they were before move there by themselves. Tiephoid no longer changes any folder's permissions (Set up the folder is gone), which can look like tampering to security software.
