@@ -325,13 +325,13 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         let opts: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
         if let Some(k) = crate::ui::form::select(ui, id("tr-model"), pr, &opts, at.unwrap_or(0)) {
             if let Some(m) = models.get(k) {
-                let f = if m.file.eq_ignore_ascii_case(super::voice_fit::STANDARD) { String::new() } else { m.file.clone() };
-                if f != picked {
+                let f = m.file.clone();
+                if f != picked_file {
                     out.push(Action::PickSpeechModel(f));
                 }
             }
         }
-        ui.tip(pr, if at.is_some_and(|a| a >= models.len()) { "The model picked is not in the models folder any more, so Standard is used: pick another" } else { "The speech model Transcribe uses: Standard, or a version trained on your voice (Preferences > Training). Kept for next time." });
+        ui.tip(pr, if at.is_some_and(|a| a >= models.len()) { "The model picked is not in the models folder any more, so speech is used: pick another" } else { "The speech model Transcribe uses, by its file name in the models folder (train one on your voice: Preferences > Training). Kept for next time." });
     }
     match hit {
         Some(0) => {

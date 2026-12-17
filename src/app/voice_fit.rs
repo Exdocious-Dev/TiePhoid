@@ -1,14 +1,16 @@
-//! Speech models (Preferences > Training): which one transcribes, and training new
-//! versions on the user's own confirmed speech.
+//! Speech models (Preferences > Training, the Transcript panel): which one
+//! transcribes, and training one on the user's own confirmed speech.
 //!
-//! Every model is a `.tiem` file in the models folder beside the program
-//! (`C:\Program Files\Exdocious\Tiephoid\models` for an install for everyone); any
-//! of them can be picked. `speech.tiem` there is the Standard one. A run starts
-//! from the model picked, learns from every `*.tielist` in the training folder and
-//! checks itself on lines it never trains on (about one in six, the same each
-//! run). Only when it gets more of those right than the model it started from is
-//! it saved, as a new version beside it ("My voice v1", then "v2"...): no model
-//! file is ever written over.
+//! Every model is a `.tiem` file in the installed program's models folder
+//! (`C:\Program Files\Exdocious\Tiephoid\models`), shown by its file name; any of
+//! them can be picked. Training a model (`speech.tiem`): it is copied and the copy
+//! checked byte for byte, then the original is renamed with the date and time
+//! (`speech-17-12-2026_14-05-33.tiem`, never written to again) and the copy takes
+//! the model's name. The run learns from every `*.tielist` in the training folder
+//! and checks itself on lines it never trains on (about one in six, the same each
+//! run). Only when it gets more of those right than the original is the result
+//! written into `speech.tiem`; otherwise the copy goes and the original gets its
+//! name back.
 //!
 //! The run itself is a second copy of Tiephoid (`tiephoid --train-voice`), so a
 //! failure there can never take the editor and its project down with it. It
@@ -32,14 +34,12 @@ const WARMUP: usize = 20;
 /// Each line is seen about this many times in a short run.
 const SEEN: usize = 20;
 
-/// The Standard model's file name.
+/// The model used when none is picked (or the one picked is gone).
 pub const STANDARD: &str = "speech.tiem";
-/// What versions trained from the Standard model are called.
-const FIRST_NAME: &str = "My voice";
 const CHECKPOINT: &str = "fit-checkpoint.tiem";
 const STATE: &str = "fit-state.txt";
 
-/// The model picked in Preferences (a file name in the models folder; empty: Standard).
+/// The model picked (a file name in the models folder; empty: speech.tiem).
 static PICK: Mutex<String> = Mutex::new(String::new());
 
 pub fn set_pick(file: &str) {
@@ -89,26 +89,13 @@ pub struct ModelFile {
     pub name: String,
 }
 
-/// What a model file is called on screen.
+/// What a model file is called on screen: its name, as in the file browser.
 pub fn display_name(file: &str) -> String {
-    if file.is_empty() || file.eq_ignore_ascii_case(STANDARD) {
-        "Standard".into()
-    } else {
-        file.strip_suffix(".tiem").unwrap_or(file).to_string()
-    }
+    let f = if file.is_empty() { STANDARD } else { file };
+    f.strip_suffix(".tiem").unwrap_or(f).to_string()
 }
 
-/// "My voice v3" -> ("My voice", Some(3)).
-fn split_version(stem: &str) -> (&str, Option<u32>) {
-    if let Some((a, b)) = stem.rsplit_once(" v") {
-        if let Ok(n) = b.parse::<u32>() {
-            return (a, Some(n));
-        }
-    }
-    (stem, None)
-}
-
-/// The models in `dir`: Standard first, then by name (versions in number order).
+/// The models in `dir`, by name.
 pub fn list_models(dir: &Path) -> Vec<ModelFile> {
     let mut v: Vec<ModelFile> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -120,17 +107,11 @@ pub fn list_models(dir: &Path) -> Vec<ModelFile> {
                 .collect()
         })
         .unwrap_or_default();
-    v.sort_by(|a, b| {
-        let std_a = !a.file.eq_ignore_ascii_case(STANDARD);
-        let std_b = !b.file.eq_ignore_ascii_case(STANDARD);
-        let (na, va) = split_version(&a.name);
-        let (nb, vb) = split_version(&b.name);
-        (std_a, na.to_lowercase(), va).cmp(&(std_b, nb.to_lowercase(), vb))
-    });
+    v.sort_by_key(|m| m.name.to_lowercase());
     v
 }
 
-/// The model file for `pick`: the one picked when it is there, else the Standard one
+/// The model file for `pick`: the one picked when it is there, else speech.tiem
 /// (models folder, then where it used to be: the settings folder, beside the program).
 pub fn resolve(models: Option<&Path>, settings: Option<&Path>, pick: &str) -> Option<PathBuf> {
     let mut c = Vec::new();
@@ -154,21 +135,106 @@ pub fn model_in_use() -> Option<PathBuf> {
     resolve(models_dir().as_deref(), super::prefs::config_dir().as_deref(), &pick())
 }
 
-/// The Standard model (when the one picked can't be read).
+/// speech.tiem (when the one picked can't be read).
 pub fn standard_model() -> Option<PathBuf> {
     resolve(models_dir().as_deref(), super::prefs::config_dir().as_deref(), "")
 }
 
-/// The file name of the next version trained from `from`: "My voice v1" from the
-/// Standard model, "My voice v3" from "My voice v2" (one more than any there).
-pub fn next_version(dir: &Path, from: &str) -> String {
-    let stem = from.strip_suffix(".tiem").unwrap_or(from);
-    let base = if from.is_empty() || from.eq_ignore_ascii_case(STANDARD) { FIRST_NAME } else { split_version(stem).0 };
-    let top = list_models(dir).iter().filter_map(|m| match split_version(&m.name) {
-        (b, Some(n)) if b.eq_ignore_ascii_case(base) => Some(n),
-        _ => None,
-    }).max().unwrap_or(0);
-    format!("{base} v{}.tiem", top + 1)
+/// "17-12-2026_14-05-33": local time now, for the original's new name.
+pub fn stamp_now() -> String {
+    let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+    stamp(utc + super::office::local_offset_secs())
+}
+
+/// Seconds since 1970 as "DD-MM-YYYY_HH-MM-SS".
+pub fn stamp(secs: i64) -> String {
+    let (days, tod) = (secs.div_euclid(86400), secs.rem_euclid(86400));
+    // Days to a date (the civil calendar, from 1 March 0000).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + if m <= 2 { 1 } else { 0 };
+    format!("{d:02}-{m:02}-{y}_{:02}-{:02}-{:02}", tod / 3600, tod / 60 % 60, tod % 60)
+}
+
+/// The same bytes in both files (read a piece at a time).
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut fa), Ok(mut fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else { return false };
+    if fa.metadata().map(|m| m.len()).ok() != fb.metadata().map(|m| m.len()).ok() {
+        return false;
+    }
+    let (mut ba, mut bb) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let n = match fa.read(&mut ba) {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+        if n == 0 {
+            return true;
+        }
+        if fb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return false;
+        }
+    }
+}
+
+/// A model set up for training: copied (the copy checked byte for byte), then the
+/// original renamed `<name>-<stamp>.tiem` (only ever renamed) and the copy given the
+/// model's name. The model's name never goes missing. Returns the original's new name.
+pub fn set_aside(models: &Path, file: &str, stamp: &str) -> Result<String, String> {
+    let work = models.join(file);
+    if !work.is_file() {
+        return Err(format!("{} is not in the models folder", display_name(file)));
+    }
+    let stem = display_name(file);
+    let mut orig = format!("{stem}-{stamp}.tiem");
+    let mut k = 2;
+    while models.join(&orig).exists() {
+        orig = format!("{stem}-{stamp}-{k}.tiem");
+        k += 1;
+    }
+    let part = models.join(format!("{file}.copying"));
+    let _ = std::fs::remove_file(&part);
+    if let Err(e) = std::fs::copy(&work, &part) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("could not copy {}: {e}", display_name(file)));
+    }
+    if !same_bytes(&work, &part) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("the copy of {} did not come out the same; nothing was changed", display_name(file)));
+    }
+    if let Err(e) = std::fs::rename(&work, models.join(&orig)) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("could not rename {}: {e}", display_name(file)));
+    }
+    if let Err(e) = std::fs::rename(&part, &work) {
+        let _ = std::fs::rename(models.join(&orig), &work); // (the original gets its name back)
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("could not put the copy in place: {e}"));
+    }
+    Ok(orig)
+}
+
+/// Undo `set_aside` when nothing was learned: the copy goes (only while it is still the
+/// same as the original) and the original gets its name back.
+pub fn put_back(models: &Path, file: &str, orig: &str) -> Result<(), String> {
+    let (work, o) = (models.join(file), models.join(orig));
+    if !o.is_file() {
+        return Err(format!("{} is not in the models folder", display_name(orig)));
+    }
+    if work.exists() {
+        if !same_bytes(&work, &o) {
+            return Err(format!("{} has changed, so both are kept", display_name(file)));
+        }
+        std::fs::remove_file(&work).map_err(|e| e.to_string())?;
+    }
+    std::fs::rename(&o, &work).map_err(|e| e.to_string())
 }
 
 /// New files can be put in `dir` (made when missing).
@@ -224,10 +290,10 @@ pub fn gather_models(settings: &Path, models: &Path) -> usize {
 pub struct FitOpts {
     /// The training folder (the lists; the stopped run is kept here too).
     pub dir: PathBuf,
-    /// The model it starts from, which the result has to beat (never written to).
-    pub start: PathBuf,
-    /// Where the new version goes.
+    /// The models folder.
     pub models: PathBuf,
+    /// The model to train (a file name there).
+    pub file: String,
     pub cpu: bool,
     /// Start again even when a stopped run could carry on.
     pub fresh: bool,
@@ -245,10 +311,12 @@ pub enum Event {
 /// How a run ended. Error rates are (letters wrong, words wrong), 0..1.
 #[derive(Debug, PartialEq)]
 pub enum Fit {
-    /// Saved as `file` in the models folder.
-    Kept { before: (f64, f64), after: (f64, f64), lines: usize, held: usize, file: String },
-    NotBetter { before: (f64, f64), after: (f64, f64), lines: usize, held: usize },
-    Stopped { done: usize, total: usize },
+    /// `file` is the trained one now; the original is kept as `original`.
+    Kept { before: (f64, f64), after: (f64, f64), lines: usize, held: usize, file: String, original: String },
+    /// `file` is back as it was.
+    NotBetter { before: (f64, f64), after: (f64, f64), lines: usize, held: usize, file: String },
+    /// Until it carries on, `file` is a copy and the original is kept as `original`.
+    Stopped { done: usize, total: usize, file: String, original: String },
 }
 
 fn fnv(h: &mut u64, b: &[u8]) {
@@ -268,14 +336,13 @@ pub fn lists_in(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// Changes when the material or the starting model changes (a stopped run then starts again).
-fn fingerprint(lists: &[PathBuf], base: &Path) -> u64 {
+fn fingerprint(lists: &[PathBuf], file: &str) -> u64 {
     let mut h = 0xCBF2_9CE4_8422_2325u64;
     for l in lists {
         fnv(&mut h, l.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().as_bytes());
         fnv(&mut h, &std::fs::read(l).unwrap_or_default());
     }
-    fnv(&mut h, base.to_string_lossy().as_bytes());
-    fnv(&mut h, &std::fs::metadata(base).map(|m| m.len()).unwrap_or(0).to_le_bytes());
+    fnv(&mut h, file.as_bytes());
     h
 }
 
@@ -328,10 +395,24 @@ fn step_items(n: usize, step: usize, cache: &mut (usize, Vec<usize>)) -> Vec<usi
         .collect()
 }
 
-fn read_state(dir: &Path) -> Option<(u64, usize, usize)> {
+/// A stopped run: its fingerprint, steps done and in all, the model and its original's name.
+struct State {
+    print: u64,
+    done: usize,
+    total: usize,
+    file: String,
+    original: String,
+}
+
+fn read_state(dir: &Path) -> Option<State> {
     let t = std::fs::read_to_string(dir.join(STATE)).ok()?;
-    let mut f = t.split_whitespace();
-    Some((f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?))
+    let f: Vec<&str> = t.trim_end().split('\t').collect();
+    Some(State { print: f.first()?.parse().ok()?, done: f.get(1)?.parse().ok()?, total: f.get(2)?.parse().ok()?, file: f.get(3)?.to_string(), original: f.get(4)?.to_string() })
+}
+
+fn write_state(dir: &Path, s: &State) -> Result<(), String> {
+    let t = format!("{}\t{}\t{}\t{}\t{}\n", s.print, s.done, s.total, s.file, s.original);
+    crate::app::safe_write::write_atomic(dir.join(STATE), t.as_bytes()).map_err(|e| e.to_string())
 }
 
 fn clear_state(dir: &Path) {
@@ -339,9 +420,9 @@ fn clear_state(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(CHECKPOINT));
 }
 
-/// A stopped run that can carry on: (steps done, steps in all).
-pub fn stopped_run(dir: &Path) -> Option<(usize, usize)> {
-    read_state(dir).filter(|_| dir.join(CHECKPOINT).exists()).map(|(_, d, t)| (d, t))
+/// A stopped run that can carry on: (steps done, steps in all, the model it trains).
+pub fn stopped_run(dir: &Path) -> Option<(usize, usize, String)> {
+    read_state(dir).filter(|_| dir.join(CHECKPOINT).exists()).map(|s| (s.done, s.total, s.file))
 }
 
 /// One run: learn, check on the lines kept aside, keep the result only if it is better.
@@ -369,33 +450,66 @@ pub fn fit(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event)) -> 
     if train.is_empty() || held.is_empty() {
         return Err("Every line is set aside for checking; add more material.".into());
     }
-    let print = fingerprint(&lists, &o.start);
+    let print = fingerprint(&lists, &o.file);
     let total_new = (train.len() * SEEN).div_ceil(BATCH).max(40).min(o.max_steps.max(1));
-    // Carry on from a stopped run when nothing changed since.
-    let mut start = 0;
-    let mut total = total_new;
-    let mut model = None;
-    if let Some((fp, done, tot)) = read_state(&o.dir) {
-        if o.fresh || fp != print {
-            if fp != print && !o.fresh {
-                say(Event::Note("The material changed since the run was stopped, so it starts again.".into()));
+    // Carry on from a stopped run when nothing changed since; else its model is put back first.
+    let mut resume = None;
+    if let Some(st) = read_state(&o.dir) {
+        let same = !o.fresh && st.print == print && st.file == o.file && o.models.join(&st.original).is_file() && o.models.join(&st.file).is_file();
+        let ckpt = if same { Model::load(&o.dir.join(CHECKPOINT)).ok() } else { None };
+        match ckpt {
+            Some(m) => resume = Some((st, m)),
+            None => {
+                if !o.fresh && st.print != print {
+                    say(Event::Note("The material or the model changed since the run was stopped, so it starts again.".into()));
+                }
+                if o.models.join(&st.original).is_file() {
+                    match put_back(&o.models, &st.file, &st.original) {
+                        Ok(()) => say(Event::Note(format!("{} is back as it was before the stopped run.", display_name(&st.file)))),
+                        Err(e) => say(Event::Note(format!("The stopped run's original is kept as {} ({e}).", display_name(&st.original)))),
+                    }
+                }
+                clear_state(&o.dir);
             }
-            clear_state(&o.dir);
-        } else if let Ok(m) = Model::load(&o.dir.join(CHECKPOINT)) {
-            start = done.min(tot);
-            total = tot;
-            model = Some(m);
-            say(Event::Note(format!("Carrying on from step {start} of {total}.")));
         }
     }
-    let start_name = o.start.file_name().and_then(|f| f.to_str()).unwrap_or(STANDARD).to_string();
-    let current = Model::load(&o.start).map_err(|e| format!("{}: {e}", display_name(&start_name)))?;
-    say(Event::Note(format!("Checking {} on {} line(s) set aside...", display_name(&start_name), held.len())));
-    let before = error_rates(&current, &held);
+    let (start, total, original, model) = match resume {
+        Some((st, m)) => {
+            say(Event::Note(format!("Carrying on from step {} of {}.", st.done, st.total)));
+            (st.done.min(st.total), st.total, st.original, Some(m))
+        }
+        None => {
+            // The original keeps its bytes under a dated name; training works on the copy.
+            let original = set_aside(&o.models, &o.file, &stamp_now())?;
+            say(Event::Note(format!("The original is kept as {}; training works on {}.", display_name(&original), display_name(&o.file))));
+            (0, total_new, original, None)
+        }
+    };
+    let r = learn(o, stop, say, &train, &held, (start, total), &original, print, model);
+    match &r {
+        Ok(Fit::Stopped { .. }) => {}
+        Ok(Fit::Kept { .. }) => clear_state(&o.dir),
+        // Nothing learned (not better, or it went wrong): the model is put back as it was.
+        _ => {
+            clear_state(&o.dir);
+            if let Err(e) = put_back(&o.models, &o.file, &original) {
+                say(Event::Note(format!("The original is kept as {} ({e}).", display_name(&original))));
+            }
+        }
+    }
+    r
+}
+
+/// The learning itself, on the copy (`o.file`); `original` is never written to.
+#[allow(clippy::too_many_arguments)]
+fn learn(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event), train: &[&Utt], held: &[&Utt], (start, total): (usize, usize), original: &str, print: u64, model: Option<Model>) -> Result<Fit, String> {
+    let current = Model::load(&o.models.join(original)).map_err(|e| format!("{}: {e}", display_name(original)))?;
+    say(Event::Note(format!("Checking {} on {} line(s) set aside...", display_name(&o.file), held.len())));
+    let before = error_rates(&current, held);
     drop(current);
     let mut model = match model {
         Some(m) => m,
-        None => Model::load(&o.start).map_err(|e| format!("{}: {e}", display_name(&start_name)))?,
+        None => Model::load(&o.models.join(&o.file)).map_err(|e| format!("{}: {e}", display_name(&o.file)))?,
     };
     let mut adam = Adam::new(&model);
     let mut gpu = if o.cpu {
@@ -423,8 +537,8 @@ pub fn fit(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event)) -> 
                 g.download(&mut model);
             }
             model.save(&o.dir.join(CHECKPOINT)).map_err(|e| e.to_string())?;
-            crate::app::safe_write::write_atomic(o.dir.join(STATE), format!("{print} {step} {total}\n").as_bytes()).map_err(|e| e.to_string())?;
-            return Ok(Fit::Stopped { done: step, total });
+            write_state(&o.dir, &State { print, done: step, total, file: o.file.clone(), original: original.to_string() })?;
+            return Ok(Fit::Stopped { done: step, total, file: o.file.clone(), original: original.to_string() });
         }
         let items: Vec<(Vec<f32>, usize, Vec<usize>)> = step_items(train.len(), step, &mut cache)
             .into_iter()
@@ -443,8 +557,7 @@ pub fn fit(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event)) -> 
             None => train_batch(&mut model, &mut adam, &items, lr),
         };
         if !loss.is_finite() {
-            clear_state(&o.dir);
-            return Err("The training went wrong (the numbers ran away); the model in use stays.".into());
+            return Err(format!("The training went wrong (the numbers ran away); {} is put back as it was.", display_name(&o.file)));
         }
         say(Event::Step { done: step + 1, total, loss });
     }
@@ -453,14 +566,14 @@ pub fn fit(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event)) -> 
     }
     drop(gpu);
     say(Event::Note("Checking the result on the lines set aside...".into()));
-    let after = error_rates(&model, &held);
-    clear_state(&o.dir);
+    let after = error_rates(&model, held);
     let (lines, held) = (train.len(), held.len());
     if better(before, after) {
-        let file = save_version(&model, &o.models, &start_name)?;
-        Ok(Fit::Kept { before, after, lines, held, file })
+        // Written beside, then moved over the copy (the original is untouched).
+        model.save(&o.models.join(&o.file)).map_err(|e| format!("could not save {}: {e}", display_name(&o.file)))?;
+        Ok(Fit::Kept { before, after, lines, held, file: o.file.clone(), original: original.to_string() })
     } else {
-        Ok(Fit::NotBetter { before, after, lines, held })
+        Ok(Fit::NotBetter { before, after, lines, held, file: o.file.clone() })
     }
 }
 
@@ -469,41 +582,36 @@ fn better(before: (f64, f64), after: (f64, f64)) -> bool {
     after.1 < before.1 || (after.1 == before.1 && after.0 < before.0)
 }
 
-/// `model` saved as the next version after `from` in `models`: a new file, never over another.
-fn save_version(model: &Model, models: &Path, from: &str) -> Result<String, String> {
-    let file = next_version(models, from);
-    let path = models.join(&file);
-    if path.exists() {
-        return Err(format!("{file} is there already; nothing was written over"));
-    }
-    model.save(&path).map_err(|e| format!("could not save {file}: {e}"))?;
-    Ok(file)
-}
-
 /// The words for a finished run.
 pub fn describe(f: &Fit) -> String {
     let pc = |v: f64| format!("{:.1}%", v * 100.0);
     match f {
-        Fit::Kept { before, after, lines, held, file } => format!(
-            "Better: on {held} line(s) it never trained on, words wrong went from {} to {} (letters {} to {}). Saved as \"{}\" (learned from {lines} line(s)); the model it started from is unchanged.",
+        Fit::Kept { before, after, lines, held, file, original } => format!(
+            "Better: on {held} line(s) it never trained on, words wrong went from {} to {} (letters {} to {}). {} is the trained one now (learned from {lines} line(s)); the original is kept as {}.",
             pc(before.1),
             pc(after.1),
             pc(before.0),
             pc(after.0),
+            display_name(file),
+            display_name(original)
+        ),
+        Fit::NotBetter { before, after, held, file, .. } => format!(
+            "Not better: on {held} line(s) it never trained on, words wrong {} before, {} after. {} is back as it was; more confirmed material usually helps.",
+            pc(before.1),
+            pc(after.1),
             display_name(file)
         ),
-        Fit::NotBetter { before, after, held, .. } => format!(
-            "Not better: on {held} line(s) it never trained on, words wrong {} before, {} after. Nothing was saved; more confirmed material usually helps.",
-            pc(before.1),
-            pc(after.1)
+        Fit::Stopped { done, total, file, original } => format!(
+            "Stopped at step {done} of {total}. Continue carries on; until then {} is a copy and the original is kept as {}.",
+            display_name(file),
+            display_name(original)
         ),
-        Fit::Stopped { done, total } => format!("Stopped at step {done} of {total}. Continue carries on from there."),
     }
 }
 
 // ----- the run as its own process --------------------------------------------
 
-/// `tiephoid --train-voice [--from <model file>] [--models <folder>] [--dir <settings folder>]
+/// `tiephoid --train-voice [--from <model file to train>] [--models <folder>] [--dir <settings folder>]
 /// [--cpu] [--fresh] [--steps N]`. Prints one line per event (`note ...`, `step done total
 /// loss`, then `kept <file>\t<words>` / `notbetter` / `stopped` / `error` with the words).
 /// Stops when its input says `stop` or closes.
@@ -538,15 +646,12 @@ pub fn cli(args: &[String]) -> i32 {
         line("error The models folder can't be written to yet: set it up on Preferences > Training first.");
         return 1;
     };
-    let Some(start) = resolve(Some(&models), Some(&settings), &from) else {
-        line("error No speech model to start from (speech.tiem).");
-        return 1;
-    };
-    if !from.is_empty() && start.file_name().and_then(|f| f.to_str()) != Some(from.as_str()) {
-        line(&format!("error {} is not in the models folder any more; pick another to start from.", display_name(&from)));
+    let file = if from.is_empty() { STANDARD.to_string() } else { from };
+    if file.contains(['/', '\\']) || !models.join(&file).is_file() {
+        line(&format!("error {} is not in the models folder; pick another to train.", display_name(&file)));
         return 1;
     }
-    let o = FitOpts { dir: settings.join("training"), start, models, cpu, fresh, min_pieces: MIN_PIECES, min_secs: MIN_SECS, max_steps: steps };
+    let o = FitOpts { dir: settings.join("training"), models, file, cpu, fresh, min_pieces: MIN_PIECES, min_secs: MIN_SECS, max_steps: steps };
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop = stop.clone();
@@ -595,8 +700,6 @@ pub struct Job {
     pub note: String,
     /// The last line: (finished well, words).
     pub end: Option<(bool, String)>,
-    /// The new version a run saved (file name in the models folder).
-    pub new_model: Option<String>,
     stop_at: Option<std::time::Instant>,
 }
 
@@ -622,10 +725,9 @@ pub struct Status {
     pub total: usize,
     pub note: String,
     pub end: Option<(bool, String)>,
-    pub new_model: Option<String>,
 }
 
-/// Start a run from the model `from` (a file in the models folder; empty: Standard),
+/// Start training the model `from` (a file in the models folder; empty: speech.tiem),
 /// `fresh`: dropping a stopped one. Only ever when the user presses Train.
 pub fn start(from: &str, fresh: bool) -> Result<(), String> {
     // (Tests never start a second process.)
@@ -662,7 +764,7 @@ pub fn start(from: &str, fresh: bool) -> Result<(), String> {
             }
         }
     });
-    *g = Some(Job { child, input, rx, done: 0, total: 0, note: "Starting...".into(), end: None, new_model: None, stop_at: None });
+    *g = Some(Job { child, input, rx, done: 0, total: 0, note: "Starting...".into(), end: None, stop_at: None });
     Ok(())
 }
 
@@ -695,9 +797,8 @@ pub fn status() -> Option<Status> {
                 }
             }
             _ => {
-                if let Some((ok, words, file)) = parse_end(&l) {
+                if let Some((ok, words, _)) = parse_end(&l) {
                     j.end = Some((ok, words));
-                    j.new_model = file;
                 }
             }
         }
@@ -707,24 +808,23 @@ pub fn status() -> Option<Status> {
             Ok(Some(_)) => {
                 // (Its last lines may still be on the way.)
                 while let Ok(l) = j.rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                    if let Some((ok, words, file)) = parse_end(&l) {
+                    if let Some((ok, words, _)) = parse_end(&l) {
                         j.end = Some((ok, words));
-                        j.new_model = file;
                     }
                 }
                 if j.end.is_none() {
-                    j.end = Some((false, "The training stopped unexpectedly; nothing was saved.".into()));
+                    j.end = Some((false, "The training stopped unexpectedly. If it had begun, the model being trained is a copy and its original is kept beside it with the date and time; Train again puts it back.".into()));
                 }
             }
             Ok(None) if j.stop_at.is_some_and(|t| t.elapsed().as_secs() > 60) => {
                 let _ = j.child.kill();
                 let _ = j.child.wait();
-                j.end = Some((false, "The training did not stop in time and was ended; nothing was saved.".into()));
+                j.end = Some((false, "The training did not stop in time and was ended; Train again puts the model back as it was.".into()));
             }
             _ => {}
         }
     }
-    Some(Status { running: j.end.is_none(), stopping: j.stop_at.is_some() && j.end.is_none(), done: j.done, total: j.total, note: j.note.clone(), end: j.end.clone(), new_model: j.new_model.clone() })
+    Some(Status { running: j.end.is_none(), stopping: j.stop_at.is_some() && j.end.is_none(), done: j.done, total: j.total, note: j.note.clone(), end: j.end.clone() })
 }
 
 /// A run is going (the window keeps drawing to show it).
@@ -749,7 +849,7 @@ mod tests {
         super::super::speech_prep::write_wav_mono_16k(path, &pcm).unwrap();
     }
 
-    /// A training folder with `n` lines of 3 s each, and a tiny model as the Standard one.
+    /// A training folder with `n` lines of 3 s each, and a tiny model as speech.tiem.
     fn setup(name: &str, n: usize) -> (PathBuf, FitOpts) {
         let root = std::env::temp_dir().join(format!("tiephoid-fit-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -765,9 +865,8 @@ mod tests {
             list += &format!("{}\t-1\t{}\t{}\t0\t{}\n", wav.display(), i as f64 * 3.0, i as f64 * 3.0 + 2.9, words[i % words.len()]);
         }
         std::fs::write(dir.join("from-files.tielist"), list).unwrap();
-        let start = models.join(STANDARD);
-        Model::new(16, 1).save(&start).unwrap();
-        let o = FitOpts { dir, start, models, cpu: true, fresh: false, min_pieces: 4, min_secs: 5.0, max_steps: 6 };
+        Model::new(16, 1).save(&models.join(STANDARD)).unwrap();
+        let o = FitOpts { dir, models, file: STANDARD.into(), cpu: true, fresh: false, min_pieces: 4, min_secs: 5.0, max_steps: 6 };
         (root, o)
     }
 
@@ -781,7 +880,7 @@ mod tests {
         o.min_pieces = 6;
         let e = fit(&o, &|| false, &mut |_| {}).unwrap_err();
         assert!(e.contains("Too little"), "{e}");
-        assert_eq!(list_models(&o.models).len(), 1);
+        assert_eq!(list_models(&o.models).len(), 1, "nothing copied or renamed");
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -796,21 +895,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The models folder's files and what is in them.
+    fn folder(models: &Path) -> Vec<(String, Vec<u8>)> {
+        list_models(models).into_iter().map(|m| (m.file.clone(), bytes(&models.join(&m.file)))).collect()
+    }
+
     #[test]
-    fn a_run_stops_carries_on_and_keeps_only_a_better_model() {
+    fn a_run_works_on_a_copy_stops_carries_on_and_leaves_the_original_alone() {
         let (root, o) = setup("run", 8);
-        let original = bytes(&o.start);
-        // Stopped after two steps: the place is kept.
+        let original = bytes(&o.models.join(STANDARD));
+        // Stopped after two steps: the original renamed with the date, its copy under the name.
         let calls = std::cell::Cell::new(0);
         let r = fit(&o, &|| {
             calls.set(calls.get() + 1);
             calls.get() > 2
         }, &mut |_| {})
         .unwrap();
-        let Fit::Stopped { done, total } = r else { panic!("{r:?}") };
-        assert_eq!((done, total), (2, 40.min(o.max_steps)));
-        assert_eq!(stopped_run(&o.dir), Some((2, total)));
-        // Carried on to the end: the steps start where it stopped.
+        let Fit::Stopped { done, total, file, original: kept } = r else { panic!("{r:?}") };
+        assert_eq!((done, total, file.as_str()), (2, 40.min(o.max_steps), STANDARD));
+        assert!(kept.starts_with("speech-") && kept.ends_with(".tiem") && kept.len() == "speech-17-12-2026_14-05-33.tiem".len(), "{kept}");
+        assert_eq!(bytes(&o.models.join(&kept)), original);
+        assert_eq!(bytes(&o.models.join(STANDARD)), original, "the copy (not trained into until the end)");
+        assert_eq!(stopped_run(&o.dir), Some((2, total, STANDARD.to_string())));
+        // Carried on to the end: the steps start where it stopped, the same original.
         let mut first = None;
         let r = fit(&o, &|| false, &mut |e| {
             if let Event::Step { done, .. } = e {
@@ -821,79 +928,103 @@ mod tests {
         assert_eq!(first, Some(3));
         assert_eq!(stopped_run(&o.dir), None);
         match r {
-            Fit::Kept { before, after, file, .. } => {
-                assert!(after.1 < before.1 || after.0 < before.0);
-                assert_eq!(file, "My voice v1.tiem");
-                assert!(Model::load(&o.models.join(&file)).is_ok());
+            Fit::Kept { before, after, file, original: k2, .. } => {
+                assert!(better(before, after));
+                assert_eq!((file.as_str(), k2.as_str()), (STANDARD, kept.as_str()));
+                assert_eq!(bytes(&o.models.join(&kept)), original, "the original is untouched");
+                assert!(Model::load(&o.models.join(STANDARD)).is_ok());
             }
-            Fit::NotBetter { .. } => assert_eq!(list_models(&o.models).len(), 1, "a model that is not better is not saved"),
+            // Not better: back exactly as it was, nothing left over.
+            Fit::NotBetter { .. } => assert_eq!(folder(&o.models), vec![(STANDARD.to_string(), original.clone())]),
             f => panic!("{f:?}"),
         }
-        // The model it started from is never written to.
-        assert_eq!(bytes(&o.start), original);
+        assert!(!o.models.join("speech.tiem.copying").exists());
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn changed_material_starts_a_stopped_run_again() {
+    fn changed_material_puts_the_stopped_model_back_and_starts_again() {
         let (root, o) = setup("changed", 8);
+        let original = bytes(&o.models.join(STANDARD));
         let r = fit(&o, &|| true, &mut |_| {}).unwrap();
         assert!(matches!(r, Fit::Stopped { done: 0, .. }));
+        assert_eq!(list_models(&o.models).len(), 2);
         let l = o.dir.join("from-files.tielist");
         let mut t = std::fs::read_to_string(&l).unwrap();
         t = t.replacen("hello there", "hello again", 1);
         std::fs::write(&l, t).unwrap();
         let mut notes = Vec::new();
         let mut first = None;
-        let _ = fit(&o, &|| false, &mut |e| match e {
+        let r = fit(&o, &|| false, &mut |e| match e {
             Event::Note(n) => notes.push(n),
             Event::Step { done, .. } => {
                 first.get_or_insert(done);
             }
         });
         assert!(notes.iter().any(|n| n.contains("changed")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("back as it was")), "{notes:?}");
         assert_eq!(first, Some(1));
+        // One dated original at most (the stopped run's was put back first).
+        if let Ok(Fit::NotBetter { .. }) = r {
+            assert_eq!(folder(&o.models), vec![(STANDARD.to_string(), original)]);
+        } else {
+            assert_eq!(list_models(&o.models).len(), 2);
+        }
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn a_better_result_is_a_new_version_and_nothing_is_written_over() {
+    fn the_original_is_only_renamed_and_put_back_exactly() {
         assert!(better((0.3, 0.5), (0.4, 0.4)), "fewer words wrong");
         assert!(better((0.3, 0.5), (0.2, 0.5)), "same words, fewer letters");
         assert!(!better((0.3, 0.5), (0.3, 0.5)), "the same is not better");
         assert!(!better((0.3, 0.5), (0.1, 0.6)), "more words wrong");
-        let (root, o) = setup("version", 8);
-        let original = bytes(&o.start);
-        let v1 = save_version(&Model::new(16, 1), &o.models, STANDARD).unwrap();
-        assert_eq!(v1, "My voice v1.tiem");
-        let v1_bytes = bytes(&o.models.join(&v1));
-        // Stepping up from v1 makes v2; v1 and the Standard one stay as they were.
-        let v2 = save_version(&Model::new(8, 1), &o.models, &v1).unwrap();
-        assert_eq!(v2, "My voice v2.tiem");
-        assert_eq!(bytes(&o.models.join(&v1)), v1_bytes);
-        assert_eq!(bytes(&o.start), original);
-        // From v1 again later: v3 (the next free number), never over v2.
-        assert_eq!(save_version(&Model::new(8, 1), &o.models, &v1).unwrap(), "My voice v3.tiem");
-        assert!(Model::load(&o.models.join("My voice v3.tiem")).is_ok());
+        let (root, o) = setup("aside", 2);
+        let m = &o.models;
+        let original = bytes(&m.join(STANDARD));
+        let kept = set_aside(m, STANDARD, "17-12-2026_14-05-33").unwrap();
+        assert_eq!(kept, "speech-17-12-2026_14-05-33.tiem");
+        assert_eq!(bytes(&m.join(&kept)), original);
+        assert_eq!(bytes(&m.join(STANDARD)), original);
+        assert!(!m.join("speech.tiem.copying").exists());
+        // The same second again: a name of its own, never over the first.
+        put_back(m, STANDARD, &kept).unwrap();
+        std::fs::write(m.join("speech-17-12-2026_14-05-33.tiem"), b"someone else's").unwrap();
+        let k2 = set_aside(m, STANDARD, "17-12-2026_14-05-33").unwrap();
+        assert_eq!(k2, "speech-17-12-2026_14-05-33-2.tiem");
+        assert_eq!(bytes(&m.join("speech-17-12-2026_14-05-33.tiem")), b"someone else's");
+        // Trained into the copy: the original stays, and putting back is refused (both kept).
+        Model::new(8, 1).save(&m.join(STANDARD)).unwrap();
+        assert_eq!(bytes(&m.join(&k2)), original);
+        assert!(put_back(m, STANDARD, &k2).is_err());
+        assert_eq!(bytes(&m.join(&k2)), original);
+        // A model that isn't there: nothing happens.
+        assert!(set_aside(m, "gone.tiem", "x").is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
-    fn models_are_listed_named_and_picked_with_the_standard_one_as_fallback() {
+    fn a_date_and_time_for_the_name() {
+        assert_eq!(stamp(0), "01-01-1970_00-00-00");
+        assert_eq!(stamp(1_797_516_333), "17-12-2026_14-05-33");
+        assert_eq!(stamp(951_782_400), "29-02-2000_00-00-00");
+        assert_eq!(stamp_now().len(), "17-12-2026_14-05-33".len());
+    }
+
+    #[test]
+    fn models_are_listed_by_their_file_names_with_speech_as_the_fallback() {
         let root = std::env::temp_dir().join(format!("tiephoid-fit-pick-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let models = root.join("models");
         std::fs::create_dir_all(&models).unwrap();
-        for f in ["My voice v10.tiem", "My voice v2.tiem", STANDARD, "Older.tiem", "notes.txt"] {
+        for f in ["speech-own-stt.tiem", STANDARD, "Older.tiem", "speech-17-12-2026_14-05-33.tiem", "notes.txt", "speech.tiem.copying"] {
             std::fs::write(models.join(f), b"x").unwrap();
         }
         let names: Vec<String> = list_models(&models).into_iter().map(|m| m.name).collect();
-        assert_eq!(names, ["Standard", "My voice v2", "My voice v10", "Older"]);
-        assert_eq!(next_version(&models, STANDARD), "My voice v11.tiem");
-        assert_eq!(next_version(&models, "My voice v2.tiem"), "My voice v11.tiem");
-        assert_eq!(next_version(&models, "Older.tiem"), "Older v1.tiem");
+        assert_eq!(names, ["Older", "speech", "speech-17-12-2026_14-05-33", "speech-own-stt"]);
+        assert_eq!(display_name(""), "speech");
         assert_eq!(resolve(Some(&models), None, "Older.tiem"), Some(models.join("Older.tiem")));
-        // Missing, or a path instead of a name: the Standard one.
+        // Missing, or a path instead of a name: speech.tiem.
         assert_eq!(resolve(Some(&models), None, "Gone.tiem"), Some(models.join(STANDARD)));
         assert_eq!(resolve(Some(&models), None, "..\\x.tiem"), Some(models.join(STANDARD)));
         assert_eq!(resolve(Some(&models), None, ""), Some(models.join(STANDARD)));

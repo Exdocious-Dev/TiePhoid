@@ -493,7 +493,7 @@ pub fn models_where() -> String {
 }
 
 /// The model picked in Preferences, read; when it can't be (gone, damaged), the
-/// Standard one instead. None is built in (it would be most of the download).
+/// speech.tiem instead. None is built in (it would be most of the download).
 ///
 /// Captions → Transcribe does **not** call this on the UI thread (roadmap C8):
 /// `start_speech` only checks [`model_path`] there and loads inside the worker.
@@ -504,13 +504,13 @@ pub fn load_model() -> Result<crate::media::speech::Model, String> {
     match crate::media::speech::Model::load(&p) {
         Ok(m) => Ok(m),
         Err(e) => match super::voice_fit::standard_model().filter(|s| *s != p) {
-            Some(s) => crate::media::speech::Model::load(&s).map_err(|e2| format!("{}: {e}; the Standard model: {e2}", p.display())),
+            Some(s) => crate::media::speech::Model::load(&s).map_err(|e2| format!("{}: {e}; speech.tiem: {e2}", p.display())),
             None => Err(format!("{}: {e}", p.display())),
         },
     }
 }
 
-/// The model in use: the one picked in Preferences (models folder), else the Standard one.
+/// The model in use: the one picked in Preferences (models folder), else speech.tiem.
 pub fn model_path() -> Option<std::path::PathBuf> {
     super::voice_fit::model_in_use()
 }

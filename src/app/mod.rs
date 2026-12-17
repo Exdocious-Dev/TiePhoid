@@ -3765,7 +3765,7 @@ mod tests {
             // (Models to pick from beside Transcribe.)
             if let Some(m) = voice_fit::models_dir() {
                 let _ = std::fs::create_dir_all(&m);
-                for f in [voice_fit::STANDARD, "My voice v1.tiem"] {
+                for f in [voice_fit::STANDARD, "speech-own-stt.tiem"] {
                     let _ = std::fs::write(m.join(f), b"x");
                 }
             }
@@ -4808,7 +4808,7 @@ mod tests {
         assert!(app.prefs.to_text().contains("voice.model") && app.prefs.to_text().contains("My voice v1.tiem"));
         app.apply(Action::PickSpeechModel(String::new()));
         assert_eq!(app.prefs.speech_model, "");
-        assert_eq!(app.status, "Transcribing with Standard");
+        assert_eq!(app.status, "Transcribing with speech");
     }
 
     /// A file picked for Preferences or Export: the file window is as bright as
@@ -5295,10 +5295,10 @@ mod tests {
                 app.editor.fullscreen = Some(true);
             }
             if let Some(page) = std::env::var("TIEPHOID_SHOT_PREFS").ok().and_then(|v| v.parse().ok()) {
-                // (The Training page with a Standard model and a trained version to pick.)
+                // (The Training page with models to pick.)
                 if let Some(m) = voice_fit::models_dir() {
                     let _ = std::fs::create_dir_all(&m);
-                    for f in [voice_fit::STANDARD, "My voice v1.tiem"] {
+                    for f in [voice_fit::STANDARD, "speech-own-stt.tiem"] {
                         let _ = std::fs::write(m.join(f), b"x");
                     }
                 }
