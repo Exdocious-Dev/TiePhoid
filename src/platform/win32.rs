@@ -190,52 +190,6 @@ extern "system" {
     fn GetProcAddress(module: HANDLE, name: *const u8) -> *const c_void;
 }
 
-/// Puts text on the clipboard.
-pub fn copy_text(text: &str) -> bool {
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(owner: HWND) -> i32;
-        fn EmptyClipboard() -> i32;
-        fn SetClipboardData(format: u32, mem: HANDLE) -> HANDLE;
-        fn CloseClipboard() -> i32;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalAlloc(flags: u32, bytes: usize) -> HANDLE;
-        fn GlobalLock(mem: HANDLE) -> *mut u16;
-        fn GlobalUnlock(mem: HANDLE) -> i32;
-        fn GlobalFree(mem: HANDLE) -> HANDLE;
-    }
-    let t: Vec<u16> = text.encode_utf16().chain([0]).collect();
-    // SAFETY: the memory is movable (2), as large as the text with its zero, filled while
-    // locked; the clipboard owns it once SetClipboardData (13: UTF-16 text) took it, else it
-    // is freed here.
-    unsafe {
-        let mem = GlobalAlloc(2, t.len() * 2);
-        if mem.is_null() {
-            return false;
-        }
-        let p = GlobalLock(mem);
-        if p.is_null() {
-            GlobalFree(mem);
-            return false;
-        }
-        std::ptr::copy_nonoverlapping(t.as_ptr(), p, t.len());
-        GlobalUnlock(mem);
-        if OpenClipboard(null_mut()) == 0 {
-            GlobalFree(mem);
-            return false;
-        }
-        EmptyClipboard();
-        let ok = !SetClipboardData(13, mem).is_null();
-        if !ok {
-            GlobalFree(mem);
-        }
-        CloseClipboard();
-        ok
-    }
-}
-
 #[repr(C)]
 #[derive(Default)]
 struct PIXELFORMATDESCRIPTOR {

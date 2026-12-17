@@ -37,7 +37,6 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 | **Reads what you shoot** | H.264 (incl. 10-bit and 4:2:2), HEVC, AV1, VP9, MKV/MP4/MOV, camcorder `.ts` / `.mts`, and common sound — decoded by Tiephoid itself, checked against official test streams. |
 | **Built for series work** | **Offices** keep episodes, media, sounds, backups and exports together. Shared drives: saves that merge instead of overwrite, who’s on which episode, work orders and notes. |
 | **Edit the way you talk** | Captions from speech, cut fillers, edit by deleting words in the transcript, Quiet times, Finish when the cut list is ready. |
-| **Help when you want it** | Let an assistant program on your PC look at the timeline, talk with you and suggest edits you tick and apply. Off until you switch it on; nothing changes until you say so. [How it works](docs/extensions/README.md) |
 | **Made for shorts too** | Subject tracking with Zoom / vertical 9:16 follow, reframe, compound clips, platform export presets (YouTube, Shorts / Reels / TikTok, Instagram, Podcast). |
 | **Comfortable on any PC** | Neon Dark / Neon Light, dockable panels split into sections, workspaces for each kind of work (editing, colour, subtitles, tracking, social clipping and more), proxies, OpenGL or CPU drawing. Every shortcut can be changed. |
 

@@ -617,11 +617,6 @@ impl TextField {
 
     /// Draw (and handle focus clicks / typing). `hint` shows while empty.
     pub fn ui(&mut self, ui: &mut Ui, r: Rect, hint: &str) -> FieldEvent {
-        self.ui_max(ui, r, hint, 200)
-    }
-
-    /// `ui` for text of up to `max` characters.
-    pub fn ui_max(&mut self, ui: &mut Ui, r: Rect, hint: &str, max: usize) -> FieldEvent {
         let ring_k = self.ring(ui, r);
         let th = ui.th;
         let s = ui.s();
@@ -636,7 +631,7 @@ impl TextField {
             }
         }
         self.mouse(ui, r.shrink_xy(6 * s, 0));
-        let ev = if self.focused { self.edit(ui.inp, max) } else { FieldEvent::default() };
+        let ev = if self.focused { self.edit(ui.inp, 200) } else { FieldEvent::default() };
         if let Some(back) = ev.tab {
             ui.st.ring.tabbed(ring_k, back);
         }

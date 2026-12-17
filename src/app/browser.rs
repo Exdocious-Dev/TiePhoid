@@ -429,7 +429,6 @@ impl FileBrowser {
             BrowseMode::Open if self.save_ext == "png" => "Add a Picture",
             BrowseMode::Open if self.save_ext == "sound" => "Add a Sound",
             BrowseMode::Open if self.save_ext == "cube" => "Open a Colour Table",
-            BrowseMode::Open if self.save_ext == "json" => "Add an Extension",
             BrowseMode::Open => "Open Project",
             BrowseMode::Save if self.save_ext == "srt" => "Export Captions",
             BrowseMode::Save if self.save_ext == "png" => "Export Still",
@@ -511,7 +510,6 @@ impl FileBrowser {
                     "png" => "Pictures (.png, .jpg)  -  double-click one to add it  -  type to find",
                     "sound" => "Sounds (.wav, .mp3, .flac, .aiff, .m4a...)  -  double-click one to add it",
                     "cube" => "Colour tables (.cube)  -  type to find",
-                    "json" => "The extension's extension.json  -  type to find",
                     _ => "Tiephoid projects (.tieproj)  -  type to find",
                 };
                 ui.text_left(hint_r, hint, th.text_faint);
@@ -585,7 +583,6 @@ impl FileBrowser {
                 (BrowseMode::Open, "sound") => "No folders or sound files here",
                 (BrowseMode::Open, "srt") => "No folders or caption files here",
                 (BrowseMode::Open, "cube") => "No folders or colour tables here",
-                (BrowseMode::Open, "json") => "No folders or extension.json here",
                 _ if self.is_export() => "No folders or MP4 files here",
                 _ => "No folders or projects here",
             };

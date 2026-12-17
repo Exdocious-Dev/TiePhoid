@@ -17,7 +17,6 @@ pub mod tracker;
 mod compound;
 mod tracking_panel;
 pub mod areas_panel;
-pub mod assist;
 pub mod compose;
 pub mod denoise;
 pub mod speech_prep;
@@ -861,23 +860,6 @@ impl Tiephoid {
         self.was_playing = (ed.program.playing, ed.source.playing);
     }
 
-    /// What connected programs asked for (their panel comes up when one connects).
-    fn extensions_tick(&mut self) {
-        if let Some(m) = assist::poll(&mut self.editor) {
-            self.status = m;
-        }
-        if std::mem::take(&mut self.editor.ext.ui.browse) {
-            self.browser = Some(FileBrowser::open_with_ext(self.last_dir.clone(), "json"));
-        }
-        if std::mem::take(&mut self.editor.ext.show) {
-            self.apply(Action::ShowPanel(PanelId::Assistant));
-        }
-        let seen = self.dock.find(PanelId::Assistant).is_some_and(|s| self.dock.field(s).active_panel() == Some(PanelId::Assistant));
-        if !seen {
-            self.editor.ext.ui.field.focused = false; // (keys are the editor's again)
-        }
-    }
-
     fn update_audio(&mut self) {
         if self.engine.is_none() {
             self.audio_smooth = None;
@@ -1067,7 +1049,7 @@ impl Tiephoid {
             }
             // (A dialog in its own window reads that window's keys; the main
             // window's keys work the editor.)
-            if let Some(d) = self.prefs_dialog.as_ref().filter(|_| !self.pop_windows && self.browser.is_none()) {
+            if let Some(d) = self.prefs_dialog.as_ref().filter(|_| !self.pop_windows) {
                 // Keys belong to the window (it captures new shortcuts itself).
                 if k == Key::Escape && d.capture.is_none() {
                     self.prefs_dialog = None;
@@ -1087,7 +1069,7 @@ impl Tiephoid {
                 continue; // timeline popups and menus read their own keys (an open menu takes every key first)
             }
             let designer_here = self.designer.is_some() && !self.designer_popped();
-            if (self.cc_win.as_ref().is_some_and(|w| w.typing() && !self.pop_windows) || self.editor.transcript.typing() || self.editor.ext.ui.field.focused || self.editor.title_field.focused || (designer_here && self.designer.as_ref().is_some_and(|d| d.typing()))) && self.browser.is_none() {
+            if (self.cc_win.as_ref().is_some_and(|w| w.typing() && !self.pop_windows) || self.editor.transcript.typing() || self.editor.title_field.focused || (designer_here && self.designer.as_ref().is_some_and(|d| d.typing()))) && self.browser.is_none() {
                 continue; // typing a caption
             }
             if self.editor.lib.filter.focused && self.browser.is_none() {
@@ -1948,12 +1930,7 @@ impl Tiephoid {
             let for_relink = b.for_relink;
             let for_sound = b.save_ext == "sound";
             let for_cube = b.save_ext == "cube";
-            let for_ext = b.save_ext == "json";
             match b.draw(&mut ui) {
-                BrowserResult::Open(p) if for_ext => {
-                    assist::look_at(&mut self.editor.ext, &p);
-                    self.browser = None;
-                }
                 BrowserResult::Open(p) if for_cube => {
                     self.browser = None;
                     let path = p.to_string_lossy().into_owned();
@@ -2087,9 +2064,9 @@ impl Tiephoid {
                 }
             }
         }
-        if let Some(d) = self.prefs_dialog.as_mut().filter(|_| self.browser.is_none() && !self.pop_windows) {
+        if let Some(d) = self.prefs_dialog.as_mut().filter(|_| !self.pop_windows) {
             ui.blocked = ui.st.select.is_some();
-            match d.draw(&mut ui, &self.prefs, &mut self.editor.ext) {
+            match d.draw(&mut ui, &self.prefs) {
                 PrefsResult::None => {}
                 PrefsResult::Apply(p) => actions.push(Action::ApplyPrefs(Box::new(p), false)),
                 PrefsResult::Ok(p) => actions.push(Action::ApplyPrefs(Box::new(p), true)),
@@ -2275,9 +2252,10 @@ impl Tiephoid {
             // The caret's blink, and the support reminder's next glow.
             wake_ms: {
                 let support = (!self.support_hidden).then(|| support_wake_ms(crate::ui::anim_time()));
-                // (Connected programs are looked after a few times a second.)
-                let ext = self.editor.ext.live().then_some(120);
-                [crate::ui::textfield::caret_wake(&self.ui), support, ext].into_iter().flatten().min()
+                match (crate::ui::textfield::caret_wake(&self.ui), support) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                }
             },
             popups: self.popup_specs(full, &m),
         }
@@ -2653,8 +2631,7 @@ impl Tiephoid {
             let sz = w.popup_size(s, m.row_h, n_quiet);
             v.push(spec(POP_QUIET, "Quiet times", full.right() - sz.0 - 30 * s, full.y + 80 * s, sz, w.pin == 2));
         }
-        // (Away while a file is picked for it.)
-        if let Some(d) = self.prefs_dialog.as_mut().filter(|_| self.browser.is_none()) {
+        if let Some(d) = self.prefs_dialog.as_mut() {
             d.detached = true;
             let sz = PrefsDialog::popup_size(s);
             v.push(spec(POP_PREFS, "Preferences", full.cx() - sz.0 / 2, full.cy() - sz.1 / 2, sz, d.on_top));
@@ -3375,7 +3352,6 @@ impl App for Tiephoid {
         let audio_clock = self.engine.as_ref().filter(|(e, _)| e.position().is_some()).map(|(_, p)| *p);
         self.editor.tick(audio_clock);
         self.update_audio();
-        self.extensions_tick();
         self.designer_sound_tick();
         // Clicks/keys may change state after parts of the UI were drawn; a
         // second pass with consumed input makes the frame consistent.
@@ -3508,7 +3484,7 @@ impl App for Tiephoid {
                     if let Some(d) = self.prefs_dialog.as_mut() {
                         d.detached = true;
                         ui.blocked = ui.st.select.is_some();
-                        match d.draw(&mut ui, &self.prefs, &mut self.editor.ext) {
+                        match d.draw(&mut ui, &self.prefs) {
                             PrefsResult::None => {}
                             PrefsResult::Apply(p) => actions.push(Action::ApplyPrefs(Box::new(p), false)),
                             PrefsResult::Ok(p) => actions.push(Action::ApplyPrefs(Box::new(p), true)),
@@ -5092,22 +5068,6 @@ mod tests {
                 app.editor.program.position = 5.0;
                 app.editor.selected = vec![ids[0]];
                 app.editor.multicam_view = true;
-            }
-            // TIEPHOID_SHOT_ASSIST=panel | door | page | pack: the Assistant panel (talking / waiting
-            // for the code), Preferences > Extensions (and a package looked at).
-            if let Ok(v) = std::env::var("TIEPHOID_SHOT_ASSIST") {
-                let (st, k) = match v.as_str() {
-                    "door" => ("assistant-door", 0),
-                    "page" => ("extensions", 0),
-                    "pack" => ("extensions", 1),
-                    _ => ("assistant", 0),
-                };
-                click_test::variants(st)[k](&mut app);
-                // (TIEPHOID_SHOT_SCROLL=<pixels>: the page scrolled down.)
-                let by = std::env::var("TIEPHOID_SHOT_SCROLL").ok().and_then(|v| v.parse().ok());
-                if let (Some(d), Some(by)) = (app.prefs_dialog.as_mut(), by) {
-                    d.scrolled(by);
-                }
             }
             // TIEPHOID_SHOT_SECTIONS=1: fields divided into sections (Field 1 side
             // by side, Field 3 in three stacked).

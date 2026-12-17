@@ -7,11 +7,10 @@ use crate::gfx::{font, with_alpha, Rect};
 use crate::platform::Key;
 use crate::ui::{id, id_n, Ui};
 
-pub(super) const PAGES: [&str; 11] = ["General", "Timeline", "Playback", "Import", "Export", "Performance", "Quiet & Effects", "Captions & Words", "Training", "Extensions", "Keyboard"];
+pub(super) const PAGES: [&str; 10] = ["General", "Timeline", "Playback", "Import", "Export", "Performance", "Quiet & Effects", "Captions & Words", "Training", "Keyboard"];
 const QUIET_PAGE: usize = 6;
 const WORDS_PAGE: usize = 7;
 const TRAIN_PAGE: usize = 8;
-const EXT_PAGE: usize = 9;
 
 pub struct PrefsDialog {
     pub draft: Prefs,
@@ -120,7 +119,7 @@ impl PrefsDialog {
         }
     }
 
-    pub fn draw(&mut self, ui: &mut Ui, saved: &Prefs, ext: &mut crate::ext::Ext) -> PrefsResult {
+    pub fn draw(&mut self, ui: &mut Ui, saved: &Prefs) -> PrefsResult {
         let th = ui.th;
         let s = ui.s();
         let full = ui.c.bounds();
@@ -183,7 +182,6 @@ impl PrefsDialog {
             QUIET_PAGE => self.page_quiet(ui, body, &mut y),
             WORDS_PAGE => self.page_words(ui, body, &mut y),
             TRAIN_PAGE => self.page_training(ui, body, &mut y),
-            EXT_PAGE => super::assist::page(ui, ext, body, &mut y),
             _ => self.page_keys(ui, body, &mut y),
         }
         let content_h = y - content_top;
@@ -311,8 +309,6 @@ impl PrefsDialog {
                 self.channel_field.set("");
                 self.channel_person = 0;
             }
-            // (Extensions: its switches work at once and aren't settings to reset.)
-            EXT_PAGE => self.note = Some("Switch extensions on or off here; there is nothing to reset".into()),
             _ => {
                 p.keys = Keymap::default();
                 self.capture = None;
@@ -882,7 +878,7 @@ fn word_table(ui: &mut Ui, r: Rect, y: &mut i32, key: &str, words: &[String]) ->
     gone
 }
 
-pub(super) fn heading(ui: &mut Ui, r: Rect, y: &mut i32, text: &str) {
+fn heading(ui: &mut Ui, r: Rect, y: &mut i32, text: &str) {
     let s = ui.s();
     let th = ui.th;
     ui.text_left(Rect::new(r.x, *y, r.w, 20 * s), text, th.accent_hover);
@@ -906,7 +902,7 @@ fn row_rects(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, control
     Rect::new(row.right() - control_w, row.y + 8 * s, control_w, 24 * s)
 }
 
-pub(super) fn toggle(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, key: &str, v: &mut bool) {
+fn toggle(ui: &mut Ui, r: Rect, y: &mut i32, title: &str, desc: &str, key: &str, v: &mut bool) {
     let s = ui.s();
     let cr = row_rects(ui, r, y, title, desc, 90 * s);
     let half = cr.w / 2;
@@ -1254,18 +1250,6 @@ impl PrefsDialog {
             2 => &mut self.draft.retake_phrases,
             _ => &mut self.draft.filler_words,
         }
-    }
-
-    /// Scrolled down by `by` (screenshots).
-    #[cfg(test)]
-    pub(super) fn scrolled(&mut self, by: i32) {
-        self.scroll = by;
-        self.content_h = 1 << 20;
-    }
-
-    /// Open on Extensions.
-    pub fn show_extensions(&mut self) {
-        self.set_page(EXT_PAGE);
     }
 
     /// Open on Quiet & Effects (from the Quiet times window).

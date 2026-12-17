@@ -816,9 +816,6 @@ pub struct Editor {
     pub lane_menu: Option<(i32, i32, usize, f64)>,
     /// A running "captions from speech".
     pub speech: Option<super::captions::SpeechJob>,
-    /// Extensions and the Assistant panel (not part of the project or undo;
-    /// carried over when another project opens).
-    pub ext: crate::ext::Ext,
     /// The Transcript panel's own state (not part of undo).
     pub transcript: super::transcript::TranscriptView,
     /// Closed captions (by start time).
@@ -1152,7 +1149,6 @@ impl Default for Editor {
             banner_press: None,
             area_menu: None,
             fullscreen: None,
-            ext: Default::default(),
             captions: Vec::new(),
             words: Arc::new(Vec::new()),
             titles: Vec::new(),
@@ -1542,25 +1538,6 @@ impl Editor {
 
     pub fn record_edit(&mut self, label: &str) {
         self.begin_edit(label);
-    }
-
-    /// Everything `f` does as one undo step called `label`, however many steps
-    /// it would be by itself. `f` returns false: nothing happened, all as before.
-    pub fn as_one_edit(&mut self, label: &str, f: impl FnOnce(&mut Editor) -> bool) -> bool {
-        let before = self.snapshot(label);
-        let undo = std::mem::take(&mut self.undo);
-        let (redo, history) = (self.redo.clone(), self.history.clone());
-        let did = f(self);
-        (self.undo, self.history) = (undo, history);
-        if did {
-            self.update_duration();
-            self.commit(before);
-        } else {
-            self.restore(before);
-            self.after_restore();
-            self.redo = redo;
-        }
-        did
     }
 
     /// The last recorded edit becomes part of the one before it (one undo

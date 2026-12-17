@@ -172,9 +172,6 @@ impl Tiephoid {
             return;
         }
         self.session = true;
-        if let Some(h) = crate::ext::packs::home() {
-            self.editor.ext.load(h);
-        }
         self.last_autosave = Instant::now();
         self.session_id = format!("{}-{}", std::process::id(), now_secs());
         // A marker left behind = the last session did not close properly.
@@ -504,18 +501,9 @@ impl Tiephoid {
         }
     }
 
-    /// An empty editor. Connected programs stay connected, but have to ask again
-    /// before they read anything.
-    fn fresh_editor(&mut self) {
-        let mut ext = std::mem::take(&mut self.editor.ext);
-        ext.project_changed();
-        self.editor = Editor::default();
-        self.editor.ext = ext;
-    }
-
     pub(super) fn new_project(&mut self) {
         self.home = None;
-        self.fresh_editor();
+        self.editor = Editor::default();
         self.engine = None;
         self.apply_prefs(true);
         self.project_path = None;
@@ -529,7 +517,7 @@ impl Tiephoid {
         if let Some(p) = self.team.here_for.take() {
             team::leave(&p, &self.editor.user_name);
         }
-        self.fresh_editor();
+        self.editor = Editor::default();
         self.engine = None;
         self.apply_prefs(true);
         self.sync_user_name();

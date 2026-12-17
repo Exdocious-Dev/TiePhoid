@@ -20,7 +20,6 @@
 
 mod icon;
 mod app;
-mod ext;
 mod gfx;
 mod media;
 mod platform;
@@ -1801,10 +1800,6 @@ fn main() {
             }
         }
         std::process::exit(0);
-    }
-    // What an assistant program starts to reach the open Tiephoid (input / output only).
-    if args.first().map(|a| a == "--extension-bridge").unwrap_or(false) {
-        std::process::exit(ext::bridge::main());
     }
     if args.first().map(|a| a == "--export-check").unwrap_or(false) {
         attach_console();

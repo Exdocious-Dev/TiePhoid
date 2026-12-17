@@ -12,7 +12,6 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Later
 
-- **Extensions, next steps**: signed extensions, and a box for installed ones on Linux.
 - **Better speech-to-text**: more accurate captions and fillers, once there's more correctly transcribed training
   speech.
 - **Creator art packs**: transparent ProRes 4444 video, glowing and outlined text, a 9:16 safe-zone guide.
@@ -22,8 +21,6 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Done
 
-- **Extensions**: connect an assistant program on your PC, talk with it in the Assistant panel, and apply the edits it
-  suggests (or don't). Installed extensions run boxed in, without seeing your files.
 - **Workspaces and smoother tracking** (v0.4.0): a workspace for each kind of work, fields in sections, a tracking
   range with a scrubber that keeps to it, framings that glide in and out, and the export format picked for each PC.
 - **Ready for Shorts, Reels and TikTok** (v0.3.0): captions and titles in a vertical export stay clear of what the apps

@@ -5,7 +5,7 @@ use super::*;
 type Setup = Box<dyn Fn(&mut Tiephoid)>;
 
 /// Every state of the window the UI tests look at.
-pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "assistant", "assistant-door", "extensions"];
+pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots"];
 
 /// Closes whatever an earlier state opened.
 pub(super) fn clear(app: &mut Tiephoid) {
@@ -23,7 +23,6 @@ pub(super) fn clear(app: &mut Tiephoid) {
     app.team_dialog = None;
     app.lib_prompt = None;
     app.ask = None;
-    app.editor.ext = Default::default();
 }
 
 /// The ways to set up one of `STATES`.
@@ -196,29 +195,6 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
                 variants.push(Box::new(move |app: &mut Tiephoid| {
                     let mut d = PrefsDialog::new(&app.prefs);
                     d.set_page(page);
-                    app.prefs_dialog = Some(d);
-                }));
-            }
-        }
-        "assistant" => variants.push(Box::new(|app: &mut Tiephoid| {
-            crate::ext::tests::show_all(&mut app.editor.ext);
-            app.dock.show(crate::app::panels::PanelId::Assistant);
-        })),
-        "assistant-door" => variants.push(Box::new(|app: &mut Tiephoid| {
-            app.editor.ext.store.on = true;
-            app.editor.ext.connect();
-            app.dock.show(crate::app::panels::PanelId::Assistant);
-        })),
-        "extensions" => {
-            for k in 0..2 {
-                variants.push(Box::new(move |app: &mut Tiephoid| {
-                    crate::ext::tests::show_all(&mut app.editor.ext);
-                    if k == 1 {
-                        app.editor.ext.ui.pack = Some(crate::ext::packs::tests::shown());
-                        app.editor.ext.connect();
-                    }
-                    let mut d = PrefsDialog::new(&app.prefs);
-                    d.show_extensions();
                     app.prefs_dialog = Some(d);
                 }));
             }

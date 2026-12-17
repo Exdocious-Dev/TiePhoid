@@ -857,7 +857,7 @@ fn default_homes() -> [Place; PanelId::COUNT] {
     for (s, ps) in [
         (Slot::Left, &[PanelId::MediaLibrary, PanelId::Effects, PanelId::Transitions, PanelId::Titles][..]),
         (Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview, PanelId::Tracking][..]),
-        (Slot::Right, &[PanelId::Inspector, PanelId::History, PanelId::Transcript, PanelId::Areas, PanelId::Assistant][..]),
+        (Slot::Right, &[PanelId::Inspector, PanelId::History, PanelId::Transcript, PanelId::Areas][..]),
         (Slot::BottomLeft, &[PanelId::Tools][..]),
         (Slot::BottomCenter, &[PanelId::Timeline][..]),
         (Slot::BottomRight, &[PanelId::AudioMeters][..]),

@@ -454,12 +454,6 @@ impl Tiephoid {
                     self.prefs_dialog = Some(PrefsDialog::new(&self.prefs));
                 }
             }
-            Action::Extensions => {
-                self.menu.close();
-                // (Open already: the same window, its changes kept, on that page.)
-                self.prefs_dialog.get_or_insert_with(|| PrefsDialog::new(&self.prefs)).show_extensions();
-                self.raise_popup(POP_PREFS);
-            }
             Action::TogglePanel(p) => {
                 if self.dock.is_shown(p) {
                     self.dock.hide(p);
