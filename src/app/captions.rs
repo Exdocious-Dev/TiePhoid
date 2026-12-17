@@ -487,25 +487,32 @@ impl Editor {
     }
 }
 
-/// Load a speech.tiem from the settings folder or beside tiephoid.exe.
-/// None is built in (it would be most of the download).
+/// Where to put a speech model, in words (for the messages when there is none).
+pub fn models_where() -> String {
+    super::voice_fit::models_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the models folder beside tiephoid.exe".into())
+}
+
+/// The model picked in Preferences, read; when it can't be (gone, damaged), the
+/// Standard one instead. None is built in (it would be most of the download).
 ///
 /// Captions → Transcribe does **not** call this on the UI thread (roadmap C8):
 /// `start_speech` only checks [`model_path`] there and loads inside the worker.
 pub fn load_model() -> Result<crate::media::speech::Model, String> {
-    match model_path() {
-        Some(p) => crate::media::speech::Model::load(&p),
-        None => {
-            let dir = super::prefs::config_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the settings folder".into());
-            Err(format!("No speech model yet: put a speech.tiem in {dir} (or beside tiephoid.exe), then Transcribe again"))
-        }
+    let Some(p) = model_path() else {
+        return Err(format!("No speech model yet: put a speech.tiem in {}, then Transcribe again", models_where()));
+    };
+    match crate::media::speech::Model::load(&p) {
+        Ok(m) => Ok(m),
+        Err(e) => match super::voice_fit::standard_model().filter(|s| *s != p) {
+            Some(s) => crate::media::speech::Model::load(&s).map_err(|e2| format!("{}: {e}; the Standard model: {e2}", p.display())),
+            None => Err(format!("{}: {e}", p.display())),
+        },
     }
 }
 
-/// The model in use: the personal one (Preferences > Training) when it is on, else a
-/// speech.tiem placed by the user (settings folder, then beside tiephoid.exe).
+/// The model in use: the one picked in Preferences (models folder), else the Standard one.
 pub fn model_path() -> Option<std::path::PathBuf> {
-    super::voice_fit::model_in(super::prefs::config_dir().as_deref())
+    super::voice_fit::model_in_use()
 }
 
 /// Words into caption lines: a new line after a pause (0.7 s), at about 42
@@ -663,8 +670,7 @@ impl Editor {
         }
         // Cheap existence check only — do not `Model::load` / `load_model` here (C8).
         if model_path().is_none() {
-            let dir = super::prefs::config_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the settings folder".into());
-            return Err(format!("No speech model yet: put a speech.tiem in {dir} (or beside tiephoid.exe), then Transcribe again"));
+            return Err(format!("No speech model yet: put a speech.tiem in {}, then Transcribe again", models_where()));
         }
         let mut clips = Vec::new();
         // Freeze frames are silent; sped-up clips are heard at their natural pace;
@@ -1567,7 +1573,7 @@ impl CaptionsWindow {
                 Ok(m) | Err(m) => m,
             });
         }
-        ui.tip(auto, if have { "Listens to the channels marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet." } else { "Needs Tiephoid's speech model: put a speech.tiem in the settings folder (%APPDATA%\\Tiephoid on Windows) or beside tiephoid.exe. None is installed yet." });
+        ui.tip(auto, if have { "Listens to the channels marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet." } else { "Needs Tiephoid's speech model: put a speech.tiem in the models folder beside tiephoid.exe (Preferences > Training shows where). None is there yet." });
         if ed.captions.is_empty() {
             ui.c.fill_round_rect(cr, 4 * s, with_alpha(th.button, 110));
             ui.text_center(cr, clear, th.text_faint);

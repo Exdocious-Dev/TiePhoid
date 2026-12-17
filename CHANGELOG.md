@@ -4,7 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Added:** voice training in the program (Preferences > Training > Train): it learns your voice from your confirmed material (project captions added to the training list, and recordings added from files), on the graphics card when it can. About one line in six is set aside to check it; the result is used only if it gets more of those lines right, otherwise nothing changes. It can be stopped and continued, and you can keep editing meanwhile. The standard model is never changed: "Use the standard model" goes back in one click, and "Use my model" again.
+- **Added:** voice training in the program (Preferences > Training > Train): it learns your voice from your confirmed material (project captions added to the training list, and recordings added from files), starting from any model you pick, on the graphics card when it can. About one line in six is set aside to check it; only a better result is saved, as a new version beside the model it started from ("My voice v1", then "v2"...), and no model file is ever written over. It can be stopped and continued, and you can keep editing meanwhile.
+- **Added:** pick the transcription model (Preferences > Training, or Captions & Words): every model in the models folder beside the program (C:\Program Files\Exdocious\Tiephoid\models for an install for everyone), Standard or any trained version. A picked model that is gone or can't be read falls back to Standard. Models in the settings folder move there; setting the folder up once (one Windows prompt) makes it yours only, so your voice models stay private.
 - **Added:** Browse buttons on Preferences > Training for the recording and its transcription (the .srt / .vtt beside a recording is filled in by itself).
 - **Fixed:** the window to pick a file from Export was darkened and hard to read. Esc now closes that window only.
 

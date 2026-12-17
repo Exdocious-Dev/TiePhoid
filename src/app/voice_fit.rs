@@ -1,11 +1,14 @@
-//! Training the speech model on the user's own confirmed speech (Preferences > Training).
+//! Speech models (Preferences > Training): which one transcribes, and training new
+//! versions on the user's own confirmed speech.
 //!
-//! The run starts from the standard model, learns from every `*.tielist` in the
-//! training folder and checks itself on lines it never trains on (about one in
-//! six, picked the same way every time). The result becomes the personal model
-//! (`speech-mine.tiem` in the settings folder) only when it gets more of those
-//! lines right than the model in use; otherwise nothing changes. The standard
-//! model is never written to. Switching back is a rename (`speech-mine.off.tiem`).
+//! Every model is a `.tiem` file in the models folder beside the program
+//! (`C:\Program Files\Exdocious\Tiephoid\models` for an install for everyone); any
+//! of them can be picked. `speech.tiem` there is the Standard one. A run starts
+//! from the model picked, learns from every `*.tielist` in the training folder and
+//! checks itself on lines it never trains on (about one in six, the same each
+//! run). Only when it gets more of those right than the model it started from is
+//! it saved, as a new version beside it ("My voice v1", then "v2"...): no model
+//! file is ever written over.
 //!
 //! The run itself is a second copy of Tiephoid (`tiephoid --train-voice`), so a
 //! failure there can never take the editor and its project down with it. It
@@ -29,89 +32,184 @@ const WARMUP: usize = 20;
 /// Each line is seen about this many times in a short run.
 const SEEN: usize = 20;
 
-const MINE: &str = "speech-mine.tiem";
+/// The Standard model's file name.
+pub const STANDARD: &str = "speech.tiem";
+/// What versions trained from the Standard model are called.
+const FIRST_NAME: &str = "My voice";
 const CHECKPOINT: &str = "fit-checkpoint.tiem";
 const STATE: &str = "fit-state.txt";
 
-/// The standard model: the settings folder's `speech.tiem`, then the one beside tiephoid.exe.
-pub fn base_model_in(settings: Option<&Path>) -> Option<PathBuf> {
+/// The model picked in Preferences (a file name in the models folder; empty: Standard).
+static PICK: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_pick(file: &str) {
+    if let Ok(mut p) = PICK.lock() {
+        *p = file.to_string();
+    }
+}
+
+pub fn pick() -> String {
+    PICK.lock().map(|p| p.clone()).unwrap_or_default()
+}
+
+/// The models folder: beside the program (tests: a folder of their own).
+pub fn models_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    {
+        Some(super::prefs::test_dir("models"))
+    }
+    #[cfg(not(test))]
+    {
+        std::env::current_exe().ok().and_then(|e| e.parent().map(crate::platform::install::models_dir_beside))
+    }
+}
+
+/// A model that can be picked.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ModelFile {
+    pub file: String,
+    pub name: String,
+}
+
+/// What a model file is called on screen.
+pub fn display_name(file: &str) -> String {
+    if file.is_empty() || file.eq_ignore_ascii_case(STANDARD) {
+        "Standard".into()
+    } else {
+        file.strip_suffix(".tiem").unwrap_or(file).to_string()
+    }
+}
+
+/// "My voice v3" -> ("My voice", Some(3)).
+fn split_version(stem: &str) -> (&str, Option<u32>) {
+    if let Some((a, b)) = stem.rsplit_once(" v") {
+        if let Ok(n) = b.parse::<u32>() {
+            return (a, Some(n));
+        }
+    }
+    (stem, None)
+}
+
+/// The models in `dir`: Standard first, then by name (versions in number order).
+pub fn list_models(dir: &Path) -> Vec<ModelFile> {
+    let mut v: Vec<ModelFile> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().to_str().map(str::to_string))
+                .filter(|f| f.to_ascii_lowercase().ends_with(".tiem"))
+                .map(|f| ModelFile { name: display_name(&f), file: f })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort_by(|a, b| {
+        let std_a = !a.file.eq_ignore_ascii_case(STANDARD);
+        let std_b = !b.file.eq_ignore_ascii_case(STANDARD);
+        let (na, va) = split_version(&a.name);
+        let (nb, vb) = split_version(&b.name);
+        (std_a, na.to_lowercase(), va).cmp(&(std_b, nb.to_lowercase(), vb))
+    });
+    v
+}
+
+/// The model file for `pick`: the one picked when it is there, else the Standard one
+/// (models folder, then where it used to be: the settings folder, beside the program).
+pub fn resolve(models: Option<&Path>, settings: Option<&Path>, pick: &str) -> Option<PathBuf> {
     let mut c = Vec::new();
+    if let Some(m) = models {
+        if !pick.is_empty() && !pick.contains(['/', '\\']) {
+            c.push(m.join(pick));
+        }
+        c.push(m.join(STANDARD));
+    }
     if let Some(d) = settings {
-        c.push(d.join("speech.tiem"));
+        c.push(d.join(STANDARD));
     }
     if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
-        c.push(d.join("speech.tiem"));
+        c.push(d.join(STANDARD));
     }
-    c.into_iter().find(|p| p.exists())
+    c.into_iter().find(|p| p.is_file())
 }
 
-/// The model in use: the personal one when it is switched on, else the standard one.
-pub fn model_in(settings: Option<&Path>) -> Option<PathBuf> {
-    settings.map(|d| d.join(MINE)).filter(|p| p.exists()).or_else(|| base_model_in(settings))
+/// The model transcription uses now.
+pub fn model_in_use() -> Option<PathBuf> {
+    resolve(models_dir().as_deref(), super::prefs::config_dir().as_deref(), &pick())
 }
 
-/// `speech-mine.tiem` -> `speech-mine.<tag>.tiem`.
-fn sibling(p: &Path, tag: &str) -> PathBuf {
-    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("speech-mine");
-    p.with_file_name(format!("{stem}.{tag}.tiem"))
+/// The Standard model (when the one picked can't be read).
+pub fn standard_model() -> Option<PathBuf> {
+    resolve(models_dir().as_deref(), super::prefs::config_dir().as_deref(), "")
 }
 
-/// The personal model in a settings folder.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Mine {
-    None,
-    On,
-    Off,
+/// The file name of the next version trained from `from`: "My voice v1" from the
+/// Standard model, "My voice v3" from "My voice v2" (one more than any there).
+pub fn next_version(dir: &Path, from: &str) -> String {
+    let stem = from.strip_suffix(".tiem").unwrap_or(from);
+    let base = if from.is_empty() || from.eq_ignore_ascii_case(STANDARD) { FIRST_NAME } else { split_version(stem).0 };
+    let top = list_models(dir).iter().filter_map(|m| match split_version(&m.name) {
+        (b, Some(n)) if b.eq_ignore_ascii_case(base) => Some(n),
+        _ => None,
+    }).max().unwrap_or(0);
+    format!("{base} v{}.tiem", top + 1)
 }
 
-pub fn mine_state(settings: &Path) -> Mine {
-    let p = settings.join(MINE);
-    if p.exists() {
-        Mine::On
-    } else if sibling(&p, "off").exists() {
-        Mine::Off
-    } else {
-        Mine::None
+/// New files can be put in `dir` (made when missing).
+pub fn writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
     }
+    let probe = dir.join(".tiephoid-write-check");
+    let ok = std::fs::write(&probe, b"").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
 }
 
-/// Use the personal model (`on`) or the standard one: one rename either way.
-pub fn switch_mine(settings: &Path, on: bool) -> Result<(), String> {
-    let p = settings.join(MINE);
-    let off = sibling(&p, "off");
-    let (from, to) = if on { (&off, &p) } else { (&p, &off) };
-    if !from.exists() {
-        return Ok(());
+/// Models left in the settings folder move to the models folder (once it can be
+/// written to). A file with the same name and size there already: the extra copy
+/// goes; a different one keeps both ("name (moved).tiem"). Returns how many moved.
+pub fn gather_models(settings: &Path, models: &Path) -> usize {
+    let Ok(rd) = std::fs::read_dir(settings) else { return 0 };
+    let found: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && p.extension().is_some_and(|x| x.eq_ignore_ascii_case("tiem"))).collect();
+    if found.is_empty() || !writable(models) {
+        return 0;
     }
-    if to.exists() {
-        std::fs::remove_file(to).map_err(|e| e.to_string())?;
+    let mut n = 0;
+    for from in found {
+        let Some(name) = from.file_name().and_then(|f| f.to_str()).map(str::to_string) else { continue };
+        let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
+        let mut to = models.join(&name);
+        if to.exists() {
+            if len(&to) == len(&from) {
+                let _ = std::fs::remove_file(&from);
+                continue;
+            }
+            to = models.join(format!("{} (moved).tiem", name.trim_end_matches(".tiem")));
+            if to.exists() {
+                continue;
+            }
+        }
+        // Same drive: a rename. Otherwise copied, checked, and only then removed.
+        if std::fs::rename(&from, &to).is_err() {
+            if std::fs::copy(&from, &to).is_ok() && len(&to) == len(&from) {
+                let _ = std::fs::remove_file(&from);
+            } else {
+                let _ = std::fs::remove_file(&to);
+                continue;
+            }
+        }
+        n += 1;
     }
-    std::fs::rename(from, to).map_err(|e| e.to_string())
-}
-
-/// The new personal model goes in; the one it replaces (on or off) is kept as `.prev`.
-fn install(model: &Model, out: &Path) -> Result<(), String> {
-    let prev = sibling(out, "prev");
-    let off = sibling(out, "off");
-    let old = if out.exists() { Some(out) } else if off.exists() { Some(off.as_path()) } else { None };
-    if let Some(old) = old {
-        let _ = std::fs::remove_file(&prev);
-        std::fs::rename(old, &prev).map_err(|e| e.to_string())?;
-    }
-    let _ = std::fs::remove_file(&off);
-    model.save(out).map_err(|e| e.to_string())
+    n
 }
 
 /// What a run needs to know.
 pub struct FitOpts {
     /// The training folder (the lists; the stopped run is kept here too).
     pub dir: PathBuf,
-    /// The model it starts from (the standard one).
-    pub base: PathBuf,
-    /// The model in use now, which the result has to beat.
-    pub current: PathBuf,
-    /// Where the personal model goes.
-    pub out: PathBuf,
+    /// The model it starts from, which the result has to beat (never written to).
+    pub start: PathBuf,
+    /// Where the new version goes.
+    pub models: PathBuf,
     pub cpu: bool,
     /// Start again even when a stopped run could carry on.
     pub fresh: bool,
@@ -129,7 +227,8 @@ pub enum Event {
 /// How a run ended. Error rates are (letters wrong, words wrong), 0..1.
 #[derive(Debug, PartialEq)]
 pub enum Fit {
-    Kept { before: (f64, f64), after: (f64, f64), lines: usize, held: usize },
+    /// Saved as `file` in the models folder.
+    Kept { before: (f64, f64), after: (f64, f64), lines: usize, held: usize, file: String },
     NotBetter { before: (f64, f64), after: (f64, f64), lines: usize, held: usize },
     Stopped { done: usize, total: usize },
 }
@@ -252,7 +351,7 @@ pub fn fit(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event)) -> 
     if train.is_empty() || held.is_empty() {
         return Err("Every line is set aside for checking; add more material.".into());
     }
-    let print = fingerprint(&lists, &o.base);
+    let print = fingerprint(&lists, &o.start);
     let total_new = (train.len() * SEEN).div_ceil(BATCH).max(40).min(o.max_steps.max(1));
     // Carry on from a stopped run when nothing changed since.
     let mut start = 0;
@@ -271,13 +370,14 @@ pub fn fit(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event)) -> 
             say(Event::Note(format!("Carrying on from step {start} of {total}.")));
         }
     }
-    let current = Model::load(&o.current).map_err(|e| format!("the model in use: {e}"))?;
-    say(Event::Note(format!("Checking the model in use on {} line(s) set aside...", held.len())));
+    let start_name = o.start.file_name().and_then(|f| f.to_str()).unwrap_or(STANDARD).to_string();
+    let current = Model::load(&o.start).map_err(|e| format!("{}: {e}", display_name(&start_name)))?;
+    say(Event::Note(format!("Checking {} on {} line(s) set aside...", display_name(&start_name), held.len())));
     let before = error_rates(&current, &held);
     drop(current);
     let mut model = match model {
         Some(m) => m,
-        None => Model::load(&o.base).map_err(|e| format!("the standard model: {e}"))?,
+        None => Model::load(&o.start).map_err(|e| format!("{}: {e}", display_name(&start_name)))?,
     };
     let mut adam = Adam::new(&model);
     let mut gpu = if o.cpu {
@@ -337,29 +437,45 @@ pub fn fit(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event)) -> 
     say(Event::Note("Checking the result on the lines set aside...".into()));
     let after = error_rates(&model, &held);
     clear_state(&o.dir);
-    let better = after.1 < before.1 || (after.1 == before.1 && after.0 < before.0);
     let (lines, held) = (train.len(), held.len());
-    if better {
-        install(&model, &o.out)?;
-        Ok(Fit::Kept { before, after, lines, held })
+    if better(before, after) {
+        let file = save_version(&model, &o.models, &start_name)?;
+        Ok(Fit::Kept { before, after, lines, held, file })
     } else {
         Ok(Fit::NotBetter { before, after, lines, held })
     }
+}
+
+/// Fewer words wrong on the lines set aside (fewer letters wrong on a tie).
+fn better(before: (f64, f64), after: (f64, f64)) -> bool {
+    after.1 < before.1 || (after.1 == before.1 && after.0 < before.0)
+}
+
+/// `model` saved as the next version after `from` in `models`: a new file, never over another.
+fn save_version(model: &Model, models: &Path, from: &str) -> Result<String, String> {
+    let file = next_version(models, from);
+    let path = models.join(&file);
+    if path.exists() {
+        return Err(format!("{file} is there already; nothing was written over"));
+    }
+    model.save(&path).map_err(|e| format!("could not save {file}: {e}"))?;
+    Ok(file)
 }
 
 /// The words for a finished run.
 pub fn describe(f: &Fit) -> String {
     let pc = |v: f64| format!("{:.1}%", v * 100.0);
     match f {
-        Fit::Kept { before, after, lines, held } => format!(
-            "Better: on {held} line(s) it never trained on, words wrong went from {} to {} (letters {} to {}). Your model is in use now (learned from {lines} line(s)).",
+        Fit::Kept { before, after, lines, held, file } => format!(
+            "Better: on {held} line(s) it never trained on, words wrong went from {} to {} (letters {} to {}). Saved as \"{}\" (learned from {lines} line(s)); the model it started from is unchanged.",
             pc(before.1),
             pc(after.1),
             pc(before.0),
-            pc(after.0)
+            pc(after.0),
+            display_name(file)
         ),
         Fit::NotBetter { before, after, held, .. } => format!(
-            "Not better: on {held} line(s) it never trained on, words wrong {} before, {} after. Nothing changed; more confirmed material usually helps.",
+            "Not better: on {held} line(s) it never trained on, words wrong {} before, {} after. Nothing was saved; more confirmed material usually helps.",
             pc(before.1),
             pc(after.1)
         ),
@@ -369,17 +485,21 @@ pub fn describe(f: &Fit) -> String {
 
 // ----- the run as its own process --------------------------------------------
 
-/// `tiephoid --train-voice [--dir <settings folder>] [--cpu] [--fresh] [--steps N]`.
-/// Prints one line per event (`note ...`, `step done total loss`, then `kept` /
-/// `notbetter` / `stopped` / `error` with the words). Stops when its input says
-/// `stop` or closes.
+/// `tiephoid --train-voice [--from <model file>] [--models <folder>] [--dir <settings folder>]
+/// [--cpu] [--fresh] [--steps N]`. Prints one line per event (`note ...`, `step done total
+/// loss`, then `kept <file>\t<words>` / `notbetter` / `stopped` / `error` with the words).
+/// Stops when its input says `stop` or closes.
 pub fn cli(args: &[String]) -> i32 {
     let mut settings = super::prefs::config_dir();
+    let mut models = models_dir();
+    let mut from = String::new();
     let (mut cpu, mut fresh, mut steps) = (false, false, MAX_STEPS);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--dir" => settings = it.next().map(PathBuf::from),
+            "--models" => models = it.next().map(PathBuf::from),
+            "--from" => from = it.next().cloned().unwrap_or_default(),
             "--cpu" => cpu = true,
             "--fresh" => fresh = true,
             "--steps" => steps = it.next().and_then(|v| v.parse().ok()).unwrap_or(MAX_STEPS),
@@ -396,12 +516,19 @@ pub fn cli(args: &[String]) -> i32 {
         line("error No settings folder.");
         return 1;
     };
-    let Some(base) = base_model_in(Some(&settings)) else {
+    let Some(models) = models.filter(|m| writable(m)) else {
+        line("error The models folder can't be written to yet: set it up on Preferences > Training first.");
+        return 1;
+    };
+    let Some(start) = resolve(Some(&models), Some(&settings), &from) else {
         line("error No speech model to start from (speech.tiem).");
         return 1;
     };
-    let current = model_in(Some(&settings)).unwrap_or_else(|| base.clone());
-    let o = FitOpts { dir: settings.join("training"), base, current, out: settings.join(MINE), cpu, fresh, min_pieces: MIN_PIECES, min_secs: MIN_SECS, max_steps: steps };
+    if !from.is_empty() && start.file_name().and_then(|f| f.to_str()) != Some(from.as_str()) {
+        line(&format!("error {} is not in the models folder any more; pick another to start from.", display_name(&from)));
+        return 1;
+    }
+    let o = FitOpts { dir: settings.join("training"), start, models, cpu, fresh, min_pieces: MIN_PIECES, min_secs: MIN_SECS, max_steps: steps };
     let stop = Arc::new(AtomicBool::new(false));
     {
         let stop = stop.clone();
@@ -425,12 +552,12 @@ pub fn cli(args: &[String]) -> i32 {
     });
     match r {
         Ok(f) => {
-            let tag = match f {
-                Fit::Kept { .. } => "kept",
-                Fit::NotBetter { .. } => "notbetter",
-                Fit::Stopped { .. } => "stopped",
+            let tag = match &f {
+                Fit::Kept { file, .. } => format!("kept {file}\t"),
+                Fit::NotBetter { .. } => "notbetter ".into(),
+                Fit::Stopped { .. } => "stopped ".into(),
             };
-            line(&format!("{tag} {}", describe(&f)));
+            line(&format!("{tag}{}", describe(&f)));
             0
         }
         Err(e) => {
@@ -450,7 +577,21 @@ pub struct Job {
     pub note: String,
     /// The last line: (finished well, words).
     pub end: Option<(bool, String)>,
+    /// The new version a run saved (file name in the models folder).
+    pub new_model: Option<String>,
     stop_at: Option<std::time::Instant>,
+}
+
+/// A run's last line: (finished well, words, the new version's file).
+fn parse_end(l: &str) -> Option<(bool, String, Option<String>)> {
+    if let Some(r) = l.strip_prefix("error ") {
+        return Some((false, r.into(), None));
+    }
+    if let Some(r) = l.strip_prefix("kept ") {
+        let (file, words) = r.split_once('\t').unwrap_or(("", r));
+        return Some((true, words.into(), Some(file.to_string()).filter(|f| !f.is_empty())));
+    }
+    ["notbetter ", "stopped "].iter().find_map(|p| l.strip_prefix(p)).map(|r| (true, r.into(), None))
 }
 
 static JOB: Mutex<Option<Job>> = Mutex::new(None);
@@ -463,10 +604,12 @@ pub struct Status {
     pub total: usize,
     pub note: String,
     pub end: Option<(bool, String)>,
+    pub new_model: Option<String>,
 }
 
-/// Start a run (`fresh`: drop a stopped one). Only ever when the user presses Train.
-pub fn start(fresh: bool) -> Result<(), String> {
+/// Start a run from the model `from` (a file in the models folder; empty: Standard),
+/// `fresh`: dropping a stopped one. Only ever when the user presses Train.
+pub fn start(from: &str, fresh: bool) -> Result<(), String> {
     // (Tests never start a second process.)
     if cfg!(test) {
         return Err("Training is not started from tests.".into());
@@ -478,6 +621,9 @@ pub fn start(fresh: bool) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("--train-voice");
+    if !from.is_empty() {
+        cmd.arg("--from").arg(from);
+    }
     if fresh {
         cmd.arg("--fresh");
     }
@@ -498,7 +644,7 @@ pub fn start(fresh: bool) -> Result<(), String> {
             }
         }
     });
-    *g = Some(Job { child, input, rx, done: 0, total: 0, note: "Starting...".into(), end: None, stop_at: None });
+    *g = Some(Job { child, input, rx, done: 0, total: 0, note: "Starting...".into(), end: None, new_model: None, stop_at: None });
     Ok(())
 }
 
@@ -530,9 +676,12 @@ pub fn status() -> Option<Status> {
                     j.note = format!("Learning: step {d} of {t}");
                 }
             }
-            "kept" | "notbetter" | "stopped" => j.end = Some((true, rest.to_string())),
-            "error" => j.end = Some((false, rest.to_string())),
-            _ => {}
+            _ => {
+                if let Some((ok, words, file)) = parse_end(&l) {
+                    j.end = Some((ok, words));
+                    j.new_model = file;
+                }
+            }
         }
     }
     if j.end.is_none() {
@@ -540,25 +689,24 @@ pub fn status() -> Option<Status> {
             Ok(Some(_)) => {
                 // (Its last lines may still be on the way.)
                 while let Ok(l) = j.rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                    if let Some(r) = l.strip_prefix("error ") {
-                        j.end = Some((false, r.into()));
-                    } else if let Some((_, r)) = ["kept ", "notbetter ", "stopped "].iter().find_map(|p| l.strip_prefix(p).map(|r| (p, r))) {
-                        j.end = Some((true, r.into()));
+                    if let Some((ok, words, file)) = parse_end(&l) {
+                        j.end = Some((ok, words));
+                        j.new_model = file;
                     }
                 }
                 if j.end.is_none() {
-                    j.end = Some((false, "The training stopped unexpectedly; the model in use stays.".into()));
+                    j.end = Some((false, "The training stopped unexpectedly; nothing was saved.".into()));
                 }
             }
             Ok(None) if j.stop_at.is_some_and(|t| t.elapsed().as_secs() > 60) => {
                 let _ = j.child.kill();
                 let _ = j.child.wait();
-                j.end = Some((false, "The training did not stop in time and was ended; the model in use stays.".into()));
+                j.end = Some((false, "The training did not stop in time and was ended; nothing was saved.".into()));
             }
             _ => {}
         }
     }
-    Some(Status { running: j.end.is_none(), stopping: j.stop_at.is_some() && j.end.is_none(), done: j.done, total: j.total, note: j.note.clone(), end: j.end.clone() })
+    Some(Status { running: j.end.is_none(), stopping: j.stop_at.is_some() && j.end.is_none(), done: j.done, total: j.total, note: j.note.clone(), end: j.end.clone(), new_model: j.new_model.clone() })
 }
 
 /// A run is going (the window keeps drawing to show it).
@@ -583,12 +731,14 @@ mod tests {
         super::super::speech_prep::write_wav_mono_16k(path, &pcm).unwrap();
     }
 
-    /// A training folder with `n` lines of 3 s each, and a tiny model as the standard one.
+    /// A training folder with `n` lines of 3 s each, and a tiny model as the Standard one.
     fn setup(name: &str, n: usize) -> (PathBuf, FitOpts) {
         let root = std::env::temp_dir().join(format!("tiephoid-fit-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("training");
+        let models = root.join("models");
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
         let wav = root.join("voice.wav");
         tone_wav(&wav, 3.0 * n as f32 + 1.0, 220.0);
         let words = ["hello there", "this is a test", "one more line", "the cat sat", "we go home", "good morning all", "nice and slow", "red green blue"];
@@ -597,10 +747,14 @@ mod tests {
             list += &format!("{}\t-1\t{}\t{}\t0\t{}\n", wav.display(), i as f64 * 3.0, i as f64 * 3.0 + 2.9, words[i % words.len()]);
         }
         std::fs::write(dir.join("from-files.tielist"), list).unwrap();
-        let base = root.join("speech.tiem");
-        Model::new(16, 1).save(&base).unwrap();
-        let o = FitOpts { dir, base: base.clone(), current: base, out: root.join(MINE), cpu: true, fresh: false, min_pieces: 4, min_secs: 5.0, max_steps: 6 };
+        let start = models.join(STANDARD);
+        Model::new(16, 1).save(&start).unwrap();
+        let o = FitOpts { dir, start, models, cpu: true, fresh: false, min_pieces: 4, min_secs: 5.0, max_steps: 6 };
         (root, o)
+    }
+
+    fn bytes(p: &Path) -> Vec<u8> {
+        std::fs::read(p).unwrap()
     }
 
     #[test]
@@ -609,7 +763,7 @@ mod tests {
         o.min_pieces = 6;
         let e = fit(&o, &|| false, &mut |_| {}).unwrap_err();
         assert!(e.contains("Too little"), "{e}");
-        assert!(!o.out.exists());
+        assert_eq!(list_models(&o.models).len(), 1);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -627,6 +781,7 @@ mod tests {
     #[test]
     fn a_run_stops_carries_on_and_keeps_only_a_better_model() {
         let (root, o) = setup("run", 8);
+        let original = bytes(&o.start);
         // Stopped after two steps: the place is kept.
         let calls = std::cell::Cell::new(0);
         let r = fit(&o, &|| {
@@ -648,15 +803,16 @@ mod tests {
         assert_eq!(first, Some(3));
         assert_eq!(stopped_run(&o.dir), None);
         match r {
-            Fit::Kept { before, after, .. } => {
+            Fit::Kept { before, after, file, .. } => {
                 assert!(after.1 < before.1 || after.0 < before.0);
-                assert!(o.out.exists());
+                assert_eq!(file, "My voice v1.tiem");
+                assert!(Model::load(&o.models.join(&file)).is_ok());
             }
-            Fit::NotBetter { .. } => assert!(!o.out.exists(), "a model that is not better is not put in"),
+            Fit::NotBetter { .. } => assert_eq!(list_models(&o.models).len(), 1, "a model that is not better is not saved"),
             f => panic!("{f:?}"),
         }
-        // The standard model is never written to.
-        assert!(Model::load(&o.base).is_ok());
+        // The model it started from is never written to.
+        assert_eq!(bytes(&o.start), original);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -683,27 +839,79 @@ mod tests {
     }
 
     #[test]
-    fn the_personal_model_switches_off_and_on_and_keeps_the_last_one() {
-        let root = std::env::temp_dir().join(format!("tiephoid-fit-switch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        Model::new(8, 1).save(&root.join("speech.tiem")).unwrap();
-        assert_eq!(mine_state(&root), Mine::None);
-        assert_eq!(model_in(Some(&root)), Some(root.join("speech.tiem")));
-        install(&Model::new(8, 1), &root.join(MINE)).unwrap();
-        assert_eq!(mine_state(&root), Mine::On);
-        assert_eq!(model_in(Some(&root)), Some(root.join(MINE)));
-        switch_mine(&root, false).unwrap();
-        assert_eq!(mine_state(&root), Mine::Off);
-        assert_eq!(model_in(Some(&root)), Some(root.join("speech.tiem")));
-        // A new one while the old one is off: the old one becomes the previous one.
-        install(&Model::new(8, 1), &root.join(MINE)).unwrap();
-        assert_eq!(mine_state(&root), Mine::On);
-        assert!(root.join("speech-mine.prev.tiem").exists());
-        assert!(!root.join("speech-mine.off.tiem").exists());
-        switch_mine(&root, false).unwrap();
-        switch_mine(&root, true).unwrap();
-        assert_eq!(mine_state(&root), Mine::On);
+    fn a_better_result_is_a_new_version_and_nothing_is_written_over() {
+        assert!(better((0.3, 0.5), (0.4, 0.4)), "fewer words wrong");
+        assert!(better((0.3, 0.5), (0.2, 0.5)), "same words, fewer letters");
+        assert!(!better((0.3, 0.5), (0.3, 0.5)), "the same is not better");
+        assert!(!better((0.3, 0.5), (0.1, 0.6)), "more words wrong");
+        let (root, o) = setup("version", 8);
+        let original = bytes(&o.start);
+        let v1 = save_version(&Model::new(16, 1), &o.models, STANDARD).unwrap();
+        assert_eq!(v1, "My voice v1.tiem");
+        let v1_bytes = bytes(&o.models.join(&v1));
+        // Stepping up from v1 makes v2; v1 and the Standard one stay as they were.
+        let v2 = save_version(&Model::new(8, 1), &o.models, &v1).unwrap();
+        assert_eq!(v2, "My voice v2.tiem");
+        assert_eq!(bytes(&o.models.join(&v1)), v1_bytes);
+        assert_eq!(bytes(&o.start), original);
+        // From v1 again later: v3 (the next free number), never over v2.
+        assert_eq!(save_version(&Model::new(8, 1), &o.models, &v1).unwrap(), "My voice v3.tiem");
+        assert!(Model::load(&o.models.join("My voice v3.tiem")).is_ok());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn models_are_listed_named_and_picked_with_the_standard_one_as_fallback() {
+        let root = std::env::temp_dir().join(format!("tiephoid-fit-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let models = root.join("models");
+        std::fs::create_dir_all(&models).unwrap();
+        for f in ["My voice v10.tiem", "My voice v2.tiem", STANDARD, "Older.tiem", "notes.txt"] {
+            std::fs::write(models.join(f), b"x").unwrap();
+        }
+        let names: Vec<String> = list_models(&models).into_iter().map(|m| m.name).collect();
+        assert_eq!(names, ["Standard", "My voice v2", "My voice v10", "Older"]);
+        assert_eq!(next_version(&models, STANDARD), "My voice v11.tiem");
+        assert_eq!(next_version(&models, "My voice v2.tiem"), "My voice v11.tiem");
+        assert_eq!(next_version(&models, "Older.tiem"), "Older v1.tiem");
+        assert_eq!(resolve(Some(&models), None, "Older.tiem"), Some(models.join("Older.tiem")));
+        // Missing, or a path instead of a name: the Standard one.
+        assert_eq!(resolve(Some(&models), None, "Gone.tiem"), Some(models.join(STANDARD)));
+        assert_eq!(resolve(Some(&models), None, "..\\x.tiem"), Some(models.join(STANDARD)));
+        assert_eq!(resolve(Some(&models), None, ""), Some(models.join(STANDARD)));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn models_in_the_settings_folder_move_to_the_models_folder() {
+        let root = std::env::temp_dir().join(format!("tiephoid-fit-gather-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (settings, models) = (root.join("settings"), root.join("models"));
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::write(settings.join(STANDARD), b"standard").unwrap();
+        std::fs::write(settings.join("own.tiem"), b"own").unwrap();
+        std::fs::write(settings.join("same.tiem"), b"same").unwrap();
+        std::fs::write(models.join("same.tiem"), b"SAME").unwrap();
+        std::fs::write(settings.join("other.tiem"), b"one").unwrap();
+        std::fs::write(models.join("other.tiem"), b"different").unwrap();
+        std::fs::write(settings.join("preferences.tiepref"), b"keep").unwrap();
+        assert_eq!(gather_models(&settings, &models), 3);
+        assert_eq!(std::fs::read(models.join(STANDARD)).unwrap(), b"standard");
+        assert_eq!(std::fs::read(models.join("own.tiem")).unwrap(), b"own");
+        assert_eq!(std::fs::read(models.join("same.tiem")).unwrap(), b"SAME");
+        assert_eq!(std::fs::read(models.join("other.tiem")).unwrap(), b"different");
+        assert_eq!(std::fs::read(models.join("other (moved).tiem")).unwrap(), b"one");
+        assert!(settings.join("preferences.tiepref").exists());
+        assert!(!std::fs::read_dir(&settings).unwrap().flatten().any(|e| e.path().extension().is_some_and(|x| x == "tiem")));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_runs_last_line_is_read() {
+        assert_eq!(parse_end("kept My voice v1.tiem\tBetter."), Some((true, "Better.".into(), Some("My voice v1.tiem".into()))));
+        assert_eq!(parse_end("notbetter Not better."), Some((true, "Not better.".into(), None)));
+        assert_eq!(parse_end("error Oops"), Some((false, "Oops".into(), None)));
+        assert_eq!(parse_end("step 1 2 3"), None);
     }
 }

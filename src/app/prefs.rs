@@ -594,6 +594,8 @@ pub struct Prefs {
     pub voice_people: Vec<VoicePerson>,
     /// Channel label → person id (e.g. "Microphone" and "Mic 1" → same person).
     pub voice_channels: Vec<(String, String)>,
+    /// The speech model transcription uses: a file in the models folder (empty: Standard).
+    pub speech_model: String,
     // Keyboard
     pub keys: Keymap,
 }
@@ -674,6 +676,7 @@ impl Default for Prefs {
             retake_phrases: super::captions::WordLists::default().retake,
             filler_words: super::captions::WordLists::default().filler,
             voice_people: Vec::new(),
+            speech_model: String::new(),
             voice_channels: Vec::new(),
             keys: Keymap::default(),
         }
@@ -886,6 +889,7 @@ impl Prefs {
                 "words.filler" => p.filler_words = word_list(v),
                 // (Cut fillers no longer cuts pauses: an old setting is ignored.)
                 "words.pause" => {}
+                "voice.model" => p.speech_model = v.to_string(),
                 "voice.person" => {
                     // id|name|language
                     let parts: Vec<&str> = v.splitn(3, '|').collect();
@@ -1017,6 +1021,7 @@ impl Prefs {
         for (c, id) in &self.voice_channels {
             kv("voice.channel", format!("{c}|{id}"));
         }
+        kv("voice.model", self.speech_model.clone());
         kv("keys.layout", "2".into());
         for (cmd, combos) in &self.keys.binds {
             let list: Vec<String> = combos.iter().map(|c| c.file_label()).collect();
@@ -1107,9 +1112,11 @@ mod tests {
         p.voice_people.push(VoicePerson { id: "p2".into(), name: "Bob".into(), language: "en".into() });
         p.voice_channels.push(("Microphone".into(), "p1".into()));
         p.voice_channels.push(("Mic 1".into(), "p1".into()));
+        p.speech_model = "My voice v2.tiem".into();
         let back = Prefs::from_text(&p.to_text());
         assert_eq!(back.voice_people, p.voice_people);
         assert_eq!(back.voice_channels, p.voice_channels);
+        assert_eq!(back.speech_model, p.speech_model);
     }
 
     #[test]

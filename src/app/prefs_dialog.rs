@@ -43,8 +43,12 @@ pub struct PrefsDialog {
     train_mins: Option<f64>,
     /// Asks the editor for its file window: 0 the recording, 1 its transcription.
     pub browse: Option<u8>,
-    /// The personal model and a stopped run (read when the page opens and when a run ends).
-    fit_info: Option<(super::voice_fit::Mine, Option<(usize, usize)>)>,
+    /// The models folder as last read (when the page opens, a run ends, or it is set up).
+    models: Option<ModelsSeen>,
+    /// The model a run starts from (None: the one picked for transcription).
+    train_from: Option<String>,
+    /// The models folder's set-up was asked for (Windows permission prompt) at this time.
+    setup_asked: Option<std::time::Instant>,
     /// A run was going last frame (its end refreshes `fit_info`).
     fit_was_running: bool,
     /// Last message from the model switch.
@@ -66,6 +70,16 @@ pub struct PrefsDialog {
     content_h: i32,
     /// "Delete all" proxies was pressed (the editor stops using them).
     pub proxies_cleared: bool,
+}
+
+/// The models folder as the Training page last read it.
+struct ModelsSeen {
+    dir: Option<std::path::PathBuf>,
+    list: Vec<super::voice_fit::ModelFile>,
+    writable: bool,
+    /// A stopped run: (steps done, steps in all).
+    stopped: Option<(usize, usize)>,
+    read: std::time::Instant,
 }
 
 pub enum PrefsResult {
@@ -104,7 +118,9 @@ impl PrefsDialog {
             train_job: None,
             train_mins: None,
             browse: None,
-            fit_info: None,
+            models: None,
+            train_from: None,
+            setup_asked: None,
             fit_was_running: false,
             fit_note: None,
             tracks_field: {
@@ -974,7 +990,7 @@ impl PrefsDialog {
     /// Open on the Keyboard page (Help > Keyboard Shortcuts).
     /// A recording is being checked (Training page): the window must keep drawing.
     pub fn checking(&self) -> bool {
-        self.train_job.is_some() || super::voice_fit::running()
+        self.train_job.is_some() || super::voice_fit::running() || self.setup_asked.is_some()
     }
 
     /// A file picked in the editor's file window for the Training page.
@@ -992,7 +1008,7 @@ impl PrefsDialog {
     pub fn set_page(&mut self, page: usize) {
         self.page = page.min(PAGES.len() - 1);
         self.train_mins = None;
-        self.fit_info = None;
+        self.models = None;
         self.scroll = 0;
     }
 
@@ -1012,6 +1028,7 @@ impl PrefsDialog {
             th.text_faint,
         );
         *y += 3 * ui.m.text_h() + 12 * s;
+        self.model_picker(ui, r, y);
         if let Some(r) = self.train_job.as_ref().and_then(|j| match j.try_recv() {
             Ok(r) => Some(r),
             Err(std::sync::mpsc::TryRecvError::Empty) => None,
@@ -1115,32 +1132,141 @@ impl PrefsDialog {
         self.train_section(ui, r, y, mins);
     }
 
-    /// Training on the material, and the personal model it makes.
-    fn train_section(&mut self, ui: &mut Ui, r: Rect, y: &mut i32, mins: f64) {
-        use super::voice_fit::{self as fit, Mine};
+    /// The models folder (read again when it was forgotten, and each second while
+    /// its set-up is waiting for the permission prompt).
+    fn models_seen(&mut self) -> &ModelsSeen {
+        use super::voice_fit as fit;
+        if let Some(t) = self.setup_asked {
+            if self.models.as_ref().is_some_and(|m| m.read.elapsed().as_millis() > 1000) {
+                self.models = None;
+            }
+            if t.elapsed().as_secs() > 180 {
+                self.setup_asked = None;
+            }
+        }
+        if self.models.is_none() {
+            let dir = fit::models_dir();
+            let writable = dir.as_deref().is_some_and(fit::writable);
+            if writable && self.setup_asked.take().is_some() {
+                // Set up just now: the models in the settings folder go there.
+                if let (Some(settings), Some(d)) = (super::prefs::config_dir(), dir.as_deref()) {
+                    fit::gather_models(&settings, d);
+                }
+            }
+            let list = dir.as_deref().map(fit::list_models).unwrap_or_default();
+            let stopped = super::voice_train::training_dir().and_then(|d| fit::stopped_run(&d));
+            self.models = Some(ModelsSeen { dir, list, writable, stopped, read: std::time::Instant::now() });
+        }
+        self.models.as_ref().expect("read above")
+    }
+
+    /// The speech model transcription uses: every model in the models folder.
+    fn model_picker(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        use super::voice_fit as fit;
         let s = ui.s();
         let th = ui.th;
         let rh = ui.m.row_h;
         let tw = r.w - 10 * s;
-        let settings = super::prefs::config_dir();
+        let list = self.models_seen().list.clone();
+        heading(ui, r, y, "Transcription model");
+        if list.is_empty() {
+            let msg = match fit::model_in_use() {
+                Some(p) => format!("No models in the models folder yet. Until then: {}", p.display()),
+                None => "No models in the models folder yet: put a speech.tiem there (the Standard model).".into(),
+            };
+            ui.text_wrap(Rect::new(r.x, *y, tw, 2 * ui.m.text_h()), &msg, th.caution_text);
+            *y += 2 * ui.m.text_h() + 10 * s;
+            return;
+        }
+        let picked = if self.draft.speech_model.is_empty() { fit::STANDARD.to_string() } else { self.draft.speech_model.clone() };
+        let mut names: Vec<String> = list.iter().map(|m| m.name.clone()).collect();
+        let mut at = list.iter().position(|m| m.file.eq_ignore_ascii_case(&picked));
+        if at.is_none() {
+            // Picked, but not there (moved away, deleted): said so; the Standard one is used.
+            names.push(format!("{} (missing)", fit::display_name(&picked)));
+            at = Some(names.len() - 1);
+        }
+        let nr: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+        let pr = Rect::new(r.x, *y, (tw).clamp(120 * s, 300 * s), rh);
+        if let Some(k) = crate::ui::form::select(ui, id("p-model"), pr, &nr, at.unwrap_or(0)) {
+            if let Some(m) = list.get(k) {
+                self.draft.speech_model = if m.file.eq_ignore_ascii_case(fit::STANDARD) { String::new() } else { m.file.clone() };
+            }
+        }
+        ui.tip(pr, "The model that turns speech into captions (Transcribe). Standard is the one Tiephoid comes with; trained versions sit beside it.");
+        *y += rh + 4 * s;
+        if at.is_some_and(|a| a >= list.len()) {
+            ui.text_wrap(Rect::new(r.x, *y, tw, 2 * ui.m.text_h()), "That model is not in the models folder any more, so the Standard one is used. Pick another.", th.caution_text);
+            *y += 2 * ui.m.text_h() + 4 * s;
+        }
+        *y += 6 * s;
+    }
+
+    /// Where the models are, and its one-time set-up when it can't be written to.
+    fn models_folder(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
+        let s = ui.s();
+        let th = ui.th;
+        let rh = ui.m.row_h;
+        let tw = r.w - 10 * s;
+        let (dir, writable) = {
+            let m = self.models_seen();
+            (m.dir.clone(), m.writable)
+        };
+        let shown = dir.as_ref().map(|d| d.display().to_string()).unwrap_or_else(|| "beside tiephoid.exe".into());
+        ui.text_wrap(Rect::new(r.x, *y, tw, 2 * ui.m.text_h()), &format!("Models folder: {shown}"), th.text_dim);
+        *y += 2 * ui.m.text_h() + 4 * s;
+        if !writable {
+            ui.text_wrap(
+                Rect::new(r.x, *y, tw, 3 * ui.m.text_h()),
+                "Tiephoid can't save new versions in this folder yet. Set it up once: Windows asks for permission, then only you (and administrators) can use it, so your voice models stay yours.",
+                th.caution_text,
+            );
+            *y += 3 * ui.m.text_h() + 4 * s;
+            let br = Rect::new(r.x, *y, 180 * s, rh);
+            if self.setup_asked.is_some() {
+                ui.text_left(br, "Waiting for Windows...", th.text_dim);
+            } else if ui.button(id("p-models-setup"), br, "Set up the folder") {
+                match crate::platform::install::request_models_setup() {
+                    Ok(()) => self.setup_asked = Some(std::time::Instant::now()),
+                    Err(e) => self.fit_note = Some(e),
+                }
+            }
+            ui.tip(br, "Makes the models folder yours (one Windows permission prompt), and moves your models there");
+            *y += rh + 8 * s;
+        }
+    }
+
+    /// Training a new version of a model on the material.
+    fn train_section(&mut self, ui: &mut Ui, r: Rect, y: &mut i32, mins: f64) {
+        use super::voice_fit as fit;
+        let s = ui.s();
+        let th = ui.th;
+        let rh = ui.m.row_h;
+        let tw = r.w - 10 * s;
         let st = fit::status();
         let running = st.as_ref().is_some_and(|j| j.running);
         if self.fit_was_running && !running {
-            self.fit_info = None; // (a run ended: the model and the stopped run changed)
+            self.models = None; // (a run ended: a new version, or a stopped run)
+            if let Some(f) = st.as_ref().and_then(|j| j.new_model.clone()) {
+                self.fit_note = Some(format!("\"{}\" is picked for transcription: press OK or Apply to use it.", fit::display_name(&f)));
+                self.draft.speech_model = f;
+                self.train_from = None;
+            }
         }
         self.fit_was_running = running;
-        let (mine, stopped) = *self.fit_info.get_or_insert_with(|| match &settings {
-            Some(d) => (fit::mine_state(d), fit::stopped_run(&d.join("training"))),
-            None => (Mine::None, None),
-        });
         *y += 6 * s;
         heading(ui, r, y, "Train");
         ui.text_wrap(
-            Rect::new(r.x, *y, tw, 3 * ui.m.text_h()),
-            "Learns from the material above, starting from the standard model. About one line in six is set aside to check it: the result is used only if it gets more of those right. Uses the graphics card when it can; you can keep editing meanwhile.",
+            Rect::new(r.x, *y, tw, 4 * ui.m.text_h()),
+            "Learns from the material above, starting from the model you pick here. About one line in six is set aside to check it: only a better result is saved, as a new version beside it (the model it starts from never changes). Uses the graphics card when it can; you can keep editing.",
             th.text_faint,
         );
-        *y += 3 * ui.m.text_h() + 8 * s;
+        *y += 4 * ui.m.text_h() + 8 * s;
+        self.models_folder(ui, r, y);
+        let (list, writable, stopped) = {
+            let m = self.models_seen();
+            (m.list.clone(), m.writable, m.stopped)
+        };
         let bw = 120 * s;
         if running {
             let j = st.as_ref().expect("running");
@@ -1157,18 +1283,31 @@ impl PrefsDialog {
             *y += rh + 4 * s;
             ui.text_left(Rect::new(r.x, *y, tw, rh), &j.note, th.text);
             *y += rh + 8 * s;
-        } else {
-            let start = |fresh: bool, note: &mut Option<String>| {
-                if let Err(e) = fit::start(fresh) {
-                    *note = Some(e);
-                }
-            };
+        } else if writable && !list.is_empty() {
+            // Start from: the model picked for transcription unless another is chosen.
+            let picked = if self.draft.speech_model.is_empty() { fit::STANDARD.to_string() } else { self.draft.speech_model.clone() };
+            let from = self.train_from.clone().filter(|f| list.iter().any(|m| &m.file == f)).unwrap_or(picked);
+            let at = list.iter().position(|m| m.file.eq_ignore_ascii_case(&from)).unwrap_or(0);
+            let names: Vec<&str> = list.iter().map(|m| m.name.as_str()).collect();
+            let lw = ui.measure("Start from") + 10 * s;
+            ui.text_left(Rect::new(r.x, *y, lw, rh), "Start from", th.text_dim);
+            let fr = Rect::new(r.x + lw, *y, (tw - lw).clamp(100 * s, 260 * s), rh);
+            if let Some(k) = crate::ui::form::select(ui, id("p-fit-from"), fr, &names, at) {
+                self.train_from = list.get(k).map(|m| m.file.clone());
+            }
+            let from_file = list.get(at).map(|m| m.file.clone()).unwrap_or_default();
+            let next = self.models_seen().dir.as_deref().map(|d| fit::next_version(d, &from_file)).unwrap_or_default();
+            ui.tip(fr, &format!("The model to build on. A better result is saved as \"{}\".", fit::display_name(&next)));
+            *y += rh + 6 * s;
             let b1 = Rect::new(r.x, *y, bw, rh);
+            let start = |fresh: bool, note: &mut Option<String>| {
+                *note = fit::start(&from_file, fresh).err();
+            };
             if let Some((done, total)) = stopped {
                 if ui.accent_button(id("p-fit-go"), b1, "Continue") {
                     start(false, &mut self.fit_note);
                 }
-                ui.tip(b1, &format!("Carry on from step {done} of {total}"));
+                ui.tip(b1, &format!("Carry on from step {done} of {total} (from the start again if the material or the model changed)"));
                 let b2 = Rect::new(b1.right() + 8 * s, *y, bw, rh);
                 if ui.button(id("p-fit-new"), b2, "Start again") {
                     start(true, &mut self.fit_note);
@@ -1189,23 +1328,6 @@ impl PrefsDialog {
                 ui.text_wrap(Rect::new(r.x, *y, tw, 3 * ui.m.text_h()), &msg, if ok { th.text } else { th.caution_text });
                 *y += 3 * ui.m.text_h() + 6 * s;
             }
-        }
-        // The model in use, and one click back.
-        let (line, button) = match mine {
-            Mine::On => ("Your own model is in use.", Some(("Use the standard model", false))),
-            Mine::Off => ("The standard model is in use; yours is kept.", Some(("Use my model", true))),
-            Mine::None => ("The standard model is in use (no model of your own yet).", None),
-        };
-        ui.text_left(Rect::new(r.x, *y, tw, rh), line, th.text);
-        *y += rh + 4 * s;
-        if let (Some((label, on)), Some(d)) = (button, settings.as_ref()) {
-            let br = Rect::new(r.x, *y, 180 * s, rh);
-            if !running && ui.button(id("p-fit-switch"), br, label) {
-                self.fit_note = fit::switch_mine(d, on).err().map(|e| format!("Could not switch: {e}"));
-                self.fit_info = None;
-            }
-            ui.tip(br, if on { "Transcribe with the model trained on your voice" } else { "Transcribe with the standard model again (yours is kept)" });
-            *y += rh + 6 * s;
         }
         if let Some(n) = &self.fit_note {
             ui.text_wrap(Rect::new(r.x, *y, tw, 2 * ui.m.text_h()), n, th.caution_text);
@@ -1337,6 +1459,7 @@ impl PrefsDialog {
         let th = ui.th;
         let rh = ui.m.row_h;
         self.page_people(ui, r, y);
+        self.model_picker(ui, r, y);
         heading(ui, r, y, "Captions");
         let p = &mut self.draft;
         toggle(ui, r, y, "Captions on the preview at start", "The caption under the playhead is shown over the picture when Tiephoid opens.", "p-capshow", &mut p.cap_show);

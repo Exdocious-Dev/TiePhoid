@@ -404,6 +404,18 @@ impl Tiephoid {
     /// defaults (snapping, follow, volume, loop).
     fn apply_prefs(&mut self, startup: bool) {
         let p = self.prefs.clone();
+        // The speech model picked (Preferences > Training), and models left in the
+        // settings folder moved to the models folder once it can take them.
+        voice_fit::set_pick(&p.speech_model);
+        // (Not in tests: the speech tests put their own model in the settings folder.)
+        if startup && !cfg!(test) {
+            if let (Some(settings), Some(models)) = (prefs::config_dir(), voice_fit::models_dir()) {
+                let n = voice_fit::gather_models(&settings, &models);
+                if n > 0 {
+                    self.status = format!("{n} speech model(s) moved to {}", models.display());
+                }
+            }
+        }
         // The tool tiles show the keys as bound now.
         self.editor.tool_keys = [
             (Tool::Select, Cmd::ToolSelect),
@@ -5258,6 +5270,13 @@ mod tests {
                 app.editor.fullscreen = Some(true);
             }
             if let Some(page) = std::env::var("TIEPHOID_SHOT_PREFS").ok().and_then(|v| v.parse().ok()) {
+                // (The Training page with a Standard model and a trained version to pick.)
+                if let Some(m) = voice_fit::models_dir() {
+                    let _ = std::fs::create_dir_all(&m);
+                    for f in [voice_fit::STANDARD, "My voice v1.tiem"] {
+                        let _ = std::fs::write(m.join(f), b"x");
+                    }
+                }
                 let mut d = PrefsDialog::new(&app.prefs);
                 d.set_page(page);
                 app.prefs_dialog = Some(d);

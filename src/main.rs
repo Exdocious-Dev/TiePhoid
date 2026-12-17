@@ -1702,6 +1702,16 @@ fn main() {
         attach_console();
         std::process::exit(prep_speech_train(&args[1..]));
     }
+    if args.first().map(|a| a == "--setup-models").unwrap_or(false) {
+        // (Asked for by Preferences > Training, with administrator rights: the models
+        // folder beside this program, for the user whose id is given.)
+        let dir = std::env::current_exe().ok().and_then(|e| e.parent().map(platform::install::models_dir_beside));
+        let r = dir.ok_or_else(|| "no program folder".to_string()).and_then(|d| platform::install::set_up_models(&d, args.get(1).map(|s| s.as_str())));
+        if let Err(e) = &r {
+            show_message(&format!("Tiephoid could not set up its models folder: {e}"), false);
+        }
+        std::process::exit(if r.is_ok() { 0 } else { 1 });
+    }
     if args.first().map(|a| a == "--train-voice").unwrap_or(false) {
         // (Started by the editor, Preferences > Training; talks over its output.)
         std::process::exit(app::voice_fit::cli(&args[1..]));
