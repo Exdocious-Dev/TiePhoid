@@ -4,12 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Added:** extensions (Options > Extensions, off until switched on). An assistant program on this PC can connect with a one-time code, talk with you in the new Assistant panel about what to do and what to leave alone, and suggest edits (cuts, parts to keep, highlights, socials, markers, chapters, captions, titles) that you tick and apply as one undo step. Nothing changes until you press Apply.
-- **Added:** installed extensions (Windows): a folder with an extension.json and a program, run in a box that can't see your files or other programs and reaches the internet only if you allow it. Its files are checked before every start. They aren't signed yet, and Tiephoid says so.
-- **Security:** extensions can't open files, change settings, save or export; reading a project is asked about every time, with the exact text to look at; everything asked for is in a log on this PC; nothing listens on the network.
-- **Added:** a guide to connecting an assistant (docs/extensions) and a full developer guide with two samples to start from (docs/extensions/DEVELOPING.md).
-- **Fixed:** the window to pick a file from Preferences (Add an extension...) or Export was darkened and hard to read. Esc now closes that window only.
-- **Fixed:** an assistant was disconnected when it read a very long, heavily cut timeline. It now gets what fits and is told how much is missing.
+- **Fixed:** the window to pick a file from Preferences or Export was darkened and hard to read. Esc now closes that window only.
 
 ## [0.4.0] (pre-release)
 

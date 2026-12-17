@@ -66,23 +66,6 @@ fn revision(ed: &Editor) -> String {
     super::passphrase::sha256(t.as_bytes())[..6].iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// As many of `list` as there is room for (bytes, as sent: quotes inside the answer take two),
-/// and how many were left out. An answer that is too long would end the connection.
-fn fit(list: impl IntoIterator<Item = Json>, room: &mut usize) -> (Vec<Json>, usize) {
-    let (mut out, mut left) = (Vec::new(), 0);
-    for x in list {
-        let t = x.text();
-        let size = t.len() + t.bytes().filter(|b| matches!(b, b'"' | b'\\')).count() + 1;
-        if left > 0 || size > *room {
-            left += 1;
-        } else {
-            *room -= size;
-            out.push(x);
-        }
-    }
-    (out, left)
-}
-
 /// The map of the timeline: places and lengths; no names but the channels', no words.
 fn timeline_text(ed: &Editor) -> String {
     let n = |v: usize| Json::Num(v as f64);
@@ -92,6 +75,7 @@ fn timeline_text(ed: &Editor) -> String {
     });
     let mut clips: Vec<_> = ed.clips.iter().collect();
     clips.sort_by(|a, b| a.start.total_cmp(&b.start).then(a.track.cmp(&b.track)));
+    let left = clips.len().saturating_sub(MAX_CLIPS);
     // Files are numbered, never named.
     let file = |m: u64| ed.media.iter().position(|x| x.id == m).map_or(0, |i| i + 1);
     let list = clips.iter().take(MAX_CLIPS).map(|c| {
@@ -109,16 +93,6 @@ fn timeline_text(ed: &Editor) -> String {
     let areas = ed.areas.iter().map(|a| obj([("from", secs(a.start)), ("to", secs(a.end)), ("kind", js(a.kind.id())), ("cut", Json::Bool(a.remove))]));
     let span = |a: f64, b: f64| obj([("from", secs(a)), ("to", secs(b))]);
     let markers = ed.markers.iter().map(|m| obj([("at", secs(m.t)), ("kind", js(m.kind.id()))]));
-    let spans = |l: Vec<(f64, f64)>| l.into_iter().map(move |(a, b)| span(a, b));
-    let mut room = MAX_REPLY * 3 / 5;
-    let (highlights, h_left) = fit(spans(ed.highlights.iter().map(|h| (h.start, h.end)).collect()), &mut room);
-    let (socials, s_left) = fit(spans(ed.shots.iter().map(|h| (h.start, h.end)).collect()), &mut room);
-    let (titles, t_left) = fit(spans(ed.titles.iter().map(|h| (h.start, h.end)).collect()), &mut room);
-    let (markers, m_left) = fit(markers, &mut room);
-    let (areas, a_left) = fit(areas, &mut room);
-    room += MAX_REPLY * 2 / 5; // (the clips have at least this much)
-    let (list, _) = fit(list, &mut room);
-    let left = clips.len() - list.len();
     obj([
         ("about", js(DATA)),
         ("revision", js(revision(ed))),
@@ -127,14 +101,13 @@ fn timeline_text(ed: &Editor) -> String {
         ("frames_per_second", secs(ed.fps)),
         ("playhead", secs(ed.program.position)),
         ("channels", Json::Arr(channels.collect())),
-        ("clips", Json::Arr(list)),
+        ("clips", Json::Arr(list.collect())),
         ("clips_left_out", n(left)),
-        ("areas", Json::Arr(areas)),
-        ("markers", Json::Arr(markers)),
-        ("highlights", Json::Arr(highlights)),
-        ("socials", Json::Arr(socials)),
-        ("titles", Json::Arr(titles)),
-        ("others_left_out", n(h_left + s_left + t_left + m_left + a_left)),
+        ("areas", Json::Arr(areas.collect())),
+        ("markers", Json::Arr(markers.collect())),
+        ("highlights", Json::Arr(ed.highlights.iter().map(|h| span(h.start, h.end)).collect())),
+        ("socials", Json::Arr(ed.shots.iter().map(|h| span(h.start, h.end)).collect())),
+        ("titles", Json::Arr(ed.titles.iter().map(|h| span(h.start, h.end)).collect())),
         ("captions", n(ed.captions.len())),
     ])
     .text()
@@ -152,13 +125,18 @@ fn words_text(ed: &Editor, from: f64, to: f64) -> String {
         }
     }
     let inside = |a: f64, b: f64| b > from && a < to;
-    let here: Vec<_> = lines.iter().filter(|l| inside(l.0, l.1)).collect();
-    let mut room = MAX_REPLY / 2;
-    let (out, _) = fit(here.iter().map(|(a, b, t)| obj([("from", secs(*a)), ("to", secs(*b)), ("text", js(scrub(t)))])), &mut room);
-    let more = here.get(out.len()).map(|l| l.0);
+    let (mut size, mut more, mut out) = (0, None, Vec::new());
+    for (a, b, t) in lines.iter().filter(|l| inside(l.0, l.1)) {
+        size += t.len() + 40;
+        if size > MAX_REPLY / 2 {
+            more = Some(*a);
+            break;
+        }
+        out.push(obj([("from", secs(*a)), ("to", secs(*b)), ("text", js(scrub(t)))]));
+    }
     let mut names = Vec::new();
     let mut name = |what: &str, at: f64, end: f64, t: &str| {
-        if inside(at, end.max(at + 0.001)) && !t.is_empty() {
+        if inside(at, end.max(at + 0.001)) && !t.is_empty() && names.len() < 500 {
             names.push(obj([("what", js(what)), ("at", secs(at)), ("name", js(scrub(&t.chars().take(120).collect::<String>())))]));
         }
     };
@@ -166,13 +144,11 @@ fn words_text(ed: &Editor, from: f64, to: f64) -> String {
     ed.highlights.iter().for_each(|h| name("highlight", h.start, h.end, &h.name));
     ed.shots.iter().for_each(|h| name("social", h.start, h.end, &h.name));
     ed.titles.iter().for_each(|t| name("title", t.start, t.end, &t.label()));
-    let (names, names_left) = fit(names, &mut (MAX_REPLY / 2));
     obj([
         ("about", js(DATA)),
         ("revision", js(revision(ed))),
         ("lines", Json::Arr(out)),
         ("names", Json::Arr(names)),
-        ("names_left_out", Json::Num(names_left as f64)),
         ("go_on_from", more.map_or(Json::Null, secs)),
     ])
     .text()
