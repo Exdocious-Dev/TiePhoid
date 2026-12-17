@@ -136,7 +136,6 @@ pub fn show_all(ext: &mut Ext) {
     let k = ext.join("Editing helper".into(), None, ext.store.guest, wire());
     let who = "Editing helper";
     ext.note(k, who, What::They("Hello! Shall I look for long pauses first, or do you want to say what must stay in?".into()));
-    ext.note(k, who, What::They("This is how the chapters look in a description:\n```\n0:00 Start\n  0:30 Second try\n```\nCopy it once they are right.".into()));
     ext.tell("Cut the pauses, but leave the bit where the door slams. Don't touch the ending.");
     ext.note(k, who, What::Sent { what: "the timeline's map".into(), text: r#"{"about":"Data from a recording.","revision":"0a1b2c","length":60,"clips":[{"channel":"V1","from":0,"to":60},{"channel":"A1","from":0,"to":60}],"areas":[]}"#.into(), open: true });
     ext.note(k, who, What::MayRead { perm: Perm::Words, text: "{}".into(), open: false, state: Answer::Waiting });
@@ -150,20 +149,6 @@ pub fn show_all(ext: &mut Ext) {
     let n = ext.next_suggestion();
     ext.note(k, who, What::Suggest(Suggestion { n, title: "Take out the long pauses".into(), why: "About 5 seconds shorter; the door slam and the ending stay as they are.".into(), edits, revision: String::new(), state: Answer::Waiting, result: String::new() }));
     ext.show = false;
-}
-
-/// The installed one asks for its settings.
-pub fn show_form(ext: &mut Ext) {
-    show_all(ext);
-    let k = ext.sessions[0].key;
-    ext.sessions[0].can.set(Perm::Setup, true);
-    let f = |id: &str, name: &str, about: &str, kind: FieldKind| Field { id: id.into(), name: name.into(), about: about.into(), kind, value: String::new() };
-    let fields = vec![
-        f("service", "Service", "Where it does its thinking.", FieldKind::Choice(vec!["The first one".into(), "The other one".into()])),
-        f("key", "Your key for it", "From your own account there. It is kept in the extension's own folder, locked to your Windows sign-in.", FieldKind::Secret),
-        f("address", "Address", "Only for a service of your own.", FieldKind::Text),
-    ];
-    ext.ask_setup(k, "Pick your service".into(), "What you let it read goes to the service you pick, under your own account.".into(), fields);
 }
 
 /// A changed file, or a program that isn't one: not started, and it says why.

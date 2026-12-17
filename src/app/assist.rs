@@ -10,8 +10,8 @@ use super::editor::areas::{Area, MarkKind, MIN_SPAN};
 use super::editor::{Editor, MarkerKind, TrackKind};
 use super::menu::Action;
 use crate::ext::json::{obj, s as js, secs, Json};
-use crate::ext::rules::{Ask, Edit, FieldKind, Perm, Perms, MAX_REPLY, MAX_VALUE};
-use crate::ext::{boxed, packs, Answer, Ext, Note, Place, Suggestion, What};
+use crate::ext::rules::{Ask, Edit, Perm, Perms, MAX_REPLY};
+use crate::ext::{boxed, packs, Answer, Ext, Suggestion, What};
 use crate::gfx::{with_alpha, Rect};
 use crate::ui::{id, id_n, Ui};
 use std::time::Instant;
@@ -178,109 +178,6 @@ fn words_text(ed: &Editor, from: f64, to: f64) -> String {
     .text()
 }
 
-/// Sound channels, and numbers, in one answer.
-const MAX_HEARD: usize = 40;
-const MAX_NUMBERS: usize = 16_000;
-
-/// How loud each sound channel is between two times: numbers only.
-fn sound_text(ed: &Editor, from: f64, to: f64, step: f64) -> String {
-    use super::quiet::{clip_levels, talking, FRAME_SECS};
-    const WINDOW: f64 = 30.0;
-    const SILENT: f32 = -120.0;
-    let end = to.min(ed.content_end());
-    struct Heard {
-        head: Vec<(String, Json)>,
-        /// dB per 20 ms: where it starts, the levels.
-        clips: Vec<(f64, Vec<f32>)>,
-        sounds: Vec<(f64, f64, f32, f32)>,
-        out: (Vec<Json>, Vec<Json>),
-    }
-    let mean = |l: &[f32]| if l.is_empty() { SILENT } else { (10.0 * (l.iter().map(|v| 10f64.powf(*v as f64 / 10.0)).sum::<f64>() / l.len() as f64).log10()) as f32 };
-    let db = |v: f32| Json::Num(v.max(SILENT).round() as f64);
-    let sounding: Vec<usize> = (0..ed.tracks.len()).filter(|i| ed.tracks[*i].kind == TrackKind::Audio && ed.clips.iter().any(|c| c.track == *i)).collect();
-    let mut list: Vec<Heard> = Vec::new();
-    for &i in sounding.iter().take(MAX_HEARD) {
-        let (t, f) = (&ed.tracks[i], ed.fold(i));
-        let (mut clips, mut sounds, mut missing) = (Vec::new(), Vec::new(), false);
-        let mut all: Vec<f32> = Vec::new();
-        for c in ed.clips.iter().filter(|c| c.track == i && f.edit_end(c.end()) > from && f.edit(c.start) < end) {
-            let Some(l) = clip_levels(ed, c) else {
-                missing = true;
-                continue;
-            };
-            let at = f.edit(c.start);
-            for (a, b) in talking(&l.levels, &ed.quiet.settings) {
-                let part = &l.levels[(a / FRAME_SECS).round() as usize..((b / FRAME_SECS).round() as usize).min(l.levels.len())];
-                sounds.push((at + a, at + b, mean(part), part.iter().copied().fold(SILENT, f32::max)));
-            }
-            all.extend_from_slice(&l.levels);
-            clips.push((at, l.levels));
-        }
-        sounds.sort_by(|a, b| a.0.total_cmp(&b.0));
-        all.sort_by(f32::total_cmp);
-        let floor = all.get(all.len() / 10).copied().unwrap_or(SILENT);
-        let head = vec![
-            ("channel".to_string(), js(scrub(&t.name))),
-            ("someone_speaks".to_string(), Json::Bool(t.voice)),
-            ("heard".to_string(), Json::Bool(t.enabled)),
-            ("still_being_read".to_string(), Json::Bool(missing)),
-            ("floor".to_string(), db(floor)),
-        ];
-        list.push(Heard { head, clips, sounds, out: Default::default() });
-    }
-    // Half a minute at a time, as long as there is room.
-    let steps = (WINDOW / step).round().max(1.0);
-    let (mut at, mut used, mut numbers) = (from, 2000, 0);
-    while at < end {
-        let next = at + steps * step;
-        let parts: Vec<(Vec<Json>, Vec<Json>)> = list
-            .iter()
-            .map(|h| {
-                let n = ((next.min(end) - at) / step - 1e-6).ceil().max(0.0) as usize;
-                let levels = (0..n).map(|k| {
-                    let (a, b) = (at + k as f64 * step, at + (k + 1) as f64 * step);
-                    let mut l = Vec::new();
-                    for (s, v) in &h.clips {
-                        let (x, y) = (((a - s) / FRAME_SECS).round().max(0.0) as usize, ((b - s) / FRAME_SECS).round().max(0.0) as usize);
-                        l.extend_from_slice(v.get(x.min(v.len())..y.min(v.len())).unwrap_or(&[]));
-                    }
-                    db(mean(&l))
-                });
-                // (One that began before is told in the first part it reaches into.)
-                let here = h.sounds.iter().filter(|x| x.0 < next.min(end) && (x.0 >= at || at == from && x.1 > from));
-                (levels.collect(), here.map(|x| Json::Arr(vec![secs(x.0), secs(x.1), db(x.2), db(x.3)])).collect())
-            })
-            .collect();
-        let size: usize = parts.iter().map(|(a, b)| a.iter().chain(b).map(|x| x.text().len() + 1).sum::<usize>()).sum();
-        let n: usize = parts.iter().map(|(a, b)| a.len() + b.len() * 5).sum();
-        if at > from && (used + size > MAX_REPLY || numbers + n > MAX_NUMBERS) {
-            break;
-        }
-        (used, numbers) = (used + size, numbers + n);
-        for (h, (l, s)) in list.iter_mut().zip(parts) {
-            h.out.0.extend(l);
-            h.out.1.extend(s);
-        }
-        at = next;
-    }
-    let channels = list.into_iter().map(|mut h| {
-        h.head.push(("sounds".into(), Json::Arr(h.out.1)));
-        h.head.push(("levels".into(), Json::Arr(h.out.0)));
-        Json::Obj(h.head)
-    });
-    obj([
-        ("about", js("Measured from the recording where voices are (200 to 3800 Hz), in dB, before volume changes and effects. sounds: [from, to, average, loudest].")),
-        ("revision", js(revision(ed))),
-        ("from", secs(from)),
-        ("to", secs(at.min(end).max(from))),
-        ("step", secs(step)),
-        ("channels", Json::Arr(channels.collect())),
-        ("channels_left_out", Json::Num(sounding.len().saturating_sub(MAX_HEARD) as f64)),
-        ("go_on_from", if at < end { secs(at) } else { Json::Null }),
-    ])
-    .text()
-}
-
 /// An edit in Tiephoid's own words (what will really happen).
 fn describe(ed: &Editor, e: &Edit) -> String {
     let span = |a: f64, b: f64| format!("{} to {} ({:.1} s)", clock(a), clock(b), b - a);
@@ -412,9 +309,6 @@ fn apply(ed: &mut Editor, ext: &mut Ext, note: u64) {
 /// Answers what came in (once a frame). A line for the status bar, if any.
 pub fn poll(ed: &mut Editor) -> Option<String> {
     let mut ext = std::mem::take(&mut ed.ext);
-    if !std::mem::take(&mut ext.ui.drawn) {
-        (ext.ui.picked, ext.ui.picking) = (None, false); // (the panel isn't in sight: Ctrl+C is the editor's)
-    }
     for (key, rid, ask) in ext.poll() {
         handle(ed, &mut ext, key, rid, ask);
     }
@@ -441,7 +335,7 @@ fn handle(ed: &mut Editor, ext: &mut Ext, key: u64, rid: Json, ask: Ask) {
         }
         Ask::Status => {
             let waiting = ext.notes.iter().any(|n| n.from == key && matches!(&n.what, What::Suggest(g) if g.state == Answer::Waiting));
-            let read: Vec<Json> = [Perm::Timeline, Perm::Words, Perm::Sound].into_iter().filter(|p| ext.may_read(key, *p)).map(|p| js(p.id())).collect();
+            let read: Vec<Json> = [Perm::Timeline, Perm::Words].into_iter().filter(|p| ext.may_read(key, *p)).map(|p| js(p.id())).collect();
             let t = obj([
                 ("something_on_the_timeline", Json::Bool(!ed.clips.is_empty())),
                 ("length", secs(ed.content_end())),
@@ -451,15 +345,9 @@ fn handle(ed: &mut Editor, ext: &mut Ext, key: u64, rid: Json, ask: Ask) {
             ]);
             ext.reply(key, &rid, t.text(), false);
         }
-        Ask::Setup { title, about, fields } => {
-            ext.write_log(&log, &format!("{what}: showed its settings form, {} field(s)", fields.len()));
-            ext.ask_setup(key, title, about, fields);
-            ext.reply(key, &rid, "The form is in front of the person. wait_for_user returns what they fill in.".into(), false);
-        }
-        Ask::Timeline | Ask::Words { .. } | Ask::Sound { .. } => {
+        Ask::Timeline | Ask::Words { .. } => {
             let (perm, text, short) = match ask {
                 Ask::Words { from, to } => (Perm::Words, words_text(ed, from, to), format!("the words from {} to {}", clock(from), if to >= ed.content_end() { "the end".into() } else { clock(to) })),
-                Ask::Sound { from, to, step } => (Perm::Sound, sound_text(ed, from, to, step), format!("how loud it is from {} to {}", clock(from), if to >= ed.content_end() { "the end".into() } else { clock(to) })),
                 _ => (Perm::Timeline, timeline_text(ed), "the timeline's map".to_string()),
             };
             if ext.may_read(key, perm) {
@@ -482,11 +370,7 @@ fn handle(ed: &mut Editor, ext: &mut Ext, key: u64, rid: Json, ask: Ask) {
             let asked = ext.notes.iter().any(|n| n.from == key && matches!(&n.what, What::MayRead { perm: p, state: Answer::Waiting, .. } if *p == perm));
             if !asked {
                 // (For the words, all of them: that is what saying yes allows.)
-                let text = match perm {
-                    Perm::Words => words_text(ed, 0.0, f64::MAX),
-                    Perm::Sound => sound_text(ed, 0.0, f64::MAX, 0.5),
-                    _ => text,
-                };
+                let text = if perm == Perm::Words { words_text(ed, 0.0, f64::MAX) } else { text };
                 ext.write_log(&log, &format!("{what}: asked the person first"));
                 ext.notice = Some(format!("{name} asks you something in the Assistant panel"));
                 ext.note(key, &name, What::MayRead { perm, text, open: false, state: Answer::Waiting });
@@ -534,210 +418,6 @@ enum Did {
     Apply(u64),
     Decline(u64),
     Go(f64),
-    /// Copy this text (the button that was pressed).
-    Copy(u64, String),
-}
-
-/// One text of the talk: program code, or plain.
-struct Block {
-    code: bool,
-    text: String,
-}
-
-/// A message as its texts: what stands between lines of ``` is program code.
-fn blocks(t: &str) -> Vec<Block> {
-    let mut out: Vec<Block> = Vec::new();
-    let mut code = false;
-    let mut cur: Vec<&str> = Vec::new();
-    let mut done = |code: bool, cur: &mut Vec<&str>| {
-        let text = cur.join("\n");
-        let text = if code { text.trim_end() } else { text.trim_matches('\n') };
-        if !text.trim().is_empty() {
-            out.push(Block { code, text: text.to_string() });
-        }
-        cur.clear();
-    };
-    for l in t.split('\n') {
-        if l.trim_start().starts_with("```") {
-            done(code, &mut cur);
-            code = !code;
-        } else {
-            cur.push(l);
-        }
-    }
-    done(code, &mut cur);
-    out
-}
-
-fn read_line(n: &Note, what: &str, text: &str) -> String {
-    if text.is_empty() {
-        format!("{} read {what}.", n.who)
-    } else {
-        format!("{} read {what} ({} KB).", n.who, text.len().div_ceil(1024))
-    }
-}
-
-fn read_question(n: &Note, perm: Perm) -> String {
-    match perm {
-        Perm::Words => format!("{} asks to read the words of this project: its captions, and the names of markers, highlights, socials and titles.", n.who),
-        Perm::Sound => format!("{} asks to see how loud each channel of this project is over time, as numbers: when someone talks, pauses, loud moments. Not the sound itself.", n.who),
-        _ => format!("{} asks to see this project's timeline: lengths, channels, and where clips, cuts and markers are. No file names, no pictures, no sound.", n.who),
-    }
-}
-
-fn suggest_head(n: &Note, g: &Suggestion) -> String {
-    format!("{} suggests: {}", n.who, g.title)
-}
-
-/// Every text of a line of the talk that can be picked, in the order of their
-/// numbers in `draw_note`.
-fn texts(ed: &Editor, n: &Note) -> Vec<String> {
-    match &n.what {
-        What::Info(t) => vec![t.clone()],
-        What::They(t) | What::You(t) => blocks(t).into_iter().map(|b| b.text).collect(),
-        What::Sent { what, text, open } => vec![read_line(n, what, text), if *open { as_lines(text) } else { String::new() }],
-        What::MayRead { perm, text, open, .. } => vec![read_question(n, *perm), if *open { as_lines(text) } else { String::new() }],
-        What::Suggest(g) => [suggest_head(n, g), g.why.clone()].into_iter().chain(g.edits.iter().map(|(e, _)| describe(ed, e))).chain([g.result.clone()]).collect(),
-    }
-}
-
-/// The text between two places of the talk.
-fn picked_text(ed: &Editor, notes: &[Note], a: Place, b: Place) -> String {
-    let (a, b) = (a.min(b), a.max(b));
-    let mut out = String::new();
-    for n in notes.iter().filter(|n| (a.0..=b.0).contains(&n.id)) {
-        for (i, t) in texts(ed, n).iter().enumerate().filter(|(i, t)| !t.is_empty() && (n.id, *i) >= (a.0, a.1) && (n.id, *i) <= (b.0, b.1)) {
-            let from = if (n.id, i) == (a.0, a.1) { a.2 } else { 0 };
-            let to = if (n.id, i) == (b.0, b.1) { b.2 } else { usize::MAX };
-            let part: String = t.chars().skip(from).take(to.saturating_sub(from)).collect();
-            if !part.is_empty() {
-                if !out.is_empty() {
-                    out.push('\n');
-                }
-                out.push_str(&part);
-            }
-        }
-    }
-    out
-}
-
-/// Text that can be picked with the mouse: what is picked now, and what the
-/// mouse did in it this frame.
-struct Pick {
-    /// In order; None: nothing.
-    now: Option<(Place, Place)>,
-    picking: bool,
-    pressed: Option<Place>,
-    /// The place nearest to the pointer (how far away, where).
-    near: Option<(i32, Place)>,
-    /// The part of the list in sight.
-    view: Rect,
-    /// The Copy button that says "Copied" now.
-    copied: Option<u64>,
-}
-
-impl Pick {
-    /// Nothing is picked (a press without a drag is no picking).
-    fn none(&self) -> bool {
-        self.now.is_none_or(|(a, b)| a == b)
-    }
-
-    /// Draws wrapped lines at `r`'s top left that can be picked; the height.
-    fn lines(&mut self, ui: &mut Ui, at: (u64, usize), r: Rect, lines: &[(usize, String)], color: u32) -> i32 {
-        let s = ui.s();
-        let lh = ui.m.text_h() + 4 * s;
-        let h = lines.len() as i32 * lh;
-        let view = self.view;
-        if r.y >= view.bottom() || r.y + h <= view.y {
-            return h;
-        }
-        let (mx, my) = (ui.inp.mx, ui.inp.my);
-        let first = ((view.y - r.y) / lh - 1).max(0) as usize;
-        for (i, (c0, l)) in lines.iter().enumerate().skip(first).take((view.h / lh + 3) as usize) {
-            let y = r.y + i as i32 * lh;
-            if let Some((a, b)) = self.now {
-                // (The part of this line between the two places.)
-                let n = l.chars().count();
-                let cut = |p: Place, or: usize| if (p.0, p.1) == at { p.2.clamp(*c0, c0 + n) - c0 } else { or };
-                let inside = (a.0, a.1) <= at && at <= (b.0, b.1);
-                let (x0, x1) = (cut(a, 0), cut(b, n));
-                if inside && x1 > x0 {
-                    let w = |k: usize| ui.measure(&l.chars().take(k).collect::<String>());
-                    let (x0, x1) = (w(x0), w(x1));
-                    ui.c.fill_rect(Rect::new(r.x + x0, y, x1 - x0, lh), with_alpha(ui.th.accent, 110));
-                }
-            }
-            ui.text(r.x, y + 2 * s, l, color);
-        }
-        ui.grow_extent(r.y + h);
-        let b = Rect::new(r.x, r.y, r.w, h);
-        let over = ui.hover(b) && view.contains(mx, my);
-        if !self.picking && !(over && ui.inp.pressed[0]) || lines.is_empty() {
-            return h;
-        }
-        // The gap between two characters nearest to the pointer; past the ends, the ends.
-        let i = (my - r.y).div_euclid(lh).clamp(0, lines.len() as i32 - 1) as usize;
-        let (c0, l) = &lines[i];
-        let k = if my < r.y {
-            0
-        } else if my >= r.y + h {
-            l.chars().count()
-        } else {
-            let (mut k, mut best, mut t) = (0, (mx - r.x).abs(), String::new());
-            for (j, ch) in l.chars().enumerate() {
-                t.push(ch);
-                let d = (r.x + ui.measure(&t) - mx).abs();
-                if d < best {
-                    (k, best) = (j + 1, d);
-                }
-            }
-            k
-        };
-        let place = (at.0, at.1, c0 + k);
-        let far = (r.y - my).max(my - (r.y + h - 1)).max(0);
-        if self.picking && self.near.is_none_or(|n| far < n.0) {
-            self.near = Some((far, place));
-        }
-        if over && ui.inp.pressed[0] {
-            self.pressed = Some(place);
-        }
-        h
-    }
-
-    fn text(&mut self, ui: &mut Ui, at: (u64, usize), r: Rect, t: &str, color: u32) -> i32 {
-        let l = crate::gfx::font::wrap_at(t, r.w, ui.s());
-        self.lines(ui, at, r, &l, color)
-    }
-}
-
-/// The word around a place in the talk.
-fn word_at(ed: &Editor, notes: &[Note], p: Place) -> Option<(Place, Place)> {
-    let t: Vec<char> = notes.iter().find(|n| n.id == p.0).and_then(|n| texts(ed, n).into_iter().nth(p.1))?.chars().collect();
-    let word = |c: &char| c.is_alphanumeric() || matches!(c, '_' | '\'');
-    let a = t[..p.2.min(t.len())].iter().rposition(|c| !word(c)).map_or(0, |i| i + 1);
-    let b = t[p.2.min(t.len())..].iter().position(|c| !word(c)).map_or(t.len(), |i| i + p.2);
-    (b > a).then_some(((p.0, p.1, a), (p.0, p.1, b)))
-}
-
-/// A small Copy button ending at `right`; its width, and whether it was pressed.
-fn copy_button(ui: &mut Ui, wid: u64, right: i32, y: i32, copied: Option<u64>) -> bool {
-    if !crate::platform::CAN_COPY {
-        return false;
-    }
-    let label = if copied == Some(wid) { "Copied" } else { "Copy" };
-    let w = copy_w(ui);
-    let r = Rect::new(right - w, y, w, copy_h(ui));
-    let hit = ui.button(wid, r, label);
-    ui.tip(r, "Put this text on the clipboard (or drag over any text and press Ctrl+C)");
-    hit
-}
-
-fn copy_w(ui: &Ui) -> i32 {
-    ui.measure("Copied") + 14 * ui.s()
-}
-
-fn copy_h(ui: &Ui) -> i32 {
-    ui.m.text_h() + 9 * ui.s()
 }
 
 pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
@@ -763,18 +443,6 @@ fn draw_panel(ui: &mut Ui, ed: &mut Editor, ext: &mut Ext, r: Rect, out: &mut Ve
             ext.stop_all("you pressed Stop");
         }
         ui.tip(br, "Disconnect every program now. Nothing it suggested and you didn't apply stays.");
-        // An installed one's own settings.
-        let mut br = br;
-        let to = ext.to;
-        if ext.sessions.iter().any(|x| x.key == to && x.can.has(Perm::Setup)) {
-            let label = "Set up";
-            let w = ui.measure(label) + 24 * s;
-            br = Rect::new(br.x - 6 * s - w, y, w, rh);
-            if ui.button(id("as-setup"), br, label) {
-                ext.want_setup(to);
-            }
-            ui.tip(br, "Its own settings, such as which service it works with and your key there");
-        }
         let mut x = inner.x;
         let mut pick = None;
         for c in &ext.sessions {
@@ -796,12 +464,6 @@ fn draw_panel(ui: &mut Ui, ed: &mut Editor, ext: &mut Ext, r: Rect, out: &mut Ve
     }
     if ext.door.is_some() {
         y += door_card(ui, ext, Rect::new(inner.x, y, inner.w, inner.bottom() - y)) + 6 * s;
-    }
-
-    // A settings form has the panel to itself.
-    let to = ext.to;
-    if ext.sessions.iter().any(|x| x.key == to && x.form.is_some()) {
-        return setup_form(ui, ext, to, Rect::new(inner.x, y, inner.w, (inner.bottom() - y).max(0)));
     }
 
     // The box to write in stays at the bottom.
@@ -856,7 +518,6 @@ fn draw_panel(ui: &mut Ui, ed: &mut Editor, ext: &mut Ext, r: Rect, out: &mut Ve
         ext.ui.scroll = (ext.ui.content - list.h).max(0);
     }
     let area = ui.vscroll(id("as-bar"), list, &mut ext.ui.scroll, ext.ui.content, 40 * s);
-    ext.ui.drawn = true;
     // (Following stops when the person scrolls up, and goes on at the end.)
     if ui.hover(list) && ui.inp.wheel != 0.0 || ui.inp.down[0] && ext.ui.scroll != before {
         ext.ui.follow = ext.ui.scroll >= ext.ui.content - list.h - 4 * s;
@@ -865,21 +526,11 @@ fn draw_panel(ui: &mut Ui, ed: &mut Editor, ext: &mut Ext, r: Rect, out: &mut Ve
     let top = area.y - ext.ui.scroll;
     let mut ny = top;
     let mut did = None;
-    let mut pick = Pick {
-        now: ext.ui.picked.map(|(a, b)| (a.min(b), a.max(b))),
-        picking: ext.ui.picking,
-        pressed: None,
-        near: None,
-        view: area,
-        copied: ext.ui.copied.filter(|c| c.1.elapsed().as_millis() < 1500).map(|c| c.0),
-    };
     for n in &ext.notes {
-        let h = draw_note(ui, ed, n, Rect::new(area.x, ny, area.w - 4 * s, 0), &mut pick, &mut did);
+        let h = draw_note(ui, ed, n, Rect::new(area.x, ny, area.w - 4 * s, 0), area, &mut did);
         ny += h + 8 * s;
     }
     ui.c.pop_clip();
-    ui.st.animating |= pick.copied.is_some();
-    pick_text(ui, ed, ext, &pick, area);
     let content = ny - top;
     if content != ext.ui.content {
         ext.ui.content = content;
@@ -890,11 +541,6 @@ fn draw_panel(ui: &mut Ui, ed: &mut Editor, ext: &mut Ext, r: Rect, out: &mut Ve
     let still = ext.ui.moved.is_none_or(|t| t.elapsed().as_millis() >= 700);
     match did.filter(|d| still || !matches!(d, Did::Read(_, true) | Did::Apply(_))) {
         None => {}
-        Some(Did::Copy(k, t)) => {
-            if crate::platform::copy_text(&t) {
-                ext.ui.copied = Some((k, Instant::now()));
-            }
-        }
         Some(Did::Read(n, yes)) => ext.answer_read(n, yes),
         Some(Did::Go(t)) => {
             ed.program.playing = false;
@@ -925,107 +571,8 @@ fn draw_panel(ui: &mut Ui, ed: &mut Editor, ext: &mut Ext, r: Rect, out: &mut Ve
     }
 }
 
-/// What the mouse and Ctrl+C did with the talk's text this frame.
-fn pick_text(ui: &mut Ui, ed: &Editor, ext: &mut Ext, p: &Pick, list: Rect) {
-    let u = &mut ext.ui;
-    if ui.inp.pressed[0] {
-        // A press picks anew (twice: the word; with Shift: up to there), elsewhere nothing.
-        let twice = u.pressed.is_some_and(|(q, t)| Some(q) == p.pressed && t.elapsed().as_millis() < 450);
-        (u.picked, u.picking) = match p.pressed {
-            Some(at) if twice => (word_at(ed, &ext.notes, at), false),
-            Some(at) => (Some((u.picked.filter(|_| ui.inp.mods.shift).map_or(at, |x| x.0), at)), true),
-            None => (None, false),
-        };
-        u.pressed = p.pressed.map(|at| (at, Instant::now()));
-    } else if u.picking {
-        if let (Some((a, _)), Some((_, to))) = (u.picked, p.near) {
-            u.picked = Some((a, to));
-        }
-        // Past the list's edge it scrolls along.
-        let past = if ui.inp.my < list.y { ui.inp.my - list.y } else { (ui.inp.my - list.bottom()).max(0) };
-        if past != 0 && ui.inp.down[0] {
-            u.follow = false;
-            u.scroll = (u.scroll + past.clamp(-24 * ui.s(), 24 * ui.s())).clamp(0, (u.content - list.h).max(0));
-            ui.st.animating = true;
-        }
-        u.picking = ui.inp.down[0];
-        if !u.picking && u.picked.is_some_and(|(a, b)| a == b) {
-            u.picked = None;
-        }
-    }
-    if let Some((a, b)) = u.picked.filter(|(a, b)| a != b && !u.field.focused) {
-        if ui.inp.keys.iter().any(|(k, m)| m.ctrl && matches!(k, crate::platform::Key::Char('c' | 'C'))) {
-            crate::platform::copy_text(&picked_text(ed, &ext.notes, a, b));
-        }
-    }
-}
-
-/// An installed extension's settings form, filled in here.
-fn setup_form(ui: &mut Ui, ext: &mut Ext, key: u64, r: Rect) {
-    let th = ui.th;
-    let s = ui.s();
-    let rh = ui.m.row_h;
-    let p = 8 * s;
-    let Some(x) = ext.session(key) else { return };
-    let who = x.name.clone();
-    let Some(f) = x.form.as_mut() else { return };
-    let mut send = None;
-    // (A form that just came takes no click that was meant for something else.)
-    let still = f.since.elapsed().as_millis() >= 500;
-    let fid = f.id as usize * 100;
-    ui.overflow(id("as-form"), r, |ui, r| {
-        let w = r.w - 2 * p;
-        let mut y = r.y + p;
-        let text = |ui: &mut Ui, y: &mut i32, t: &str, col: u32| {
-            if !t.is_empty() {
-                *y += ui.text_wrap(Rect::new(r.x + p, *y, w, 0), t, col);
-            }
-        };
-        text(ui, &mut y, &format!("{who}: {}", f.title), th.text);
-        text(ui, &mut y, &f.about, th.text_dim);
-        for (i, (q, field, at)) in f.fields.iter_mut().enumerate() {
-            y += 8 * s;
-            text(ui, &mut y, &q.name, th.text);
-            let br = Rect::new(r.x + p, y + 2 * s, w, rh);
-            match &q.kind {
-                FieldKind::Choice(c) => {
-                    let names: Vec<&str> = c.iter().map(|c| &**c).collect();
-                    if let Some(k) = crate::ui::form::select(ui, id_n("as-f", fid + i), br, &names, *at) {
-                        *at = k;
-                    }
-                }
-                _ => {
-                    let hint = if field.masked { "Paste it here (Ctrl+V)" } else { "" };
-                    if field.ui_max(ui, br, hint, MAX_VALUE).enter && still {
-                        send = Some(true);
-                    }
-                }
-            }
-            y += rh + 6 * s;
-            text(ui, &mut y, &q.about, th.text_faint);
-        }
-        y += 8 * s;
-        text(ui, &mut y, &format!("What you fill in goes to {who} only. Tiephoid doesn't keep it, and it is never in a project or the log."), th.text_faint);
-        y += 4 * s;
-        let yes = "Save";
-        let yr = Rect::new(r.x + p, y, ui.measure(yes) + 30 * s, rh);
-        if ui.accent_button(id_n("as-fyes", fid), yr, yes) && still {
-            send = Some(true);
-        }
-        let no = "Cancel";
-        if ui.button(id_n("as-fno", fid), Rect::new(yr.right() + 6 * s, y, ui.measure(no) + 24 * s, rh), no) {
-            send = Some(false);
-        }
-        ui.grow_extent(y + rh + p);
-    });
-    if let Some(yes) = send {
-        ext.answer_setup(key, yes);
-    }
-}
-
 /// One line of the talk; returns its height.
-fn draw_note(ui: &mut Ui, ed: &Editor, n: &Note, r: Rect, pick: &mut Pick, did: &mut Option<Did>) -> i32 {
-    let view = pick.view;
+fn draw_note(ui: &mut Ui, ed: &Editor, n: &crate::ext::Note, r: Rect, view: Rect, did: &mut Option<Did>) -> i32 {
     let th = ui.th;
     let s = ui.s();
     let rh = ui.m.row_h;
@@ -1051,70 +598,50 @@ fn draw_note(ui: &mut Ui, ed: &Editor, n: &Note, r: Rect, pick: &mut Pick, did: 
     };
     match &n.what {
         What::Info(t) => {
-            pick.text(ui, (n.id, 0), r, t, th.text_faint)
+            let h = ui.wrap_h(r.w, t);
+            if seen(r.y, h) {
+                ui.text_wrap(Rect::new(r.x, r.y, r.w, h), t, th.text_faint);
+            }
+            h
         }
         What::They(t) | What::You(t) => {
             let mine = matches!(n.what, What::You(_));
             let w = r.w - 28 * s;
             let x = if mine { r.x + 28 * s } else { r.x };
-            let parts = blocks(t);
-            // Code stands in a well of its own, with its own Copy.
-            let ch = copy_h(ui);
-            let laid: Vec<(bool, Vec<(usize, String)>, i32)> = parts
-                .iter()
-                .map(|b| {
-                    let l = if b.code { crate::gfx::font::wrap_exact(&b.text, w - 4 * p, s) } else { crate::gfx::font::wrap_at(&b.text, w - 2 * p, s) };
-                    let h = l.len() as i32 * lh + if b.code { ch + 4 * s + p } else { 0 };
-                    (b.code, l, h)
-                })
-                .collect();
-            let top = ch + 8 * s;
-            let h = top + laid.iter().map(|l| l.2 + 4 * s).sum::<i32>() + p / 2;
+            let h = lh + ui.wrap_h(w - 2 * p, t) + p;
             if seen(r.y, h) {
                 let b = Rect::new(x, r.y, w, h);
                 ui.c.fill_round_rect(b, ui.radius(), if mine { th.accent_dim } else { th.panel_alt });
                 ui.outline_dim(b, ui.radius(), 120);
-                ui.text_left(Rect::new(x + p, r.y + 4 * s, w - 3 * p - copy_w(ui), ch), if mine { "You" } else { &n.who }, th.text_dim);
-                let k = id_n("as-copy", n.id as usize * 64);
-                if copy_button(ui, k, b.right() - p / 2, r.y + 4 * s, pick.copied) {
-                    *did = Some(Did::Copy(k, t.clone()));
-                }
-                let mut y = r.y + top;
-                for (i, (code, l, h)) in laid.iter().enumerate() {
-                    if !*code {
-                        pick.lines(ui, (n.id, i), Rect::new(x + p, y, w - 2 * p, 0), l, th.text);
-                    } else if seen(y, *h) {
-                        let c = Rect::new(x + p, y, w - 2 * p, *h);
-                        ui.c.fill_round_rect(c, ui.radius(), th.menu_bg);
-                        ui.outline_dim(c, ui.radius(), 120);
-                        ui.text_left(Rect::new(c.x + p, c.y + 4 * s, c.w - 3 * p - copy_w(ui), ch), "Code", th.text_faint);
-                        let k = id_n("as-copy", n.id as usize * 64 + 1 + i % 60);
-                        if copy_button(ui, k, c.right() - p / 2, c.y + 4 * s, pick.copied) {
-                            *did = Some(Did::Copy(k, parts[i].text.clone()));
-                        }
-                        pick.lines(ui, (n.id, i), Rect::new(c.x + p, c.y + ch + 4 * s + p / 2, c.w - 2 * p, 0), l, th.text);
-                    }
-                    y += h + 4 * s;
-                }
+                ui.text_left(Rect::new(x + p, r.y + 2 * s, w - 2 * p, lh), if mine { "You" } else { &n.who }, th.text_dim);
+                ui.text_wrap(Rect::new(x + p, r.y + lh, w - 2 * p, h), t, th.text);
             }
             h
         }
         What::Sent { what, text, open } => {
-            let mut h = pick.text(ui, (n.id, 0), r, &read_line(n, what, text), th.text_faint);
+            let line = format!("{} read {what} ({} KB).", n.who, text.len().div_ceil(1024));
+            let line = if text.is_empty() { format!("{} read {what}.", n.who) } else { line };
+            let mut h = ui.wrap_h(r.w, &line);
+            if seen(r.y, h) {
+                ui.text_wrap(Rect::new(r.x, r.y, r.w, h), &line, th.text_faint);
+            }
             if !text.is_empty() {
                 if buttons(ui, r.y + h, &[(if *open { "Hide it" } else { "Show exactly what" }, false)]).is_some() {
                     *did = Some(Did::Fold(n.id));
                 }
                 h += rh + 4 * s;
                 if *open {
-                    h += exact(ui, n.id, text, Rect::new(r.x, r.y + h, r.w, 0), pick, did);
+                    h += exact(ui, n.id, text, Rect::new(r.x, r.y + h, r.w, 0), view);
                 }
             }
             h
         }
         What::MayRead { perm, text, open, state } => {
             let w = r.w - 2 * p;
-            let ask = read_question(n, *perm);
+            let ask = match perm {
+                Perm::Words => format!("{} asks to read the words of this project: its captions, and the names of markers, highlights, socials and titles.", n.who),
+                _ => format!("{} asks to see this project's timeline: lengths, channels, and where clips, cuts and markers are. No file names, no pictures, no sound.", n.who),
+            };
             let risk = "What it reads can leave this PC, if that program works over the internet. Yes counts for this project, until it disconnects.";
             let told = match state {
                 Answer::Waiting => "",
@@ -1130,7 +657,7 @@ fn draw_note(ui: &mut Ui, ed: &Editor, n: &Note, r: Rect, pick: &mut Pick, did: 
             if seen(r.y, card) {
                 ui.c.fill_round_rect(b, ui.radius(), th.panel_alt);
                 ui.outline(b, ui.radius(), waiting);
-                pick.text(ui, (n.id, 0), Rect::new(r.x + p, r.y + p, w, ha), &ask, th.text);
+                ui.text_wrap(Rect::new(r.x + p, r.y + p, w, ha), &ask, th.text);
                 ui.text_wrap(Rect::new(r.x + p, r.y + p + ha, w, hr), if told.is_empty() { risk } else { told }, if waiting { th.caution_text } else { th.text_dim });
             }
             if waiting {
@@ -1142,7 +669,7 @@ fn draw_note(ui: &mut Ui, ed: &Editor, n: &Note, r: Rect, pick: &mut Pick, did: 
                 }
                 h = card;
                 if *open {
-                    h += 4 * s + exact(ui, n.id, text, Rect::new(r.x, r.y + h + 4 * s, r.w, 0), pick, did);
+                    h += 4 * s + exact(ui, n.id, text, Rect::new(r.x, r.y + h + 4 * s, r.w, 0), view);
                 }
                 return h;
             }
@@ -1151,9 +678,8 @@ fn draw_note(ui: &mut Ui, ed: &Editor, n: &Note, r: Rect, pick: &mut Pick, did: 
         What::Suggest(g) => {
             let w = r.w - 2 * p;
             let waiting = g.state == Answer::Waiting;
-            let head = suggest_head(n, g);
-            let wh = w - copy_w(ui) - 4 * s;
-            let hh = ui.wrap_h(wh, &head).max(copy_h(ui));
+            let head = format!("{} suggests: {}", n.who, g.title);
+            let hh = ui.wrap_h(w, &head);
             let hw = if g.why.is_empty() { 0 } else { ui.wrap_h(w, &g.why) };
             let tw = w - 22 * s;
             let rows: Vec<(String, i32)> = g.edits.iter().map(|(e, _)| describe(ed, e)).map(|t| (ui.wrap_h(tw, &t).max(lh) + 2 * s, t)).map(|(h, t)| (t, h)).collect();
@@ -1166,13 +692,9 @@ fn draw_note(ui: &mut Ui, ed: &Editor, n: &Note, r: Rect, pick: &mut Pick, did: 
             }
             ui.c.fill_round_rect(b, ui.radius(), th.panel_alt);
             ui.outline(b, ui.radius(), waiting);
-            pick.text(ui, (n.id, 0), Rect::new(r.x + p, r.y + p, wh, hh), &head, th.text);
-            let k = id_n("as-copy", n.id as usize * 64);
-            if copy_button(ui, k, b.right() - p / 2, r.y + p / 2, pick.copied) {
-                *did = Some(Did::Copy(k, texts(ed, n).into_iter().filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n")));
-            }
+            ui.text_wrap(Rect::new(r.x + p, r.y + p, w, hh), &head, th.text);
             if hw > 0 {
-                pick.text(ui, (n.id, 1), Rect::new(r.x + p, r.y + p + hh, w, hw), &g.why, th.text_dim);
+                ui.text_wrap(Rect::new(r.x + p, r.y + p + hh, w, hw), &g.why, th.text_dim);
             }
             let mut y = r.y + p + hh + hw + 4 * s;
             for (i, (t, h)) in rows.iter().enumerate() {
@@ -1185,15 +707,15 @@ fn draw_note(ui: &mut Ui, ed: &Editor, n: &Note, r: Rect, pick: &mut Pick, did: 
                     let tr = Rect::new(r.x + p + 22 * s, y, tw, *h);
                     let bh = ui.behave(id_n("as-go", k), tr);
                     ui.tip(tr, "Click: go there on the timeline");
-                    pick.text(ui, (n.id, 2 + i), tr, t, if bh.hovered { th.accent_hover } else if on { th.text } else { th.text_faint });
-                    if bh.clicked && pick.none() {
+                    ui.text_wrap(tr, t, if bh.hovered { th.accent_hover } else if on { th.text } else { th.text_faint });
+                    if bh.clicked {
                         *did = Some(Did::Go(g.edits[i].0.at()));
                     }
                 }
                 y += h;
             }
             if !waiting {
-                pick.text(ui, (n.id, 2 + rows.len()), Rect::new(r.x + p, y, w, foot), &g.result, if g.state == Answer::Yes { th.accent_hover } else { th.text_dim });
+                ui.text_wrap(Rect::new(r.x + p, y, w, foot), &g.result, if g.state == Answer::Yes { th.accent_hover } else { th.text_dim });
                 return h;
             }
             let ticked = g.edits.iter().filter(|e| e.1).count();
@@ -1236,11 +758,11 @@ fn buttons2(ui: &mut Ui, a: u64, b: u64, r: Rect, yes: &str, can: bool) -> Optio
 
 thread_local! {
     /// The exact texts on show, wrapped: (note, width, length) and the lines.
-    static EXACT: std::cell::RefCell<Vec<((u64, i32, usize), std::rc::Rc<Vec<(usize, String)>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static EXACT: std::cell::RefCell<Vec<((u64, i32, usize), std::rc::Rc<Vec<String>>)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The exact text, every character of it, in a well; returns the height.
-fn exact(ui: &mut Ui, n: u64, text: &str, r: Rect, pick: &mut Pick, did: &mut Option<Did>) -> i32 {
+fn exact(ui: &mut Ui, n: u64, text: &str, r: Rect, view: Rect) -> i32 {
     let s = ui.s();
     let lh = ui.m.text_h() + 4 * s;
     let key = (n, r.w * 8 + s, text.len());
@@ -1249,24 +771,22 @@ fn exact(ui: &mut Ui, n: u64, text: &str, r: Rect, pick: &mut Pick, did: &mut Op
         if let Some(l) = c.iter().find(|l| l.0 == key) {
             return l.1.clone();
         }
-        let l = std::rc::Rc::new(crate::gfx::font::wrap_at(&as_lines(text), r.w - 12 * s, s));
+        let l = std::rc::Rc::new(crate::gfx::font::wrap(&as_lines(text), r.w - 12 * s, s));
         c.push((key, l.clone()));
         if c.len() > 6 {
             c.remove(0);
         }
         l
     });
-    let top = copy_h(ui) + 6 * s;
-    let h = top + lines.len() as i32 * lh + 8 * s;
+    let h = lines.len() as i32 * lh + 8 * s;
     let b = Rect::new(r.x, r.y, r.w, h);
-    if b.y < pick.view.bottom() && b.bottom() > pick.view.y {
+    if b.y < view.bottom() && b.bottom() > view.y {
         ui.c.fill_round_rect(b, ui.radius(), ui.th.panel_alt);
-        let k = id_n("as-copy", n as usize * 64 + 63);
-        if copy_button(ui, k, b.right() - 4 * s, b.y + 4 * s, pick.copied) {
-            *did = Some(Did::Copy(k, text.to_string()));
+        // Only the lines in sight.
+        let first = ((view.y - b.y) / lh - 1).max(0) as usize;
+        for (i, l) in lines.iter().enumerate().skip(first).take((view.h / lh + 3) as usize) {
+            ui.text(r.x + 6 * s, b.y + 6 * s + i as i32 * lh, l, ui.th.text_dim);
         }
-        // (Only the lines in sight are drawn.)
-        pick.lines(ui, (n, 1), Rect::new(r.x + 6 * s, b.y + top, r.w - 12 * s, 0), &lines, ui.th.text_dim);
     }
     h
 }
@@ -1294,18 +814,8 @@ fn door_card(ui: &mut Ui, ext: &mut Ext, r: Rect) -> i32 {
     if let Some(t) = &d.wrong {
         ui.text_wrap(Rect::new(r.x + p, r.y + p + hs + ch, w, hw), t, th.caution_text);
     }
-    let (code, mut x) = (d.code.clone(), r.x + p);
-    if crate::platform::CAN_COPY {
-        let k = id("as-code");
-        let now = ext.ui.copied.is_some_and(|c| c.0 == k && c.1.elapsed().as_millis() < 1500);
-        let cr = Rect::new(x, b.bottom() - p - rh, ui.measure("Copy the code") + 24 * s, rh);
-        if ui.accent_button(k, cr, if now { "Copied" } else { "Copy the code" }) && crate::platform::copy_text(&code) {
-            ext.ui.copied = Some((k, Instant::now()));
-        }
-        x = cr.right() + 6 * s;
-    }
     let label = "Cancel";
-    if ui.button(id("as-cancel"), Rect::new(x, b.bottom() - p - rh, ui.measure(label) + 24 * s, rh), label) {
+    if ui.button(id("as-cancel"), Rect::new(r.x + p, b.bottom() - p - rh, ui.measure(label) + 24 * s, rh), label) {
         ext.cancel_connect();
     }
     h
@@ -1333,7 +843,7 @@ pub fn page(ui: &mut Ui, ext: &mut Ext, r: Rect, y: &mut i32) {
     if on != ext.store.on {
         if on && !ext.store.guest.has(Perm::Timeline) && ext.store.guest == Perms::default() {
             // The first time: what an assistant needs (each project is still asked about).
-            ext.store.guest = Perms::of(&[Perm::Timeline, Perm::Words, Perm::Sound, Perm::Suggest]);
+            ext.store.guest = Perms::of(&[Perm::Timeline, Perm::Words, Perm::Suggest]);
         }
         ext.switch(on);
     }
@@ -1349,9 +859,9 @@ pub fn page(ui: &mut Ui, ext: &mut Ext, r: Rect, y: &mut i32) {
         let label = "Copy the command";
         let br = Rect::new(r.x + 4 * s, *y, ui.measure(label) + 30 * s, rh);
         if ui.button(id("p-ext-copy"), br, label) {
-            ext.ui.copied = crate::platform::copy_text(&cmd).then(|| (id("p-ext-copy"), Instant::now()));
+            ext.ui.copied = crate::platform::copy_text(&cmd);
         }
-        if ext.ui.copied.is_some_and(|c| c.0 == id("p-ext-copy")) {
+        if ext.ui.copied {
             ui.text_left(Rect::new(br.right() + 10 * s, *y, (r.right() - br.right() - 20 * s).max(0), rh), "Copied", th.text_dim);
         }
         *y += rh + 8 * s;
@@ -1378,7 +888,7 @@ pub fn page(ui: &mut Ui, ext: &mut Ext, r: Rect, y: &mut i32) {
             *y += rh + 8 * s;
         }
     }
-    for p in [Perm::Timeline, Perm::Words, Perm::Sound, Perm::Suggest] {
+    for p in [Perm::Timeline, Perm::Words, Perm::Suggest] {
         let mut v = ext.store.guest.has(p);
         toggle(ui, r, y, p.title(), p.about(), &format!("p-ext-g-{}", p.id()), &mut v);
         if v != ext.store.guest.has(p) {
@@ -1461,14 +971,6 @@ fn installed(ui: &mut Ui, ext: &mut Ext, r: Rect, y: &mut i32) {
             }
             ui.text_wrap(Rect::new(r.x + 44 * s, *y + rh, w - 60 * s, h), p.about(), th.text_faint);
             *y += rh + h + 4 * s;
-        }
-        if let Some(k) = ext.sessions.iter().find(|x| x.id.as_deref() == Some(&*pid) && x.can.has(Perm::Setup)).map(|x| x.key) {
-            let label = "Set up (in the Assistant panel)";
-            if ui.button(id(&format!("p-ext-set-{pid}")), Rect::new(r.x + 24 * s, *y, ui.measure(label) + 24 * s, rh), label) {
-                (ext.to, ext.show) = (k, true);
-                ext.want_setup(k);
-            }
-            *y += rh + 6 * s;
         }
         let sure = ext.ui.removing.as_deref() == Some(&*pid);
         let label = if sure { "Remove it for good" } else { "Remove" };

@@ -190,43 +190,7 @@ extern "system" {
     fn GetProcAddress(module: HANDLE, name: *const u8) -> *const c_void;
 }
 
-/// The text on the clipboard, if there is any.
-#[cfg_attr(test, allow(dead_code))]
-pub fn paste_text() -> Option<String> {
-    #[link(name = "user32")]
-    extern "system" {
-        fn OpenClipboard(owner: HWND) -> i32;
-        fn GetClipboardData(format: u32) -> HANDLE;
-        fn CloseClipboard() -> i32;
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalLock(mem: HANDLE) -> *mut u16;
-        fn GlobalUnlock(mem: HANDLE) -> i32;
-        fn GlobalSize(mem: HANDLE) -> usize;
-    }
-    // SAFETY: the memory stays the clipboard's: it is only read, up to its own size, while the
-    // clipboard is open and the memory locked (13: UTF-16 text).
-    unsafe {
-        if OpenClipboard(null_mut()) == 0 {
-            return None;
-        }
-        let mem = GetClipboardData(13);
-        let p = if mem.is_null() { null_mut() } else { GlobalLock(mem) };
-        let text = (!p.is_null()).then(|| {
-            let all = std::slice::from_raw_parts(p, GlobalSize(mem) / 2);
-            let n = all.iter().position(|c| *c == 0).unwrap_or(all.len());
-            let t = String::from_utf16_lossy(&all[..n]);
-            GlobalUnlock(mem);
-            t
-        });
-        CloseClipboard();
-        text
-    }
-}
-
 /// Puts text on the clipboard.
-#[cfg_attr(test, allow(dead_code))]
 pub fn copy_text(text: &str) -> bool {
     #[link(name = "user32")]
     extern "system" {

@@ -200,14 +200,10 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
                 }));
             }
         }
-        "assistant" => {
-            for show in [crate::ext::tests::show_all, crate::ext::tests::show_form] {
-                variants.push(Box::new(move |app: &mut Tiephoid| {
-                    show(&mut app.editor.ext);
-                    app.dock.show(crate::app::panels::PanelId::Assistant);
-                }));
-            }
-        }
+        "assistant" => variants.push(Box::new(|app: &mut Tiephoid| {
+            crate::ext::tests::show_all(&mut app.editor.ext);
+            app.dock.show(crate::app::panels::PanelId::Assistant);
+        })),
         "assistant-door" => variants.push(Box::new(|app: &mut Tiephoid| {
             app.editor.ext.store.on = true;
             app.editor.ext.connect();

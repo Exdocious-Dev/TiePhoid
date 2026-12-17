@@ -8,9 +8,6 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Added:** installed extensions (Windows): a folder with an extension.json and a program, run in a box that can't see your files or other programs and reaches the internet only if you allow it. Its files are checked before every start. They aren't signed yet, and Tiephoid says so.
 - **Security:** extensions can't open files, change settings, save or export; reading a project is asked about every time, with the exact text to look at; everything asked for is in a log on this PC; nothing listens on the network.
 - **Added:** a guide to connecting an assistant (docs/extensions) and a full developer guide with two samples to start from (docs/extensions/DEVELOPING.md).
-- **Added:** copying in the Assistant panel (Windows): a Copy button on every message, list and piece of code, or drag over text and press Ctrl+C. Ctrl+C / X / V work in text boxes.
-- **Added:** an assistant can ask how loud each channel is over time, so it can tell when things happen even where the captions are wrong. A permission of its own, asked about in every project; it gets numbers, never the recording.
-- **Added:** installed extensions can ask for their settings (such as your own key for a service) with a form in the Assistant panel; Set up brings it back. The answers go to that extension only.
 - **Fixed:** the window to pick a file from Preferences (Add an extension...) or Export was darkened and hard to read. Esc now closes that window only.
 - **Fixed:** an assistant was disconnected when it read a very long, heavily cut timeline. It now gets what fits and is told how much is missing.
 

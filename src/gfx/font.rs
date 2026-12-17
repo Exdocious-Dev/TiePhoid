@@ -282,63 +282,33 @@ pub fn ellipsize(s: &str, max_w: i32, scale: i32) -> String {
 /// `s` broken into lines that fit `max_w` (at spaces; a word longer than a
 /// line is broken where it must). Explicit newlines are kept.
 pub fn wrap(s: &str, max_w: i32, scale: i32) -> Vec<String> {
-    wrap_at(s, max_w, scale).into_iter().map(|l| l.1).collect()
-}
-
-/// `wrap`, each line with the place (in characters) its text starts in `s`.
-pub fn wrap_at(s: &str, max_w: i32, scale: i32) -> Vec<(usize, String)> {
     let mut lines = Vec::new();
-    let mut at = 0;
     for para in s.split('\n') {
-        let (mut cur, mut cur_at) = (String::new(), at);
+        let mut cur = String::new();
         for word in para.split(' ') {
-            let word_at = at;
-            at += word.chars().count() + 1;
             let cand = if cur.is_empty() { word.to_string() } else { format!("{cur} {word}") };
             if measure(&cand, scale) <= max_w {
-                if cur.is_empty() {
-                    cur_at = word_at;
-                }
                 cur = cand;
                 continue;
             }
             if !cur.is_empty() {
-                lines.push((cur_at, std::mem::take(&mut cur)));
+                lines.push(std::mem::take(&mut cur));
             }
-            (cur_at, cur) = broken(word, word_at, max_w, scale, &mut lines);
+            // A word too long for a line: break it.
+            let mut w = String::new();
+            for ch in word.chars() {
+                w.push(ch);
+                if measure(&w, scale) > max_w && w.chars().count() > 1 {
+                    w.pop();
+                    lines.push(std::mem::take(&mut w));
+                    w.push(ch);
+                }
+            }
+            cur = w;
         }
-        lines.push((cur_at, cur));
+        lines.push(cur);
     }
     lines
-}
-
-/// Lines broken only where they are full, every space kept (program code).
-pub fn wrap_exact(s: &str, max_w: i32, scale: i32) -> Vec<(usize, String)> {
-    let mut lines = Vec::new();
-    let mut at = 0;
-    for para in s.split('\n') {
-        let last = broken(para, at, max_w, scale, &mut lines);
-        lines.push(last);
-        at += para.chars().count() + 1;
-    }
-    lines
-}
-
-/// Breaks a word too long for a line; what is left for the next line comes back.
-fn broken(word: &str, at: usize, max_w: i32, scale: i32, lines: &mut Vec<(usize, String)>) -> (usize, String) {
-    let (mut w, mut w_at, mut n) = (String::new(), at, 0);
-    for ch in word.chars() {
-        w.push(ch);
-        n += 1;
-        if n > 1 && measure(&w, scale) > max_w {
-            w.pop();
-            lines.push((w_at, std::mem::take(&mut w)));
-            w_at += n - 1;
-            w.push(ch);
-            n = 1;
-        }
-    }
-    (w_at, w)
 }
 
 /// Average character advance (for rough "how many characters fit").
