@@ -395,8 +395,9 @@ impl MenuState {
 const WORDMARK: &str = "TIEPHOID";
 const WORD_X10: i32 = 13;
 
+/// "v1.0" for 1.0.0, "v1.2.3" otherwise (a .0 patch is left off).
 fn version_label() -> String {
-    format!("v{}", super::VERSION)
+    format!("v{}", super::VERSION.strip_suffix(".0").filter(|v| v.contains('.')).unwrap_or(super::VERSION))
 }
 
 /// Width of the logo + wordmark + version at the left of the bar.

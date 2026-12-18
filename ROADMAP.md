@@ -12,14 +12,30 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Later
 
-- **Better speech-to-text**: more accurate captions and fillers, once there's more correctly transcribed training
-  speech.
 - **Creator art packs**: transparent ProRes 4444 video, glowing and outlined text, a 9:16 safe-zone guide.
 - **A faster own encoder**, then HEVC and AV1 ones.
 - **Faster 4K without a graphics card**, and frames straight from the graphics card's decoder to its encoder.
 - E-AC-3 enhanced coupling if people ask for it.
 
+## Further plans
+
+Bigger pieces for after 1.0. They take time and care, and will come step by step.
+
+- **Speech models for transcription**: Tiephoid comes with its own speech-to-text model. It works, but needs a lot
+  more work: more accurate captions and filler detection, and each language needs its own training and time. It
+  will improve over many versions.
+- **Blender for assets**: making titles, backgrounds, lower thirds and other assets in Blender, created and changed
+  on the fly from inside Tiephoid and placed straight on the timeline.
+- **AI features, privacy first**: help with editing later on. Tiephoid is open source, so this has to be designed
+  with care: your media, voices and keys stay yours, nothing leaves your PC unless you choose it, and no
+  personal data is ever collected.
+- **Supporting Tiephoid**: official ways to support the project with a donation, added over time.
+
 ## Done
+
+- **Version 1.0, the first stable release**: the common tools on the timeline bar beside the time, keys on the left
+  hand (Q W E R T / A S D F G H / 1 2 3 4), a flat look, a how-to behind every **?**, clear red close boxes, every
+  video's audio tracks set as it comes in, and a Linux download.
 
 - **Workspaces and smoother tracking** (v0.4.0): a workspace for each kind of work, fields in sections, a tracking
   range with a scrubber that keeps to it, framings that glide in and out, and the export format picked for each PC.
@@ -27,7 +43,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
   draw over the picture; the safe-zone guide shows where.
 - **Auto transitions** per kind of cut, each with its own sound level, random but the same every time
   (seeded per project); razor and split cuts stay plain. Subtle cue sounds: page slide, rub, blow, suck.
-- **Tracking for shorts** (v0.2.1): points and several subjects, Zoom / vertical follow with push-in, Switch here (T),
+- **Tracking for shorts** (v0.2.1): points and several subjects, Zoom / vertical follow with push-in, Switch here,
   corrections, multi-core coarse search, subjects kept across Razor / Split; framing only on the tracking preview.
 - **Tracking preview**: what a vertical crop or a zoom around the subject keeps, and how far it moves.
 - **Subject tracking panel**: pick the subject with a box on its own preview, see the tracked path and how sure the
@@ -40,8 +56,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
   checked bit for bit against the official test streams.
 - **Speed ramps, reworked**: drawn like volume zones; the timeline stretches where a ramp plays, so nothing moves
   under the pointer, and titles, areas, captions and B-roll stay on their footage.
-- **Tools for the left hand**: A Select, R Razor, F Cut area, H Highlight, V Volume, W Slip; a tidier Tools panel
-  and menus.
+- **Tools for the left hand**: a key for every tool and a tidier Tools panel and menus (the keys moved again in 1.0).
 - **Safer**: deleting anything that can't be undone asks first; big imports read in the background.
 - **Editing tools**: cut fillers, edit by text, music lowered under voices, beat markers, colour match, hum and
   click removal, multicam, reframe for vertical, tracking, adjustment layers, intro / outro templates, platform

@@ -1,6 +1,6 @@
 [package]
 name = "tiephoid"
-version = "0.4.1"
+version = "1.0.0"
 # The oldest Rust proven to build it (the one it is built with); older ones untried.
 rust-version = "1.99"
 edition = "2021"

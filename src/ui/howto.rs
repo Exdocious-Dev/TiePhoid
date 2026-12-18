@@ -1,6 +1,5 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-// Copyright (C) 2026 Tiephoid contributors
-
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The how-tos behind each "?": what the section is for, how to use it, and a
 //! few everyday examples. Lines starting with "- " are list items; a line
 //! ending in ":" is a small heading; an empty line is a gap.

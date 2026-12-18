@@ -3892,7 +3892,8 @@ mod tests {
         // TIEPHOID_SHOT_SAMPLE=1: a sample edit showing the tools (README picture):
         // a title, quiet times, cut and review areas, a highlight, a marker, a
         // chapter and a transition between the two clips.
-        if std::env::var("TIEPHOID_SHOT_SAMPLE").is_ok() {
+        let showcase = std::env::var("TIEPHOID_SHOT_SAMPLE").is_ok_and(|v| v == "showcase");
+        if std::env::var("TIEPHOID_SHOT_SAMPLE").is_ok() && !showcase {
             use crate::app::editor::areas::MarkKind;
             let ed = &mut app.editor;
             ed.program.position = 3.0;
@@ -3911,6 +3912,100 @@ mod tests {
             }
             ed.zoom = 3.0;
             ed.program.position = 40.0;
+        }
+        // TIEPHOID_SHOT_SAMPLE=showcase (README pictures): a short travel edit from the
+        // CC0 clips in docs/internal/readme-media, given in this order with
+        // TIEPHOID_SHOT_INSERT=0: clouds, kitesurf, lightshow, snow-city, trains, music.
+        // Trimmed shots with transitions, B-roll picture-in-picture with keyframes,
+        // a speed ramp, titles, captions, music with fades and a dip, areas,
+        // a highlight, a marker and a chapter.
+        if showcase && app.editor.media.len() >= 6 {
+            use crate::app::editor::{areas::MarkKind, TrackKind};
+            use crate::app::transitions::Transition;
+            let ed = &mut app.editor;
+            let ids: Vec<u64> = ed.media.iter().map(|m| m.id).collect();
+            let (clouds, kite, light, snow, trains, music) = (ids[0], ids[1], ids[2], ids[3], ids[4], ids[5]);
+            // The B-roll comes in without its sound.
+            if let Some(m) = ed.media.iter_mut().find(|m| m.id == trains) {
+                for (i, s) in m.info.streams.iter().enumerate() {
+                    if s.kind == crate::media::StreamKind::Audio {
+                        m.enabled[i] = false;
+                    }
+                }
+            }
+            // A piece [inp, inp + dur) of a file at `at`; returns its (video, audio) clip ids.
+            let place = |ed: &mut crate::app::editor::Editor, m: u64, at: f64, inp: f64, dur: f64, target: Option<usize>| -> (Option<u64>, Option<u64>) {
+                let before: Vec<u64> = ed.clips.iter().map(|c| c.id).collect();
+                ed.insert_media(m, at, target);
+                let mut out = (None, None);
+                for c in ed.clips.iter_mut().filter(|c| !before.contains(&c.id)) {
+                    c.start = at;
+                    c.in_point = inp;
+                    c.dur = dur;
+                    match c.kind {
+                        TrackKind::Video => out.0 = Some(c.id),
+                        TrackKind::Audio => out.1 = Some(c.id),
+                    }
+                }
+                out
+            };
+            let shots = [(clouds, 0.0, 3.0, 6.0, None), (kite, 6.0, 4.0, 9.0, Some("dissolve")), (snow, 15.0, 3.0, 8.0, Some("slide_left")), (light, 23.0, 4.0, 12.0, Some("iris_open")), (clouds, 35.0, 20.0, 7.0, Some("dip_white"))];
+            let mut v1 = Vec::new();
+            for (m, at, inp, dur, tr) in shots {
+                let (v, _) = place(ed, m, at, inp, dur, None);
+                if let (Some(v), Some(kind)) = (v, tr) {
+                    if let Some(c) = ed.clips.iter_mut().find(|c| c.id == v) {
+                        c.tin = Some(Transition { kind: kind.into(), dur: 1.0, ..Default::default() });
+                    }
+                }
+                v1.extend(v);
+            }
+            let broll = ed.add_track(TrackKind::Video, "B-roll");
+            // B-roll in a corner, gliding in.
+            if let (Some(b), _) = place(ed, trains, 17.0, 1.0, 6.0, Some(broll)) {
+                if let Some(c) = ed.clips.iter_mut().find(|c| c.id == b) {
+                    let corner = crate::app::compose::Transform { scale: 0.5, x: 0.25, y: -0.21, crop: [0.225, 0.0, 0.225, 0.0], ..Default::default() };
+                    let off = crate::app::compose::Transform { scale: 0.5, x: 0.75, y: -0.21, crop: [0.225, 0.0, 0.225, 0.0], ..Default::default() };
+                    let fx = crate::app::videofx::VideoFx::default();
+                    crate::app::compose::set_key(c, 17.0, &off, &fx, 0.01);
+                    crate::app::compose::set_key(c, 18.0, &corner, &fx, 0.01);
+                    crate::app::compose::set_key(c, 22.0, &corner, &fx, 0.01);
+                    c.xf = corner;
+                }
+            }
+            // Music under it all, fading in and out, lower under the kitesurfing.
+            let music_track = ed.tracks_of(TrackKind::Audio).get(1).copied().unwrap_or_else(|| ed.add_track(TrackKind::Audio, "Music"));
+            if let (_, Some(a)) = place(ed, music, 0.0, 30.0, 42.0, Some(music_track)) {
+                if let Some(c) = ed.clips.iter_mut().find(|c| c.id == a) {
+                    c.afx.fade_in = 2.0;
+                    c.afx.fade_out = 3.0;
+                }
+            }
+            ed.tracks[music_track].label = "Music".into();
+            ed.add_duck(music_track, 7.0, 14.5, -10.0);
+            if let Some(&l) = v1.get(3) {
+                ed.add_speed_zone_span(l, 27.0, 31.0);
+            }
+            let preset = |n: &str| design::builtin_presets().into_iter().find(|d| d.name == n).unwrap_or_else(|| design::builtin_presets()[0].clone());
+            ed.program.position = 0.5;
+            ed.add_title(preset("Lower third"));
+            ed.program.position = 36.0;
+            ed.add_title(preset("Subscribe"));
+            let line = |a: f64, b: f64, t: &str| crate::app::captions::Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, confirmed: true, who: String::new() };
+            ed.captions = vec![line(6.5, 9.0, "Wind's up on the beach today"), line(9.2, 12.0, "Kites everywhere you look"), line(15.5, 18.5, "Then off to the city in the snow"), line(24.0, 27.0, "And the trees light up at night")];
+            ed.add_area(11.0, 12.5, MarkKind::Cut, "", true);
+            ed.add_area(32.0, 33.5, MarkKind::Quiet, "", true);
+            ed.add_highlight(23.5, 31.0);
+            ed.toggle_marker(15.0);
+            ed.add_chapter(23.0);
+            ed.selected = v1.get(3).copied().into_iter().collect();
+            ed.program.position = 20.0;
+            ed.view.row_scale = 0.8;
+            // TIEPHOID_SHOT_AT=<seconds>: the playhead there, captions shown on the preview.
+            if let Some(t) = std::env::var("TIEPHOID_SHOT_AT").ok().and_then(|v| v.parse::<f64>().ok()) {
+                ed.program.position = t;
+                ed.cap_show = true;
+            }
         }
         // TIEPHOID_SHOT_AREAS=1 | quiet: the Areas panel (or its Quiet times tab) in front.
         if let Ok(v) = std::env::var("TIEPHOID_SHOT_AREAS") {
@@ -3969,7 +4064,7 @@ mod tests {
                 c.xf.key = Some(crate::app::compose::ChromaKey::green());
             }
         }
-        app.editor.zoom = 6.0;
+        app.editor.zoom = if showcase { 23.5 } else { 6.0 };
         app.editor.zoom_pinned = std::env::var("TIEPHOID_SHOT_PIN").is_ok();
         // TIEPHOID_SHOT_SHOW=1: the timeline's Show menu open; TIEPHOID_SHOT_TOOLS=1: the Tools panel shown.
         app.editor.show_pinned = std::env::var("TIEPHOID_SHOT_SHOW").is_ok();

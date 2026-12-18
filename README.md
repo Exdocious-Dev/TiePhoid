@@ -6,13 +6,13 @@
 
 One download. Nothing else to install. Every format read by Tiephoid’s own code.
 
-`v0.4.1` · pre-release · Windows · Linux · **0 dependencies** · GPL-3.0
+`v1.0` · stable · Windows · Linux · **0 dependencies** · GPL-3.0
 
 <br>
 
-<img src="docs/images/editor.png" alt="Tiephoid in Neon Dark: library, preview, inspector, the timeline with its tools on top, and mixer" width="100%">
+<img src="docs/images/editor.png" alt="Tiephoid split down the middle: Neon Dark on the left, Neon Light on the right, editing a short travel video" width="100%">
 
-<sub>Neon Dark — library, preview, inspector, the timeline with its tools on top, and mixer</sub>
+<sub><b>Neon Dark</b> (left) and <b>Neon Light</b> (right) — a short travel edit: trimmed shots with transitions, B-roll picture-in-picture gliding in, a speed zone, titles, captions, and music dipping under the action</sub>
 
 <br>
 
@@ -38,7 +38,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 | **Built for series work** | **Offices** keep episodes, media, sounds, backups and exports together. Shared drives: saves that merge instead of overwrite, who’s on which episode, work orders and notes. |
 | **Edit the way you talk** | Captions from speech, cut fillers, edit by deleting words in the transcript, Quiet times, Finish when the cut list is ready. |
 | **Made for shorts too** | Subject tracking with Zoom / vertical 9:16 follow, reframe, compound clips, platform export presets (YouTube, Shorts / Reels / TikTok, Instagram, Podcast). |
-| **Comfortable on any PC** | Neon Dark / Neon Light, dockable panels split into sections, workspaces for each kind of work (editing, colour, subtitles, tracking, social clipping and more), proxies, OpenGL or CPU drawing. Every shortcut can be changed. |
+| **Comfortable on any PC** | Neon Dark / Neon Light, the common tools right on the timeline bar, dockable panels split into sections, workspaces for each kind of work (editing, colour, subtitles, tracking, social clipping and more), proxies, OpenGL or CPU drawing. Every shortcut can be changed. |
 
 ---
 
@@ -48,7 +48,8 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
    - **Windows:** `tiephoid.exe`.
    - **Linux:** `tiephoid-<version>-linux-x86_64.tar.gz`, then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
 2. **Optional — install:** *Help > About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
-3. **Optional — speech captions:** put `speech.tiem` in `%APPDATA%\Tiephoid` (or beside the exe). Without it, everything else still works.
+3. **Optional — speech captions:** put `speech.tiem` in `%APPDATA%\Tiephoid` (or beside the exe). Without it, everything else still works. The speech model is early work and gets better over time (see the [roadmap](ROADMAP.md)).
+4. **Stuck?** Every **?** in the editor opens a short how-to with examples.
 
 **Where things live**
 
@@ -71,12 +72,14 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 - Autosave, crash recovery, undo for every edit  
 
 ### Editing
-- Trim, ripple, roll, slip, slide · split · groups · Link / Unlink  
+- Select, Razor, Slip, Volume, Speed, Keyframe, Crop and more right on the timeline bar · Delete (Shift: ripple) · Link / Unlink  
+- Trim, ripple, roll, slip, slide · split · groups  
+- Every video's audio tracks set as it comes in: which channel, voice, captions  
 - **Speed ramps** that stretch the timeline under the pointer (0.25x–4x, freeze, reverse, keep pitch)  
 - **Edit by text**, cut fillers, multicam, hold last frame  
 - Compound clips · adjustment layers (graded as one picture)  
 - Keyframed position, size, crop, turn, opacity, blend modes  
-- Masks, chroma key, **subject tracking** (points / several subjects, Zoom & vertical follow, Switch here with **T**)  
+- Masks, chroma key, **subject tracking** (points / several subjects, Zoom & vertical follow, Switch subject with **3**)  
 - Reframe for vertical, stabilization, scene detection · J / L shuttle  
 
 ### Colour, effects, sound
@@ -93,22 +96,27 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 
 ### Look and feel
 - Neon Dark / Neon Light in a flat, quiet style · dockable panels in sections · **Workspaces** · usable at every window size  
-- The pointer shows the tool you hold · **?** beside a section explains it, so panels stay uncluttered  
+- The pointer shows the tool you hold · tips show the name, the key and a line or two  
+- **?** beside a section opens a how-to with everyday examples, so panels stay uncluttered  
+- Clear red close boxes on the window, panels, dialogs and popups  
+- A **common key** (or a pen / macro-pad button) that works as Shift  
 - Proxies · preview quality · OpenGL 2.1 or CPU · popups as their own windows  
 
 ---
 
 ## A closer look
 
-<img src="docs/images/editor-light.png" alt="Tiephoid in Neon Light" width="100%">
-<sub><b>Neon Light</b> — same edit; panels move, close, return, and save as a workspace</sub>
+<img src="docs/images/editor-closer.png" alt="The same edit on the beach shot, captions on the preview, dark and light side by side" width="100%">
+<sub><b>Captions on the preview</b> (CC) — the same edit on the beach shot; panels move, close, return, and save as a workspace</sub>
 
 <table>
 <tr>
-<td width="50%"><img src="docs/images/title-designer.png" alt="Title designer"><br><sub><b>Title designer</b> — layers, keyframes, shadows, presets</sub></td>
-<td width="50%"><img src="docs/images/quiet-times.png" alt="Quiet times"><br><sub><b>Quiet times</b> — find silence, with presets and a live example</sub></td>
+<td width="50%"><img src="docs/images/title-designer.png" alt="Title designer, dark and light"><br><sub><b>Title designer</b> — layers, keyframes, shadows, presets</sub></td>
+<td width="50%"><img src="docs/images/quiet-times.png" alt="Quiet times, dark and light"><br><sub><b>Quiet times</b> — find silence, with presets and a live example</sub></td>
 </tr>
 </table>
+
+<sub>Example footage and music: CC0 (public domain) clips from Wikimedia Commons.</sub>
 
 ---
 
@@ -120,7 +128,7 @@ Every format below is read by Tiephoid’s own code from the published specifica
 |---|---|---|
 | Video | **AV1** | Every coding tool (film grain, superres); 8 / 10-bit; 4:2:2 / 4:4:4 |
 | Video | **HEVC / H.265** | Main, Main 10, every range extension (up to 16-bit, 4:2:2 / 4:4:4) |
-| Video | **H.264** | High 10, High 4:2:2, interlaced 1080i (field + MBAFF) |
+| Video | **H.264** | High 10, High 4:2:2, High 4:4:4, interlaced 1080i (field + MBAFF) |
 | Video | **VP9** | Profiles 0–3; transparent WebM |
 | Container | **MKV / WebM, MP4 / MOV** | Including fragmented MP4 (phones, OBS) |
 | Container | **MPEG-TS** (`.ts`, `.m2ts`, `.mts`) | Camcorder / broadcast |
@@ -128,7 +136,7 @@ Every format below is read by Tiephoid’s own code from the published specifica
 | Still | **PNG, JPEG** | Titles and stills |
 | Speech | **Own model** | Captions from speech (`speech.tiem`) |
 
-<sub>WMA still uses Windows for now. 4:4:4 H.264 is on the [roadmap](ROADMAP.md).</sub>
+<sub>WMA still uses Windows for now. The last rare H.264 kinds (11 to 14-bit, RGB) are on the [roadmap](ROADMAP.md).</sub>
 
 ---
 
@@ -221,7 +229,7 @@ src/media/        containers + own decoders / encoders + speech
 
 | Doc | |
 |---|---|
-| [`ROADMAP.md`](ROADMAP.md) | What’s next |
+| [`ROADMAP.md`](ROADMAP.md) | What’s next, and the bigger plans (speech models, Blender assets, privacy-first AI) |
 | [`CHANGELOG.md`](CHANGELOG.md) | What’s in each version |
 | [`docs/linux-compatibility.md`](docs/linux-compatibility.md) | Linux status |
 | [`SUPPORT.md`](SUPPORT.md) | Supporting the project |

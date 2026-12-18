@@ -4,6 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** version 1.0, shown as v1.0 beside the name.
+- **Changed:** the README pictures show a new example edit (CC0 footage and music), each split down the middle: Neon Dark on the left, Neon Light on the right. The roadmap lists the bigger plans after 1.0.
 - **Added:** every **?** opens a how-to: what the section is for, how to use it, and everyday examples.
 - **Changed:** every close button (the window, panel tabs, dialogs, popups) is a soft red box with a white x, so the way out is always easy to see; dialogs that only had Cancel got one too (it does the same as Cancel, and hides a running export).
 - **Changed:** every video with sound now opens the audio track picker as it goes onto the timeline (before, only videos with several audio tracks did), so its channel, voice and CC are set right away. Sound files, titles and silent videos still go straight on.
