@@ -5496,10 +5496,6 @@ mod tests {
                     }
                 }
             }
-            // TIEPHOID_SHOT_HELP=1: the how-to popup a "?" opens.
-            if std::env::var_os("TIEPHOID_SHOT_HELP").is_some() {
-                app.ui.help = Some("Transitions".into());
-            }
             // TIEPHOID_SHOT_AUTOTR=1: the Transitions panel with Auto transitions open and on.
             if std::env::var_os("TIEPHOID_SHOT_AUTOTR").is_some() {
                 app.dock.show(crate::app::panels::PanelId::Transitions);

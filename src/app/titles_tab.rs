@@ -237,6 +237,7 @@ mod tests {
     /// title in one is deleted, the category is gone with it.
     #[test]
     fn a_category_lasts_while_a_title_is_in_it() {
+        let _alone = super::design::presets_test_lock();
         let base = super::design::builtin_presets()[0].clone();
         let with = |name: &str, cat: &str| {
             let mut d = base.clone();
@@ -262,6 +263,7 @@ mod tests {
     /// asks to delete that title's file (a built-in one has no Delete).
     #[test]
     fn custom_titles_have_a_right_click_menu_with_delete() {
+        let _alone = super::design::presets_test_lock();
         use crate::gfx::{Canvas, Rect};
         use crate::ui::{theme::DARK, Input, Metrics, Ui, UiState};
         let mut d = super::design::builtin_presets()[0].clone();

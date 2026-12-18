@@ -1846,6 +1846,15 @@ impl Design {
 // ---------------------------------------------------------------------------
 // Presets: built in, and saved by the user.
 
+/// Tests that save or list custom titles hold this, so they never run at the
+/// same time in the one test settings folder (one's titles would move the
+/// other's tiles).
+#[cfg(test)]
+pub(crate) fn presets_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Where saved presets live (settings folder\titles).
 pub fn presets_dir() -> Option<PathBuf> {
     super::prefs::config_dir().map(|d| d.join("titles"))

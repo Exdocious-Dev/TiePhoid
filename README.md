@@ -6,7 +6,14 @@
 
 One download. Nothing else to install. Every format read by Tiephoid’s own code.
 
-`v1.0` · stable · Windows · Linux · **0 dependencies** · GPL-3.0
+<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/release-v1.0-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Release v1.0"></a>
+<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/download-latest%20release-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Download the latest release"></a>
+<a href="#get-started"><img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-0969da?labelColor=24292f&logo=linux&logoColor=white" alt="Windows and Linux"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-f0962a?labelColor=24292f&logo=gnu&logoColor=white" alt="GPL-3.0 licence"></a>
+<br>
+<a href="#for-developers"><img src="https://img.shields.io/badge/written%20in-Rust-b7410e?labelColor=24292f&logo=rust&logoColor=white" alt="Written in Rust"></a>
+<a href="#formats"><img src="https://img.shields.io/badge/dependencies-0-2ea043?labelColor=24292f" alt="0 dependencies"></a>
+<a href="#formats"><img src="https://img.shields.io/badge/decoders-written%20from%20scratch-8957e5?labelColor=24292f" alt="Decoders written from scratch"></a>
 
 <br>
 
