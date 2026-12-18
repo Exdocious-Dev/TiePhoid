@@ -1893,7 +1893,7 @@ impl Tiephoid {
             let by = pr.bottom() - 14 * s - rh - 4 * s;
             let ok = "Save";
             let ow = ui.measure(ok) + 28 * s;
-            let cancel = ui.button(crate::ui::id("ws-cancel"), Rect::new(pr.right() - 14 * s - ow - 100 * s, by, 92 * s, rh + 4 * s), "Cancel");
+            let cancel = ui.button(crate::ui::id("ws-cancel"), Rect::new(pr.right() - 14 * s - ow - 100 * s, by, 92 * s, rh + 4 * s), "Cancel") | ui.box_close(crate::ui::id("ws-x"), pr);
             let save = ui.accent_button(crate::ui::id("ws-ok"), Rect::new(pr.right() - 14 * s - ow, by, ow, rh + 4 * s), ok) || ev.enter;
             if save {
                 let name = f.text.trim().to_string();
@@ -2410,7 +2410,7 @@ fn draw_lib_prompt(ui: &mut Ui, prompt: &mut Option<(Vec<(PathBuf, bool)>, libst
     let not = Rect::new(add.x - 110 * s - 8 * s, add.y, 110 * s, add.h);
     let n_on = files.iter().filter(|f| f.1).count();
     let go = ui.accent_button(id("libq-add"), add, &format!("Add the ticked ({n_on})"));
-    let skip = ui.button(id("libq-not"), not, "Not now") || ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape);
+    let skip = ui.button(id("libq-not"), not, "Not now") | ui.box_close(id("libq-x"), b) || ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape);
     if go {
         let (files, scope) = (files.clone(), *scope);
         *prompt = None;
@@ -2847,7 +2847,7 @@ fn draw_finish(ui: &mut Ui, o: &mut [bool; 2], n_flags: usize) -> Option<bool> {
     if ui.accent_button(id("fin-go"), Rect::new(b.right() - 20 * s - bw, by, bw, rh), "Finish") {
         out = Some(true);
     }
-    if ui.button(id("fin-cancel"), Rect::new(b.right() - 28 * s - 2 * bw, by, bw, rh), "Cancel") {
+    if ui.button(id("fin-cancel"), Rect::new(b.right() - 28 * s - 2 * bw, by, bw, rh), "Cancel") | ui.box_close(id("fin-x"), b) {
         out = Some(false);
     }
     ui.c.pop_clip();
@@ -3029,10 +3029,7 @@ fn draw_field(ui: &mut Ui, dock: &mut Dock, ed: &mut Editor, slot: Place, fr: Re
         if active || hovered {
             let cb = ui.behave(id_n("tab-close", slot.key() * 32 + i), close_r);
             over_close = cb.hovered;
-            if cb.hovered {
-                ui.c.fill_round_rect(close_r, 2 * s, th.button_hover);
-            }
-            ui.icon(close_r.shrink(s), Icon::Close, if cb.hovered { th.text } else { th.text_faint });
+            ui.close_face(close_r, cb.hovered);
             if cb.clicked {
                 close = Some(panel);
             }
@@ -3321,7 +3318,7 @@ fn support_pill(ui: &mut Ui, inner: Rect) -> SupportPill {
     ui.c.circle((hx + k / 2) as f32, (hy - k / 3) as f32, k as f32 * 0.62, 0.0, heart);
     ui.c.fill_triangle([(hx - k - k / 6, hy - k / 6), (hx + k + k / 6, hy - k / 6), (hx, hy + k)], heart);
     ui.text_left(Rect::new(hx + k + 8 * s, r.y, main.right() - hx - k - 8 * s, r.h), SUPPORT_TEXT, if b.hovered || glow.is_some_and(|a| a > 60) { th.text } else { th.text_dim });
-    ui.text_center(xr, "x", if xb.hovered { th.text } else { th.text_faint });
+    ui.close_face(xr.shrink(3 * s), xb.hovered);
     ui.tip(main, "Tiephoid is free for everyone. If it brings you joy, please consider supporting it: opens the support page");
     ui.tip(xr, "Hide until Tiephoid starts again");
     if xb.clicked {
@@ -3360,7 +3357,7 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> bool {
     let key_w = lines.iter().map(|(k, _)| font::measure(k, s)).max().unwrap_or(0);
     let val_w = lines.iter().map(|(_, v)| font::measure(v, s)).max().unwrap_or(0);
     let title_scale = if md == Modal::About { 3 * s } else { 2 * s };
-    let w = (key_w + val_w + 60 * s).max(font::measure(title, title_scale) + 40 * s).max(320 * s).min(full.w - 20 * s);
+    let w = (key_w + val_w + 60 * s).max(font::measure(title, title_scale) + 76 * s).max(320 * s).min(full.w - 20 * s);
     let h = 50 * s + font::line_height(title_scale) + lines.len() as i32 * rh + 44 * s;
     let b = full.center_sized(w, h.min(full.h - 20 * s));
 
@@ -3392,7 +3389,7 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> bool {
     }
     let bw = 80 * s;
     let br = Rect::new(b.right() - bw - 16 * s, b.bottom() - 34 * s, bw, 24 * s);
-    let close = ui.accent_button(id("modal-ok"), br, "OK");
+    let close = ui.accent_button(id("modal-ok"), br, "OK") | ui.box_close(id("modal-x"), b);
     if md == Modal::About {
         // Support Tiephoid: the donation page (kept in every copy, see LICENSE).
         let sl = "Support Tiephoid";
@@ -5552,6 +5549,10 @@ mod tests {
             // TIEPHOID_SHOT_FULL=1: the full-screen player with its controls showing.
             if std::env::var("TIEPHOID_SHOT_FULL").is_ok() {
                 app.editor.fullscreen = Some(true);
+            }
+            // TIEPHOID_SHOT_HELP=<title>: that "?" how-to open.
+            if let Ok(t) = std::env::var("TIEPHOID_SHOT_HELP") {
+                app.ui.help = Some(t);
             }
             if let Some(page) = std::env::var("TIEPHOID_SHOT_PREFS").ok().and_then(|v| v.parse().ok()) {
                 // (The Training page with models to pick.)

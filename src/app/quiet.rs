@@ -787,7 +787,7 @@ impl QuietWindow {
             self.grab = None;
         }
         ui.c.text(b.x + 14 * s, b.y + 9 * s, "Quiet times", s, th.text);
-        if ui.button(id("quiet-x"), close_r, "x") {
+        if ui.close_button(id("quiet-x"), close_r) {
             res = QuietUi::Close;
         }
         let pad = 14 * s;

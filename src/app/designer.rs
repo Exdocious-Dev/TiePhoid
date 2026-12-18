@@ -535,7 +535,7 @@ impl Designer {
         if self.detached {
             super::timeline_popups::pin_top_chip(ui, id("ds-pin"), Rect::new(b.x, b.y + 4 * s, b.w, 26 * s), b.right() - 36 * s, &mut self.on_top);
         }
-        if ui.button(id("ds-x"), Rect::new(b.right() - 32 * s, b.y + 6 * s, 24 * s, 22 * s), "x") {
+        if ui.close_button(id("ds-x"), Rect::new(b.right() - 32 * s, b.y + 6 * s, 24 * s, 22 * s)) {
             res = DesignerUi::Close;
         }
         // Undo / redo (Ctrl+Z, Ctrl+Y), left of the pin / close.
@@ -1228,7 +1228,7 @@ impl Designer {
         let cancel = Rect::new(ok.x - bw - 8 * s, ok.y, bw, rh);
         let go = ui.accent_button(id("ds-save-go"), ok, if exists { "Replace" } else { "Save" }) || ev.enter || cev.enter;
         let esc = ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape);
-        let drop = ui.button(id("ds-save-x"), cancel, "Cancel") || (esc && !self.save_cat_list);
+        let drop = ui.button(id("ds-save-x"), cancel, "Cancel") | ui.box_close(id("ds-save-close"), b) || (esc && !self.save_cat_list);
         ui.blocked = was;
         // The list of categories in use, over the rest.
         if self.save_cat_list {

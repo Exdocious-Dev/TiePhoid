@@ -400,6 +400,8 @@ impl InstallDialog {
         let right = |k: i32| Rect::new(inner.right() - (k + 1) * bw - k * 8 * s, row_y, bw, bh);
         let left = Rect::new(inner.x, row_y, bw, bh);
         let quit = if self.in_app { InstallUi::Closed } else { InstallUi::Quit };
+        // The x: the same as Cancel / Close (not while installing).
+        let x_closed = !matches!(self.page, Page::Working { .. }) && ui.box_close(id("inst-x"), b);
 
         match self.page {
             Page::Welcome => {
@@ -764,6 +766,9 @@ impl InstallDialog {
             }
         }
         ui.c.pop_clip();
+        if x_closed {
+            out = if self.in_app { InstallUi::Closed } else { InstallUi::Quit };
+        }
         out
     }
 

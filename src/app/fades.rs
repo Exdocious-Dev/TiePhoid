@@ -98,8 +98,10 @@ pub fn draw_fade_box(ui: &mut Ui, ed: &mut Editor) -> bool {
     let y = if fb.y + h + 10 * s < full.bottom() - ui.m.status_h { fb.y + 10 * s } else { (fb.y - h - 10 * s).max(full.y + ui.m.menu_h) };
     let b = Rect::new(x, y, w, h);
     fb.rect = b;
-    // Clicked elsewhere: keep, remember as the preset, close.
-    if !fb.fresh && (ui.inp.pressed[0] || ui.inp.pressed[1]) && !b.contains(ui.inp.mx, ui.inp.my) {
+    // Clicked elsewhere (or the x): keep, remember as the preset, close.
+    let x_r = Rect::new(b.right() - 26 * s, b.y + 6 * s, 20 * s, 20 * s);
+    let x_hit = !fb.fresh && ui.inp.pressed[0] && x_r.contains(ui.inp.mx, ui.inp.my);
+    if x_hit || (!fb.fresh && (ui.inp.pressed[0] || ui.inp.pressed[1]) && !b.contains(ui.inp.mx, ui.inp.my)) {
         let c = &ed.clips[ci];
         ed.fade_preset = FadePreset { fade_in: if c.afx.fade_in > 0.0 { c.afx.fade_in } else { ed.fade_preset.fade_in }, fade_out: if c.afx.fade_out > 0.0 { c.afx.fade_out } else { ed.fade_preset.fade_out }, curve: c.afx.fade_curve };
         ed.fade_box = None;
@@ -111,6 +113,9 @@ pub fn draw_fade_box(ui: &mut Ui, ed: &mut Editor) -> bool {
     let inner = Rect::new(b.x + pad, b.y + 8 * s, b.w - 2 * pad, b.h - 16 * s);
     let mut yy = inner.y;
     ui.text_left(Rect::new(inner.x, yy, inner.w, rh), "Fades", th.text);
+    let xh = ui.hover(x_r);
+    ui.close_face(x_r, xh);
+    ui.tip(x_r, "Close");
     yy += rh;
     let (start, end, dur) = (ed.clips[ci].start, ed.clips[ci].end(), ed.clips[ci].dur);
     // Lengths with - / +.

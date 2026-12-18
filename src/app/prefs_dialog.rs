@@ -173,8 +173,9 @@ impl PrefsDialog {
         let inner = b.shrink_xy(pad, pad);
         let (title, rest) = inner.take_top(font::line_height(2 * s) + 10 * s);
         ui.c.text(title.x, title.y + 2 * s, "Preferences", 2 * s, th.text);
+        let (x_closed, x_left) = ui.title_close(id("pref-x"), title);
         if self.detached {
-            super::timeline_popups::pin_top_chip(ui, id("pref-pin"), title, title.right(), &mut self.on_top);
+            super::timeline_popups::pin_top_chip(ui, id("pref-pin"), title, x_left, &mut self.on_top);
         }
         let rh = 24 * s;
         let (footer, main) = rest.take_bottom(rh + 10 * s);
@@ -241,7 +242,7 @@ impl PrefsDialog {
         } else if dirty {
             ui.text_left(Rect::new(reset_r.right() + 10 * s, ok_r.y, cancel_r.x - reset_r.right() - 20 * s, rh), "Unsaved changes", th.caution_text);
         }
-        if ui.button(id("pref-cancel"), cancel_r, "Cancel") {
+        if ui.button(id("pref-cancel"), cancel_r, "Cancel") || x_closed {
             result = PrefsResult::Cancel;
         }
         let apply = ui.button(id("pref-apply"), apply_r, "Apply") && dirty;

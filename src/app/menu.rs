@@ -468,11 +468,19 @@ pub fn bar(
             let r = Rect::new(buttons_x + k * bw, bar.y, bw, bar.h - 1);
             let b = ui.behave(crate::ui::id_n("win-btn", k as usize), r);
             ui.tip(r, ["Minimise", if maximized { "Restore" } else { "Maximise" }, "Close"][k as usize]);
+            if k == 2 {
+                // Close: a soft red box with a white x, always there to see.
+                ui.close_face(r.shrink_xy(8 * s, 5 * s), b.hovered);
+                if b.clicked {
+                    *cmd = Some(what);
+                }
+                continue;
+            }
             if b.hovered {
-                ui.c.fill_rect(r, if k == 2 { th.danger } else { th.tab_hover });
+                ui.c.fill_rect(r, th.tab_hover);
             }
             let bg_now = if b.hovered { th.tab_hover } else { th.menu_bar };
-            let col = if b.hovered && k == 2 { th.clip_ink } else { th.text_dim };
+            let col = th.text_dim;
             let (cx, cy) = (r.cx(), r.cy());
             let g = 5 * s;
             match k {

@@ -584,8 +584,10 @@ impl ExportDialog {
         let inner = b.shrink_xy(pad, pad);
         let (title, rest) = inner.take_top(font::line_height(2 * s) + 10 * s);
         ui.c.text(title.x, title.y + 2 * s, "Export", 2 * s, th.text);
+        // The x: closes, or hides a running export (it keeps going).
+        let (x_closed, x_left) = ui.title_close(id("exp-x"), title);
         if self.detached {
-            super::timeline_popups::pin_top_chip(ui, id("exp-pin"), title, title.right(), &mut self.on_top);
+            super::timeline_popups::pin_top_chip(ui, id("exp-pin"), title, x_left, &mut self.on_top);
         }
         let rh = 24 * s;
         let (footer, body) = rest.take_bottom(rh + 8 * s);
@@ -594,6 +596,9 @@ impl ExportDialog {
         let left = Rect::new(right.x - bw - 8 * s, right.y, bw, rh);
         let far_left = Rect::new(left.x - bw - 8 * s, right.y, bw, rh);
         let mut result = ExportUi::None;
+        if x_closed && self.running.is_none() {
+            result = ExportUi::Close;
+        }
 
         // Finished (the next queued one starts by itself)?
         if let Some(b) = self.running.as_mut() {
@@ -631,7 +636,7 @@ impl ExportDialog {
                 let nr = Rect::new(body.x, bar.bottom() + 36 * s, body.w, (body.bottom() - bar.bottom() - 36 * s).max(0));
                 wrap_text(ui, nr, &format!("Then: {}", next.join(", ")), th.text_faint);
             }
-            let hide = ui.button(id("exp-hide"), left, "Hide");
+            let hide = ui.button(id("exp-hide"), left, "Hide") || x_closed;
             if ui.button(id("exp-cancel"), right, if bt.total > bt.index { "Cancel all" } else { "Cancel" }) {
                 bt.cancel();
             }

@@ -58,6 +58,7 @@ pub(crate) fn tip_parts(text: &str) -> (Option<(String, String)>, Vec<String>) {
 #[cfg(test)]
 pub mod audit;
 pub mod form;
+pub mod howto;
 pub mod textfield;
 pub mod theme;
 
@@ -190,7 +191,7 @@ pub struct UiState {
     /// last frame): the wheel is the list's, not the panel's.
     pub inner_hover: bool,
     pub inner_hover_last: bool,
-    /// A "?" was clicked: its title, for the how-to popup (a placeholder for now).
+    /// A "?" was clicked: its title, for the how-to popup (`howto::how_to`).
     pub help: Option<String>,
     /// The field being drawn is not the one last used (flat look: picked
     /// toggles get a grey mark under them instead of the fade).
@@ -584,8 +585,9 @@ impl<'a> Ui<'a> {
         }
     }
 
-    /// The how-to popup a "?" opened (a placeholder until the how-tos are
-    /// written). Drawn over everything; OK, Esc or a click outside closes it.
+    /// The how-to popup a "?" opened: what the section is for, how to use it,
+    /// and examples (`howto::how_to`). Drawn over everything; OK, the close
+    /// box, Esc or a click outside closes it.
     pub fn help_popup(&mut self) {
         let Some(title) = self.st.help.clone() else { return };
         let th = self.th;
@@ -593,12 +595,51 @@ impl<'a> Ui<'a> {
         let rh = self.m.row_h;
         let full = self.c.bounds();
         self.c.fill_rect(full, with_alpha(0, 110));
-        let (w, h) = ((380 * s).min(full.w - 20 * s), 132 * s);
+        let text = howto::how_to(&title).unwrap_or("Hover the ? for a short hint.");
+        let pad = 16 * s;
+        let w = (520 * s).min(full.w - 20 * s);
+        let tw = w - 2 * pad;
+        let bullet = 14 * s;
+        let gap = 6 * s;
+        // Lines as (kind, text): 0 paragraph, 1 heading, 2 list item, 3 gap.
+        let lines: Vec<(u8, &str)> = text
+            .lines()
+            .map(|l| if l.trim().is_empty() { (3, "") } else if let Some(b) = l.strip_prefix("- ") { (2, b) } else if l.ends_with(':') { (1, l) } else { (0, l) })
+            .collect();
+        let body_h: i32 = lines
+            .iter()
+            .map(|(k, l)| match k {
+                3 => gap,
+                1 => rh,
+                2 => self.wrap_h(tw - bullet, l),
+                _ => self.wrap_h(tw, l),
+            })
+            .sum();
+        let h = (pad + rh + 10 * s + body_h + 14 * s + rh + pad).min(full.h - 20 * s);
         let b = Rect::new(full.cx() - w / 2, full.cy() - h / 2, w, h);
         self.popup_box(b);
-        let pad = 14 * s;
-        self.text_left(Rect::new(b.x + pad, b.y + pad, w - 2 * pad, rh), &format!("How to: {title}"), th.text);
-        self.text_wrap(Rect::new(b.x + pad, b.y + pad + rh + 6 * s, w - 2 * pad, h - 2 * pad - 2 * rh), "Work in progress: a short how-to for this will live here. For now, hover the ? for a hint.", th.text_dim);
+        self.text_left_x10(Rect::new(b.x + pad, b.y + pad, w - 2 * pad - 30 * s, rh), &format!("How to: {title}"), th.text, 12);
+        let mut y = b.y + pad + rh + 10 * s;
+        let x = b.x + pad;
+        for (k, l) in &lines {
+            match k {
+                3 => y += gap,
+                1 => {
+                    self.text_left(Rect::new(x, y, tw, rh), l, th.accent);
+                    y += rh;
+                }
+                2 => {
+                    let lh = self.m.text_h() + 4 * s;
+                    self.c.circle((x + 5 * s) as f32, (y + lh / 2 + s) as f32, 2.2 * s as f32, 0.0, th.text_dim);
+                    y += self.text_wrap(Rect::new(x + bullet, y, tw - bullet, 0), l, th.text);
+                }
+                _ => y += self.text_wrap(Rect::new(x, y, tw, 0), l, th.text_dim),
+            }
+        }
+        let was_x = self.blocked;
+        self.blocked = false;
+        let closed = self.box_close(id("help-x"), b);
+        self.blocked = was_x;
         let ok = Rect::new(b.right() - pad - 80 * s, b.bottom() - pad - rh, 80 * s, rh);
         let was = self.blocked;
         self.blocked = false;
@@ -606,7 +647,7 @@ impl<'a> Ui<'a> {
         self.blocked = was;
         let esc = self.inp.keys.iter().any(|(k, _)| *k == Key::Escape);
         let outside = self.inp.pressed[0] && !b.contains(self.inp.mx, self.inp.my);
-        if clicked || esc || outside {
+        if clicked || closed || esc || outside {
             self.st.help = None;
         }
     }
@@ -1033,6 +1074,43 @@ impl<'a> Ui<'a> {
         }
         self.text_center(r, label, th.text);
         b.clicked
+    }
+
+    /// A close box: soft red with a white x, brighter red when hovered, so the
+    /// way to close a window, dialog or popup is always easy to see.
+    pub fn close_face(&mut self, r: Rect, hot: bool) {
+        let th = self.th;
+        let rad = (3 * self.m.s).min(r.h / 3);
+        self.c.fill_round_rect(r, rad, if hot { th.danger } else { th.close });
+        let d = r.w.min(r.h);
+        self.icon(r.center_sized(d, d).shrink(d / 6), Icon::Close, th.clip_ink);
+    }
+
+    /// A close button (see `close_face`); true when clicked.
+    pub fn close_button(&mut self, wid: u64, r: Rect) -> bool {
+        let b = self.behave(wid, r);
+        #[cfg(test)]
+        audit::label(wid, "x");
+        self.close_face(r, b.hovered || b.held);
+        b.clicked
+    }
+
+    /// The close box at the right end of a dialog's title row; returns
+    /// (clicked, its left edge) so things beside it go left of it.
+    pub fn title_close(&mut self, wid: u64, title: Rect) -> (bool, i32) {
+        let d = (24 * self.m.s).min(title.h);
+        let r = Rect::new(title.right() - d, title.y + (title.h - d) / 2, d, d);
+        self.tip(r, "Close");
+        (self.close_button(wid, r), r.x - 4 * self.m.s)
+    }
+
+    /// The close box at the top right of a dialog or popup box `b`; true when clicked.
+    pub fn box_close(&mut self, wid: u64, b: Rect) -> bool {
+        let s = self.m.s;
+        let d = 22 * s;
+        let r = Rect::new(b.right() - d - 8 * s, b.y + 8 * s, d, d);
+        self.tip(r, "Close");
+        self.close_button(wid, r)
     }
 
     /// The main action: solid green with dark text (flat look: the same plain

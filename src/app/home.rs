@@ -662,7 +662,7 @@ impl Home {
         let lw = 130 * s;
         let row = |y: i32| (Rect::new(inner.x, y, lw, rh), Rect::new(inner.x + lw, y, inner.w - lw, rh));
         let mut y = inner.y;
-        let mut close = false;
+        let mut close = ui.box_close(id("home-form-x"), pr);
         let mut done: Option<HomeOut> = None;
         let mut err: Option<String> = None;
         // A form opened from this one (shown from the next frame).

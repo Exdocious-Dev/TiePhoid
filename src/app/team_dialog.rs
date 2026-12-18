@@ -91,6 +91,7 @@ impl TeamDialog {
         let inner = b.shrink_xy(16 * s, 12 * s);
         ui.c.push_clip(b);
         let mut out = TeamOut::None;
+        let x_closed = ui.box_close(id("team-x"), b);
         let mut y = inner.y;
         let name = project.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         ui.text_left_x10(Rect::new(inner.x, y, inner.w, rh + 4 * s), &format!("Working together - {name}"), th.text, 13);
@@ -253,7 +254,7 @@ impl TeamDialog {
         let cw = ui.measure("Close") + 32 * s;
         let cr = Rect::new(inner.right() - cw, inner.bottom() - close_h, cw, close_h);
         let typing = self.part.focused || self.note.focused;
-        if ui.accent_button(id("team-close"), cr, "Close") || (!typing && ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape)) {
+        if ui.accent_button(id("team-close"), cr, "Close") || x_closed || (!typing && ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape)) {
             out = TeamOut::Close;
         } else if typing && ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape) {
             self.part.focused = false;

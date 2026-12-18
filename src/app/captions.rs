@@ -1445,7 +1445,7 @@ impl CaptionsWindow {
             self.grab = None;
         }
         ui.c.text(b.x + 14 * s, b.y + 9 * s, &format!("Captions ({})", ed.captions.len()), s, th.text);
-        if ui.button(id("cc-x"), Rect::new(title.right() - 28 * s, title.y + 4 * s, 22 * s, 22 * s), "x") {
+        if ui.close_button(id("cc-x"), Rect::new(title.right() - 28 * s, title.y + 4 * s, 22 * s, 22 * s)) {
             res = CaptionsUi::Close;
         }
         let pad = 14 * s;

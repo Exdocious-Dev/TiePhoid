@@ -659,7 +659,7 @@ impl Dock {
         let mut y = field.y;
         let mut out = Vec::with_capacity(f.tabs.len());
         for p in &f.tabs {
-            let w = (font::measure(p.title(), m.s) + 30 * m.s).min(bar_w);
+            let w = (font::measure(p.title(), m.s) + 36 * m.s).min(bar_w);
             if x > start && x + w > start + bar_w {
                 x = start;
                 y += m.tab_h;

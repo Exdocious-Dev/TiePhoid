@@ -637,6 +637,7 @@ impl InfoDialog {
         let inner = b.shrink_xy(16 * s, 12 * s);
         ui.c.push_clip(b);
         let mut out = InfoOut::None;
+        let x_closed = ui.box_close(id("lib-info-x"), b);
         // Heading: the name, the kind.
         ui.text_left_x10(Rect::new(inner.x, inner.y, inner.w, rh + 4 * s), &self.item.name, th.text, 13);
         let lib = if self.scope == Scope::Global { "Global library" } else { "Local library" };
@@ -713,7 +714,7 @@ impl InfoDialog {
         if ui.accent_button(id("lib-info-save"), sr, "Save") || ctrl_enter {
             out = if changed { InfoOut::Save } else { InfoOut::Close };
         }
-        if ui.button(id("lib-info-cancel"), cr, "Cancel") || (esc && !typing) {
+        if ui.button(id("lib-info-cancel"), cr, "Cancel") || x_closed || (esc && !typing) {
             out = InfoOut::Close;
         } else if esc && typing {
             self.fields.iter_mut().for_each(|f| f.focused = false);

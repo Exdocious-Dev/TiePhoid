@@ -899,7 +899,7 @@ pub fn draw_ask(ui: &mut Ui, ask: &Ask, title: &str) -> Option<usize> {
     let rh = ui.m.row_h;
     let bw = 104 * s;
     let text_w = lines.iter().map(|l| ui.measure(l)).max().unwrap_or(0);
-    let w = (text_w + 48 * s).max(buttons.len() as i32 * (bw + 8 * s) + 40 * s).max(font::measure(&head, 2 * s) + 48 * s).min(full.w - 20 * s);
+    let w = (text_w + 48 * s).max(buttons.len() as i32 * (bw + 8 * s) + 40 * s).max(font::measure(&head, 2 * s) + 84 * s).min(full.w - 20 * s);
     let h = (24 * s + font::line_height(2 * s) + 14 * s + lines.len() as i32 * rh + 20 * s + rh + 18 * s).min(full.h - 20 * s);
     let b = full.center_sized(w, h);
     ui.popup_box(b);
@@ -922,6 +922,10 @@ pub fn draw_ask(ui: &mut Ui, ask: &Ask, title: &str) -> Option<usize> {
             out = Some(i);
         }
         x -= 8 * s;
+    }
+    // The x: the same as Esc (Cancel / not now; it never discards anything).
+    if ui.box_close(id("ask-x"), b) {
+        out = Some(buttons.len() - 1);
     }
     ui.c.pop_clip();
     for (k, _) in &ui.inp.keys {
@@ -1009,7 +1013,7 @@ pub fn draw_list(ui: &mut Ui, lw: &mut ListWindow, recent: &[PathBuf]) -> ListRe
     }
     ui.c.pop_clip();
     let close_r = Rect::new(b.right() - 96 * s, b.bottom() - rh - 12 * s, 84 * s, rh);
-    if ui.button(id("list-close"), close_r, "Close") {
+    if ui.button(id("list-close"), close_r, "Close") | ui.box_close(id("list-x"), b) {
         res = ListResult::Close;
     }
     let hint = if lw.kind == ListKind::Recent { "Click a project to open it" } else { "Click to open the recovered work; it opens as unsaved changes" };

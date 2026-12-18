@@ -272,7 +272,7 @@ pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, ask_again: &mut bool) -> Picker
     if ui.accent_button(id("pick-import"), imp, "Add") && any {
         res = PickerResult::Import { ask_again: *ask_again };
     }
-    if ui.button(id("pick-cancel"), can, "Cancel") {
+    if ui.button(id("pick-cancel"), can, "Cancel") | ui.box_close(id("pick-x"), b) {
         res = PickerResult::Cancel;
     }
     ui.c.pop_clip();
@@ -328,7 +328,7 @@ pub fn draw_channel_fx(ui: &mut Ui, ed: &mut Editor) {
     let t = &ed.tracks[ti];
     let title = if t.label.trim().is_empty() { format!("{}  channel effects", t.name) } else { format!("{} {}  channel effects", t.name, t.label.trim()) };
     ui.text_left(Rect::new(inner.x, yy, inner.w - 30 * s, rh), &title, th.text);
-    let close = ui.icon_button(id("cfx-close"), Rect::new(inner.right() - 22 * s, yy + 2 * s, 20 * s, 20 * s), crate::ui::Icon::Close, false);
+    let close = ui.close_button(id("cfx-close"), Rect::new(inner.right() - 22 * s, yy + 2 * s, 20 * s, 20 * s));
     yy += rh;
     ui.text_left(Rect::new(inner.x, yy, inner.w, rh), "On every clip of this channel. Alt+drop adds effects here.", th.text_faint);
     yy += rh;

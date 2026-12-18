@@ -447,6 +447,7 @@ impl FileBrowser {
             BrowseMode::Save => "Save Project As",
         };
         ui.c.text(title.x, title.y + 2 * s, title_txt, 2 * s, th.text);
+        let (x_closed, _) = ui.title_close(id("fb-x"), title);
 
         // Path bar
         let rh = 24 * s;
@@ -501,7 +502,7 @@ impl FileBrowser {
         // Import takes folders too (everything inside them); the others want files.
         let import = self.mode == BrowseMode::Import;
         let files: Vec<PathBuf> = self.selected.iter().filter_map(|i| self.entries.get(*i)).filter(|e| import || !e.is_dir).map(|e| e.path.clone()).collect();
-        if ui.button(id("fb-cancel"), can_r, "Cancel") {
+        if ui.button(id("fb-cancel"), can_r, "Cancel") || x_closed {
             result = BrowserResult::Cancel;
         }
         match self.mode {

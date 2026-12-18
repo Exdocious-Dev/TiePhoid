@@ -67,6 +67,8 @@ pub struct Theme {
     pub ok_text: u32,
     /// Hovered buttons that close or delete (window close, x).
     pub danger: u32,
+    /// Close boxes at rest: a soft red, clear without shouting (hovered: `danger`).
+    pub close: u32,
     /// Dark text on light marks (captions, solo).
     pub dark_ink: u32,
     /// Light ink over clips and marks: hot handles, selected outlines.
@@ -163,6 +165,7 @@ pub static NEON_DARK: Theme = Theme {
     caution_text: rgb(240, 170, 80),
     ok_text: rgb(120, 220, 140),
     danger: rgb(196, 43, 28),
+    close: rgb(146, 54, 48),
     dark_ink: rgb(20, 20, 24),
     clip_ink: rgb(255, 255, 255),
     zone_volume: rgb(110, 200, 255),
@@ -240,6 +243,7 @@ pub static NEON_LIGHT: Theme = Theme {
     caution_text: rgb(176, 98, 0),
     ok_text: rgb(26, 138, 60),
     danger: rgb(196, 43, 28),
+    close: rgb(216, 98, 88),
     dark_ink: rgb(20, 20, 24),
     clip_ink: rgb(255, 255, 255),
     zone_volume: rgb(110, 200, 255),

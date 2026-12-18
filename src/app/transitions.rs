@@ -32,10 +32,10 @@ pub struct Transition {
 /// (id, name, what it is, transition on by default, sound on by default, sound dB).
 /// Razor and split are manual edits: off unless asked for.
 pub const AUTO_SOURCES: [(&str, &str, &str, bool, bool, f32); 9] = [
-    ("razor", "Razor slices", "Cuts made with the Razor tool (R)", false, false, -8.0),
-    ("split", "Split at playhead", "Cuts made with Split (S)", false, false, -8.0),
+    ("razor", "Razor slices", "Cuts made with the Razor tool (S)", false, false, -8.0),
+    ("split", "Split at playhead", "Cuts made with Split at the playhead (S twice)", false, false, -8.0),
     ("quiet", "Quiet times", "Where quiet stretches are cut out", true, true, -10.0),
-    ("cut", "Cut areas", "Areas you marked to cut (Cut area tool, F)", true, true, -8.0),
+    ("cut", "Cut areas", "Areas you marked to cut (Cut area tool, A)", true, true, -8.0),
     ("filler", "Filler words", "Where Cut fillers takes out \"um\", \"uh\"...", false, true, -16.0),
     ("text", "Edit by text", "Words deleted in the Transcript, cut from the video", false, true, -14.0),
     ("suggest", "Suggested cuts", "Retakes, foul words and reviewers' suggestions, when cut", true, true, -12.0),

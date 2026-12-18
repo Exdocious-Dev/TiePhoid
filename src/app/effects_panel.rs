@@ -480,7 +480,7 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
                     ed.tr_tab = k as u8;
                 }
             }
-            ui.help(id("tr-help"), Rect::new(x0 + inner_w - rh, y, rh, rh), "Transitions", if ed.tr_tab == 0 { "Click a tile: it goes on the selected clips' cuts. Drag it onto a cut." } else { "Sounds that play with a transition. Click: on the selected clips' transitions; drag onto a cut." });
+            ui.help(id("tr-help"), Rect::new(x0 + inner_w - rh, y, rh, rh), if ed.tr_tab == 0 { "Transitions" } else { "Transition sounds" }, if ed.tr_tab == 0 { "Click a tile: it goes on the selected clips' cuts. Drag it onto a cut." } else { "Sounds that play with a transition. Click: on the selected clips' transitions; drag onto a cut." });
             y += rh + 6 * s;
             let row = Rect::new(x0, y, inner_w, rh);
             ui.text_left(Rect::new(row.x, row.y, 150 * s, rh), "New transitions last", th.text_dim);
