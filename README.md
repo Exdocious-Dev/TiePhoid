@@ -199,7 +199,7 @@ tiephoid --transcribe speech.tiem file
 <details>
 <summary><b>Linux</b></summary>
 
-Runs on X11 or Wayland (XWayland); libX11 and ALSA are loaded when needed, so a missing one is reported instead of stopping the start. *Help > About > Install* adds it to your menu (current user, no password). Make the download with `packaging/linux/make-tarball.sh` (run on Linux from the repository root; build on Ubuntu 20.04 for the glibc 2.31 floor). See [`docs/linux-compatibility.md`](docs/linux-compatibility.md).
+Runs on X11 or Wayland (XWayland); libX11 and ALSA are loaded when needed, so a missing one is reported instead of stopping the start. *Help > About > Install* adds it to your menu (current user, no password). Make the download with `packaging/linux/make-tarball.sh` (run on Linux from the repository root; built on Ubuntu 20.04 it runs on glibc 2.30 and newer). See [`docs/linux-compatibility.md`](docs/linux-compatibility.md).
 
 </details>
 

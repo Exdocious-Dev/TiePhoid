@@ -10,9 +10,13 @@ case, and what the user should be told when a case can't be fixed.
 - **The download is a `.tar.gz`**: `tiephoid-<version>-linux-x86_64.tar.gz` with the program,
   `start-tiephoid.sh`, `README-LINUX.txt`, `LICENSE` and `NOTICE.md`, made by
   `packaging/linux/make-tarball.sh` (on Linux, from the repository root; same archive for the same
-  binary). CI's `linux-release-old` job makes it on Ubuntu 20.04 (glibc 2.31); built on Ubuntu 22.04
-  (WSL) it needs glibc 2.34. The script reads the floor from the binary and writes it into the launcher
-  and the readme.
+  binary). Built on Ubuntu 20.04 it needs **glibc 2.30** (built on 22.04: 2.34). The script reads the
+  floor from the binary and writes it into the launcher and the readme. Made two ways:
+  - CI's `linux-release-old` job (Ubuntu 20.04 container);
+  - on the dev PC, a WSL `Ubuntu-20.04` distro (Canonical's 20.04 cloud root image, imported with
+    `wsl --import`, since WSL's own list no longer has 20.04), with build-essential, git and rustup:
+    `CARGO_TARGET_DIR=$HOME/tiephoid-target sh packaging/linux/make-tarball.sh $HOME/tiephoid-dist`
+    from the repository under /mnt/c. Tried on Ubuntu 20.04 and 22.04.
 - **`start-tiephoid.sh`** (plain POSIX sh) checks what Linux checks before a program starts, where
   Tiephoid can't show a message itself: NixOS, musl, glibc too old, no desktop (command-line switches
   still run without one). Each case gets one short message (a zenity / kdialog / notify-send dialog
@@ -22,7 +26,7 @@ case, and what the user should be told when a case can't be fixed.
   output ending quietly (SIGPIPE default; `--probe | head` exits 141, no crash.log).
 - An AppImage is not made: its standard runtime (MIT) would ship inside the file. The tar.gz needs
   nothing more: the program is one file and Help > About > Install adds the menu entry and icon.
-- Left: the glibc 2.31 floor needs a 20.04 build (CI, or an Ubuntu 20.04 WSL distro); a real-hardware
+- Left: a real-hardware
   check (live USB of Ubuntu / Fedora: sound, speed, window manager); fixes 4-7 below.
 
 ## Test results (WSL2 Ubuntu 22.04, 18 Nov 2026)
