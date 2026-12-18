@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The Library view of the Media Library panel: the Global / Local libraries
 //! as tiles like the project's media (thumbnail or sound wave, the name under
 //! it), dragged straight onto the timeline, a right-click menu, and the Info

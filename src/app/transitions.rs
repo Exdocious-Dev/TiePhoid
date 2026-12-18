@@ -1,4 +1,6 @@
-﻿//! Video transitions, Tiephoid's own (no FFmpeg): stored on a clip's start
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
+//! Video transitions, Tiephoid's own (no FFmpeg): stored on a clip's start
 //! (`tin`) or end (`tout`). Between two clips on a track it's centred on the
 //! cut (the outgoing clip runs on past its end, the incoming one starts
 //! early, using the footage beyond their edges when the file has it); at a

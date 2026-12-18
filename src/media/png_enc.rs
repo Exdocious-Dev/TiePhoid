@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! PNG encoder (W3C / ISO 15948): 8-bit RGBA, non-interlaced, filter None,
 //! zlib with stored DEFLATE blocks. Used for still-frame export. Compression
 //! is modest (stored); enough for small stills and a correct round-trip with

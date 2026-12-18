@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Fuzz test for the decoders that read untrusted files: damaged copies of
 //! real files must give errors or noise, never a crash. Run with
 //! `TIEPHOID_FUZZ=<folder with .mp3 / .flac / .tar.gz files> cargo test --release fuzz -- --nocapture`.

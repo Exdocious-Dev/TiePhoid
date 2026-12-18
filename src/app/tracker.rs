@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The tracking engine: follows a subject (a box) or a point from picture to
 //! picture. Each subject is followed at its own working size: a small or
 //! far-away subject at the footage's full resolution, a big one on a smaller

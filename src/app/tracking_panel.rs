@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The Subject / tracking panel, laid out as the steps of making a track:
 //! box it, track it, shape what it drives, use it. A strip of the four steps
 //! says which one is next and what to do there.

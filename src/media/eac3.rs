@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! E-AC-3 (Dolby Digital Plus, ATSC A/52 Annex E) on top of the AC-3
 //! decoder: the frame syntax (1, 2, 3 or 6 blocks, frame exponent
 //! strategies, reduced sample rates), spectral extension, and the adaptive

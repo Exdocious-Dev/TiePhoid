@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Timeline popups (drawn over everything): the audio track picker shown
 //! when a multi-track recording goes onto the timeline, a track's options,
 //! and the markers list.
@@ -181,7 +183,9 @@ pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, ask_again: &mut bool) -> Picker
         } else {
             let nb = ui.behave(id_n("pick-name", i), nr);
             ui.c.fill_round_rect(nr, 3 * s, th.panel_alt);
-            ui.c.stroke_rect(nr, 1, if nb.hovered { th.text_faint } else { th.border });
+            if nb.hovered || !crate::ui::FLAT {
+                ui.c.stroke_rect(nr, 1, if nb.hovered { th.text_faint } else { th.border });
+            }
             let txt = if p.plan.audio[i].name.is_empty() { stream_label.clone() } else { p.plan.audio[i].name.clone() };
             ui.text_left(nr.shrink_xy(6 * s, 0), &txt, if on { th.text } else { th.text_faint });
             if nb.clicked {

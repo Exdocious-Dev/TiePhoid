@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Closed captions (CC): timed lines of text, all Tiephoid's own.
 //!
 //! * Typed and timed in the Captions window (CC on the toolbar), shown on the

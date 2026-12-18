@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The export's picture work on the graphics card: scaling the decoded
 //! frames, every video effect and grade, masks, chroma key, blend modes,
 //! placement and turning, transitions, fades, and titles / captions laid on,

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Panel definitions and their content.
 
 use super::editor::{timecode, Clip, Editor, Tool, TrackKind, Transport};
@@ -233,52 +235,15 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
     // read as text under that.
     let (info_strip, view_area) = if full { (Rect::default(), view_area) } else { view_area.take_bottom(ui.m.text_h() + 6 * s) };
     let position = if program { ed.program.position } else { ed.source.position };
-    // Under-picture strip: stack every active speaker (most recent = primary); else next line faint.
-    let active_caps = if program && ed.cap_show && !ed.captions.is_empty() && !full {
+    // Captions (when shown): the lines spoken right now, small, on the
+    // picture at its very bottom (drawn with the picture, below).
+    let active_caps = if program && ed.cap_show && !ed.captions.is_empty() {
         super::captions::active_caption_indices(&ed.captions, position)
     } else {
         Vec::new()
     };
-    let next_cap = if program && ed.cap_show && !ed.captions.is_empty() && !full && active_caps.is_empty() {
-        ed.captions.iter().position(|c| c.start > position)
-    } else {
-        None
-    };
-    let cap_lines = if !active_caps.is_empty() {
-        active_caps.len().min(4) as i32
-    } else if program && ed.cap_show && !ed.captions.is_empty() && !full {
-        1
-    } else {
-        0
-    };
-    let (cap_strip, view_area) = view_area.take_bottom(cap_lines * (ui.m.text_h() + 4 * s) + if cap_lines > 0 { 6 * s } else { 0 });
     ui.c.fill_rect(view_area, if full { 0xFF00_0000 } else { th.panel });
     let area = if full { view_area } else { view_area.shrink(pad) };
-    if cap_lines > 0 {
-        ui.c.fill_rect(cap_strip, th.panel);
-        let lh = ui.m.text_h() + 4 * s;
-        ui.c.push_clip(cap_strip);
-        if !active_caps.is_empty() {
-            // Oldest at top (faint), most recent start at bottom (primary) — matches burn stack.
-            let show = &active_caps[active_caps.len().saturating_sub(cap_lines as usize)..];
-            for (k, &i) in show.iter().enumerate() {
-                let primary = k + 1 == show.len();
-                let c = &ed.captions[i];
-                let line = if !c.who.is_empty() && show.len() > 1 && !c.text.starts_with(&format!("{}:", c.who)) {
-                    format!("{}: {}", c.who, c.text.replace('\n', " "))
-                } else {
-                    c.text.replace('\n', " ")
-                };
-                let rr = Rect::new(cap_strip.x + pad, cap_strip.y + 3 * s + k as i32 * lh, cap_strip.w - 2 * pad, lh);
-                ui.text_center(rr, &line, if primary { th.text } else { th.text_faint });
-            }
-        } else if let Some(j) = next_cap {
-            let rr = Rect::new(cap_strip.x + pad, cap_strip.y + 3 * s, cap_strip.w - 2 * pad, lh);
-            ui.text_center(rr, &format!("next: {}", ed.captions[j].text.replace('\n', " ")), th.text_faint);
-        }
-        ui.c.pop_clip();
-        ui.tip(cap_strip, "Captions at the playhead (overlapping speakers stack; the latest start is primary). Burned into exports when Burn is on, in the caption style (Transcript > Style).");
-    }
     if area.w > 4 && area.h > 4 {
         let (mut w, mut h) = (area.w, area.w * vh.max(1) / vw.max(1));
         if h > area.h {
@@ -336,9 +301,17 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
         }
         ui.c.fill_rect(frame, if full { 0xFF00_0000 } else { th.monitor_bg });
         if !full {
-            // The frame's border fade, just outside the picture (never on it).
-            let lw = ui.line_w().ceil() as i32;
-            ui.outline(Rect::new(frame.x - lw, frame.y - lw, frame.w + 2 * lw, frame.h + 2 * lw), 2 * s, false);
+            if crate::ui::FLAT {
+                // A slight dark edge round the player (just outside the picture).
+                let e = 3 * s;
+                let edge = if th.dark { with_alpha(0, 150) } else { with_alpha(0, 40) };
+                ui.c.fill_round_rect(Rect::new(frame.x - e, frame.y - e, frame.w + 2 * e, frame.h + 2 * e), 2 * e, edge);
+                ui.c.fill_rect(frame, th.monitor_bg);
+            } else {
+                // The frame's border fade, just outside the picture (never on it).
+                let lw = ui.line_w().ceil() as i32;
+                ui.outline(Rect::new(frame.x - lw, frame.y - lw, frame.w + 2 * lw, frame.h + 2 * lw), 2 * s, false);
+            }
         }
         ui.c.push_clip(frame);
         let lh = ui.m.text_h() + 6 * s;
@@ -605,6 +578,23 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
         if let Some((col, a)) = dim {
             ui.c.fill_rect(frame, with_alpha(col, a));
         }
+        // Captions on the picture: white with a fine black edge (readable on
+        // light pictures too), no box, at the very bottom; the newest lowest.
+        if !active_caps.is_empty() {
+            let show = &active_caps[active_caps.len().saturating_sub(2)..];
+            let lh = ui.m.text_h() + 2 * s;
+            let mut y = frame.bottom() - 6 * s - lh * show.len() as i32;
+            for &i in show {
+                let line = ed.captions[i].text.replace('\n', " ");
+                let rr = Rect::new(frame.x + 8 * s, y, frame.w - 16 * s, lh);
+                let o = s.max(1);
+                for (dx, dy) in [(-o, 0), (o, 0), (0, -o), (0, o), (-o, -o), (o, -o), (-o, o), (o, o)] {
+                    ui.text_center(Rect::new(rr.x + dx, rr.y + dy, rr.w, rr.h), &line, 0xFF00_0000);
+                }
+                ui.text_center(rr, &line, 0xFFFF_FFFF);
+                y += lh;
+            }
+        }
         // Messages only while there is no picture (they are cleared when one shows).
         let mut y = frame.cy() - lines.len() as i32 * lh / 2;
         for (t, c) in &lines {
@@ -778,6 +768,17 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
                     ed.preview_menu = false;
                 }
             }
+            // Captions on the picture on / off, beside the quality button.
+            let cr = Rect::new(qr.x - bs - 4 * s, row.y, bs, bs);
+            if cr.x > loop_r.right() + 4 * s {
+                let cb = ui.press(id("pgm-cc"), cr);
+                let col = ui.chip_face(cr, ui.radius(), ed.cap_show, cb.hovered);
+                ui.text_center(cr, "CC", col);
+                ui.tip(cr, if ed.cap_show { "Hide the captions on the picture" } else { "Show the captions on the picture" });
+                if cb.clicked {
+                    ed.cap_show = !ed.cap_show;
+                }
+            }
             ui.blocked = was;
         }
     }
@@ -790,6 +791,12 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
         }
     }
     if program && !full && ed.tool == Tool::Crop {
+        // The Crop tool's cursor over the picture (its handles set their own).
+        if let (Some((x, y, w, h)), Some(c)) = (ed.pgm_frame, tool_cursor(Tool::Crop)) {
+            if ui.hover(Rect::new(x, y, w, h)) {
+                ui.st.cursor = c;
+            }
+        }
         crop_overlay(ui, ed);
     }
 }
@@ -1012,7 +1019,9 @@ fn full_controls(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool) -> bool {
         } else {
             ui.c.circle(br.cx() as f32, br.cy() as f32, size as f32 / 2.0, 0.0, a(if bb.hovered { 0xDD38_3840 } else { 0xAA10_1014 }, 1.0));
             let (l, rt) = if bb.hovered { (ui.th.orange, ui.th.accent) } else { (ui.th.accent, ui.th.orange) };
-            ui.c.outline_fade(br, size as f32 / 2.0, ui.line_w(), l, rt, shown);
+            if !crate::ui::FLAT {
+                ui.c.outline_fade(br, size as f32 / 2.0, ui.line_w(), l, rt, shown);
+            }
             a(white, 1.0)
         };
         let inner = br.shrink(size / 4);
@@ -1050,7 +1059,7 @@ fn full_controls(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool) -> bool {
         let on = k == 0 && tr.looping;
         let shown = a(0xFFFF_FFFF, 1.0) >> 24;
         ui.c.circle(rr.cx() as f32, rr.cy() as f32, cs as f32 / 2.0, 0.0, a(if on { ui.th.accent } else if bb.hovered { 0xDD38_3840 } else { 0xAA10_1014 }, 1.0));
-        if !on {
+        if !on && !crate::ui::FLAT {
             let (l, rt) = if bb.hovered { (ui.th.orange, ui.th.accent) } else { (ui.th.accent, ui.th.orange) };
             ui.c.outline_fade(rr, cs as f32 / 2.0, ui.line_w(), l, rt, shown);
         }
@@ -1540,6 +1549,14 @@ fn tool_icon(t: Tool) -> Icon {
     }
 }
 
+/// The cursor for a tool (the arrow with its badge); none for Select.
+pub(crate) fn tool_cursor(t: Tool) -> Option<crate::platform::Cursor> {
+    if t == Tool::Select {
+        return None;
+    }
+    crate::ui::CURSOR_ICONS.iter().position(|i| *i == tool_icon(t)).map(|k| crate::platform::Cursor::Tool(k as u8))
+}
+
 /// One tool tile: icon, its name under it, its key in the corner, lit when chosen.
 fn tool_tile(ui: &mut Ui, wid: u64, r: Rect, icon: Icon, label: &str, key: &str, on: bool, accent: u32) -> (bool, bool) {
     let th = ui.th;
@@ -1554,10 +1571,15 @@ fn tool_tile(ui: &mut Ui, wid: u64, r: Rect, icon: Icon, label: &str, key: &str,
         ui.button_face(r, rad, &b, true);
     }
     let col = if on { th.on_accent } else if b.hovered { th.text } else { th.text_dim };
-    let lh = ui.m.text_h() + 3 * s;
-    let ir = Rect::new(r.x, r.y + 3 * s, r.w, r.h - lh - 4 * s);
-    ui.icon(ir.shrink(4 * s), icon, col);
-    ui.text_center(Rect::new(r.x + 3 * s, r.bottom() - lh - 3 * s, r.w - 6 * s, lh), label, col);
+    if label.is_empty() {
+        // Icon only (the flat look's small tiles; the name is in the tip).
+        ui.icon(r.shrink(4 * s), icon, col);
+    } else {
+        let lh = ui.m.text_h() + 3 * s;
+        let ir = Rect::new(r.x, r.y + 3 * s, r.w, r.h - lh - 4 * s);
+        ui.icon(ir.shrink(4 * s), icon, col);
+        ui.text_center(Rect::new(r.x + 3 * s, r.bottom() - lh - 3 * s, r.w - 6 * s, lh), label, col);
+    }
     if !key.is_empty() {
         let kr = Rect::new(r.right() - 14 * s, r.y + 3 * s, 10 * s, 10 * s);
         ui.c.fill_round_rect(kr, 2 * s, if on { with_alpha(0, 60) } else if th.dark { with_alpha(0, 150) } else { with_alpha(0, 20) });
@@ -1576,7 +1598,7 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let s = ui.s();
     let pad = ui.m.pad;
     // Tiles wide enough for the longest name under an icon.
-    let bs = (46 * s).max(ui.measure("Highlight") + 8 * s);
+    let bs = if crate::ui::FLAT { 34 * s } else { (46 * s).max(ui.measure("Highlight") + 8 * s) };
     // One gap everywhere (between tiles and between rows), so wrapped rows keep the same columns;
     // a group's | sits inside the gap after its last tile.
     let gap = 7 * s;
@@ -1643,7 +1665,8 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
         let tool = t;
         let key = ed.tool_key(tool);
-        let (clicked, _hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), tool.short(), &key, ed.tool == tool, accent);
+        let label = if crate::ui::FLAT { "" } else { tool.short() };
+        let (clicked, _hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), label, &key, ed.tool == tool, accent);
         if clicked {
             ed.tool = tool;
         }
@@ -1741,7 +1764,9 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
     let mut out = StripOut::default();
     let hovered = ui.hover(sr);
     ui.c.fill_round_rect(sr, 4 * s, th.panel_alt);
-    ui.c.stroke_rect(sr, 1, if hovered { color } else { th.border });
+    if hovered || !crate::ui::FLAT {
+        ui.c.stroke_rect(sr, 1, if hovered { color } else { th.border });
+    }
     ui.c.fill_rect(Rect::new(sr.x + 1, sr.y + 1, sr.w - 2, 3 * s), color);
     let inner = Rect::new(sr.x + 4 * s, sr.y + 6 * s, sr.w - 8 * s, sr.h - 10 * s);
     if inner.w <= 0 || inner.h <= 0 {
@@ -2699,6 +2724,32 @@ mod tests {
         let (_, _, cid, _) = h.ed.clip_menu.expect("clip menu open");
         assert_eq!(cid, h.video(6.0).id);
         assert!(h.ed.selected.contains(&cid));
+    }
+
+    #[test]
+    fn every_tool_shows_on_the_pointer_over_the_timeline() {
+        use crate::app::editor::Tool;
+        use crate::platform::Cursor;
+        let all = [Tool::Razor, Tool::Ripple, Tool::Slip, Tool::Area, Tool::Suggest, Tool::Duck, Tool::Highlight, Tool::Shot, Tool::Speed, Tool::Keyframe, Tool::Crop];
+        for t in all {
+            let mut h = Harness::new();
+            h.ed.tool = t;
+            // Over a clip (the middle of A) and over empty lane.
+            for x in [h.x(2.0), h.x(5.0)] {
+                let y = h.y(0);
+                h.at(x, y);
+                h.st.cursor = Cursor::Arrow;
+                h.frame();
+                assert_eq!(Some(h.st.cursor), tool_cursor(t), "{t:?} at x {x}");
+            }
+        }
+        // Select keeps the usual cursors (never a tool badge).
+        let mut h = Harness::new();
+        let (x, y) = (h.x(5.0), h.y(0));
+        h.at(x, y);
+        h.st.cursor = Cursor::Arrow;
+        h.frame();
+        assert!(!matches!(h.st.cursor, Cursor::Tool(_)), "{:?}", h.st.cursor);
     }
 
     #[test]

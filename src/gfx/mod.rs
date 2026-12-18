@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Software renderer: a 32-bit framebuffer plus primitive drawing.
 //! Pixel format is 0xAARRGGBB in native u32, which matches both a Win32
 //! 32-bpp DIB and an X11 24/32-bit TrueColor ZPixmap on little-endian.

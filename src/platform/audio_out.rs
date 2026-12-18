@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Audio output device: 16-bit interleaved stereo PCM.
 //!
 //! * Windows: winmm `waveOut` with a small ring of buffers.

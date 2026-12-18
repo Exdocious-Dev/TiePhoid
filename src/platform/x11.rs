@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Native Linux backend using Xlib directly via FFI (works on X11 and on
 //! Wayland desktops through XWayland). Framebuffer is presented with XPutImage.
 
@@ -812,6 +814,7 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                 let (mut fg, mut bg) = (XColor::default(), XColor::default());
                 XCreatePixmapCursor(d, blank, blank, &mut fg, &mut bg, 0, 0)
             },
+            XCreateFontCursor(d, 34), // crosshair: the tool cursors (no tool art here yet)
         ];
         XDefineCursor(d, win, cursors[0]);
         XMapWindow(d, win);
@@ -1067,6 +1070,7 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                         Cursor::Move => 3,
                         Cursor::Hand => 4,
                         Cursor::Hidden => 5,
+                        Cursor::Tool(_) => 6,
                     };
                     XDefineCursor(d, win, cursors[i]);
                 }
@@ -1137,6 +1141,7 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                                 Cursor::Move => 3,
                                 Cursor::Hand => 4,
                                 Cursor::Hidden => 5,
+                                Cursor::Tool(_) => 6,
                             };
                             XDefineCursor(d, p.win, cursors[i]);
                         }

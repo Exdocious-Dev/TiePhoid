@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Compositing: each video clip can be moved, scaled, cropped and made
 //! see-through, and the video tracks are layered (the top track over the ones
 //! below), in export (planar Y'CbCr 4:2:0) and preview (RGB) alike.

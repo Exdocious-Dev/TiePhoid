@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! HEVC inter prediction (H.265 8.5.3): merge and AMVP motion vector
 //! prediction (spatial, temporal, combined bi-predictive, zero candidates),
 //! MV scaling, and motion compensation (8-tap luma / 4-tap chroma

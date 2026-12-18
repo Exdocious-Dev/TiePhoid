@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Project files in the app: New / Open / Save / Save As, recent projects,
 //! the "save changes?" prompt (also on closing the window), and autosave
 //! with crash recovery.

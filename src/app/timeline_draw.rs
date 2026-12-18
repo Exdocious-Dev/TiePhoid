@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Timeline panel drawing (split out of `panels.rs` for code-health C2).
 
 use super::audio::AudioState;
@@ -288,25 +290,38 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
     // (Transcript / Preferences still toggle the same flags).
     let mut rx = row.right();
     let left_keep = row.x + tc_w + 14 * s + 36 * s;
+    let flat = crate::ui::FLAT;
     let fl = if row.w < 560 * s { "Follow" } else { "Follow playhead" };
-    let fw = super::timeline_popups::chip_w(ui, fl);
+    let fw = if flat { bs } else { super::timeline_popups::chip_w(ui, fl) };
     if rx - fw >= left_keep {
         rx -= fw;
-        if super::timeline_popups::chip(ui, id("tl-follow"), Rect::new(rx, row.y, fw, bs), fl, ed.follow) {
+        let fr = Rect::new(rx, row.y, fw, bs);
+        let hit = if flat { icon_chip(ui, id("tl-follow"), fr, Icon::Follow, ed.follow) } else { super::timeline_popups::chip(ui, id("tl-follow"), fr, fl, ed.follow) };
+        if flat {
+            ui.tip(fr, "Follow playhead: the timeline scrolls along while playing");
+        }
+        if hit {
             ed.follow = !ed.follow;
         }
     }
-    let lw = super::timeline_popups::chip_w(ui, "Loop");
+    let lw = if flat { bs } else { super::timeline_popups::chip_w(ui, "Loop") };
     if rx - lw - 6 * s >= left_keep {
         rx -= lw + 6 * s;
-        if super::timeline_popups::chip(ui, id("tl-loop"), Rect::new(rx, row.y, lw, bs), "Loop", ed.program.looping) {
+        let lr = Rect::new(rx, row.y, lw, bs);
+        let hit = if flat { icon_chip(ui, id("tl-loop"), lr, Icon::Loop, ed.program.looping) } else { super::timeline_popups::chip(ui, id("tl-loop"), lr, "Loop", ed.program.looping) };
+        if flat {
+            ui.tip(lr, "Loop: play round again (between In and Out when they're set)");
+        }
+        if hit {
             out.push(Action::ToggleLoop);
         }
     }
     if rx - bs - 6 * s >= left_keep {
         rx -= bs + 6 * s;
         ui.tip(Rect::new(rx, row.y, bs, bs), "Snapping (N): clips, the playhead, markers and flags pull to each other's edges. Hold Shift while dragging to place freely.");
-        if ui.icon_button(id("tl-snap"), Rect::new(rx, row.y, bs, bs), Icon::Magnet, ed.snapping) {
+        let sr = Rect::new(rx, row.y, bs, bs);
+        let hit = if flat { icon_chip(ui, id("tl-snap"), sr, Icon::Magnet, ed.snapping) } else { ui.icon_button(id("tl-snap"), sr, Icon::Magnet, ed.snapping) };
+        if hit {
             ed.snapping = !ed.snapping;
         }
     }
@@ -318,8 +333,8 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         ("tl-vis-areas", "Areas", "Ar", "Show the Areas bar under the ruler (cut / quiet / review, and Highlights / Socials when those chips are on). Off: hidden, not clickable.", ed.area_timeline),
         ("tl-vis-cc", "Captions", "CC", "Show the Captions lane between video and audio (same as Transcript > Show on timeline). Off: hidden, not clickable.", ed.cap_timeline),
     ] {
-        let full_w = super::timeline_popups::chip_w(ui, label);
-        let short_w = super::timeline_popups::chip_w(ui, short);
+        let full_w = if flat { bs } else { super::timeline_popups::chip_w(ui, label) };
+        let short_w = if flat { bs } else { super::timeline_popups::chip_w(ui, short) };
         let (lab, cw) = if rx - full_w - 6 * s >= left_keep {
             (label, full_w)
         } else if rx - short_w - 6 * s >= left_keep {
@@ -329,8 +344,15 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         };
         rx -= cw + 6 * s;
         let cr = Rect::new(rx, row.y, cw, bs);
-        ui.tip(cr, tip);
-        if super::timeline_popups::chip(ui, id(wid), cr, lab, on) {
+        ui.tip(cr, &if flat { format!("{label}: {tip}") } else { tip.to_string() });
+        let icon = match wid {
+            "tl-vis-cc" => Icon::Captions,
+            "tl-vis-areas" => Icon::AreaCut,
+            "tl-vis-hl" => Icon::Star,
+            _ => Icon::Social,
+        };
+        let hit = if flat { icon_chip(ui, id(wid), cr, icon, on) } else { super::timeline_popups::chip(ui, id(wid), cr, lab, on) };
+        if hit {
             match wid {
                 "tl-vis-cc" => ed.cap_timeline = !ed.cap_timeline,
                 "tl-vis-areas" => ed.area_timeline = !ed.area_timeline,
@@ -373,7 +395,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         ("Titles", true, 11),
     ];
     for (label, enabled, what) in buttons {
-        let w = ui.measure(label) + 16 * s;
+        let w = if flat { bs } else { ui.measure(label) + 16 * s };
         if x + w > left_limit {
             break;
         }
@@ -397,7 +419,29 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
             _ => "Titles: open the Title designer to make a title (presets, your own, text and pictures, keyframed movement)",
         });
         ui.button_face(br, ui.radius(), &b, enabled);
-        ui.text_center(br, label, if enabled { th.text } else { th.text_faint });
+        if flat {
+            let icon = match what {
+                0 => Icon::Razor,
+                1 => Icon::Trash,
+                2 => Icon::Ripple,
+                3 => if link_state == Some(false) { Icon::Unlink } else { Icon::Link },
+                5 => Icon::Sync,
+                6 => Icon::Quiet,
+                7 => Icon::Flag,
+                8 => Icon::Marker,
+                9 => Icon::Captions,
+                10 => Icon::Censor,
+                _ => Icon::Title,
+            };
+            ui.icon(br.shrink(s), icon, if !enabled { th.text_faint } else if b.hovered { th.text } else { th.text_dim });
+            // A count (quiet times, flags, markers) as a small number in the corner.
+            if let Some(n) = label.rsplit_once('(').and_then(|(_, n)| n.trim_end_matches(')').parse::<usize>().ok()) {
+                let t = n.to_string();
+                ui.text(br.right() - ui.measure(&t) - s, br.y - s, &t, th.accent_hover);
+            }
+        } else {
+            ui.text_center(br, label, if enabled { th.text } else { th.text_faint });
+        }
         if b.clicked && enabled {
             match what {
                 0 => out.push(Action::Split),
@@ -416,7 +460,9 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         }
         x += w + 4 * s;
         if what == 3 || what == 7 {
-            ui.c.vline(x + 2 * s, row.y + 3 * s, row.bottom() - 3 * s, 1, th.border);
+            if !flat {
+                ui.c.vline(x + 2 * s, row.y + 3 * s, row.bottom() - 3 * s, 1, th.border);
+            }
             x += 8 * s;
         }
     }
@@ -437,7 +483,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         let mut x = corner.x + 4 * s;
         // Two equal buttons filling the corner.
         let w = ((corner.w - 12 * s) / 2).max(10 * s);
-        for (k, (label, kind)) in [("+Video", TrackKind::Video), ("+Audio", TrackKind::Audio)].into_iter().enumerate() {
+        for (k, (label, kind)) in [("+ Video", TrackKind::Video), ("+ Audio", TrackKind::Audio)].into_iter().enumerate() {
             if ui.button(id_n("tl-addtrack", k), Rect::new(x, corner.y + (corner.h - bh) / 2, w, bh), label) {
                 ed.add_track(kind, "");
                 out.push(Action::Notify(format!("Added a{} {} channel", if kind == TrackKind::Audio { "n" } else { "" }, if kind == TrackKind::Video { "video" } else { "audio" })));
@@ -827,7 +873,9 @@ Put the file back, or use Replace media."));
                     ui.tip(r, tip);
                     // A small pill in the flag's colour, its icon inside.
                     ui.c.fill_round_rect(r, r.h / 2, with_alpha(col, if th.dark { 60 } else { 70 }));
-                    ui.c.outline_fade(r, (r.h / 2) as f32, s as f32, col, col, 200);
+                    if !crate::ui::FLAT {
+                        ui.c.outline_fade(r, (r.h / 2) as f32, s as f32, col, col, 200);
+                    }
                     ui.icon(r.shrink_xy(3 * s, s), icon, th.text);
                     fx += w + 3 * s;
                 };
@@ -2006,6 +2054,15 @@ Put the file back, or use Replace media."));
         ui.c.push_clip(lanes_all);
         playhead(ui, px, ruler, lanes.bottom());
         ui.c.pop_clip();
+    }
+
+    // ---- the chosen tool on the pointer, over the lanes and the bars above
+    // them (last, so every tool shows; Select keeps the usual cursors, and the
+    // channel-height edge its own).
+    if let Some(c) = super::panels::tool_cursor(ed.tool) {
+        if ui.hover(lanes_all) && !ui.blocked && ui.st.cursor != Cursor::ResizeV {
+            ui.st.cursor = c;
+        }
     }
 }
 
@@ -4306,4 +4363,14 @@ pub(crate) fn area_inspector(ui: &mut Ui, ed: &mut Editor, i: usize, r: Rect, kx
         ed.area_sel = None;
     }
     y + rh + 10 * s
+}
+
+/// A square toggle with an icon (the flat look's timeline switches): the
+/// toggles' face, the icon in its text colour.
+fn icon_chip(ui: &mut Ui, wid: u64, r: Rect, icon: Icon, on: bool) -> bool {
+    let b = ui.press(wid, r);
+    let col = ui.chip_face(r, ui.radius(), on, b.hovered);
+    let s = ui.s();
+    ui.icon(r.shrink(s), icon, col);
+    b.clicked
 }

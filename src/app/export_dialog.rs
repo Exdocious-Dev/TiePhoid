@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! "Export" dialog: output file, size, quality and range; then a progress
 //! view with cancel while the export runs in the background. Several
 //! exports can be queued and run one after another (`Batch`).

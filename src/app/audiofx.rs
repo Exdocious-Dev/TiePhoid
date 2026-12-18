@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Audio effects on a clip, Tiephoid's own: applied the same way while
 //! playing and exporting, right after the clip's samples are read, in this
 //! order: click removal -> high-pass (rumble) -> hum removal -> low-pass

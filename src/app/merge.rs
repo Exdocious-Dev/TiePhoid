@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Merging two people's saves of one project: the version both started from
 //! (`base`), the other person's save (`theirs`) and yours (`mine`). Changes
 //! only one side made are taken; the same change on both sides counts once;

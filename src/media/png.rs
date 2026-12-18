@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! PNG decoder (ISO/IEC 15948 / W3C PNG), written from the specification:
 //! every colour type and bit depth, palettes with transparency, tRNS colour
 //! keys, Adam7 interlacing. Pixels come out as straight-alpha 0xAARRGGBB.

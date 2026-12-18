@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Compound clips: several clips (on any tracks) folded into one block on the
 //! timeline that edits as one clip. The clips stay real clips where they are
 //! (so playback, the mixer and exports need nothing new): the compound links

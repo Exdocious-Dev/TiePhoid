@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Colour themes: Neon Dark (the default) and Neon Light. Both follow the same
 //! rules: every outline at rest fades green -> orange across its own width
 //! (see `Canvas::outline_fade`); hovered, pressed and selected outlines are the
@@ -218,7 +220,8 @@ pub static NEON_LIGHT: Theme = Theme {
     accent_dim: rgb(0xa8, 0xe6, 0xbd),
     orange: rgb(0xe0, 0x62, 0x00),
     on_accent: rgb(0x04, 0x14, 0x08),
-    button: rgb(0xff, 0xff, 0xff),
+    // Flat look: a light grey, so buttons stand apart from the panels without an outline.
+    button: if crate::ui::FLAT { rgb(0xe4, 0xe8, 0xe5) } else { rgb(0xff, 0xff, 0xff) },
     button_hover: rgb(0xe3, 0xf7, 0xe9),
     button_press: rgb(0xc6, 0xee, 0xd2),
     splitter_hover: rgb(0x00, 0xa8, 0x3a),

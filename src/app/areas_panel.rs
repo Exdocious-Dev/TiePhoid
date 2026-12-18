@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The Areas panel: every area on the timeline (quiet times, recommendations,
 //! should-cut areas) and the highlights, with where each starts, how long it
 //! is and what type it is. Click one to go there; x deletes it; "Clear all
@@ -71,24 +73,19 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<crate::app::me
         ui.tip(br, "Remove every area (quiet times, recommendations, should-cut). One undo step; highlights stay.");
     }
     // Finish: which kinds it acts on (closed ones are cut, open ones cleared).
-    let mut fx = head.x;
+    // One tick box a line, the name after it.
     let mut fy = head.bottom() + 6 * s;
-    let label_f = "Finish acts on:";
-    ui.text_left(Rect::new(fx, fy, ui.measure(label_f) + 6 * s, rh), label_f, th.text_dim);
-    fx += ui.measure(label_f) + 10 * s;
+    ui.text_left(Rect::new(head.x, fy, head.w, rh), "Finish acts on", th.text_dim);
+    fy += rh;
     for (k, name) in ["Quiet times", "Cut areas", "Recommendations", "Markers"].iter().enumerate() {
-        let text = format!("{} {name}", if ed.finish_kinds[k] { "[x]" } else { "[ ]" });
-        let w = crate::app::timeline_popups::chip_w(ui, &text);
-        if fx + w > head.right() && fx > head.x {
-            fx = head.x;
-            fy += rh + 4 * s;
-        }
-        if crate::app::timeline_popups::chip(ui, crate::ui::id_n("ar-fin", k), Rect::new(fx, fy, w, rh), &text, ed.finish_kinds[k]) {
-            ed.finish_kinds[k] = !ed.finish_kinds[k];
-        }
-        ui.tip(Rect::new(fx, fy, w, rh), if k == 3 { "Ticked: Finish also clears the markers that only mark a place (editor and foul markers). Chapters always stay." } else { "Ticked kinds are finished: closed ones are cut, open ones (suggestions, kept areas) are cleared. Highlights always stay." });
-        fx += w + 6 * s;
+        let cr = Rect::new(head.x + 4 * s, fy, head.w - 4 * s, rh);
+        let mut on = ed.finish_kinds[k];
+        ui.checkbox(crate::ui::id_n("ar-fin", k), cr, name, &mut on);
+        ed.finish_kinds[k] = on;
+        ui.tip(cr, if k == 3 { "Ticked: Finish also clears the markers that only mark a place (editor and foul markers). Chapters always stay." } else { "Ticked kinds are finished: closed ones are cut, open ones (suggestions, kept areas) are cleared. Highlights always stay." });
+        fy += rh;
     }
+    fy -= rh;
     let fl = "Finish";
     let fw = ui.measure(fl) + 24 * s;
     let fr = Rect::new(foot.right() - fw, foot.y, fw, rh);

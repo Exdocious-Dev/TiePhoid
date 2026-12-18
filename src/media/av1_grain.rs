@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! AV1 film grain synthesis (AV1 spec 7.18.3): the grain an encoder took
 //! out (and described in the frame header) is put back on the shown picture.
 //! Only the output gets it: reference frames stay clean.

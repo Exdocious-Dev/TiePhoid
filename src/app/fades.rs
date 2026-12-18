@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Audio fades on clips: the little bumpers at a clip's top corners (drag
 //! them for the fade length, click one for the Fades box) and the Fades box
 //! itself - lengths, the curve, and a listen button. The box floats near the

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Fast IMDCT via DCT-IV via an N/4-point complex FFT. Used by the AAC
 //! filterbank (N = 2048 long, 256 short).
 

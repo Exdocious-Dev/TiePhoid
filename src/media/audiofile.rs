@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Audio-only files: WAV (RIFF) with Tiephoid's own reader; MP3, FLAC, WMA,
 //! ALAC, AIFF, .aac and others through the OS decoders (platform::hwaudio).
 //! Either way the result is interleaved samples at the file's own rate,

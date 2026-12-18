@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Highlights: a stretch of the edit kept for later, e.g.
 //! for a preroll. Marking one (Shift+H: 1 s each side of the playhead; In to
 //! Out; or the selected clips) keeps a copy of the clips in it, starting at

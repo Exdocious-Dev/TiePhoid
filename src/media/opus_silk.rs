@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The SILK layer of Opus (RFC 6716 4.2, with the RFC 8251 fixes): speech
 //! frames and the low band of hybrid frames, in the reference decoder's
 //! fixed-point arithmetic, resampled to 48 kHz the way libopus does it.

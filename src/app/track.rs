@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Tracking: a clip's effect shape (e.g. a blur over a face, a brighter
 //! spot) follows what is under it. From the playhead to the clip's end, the
 //! patch under the shape's middle is looked for in each next picture (a

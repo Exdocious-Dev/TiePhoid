@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Templates: a saved stretch of timeline (clips with their effects and
 //! transitions, titles over them) dropped into any episode, e.g. an intro or
 //! an outro. A template is a small project file (`.tietemplate`) kept in a

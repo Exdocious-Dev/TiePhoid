@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Sync: lines up separately recorded audio (a recorder, a second camera) with
 //! the selected video by its sound, then links them. Tiephoid's own audio
 //! decoding provides the samples; the match is found on loudness envelopes,

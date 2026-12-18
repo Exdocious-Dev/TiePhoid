@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Hardware video decoding through the operating system (optional fast path).
 //!
 //! Windows: Media Foundation's source reader with hardware transforms enabled

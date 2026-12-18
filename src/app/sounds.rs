@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Transition sounds: Tiephoid's built-in sounds (whooshes,
 //! risers, impacts... synthesised, written as WAV files into Tiephoid's
 //! sounds folder the first time), plus your own sound files (WAV, MP3, FLAC,

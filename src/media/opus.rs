@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Tiephoid's own Opus decoder, written from RFC 6716 (with the RFC 8251
 //! updates): the range decoder (4.1), the CELT layer (4.3: energy, the bit
 //! allocation, PVQ shapes, folding, stereo, the inverse MDCT, post-filter and

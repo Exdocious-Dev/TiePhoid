@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! H.264 / AVC decoder: I, P and B pictures with CABAC entropy coding
 //! (Main/High profile, 4:2:0 8-bit, progressive). Covers intra 4x4 / 8x8 /
 //! 16x16 + chroma prediction, I_PCM, inter prediction (all partition sizes,

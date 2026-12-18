@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! User preferences and the key map, saved as a plain text file in the
 //! user's settings folder (%APPDATA%\Tiephoid\preferences.tiepref on Windows,
 //! $XDG_CONFIG_HOME/tiephoid or ~/.config/tiephoid on Linux):

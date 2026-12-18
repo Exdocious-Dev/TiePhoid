@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Saving a file so that a crash, a power cut or a failed write never leaves
 //! it half-written: the new contents go to a temporary file next to it, are
 //! forced to the disk, and only then replace the old file in one step (a

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! VA-API (Linux): the graphics card's video decoders, the first stage. The
 //! render node (/dev/dri/renderD128 ...) is opened through libva and
 //! libva-drm, loaded at run time (nothing is linked: a PC without them, or

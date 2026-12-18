@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Tiephoid's own speech recogniser (no operating-system service, no outside
 //! code): 16 kHz audio -> 80-band log-mel frames (own FFT) -> a convolutional
 //! network giving letter probabilities every 20 ms -> CTC best-path decoding

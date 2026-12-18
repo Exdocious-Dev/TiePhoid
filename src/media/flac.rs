@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! FLAC decoder (RFC 9639), written from the specification: fixed and LPC
 //! subframes, Rice-coded residuals, stereo decorrelation, any bit depth up to 32.
 

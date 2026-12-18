@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! HEVC picture decoding: the CTU loop (tiles, wavefronts, dependent slice
 //! segments), SAO syntax, coding quadtree, coding units, transform tree and
 //! units, QP prediction, and reconstruction of intra blocks (H.265 7.3.8,

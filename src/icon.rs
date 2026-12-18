@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 // The Tiephoid icon, drawn in code: a dark rounded tile with the border fade
 // (green on the left blending to orange on the right), an orange playhead line
 // with a small head, and a green play triangle. Used by build.rs (the .exe

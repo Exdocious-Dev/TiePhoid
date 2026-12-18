@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! AAC-LC decoder (ISO/IEC 14496-3 subpart 4, GA). Supports SCE/CPE/LFE,
 //! long/short windows, sine/KBD windows, section + scalefactor data,
 //! pulse data, M/S and intensity stereo, PNS and TNS. Output is f32 in

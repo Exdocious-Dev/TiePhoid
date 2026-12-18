@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! ISO-BMFF (MP4 / MOV) demuxer. Builds a per-track sample table from
 //! stts/ctts/stsc/stsz/stco/co64/stss and interleaves packets by time.
 //! Fragmented MP4 (moof / trun) is read too.

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Small immediate-mode UI toolkit on top of the software [`Canvas`].
 //!
 //! Each frame the app rebuilds the interface; widgets both draw and react
@@ -14,6 +16,11 @@ pub mod theme;
 
 use crate::gfx::{font, with_alpha, Canvas, Rect};
 use crate::platform::{Cursor, Key, Mods, MouseButton};
+
+/// The flat look (a trial): no outlines round fields, buttons and boxes;
+/// things stand apart by their fill alone, and hover / focus shows as a faint
+/// green wash. `false` brings back the neon outlines.
+pub const FLAT: bool = true;
 pub use theme::Theme;
 
 /// Integer-scaled layout metrics derived from the UI scale.
@@ -136,6 +143,11 @@ pub struct UiState {
     /// last frame): the wheel is the list's, not the panel's.
     pub inner_hover: bool,
     pub inner_hover_last: bool,
+    /// A "?" was clicked: its title, for the how-to popup (a placeholder for now).
+    pub help: Option<String>,
+    /// The field being drawn is not the one last used (flat look: picked
+    /// toggles get a grey mark under them instead of the fade).
+    pub field_unfocused: bool,
     /// A focused text field drew its caret this frame (it blinks: ask for a wake-up).
     pub caret_shown: bool,
     /// Something drew a moving preview this frame (a hovered effect tile): keep
@@ -248,6 +260,60 @@ pub struct Btn {
     pub clicked: bool,
 }
 
+/// The tools' icons, in the order of `Cursor::Tool`'s number (`cursor_art`).
+pub const CURSOR_ICONS: [Icon; 11] = [Icon::Razor, Icon::Ripple, Icon::Slip, Icon::AreaCut, Icon::AreaSuggest, Icon::Speaker, Icon::Gauge, Icon::Diamond, Icon::CropCorners, Icon::Star, Icon::Social];
+
+/// A tool cursor's picture: the usual arrow (its tip the hotspot, so clicks
+/// land where they always did) with the tool's icon on a dark disc at its lower
+/// right. (ARGB pixels, size, hotspot.) Drawn on black and on white to get
+/// the see-through edges right.
+pub fn cursor_art(k: u8) -> (Vec<u32>, usize, (u16, u16)) {
+    const N: i32 = 32;
+    let icon = CURSOR_ICONS[(k as usize).min(CURSOR_ICONS.len() - 1)];
+    let draw = |bg: u32| -> Vec<u32> {
+        let mut c = Canvas::new(N, N);
+        c.fill_rect(Rect::new(0, 0, N, N), bg);
+        // The arrow: black edge, white inside.
+        let head = [(1, 1), (1, 17), (12, 12)];
+        let tail = [(5, 12), (8, 11), (11, 18), (8, 19)];
+        let arrow = |c: &mut Canvas, dx: i32, dy: i32, col: u32| {
+            let h = head.map(|(x, y)| (x + dx, y + dy));
+            c.fill_triangle(h, col);
+            let t = tail.map(|(x, y)| (x + dx, y + dy));
+            c.fill_triangle([t[0], t[1], t[2]], col);
+            c.fill_triangle([t[0], t[2], t[3]], col);
+        };
+        for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, 1), (1, -1), (-1, 1)] {
+            arrow(&mut c, dx, dy, 0xFF00_0000);
+        }
+        arrow(&mut c, 0, 0, 0xFFFF_FFFF);
+        // The badge.
+        let (cx, cy, r) = (22.0, 22.0, 9.5);
+        c.circle(cx, cy, r, 0.0, 0xFF0A_120E);
+        c.circle(cx, cy, r, 1.2, theme::NEON_DARK.accent | 0xFF00_0000);
+        let st = &mut UiState::default();
+        let inp = Input::default();
+        let mut ui = Ui { c: &mut c, inp: &inp, st, th: &theme::NEON_DARK, m: Metrics::new(1), blocked: true };
+        ui.icon(Rect::new(15, 15, 14, 14), icon, 0xFFFF_FFFF);
+        c.pixels().to_vec()
+    };
+    let (on_black, on_white) = (draw(0xFF00_0000), draw(0xFFFF_FFFF));
+    let px = on_black
+        .iter()
+        .zip(&on_white)
+        .map(|(&b, &w)| {
+            // White minus black = how much shows through.
+            let a = 255 - (((w >> 8) & 255) as i32 - ((b >> 8) & 255) as i32).clamp(0, 255) as u32;
+            if a == 0 {
+                return 0;
+            }
+            let un = |ch: u32| ((((b >> ch) & 255) * 255 + a / 2) / a).min(255);
+            (a << 24) | (un(16) << 16) | (un(8) << 8) | un(0)
+        })
+        .collect();
+    (px, N as usize, (1, 1))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Play,
@@ -294,6 +360,14 @@ pub enum Icon {
     Captions,
     Link,
     Unlink,
+    Trash,
+    Sync,
+    Quiet,
+    Flag,
+    Marker,
+    Censor,
+    Title,
+    Follow,
 }
 
 /// Seconds since Tiephoid started, for animations (small, so an f32 keeps
@@ -418,6 +492,56 @@ impl<'a> Ui<'a> {
     pub fn tip(&mut self, r: Rect, text: &str) {
         if self.hover(r) && !text.is_empty() && (self.st.hot || self.st.hot_prev) && !self.st.no_tips {
             self.st.tip = Some(text.to_string());
+        }
+    }
+
+    /// Size of a "?" help button (it sits in a row that is already there:
+    /// beside a title, a section header or a button, never on a line of its own).
+    pub fn help_size(&self) -> i32 {
+        (self.m.row_h * 3 / 4).max(10)
+    }
+
+    /// A "?" help button centred in `r`: hovered, a short hint; clicked, the
+    /// how-to popup for `title` (work in progress for now).
+    pub fn help(&mut self, wid: u64, r: Rect, title: &str, hint: &str) {
+        let d = self.help_size().min(r.w).min(r.h);
+        let c = Rect::new(r.cx() - d / 2, r.cy() - d / 2, d, d);
+        let b = self.behave(wid, c);
+        #[cfg(test)]
+        audit::label(wid, "?");
+        let th = self.th;
+        self.c.fill_round_rect(c, d / 2, if b.hovered { th.button_hover } else { th.button });
+        self.text_center(c, "?", if b.hovered { th.text } else { th.text_dim });
+        self.tip(c, hint);
+        if b.clicked {
+            self.st.help = Some(title.to_string());
+        }
+    }
+
+    /// The how-to popup a "?" opened (a placeholder until the how-tos are
+    /// written). Drawn over everything; OK, Esc or a click outside closes it.
+    pub fn help_popup(&mut self) {
+        let Some(title) = self.st.help.clone() else { return };
+        let th = self.th;
+        let s = self.m.s;
+        let rh = self.m.row_h;
+        let full = self.c.bounds();
+        self.c.fill_rect(full, with_alpha(0, 110));
+        let (w, h) = ((380 * s).min(full.w - 20 * s), 132 * s);
+        let b = Rect::new(full.cx() - w / 2, full.cy() - h / 2, w, h);
+        self.popup_box(b);
+        let pad = 14 * s;
+        self.text_left(Rect::new(b.x + pad, b.y + pad, w - 2 * pad, rh), &format!("How to: {title}"), th.text);
+        self.text_wrap(Rect::new(b.x + pad, b.y + pad + rh + 6 * s, w - 2 * pad, h - 2 * pad - 2 * rh), "Work in progress: a short how-to for this will live here. For now, hover the ? for a hint.", th.text_dim);
+        let ok = Rect::new(b.right() - pad - 80 * s, b.bottom() - pad - rh, 80 * s, rh);
+        let was = self.blocked;
+        self.blocked = false;
+        let clicked = self.button(id("help-ok"), ok, "OK");
+        self.blocked = was;
+        let esc = self.inp.keys.iter().any(|(k, _)| *k == Key::Escape);
+        let outside = self.inp.pressed[0] && !b.contains(self.inp.mx, self.inp.my);
+        if clicked || esc || outside {
+            self.st.help = None;
         }
     }
 
@@ -657,8 +781,15 @@ impl<'a> Ui<'a> {
 
     /// The outline at rest: the border fade across `r`'s own width (green to
     /// orange). `hot` (hovered, pressed, selected): the fade inverted.
+    /// Flat look (`FLAT`): no outline; hot draws a faint green wash instead.
     pub fn outline(&mut self, r: Rect, radius: i32, hot: bool) {
         let th = self.th;
+        if FLAT {
+            if hot {
+                self.c.fill_round_rect(r, radius, with_alpha(th.accent, if th.dark { 30 } else { 40 }));
+            }
+            return;
+        }
         let (a, b) = if hot { (th.orange, th.accent) } else { (th.accent, th.orange) };
         let w = self.line_w();
         self.c.outline_fade(r, radius as f32, w, a, b, 255);
@@ -666,6 +797,9 @@ impl<'a> Ui<'a> {
 
     /// The outline at rest, dimmed (0..=255): for things that are switched off.
     pub fn outline_dim(&mut self, r: Rect, radius: i32, alpha: u8) {
+        if FLAT {
+            return;
+        }
         let th = self.th;
         let w = self.line_w();
         self.c.outline_fade(r, radius as f32, w, th.accent, th.orange, alpha as u32);
@@ -710,7 +844,8 @@ impl<'a> Ui<'a> {
             th.button
         };
         self.c.fill_round_rect(r, radius, bg);
-        if enabled {
+        if FLAT {
+        } else if enabled {
             self.outline(r, radius, hot);
         } else {
             self.outline_dim(r, radius, 70);
@@ -723,13 +858,16 @@ impl<'a> Ui<'a> {
     pub fn chip_face(&mut self, r: Rect, radius: i32, on: bool, hovered: bool) -> u32 {
         let th = self.th;
         let s = self.m.s;
+        if FLAT {
+            return self.flat_toggle(r, radius, on, hovered);
+        }
         if on {
             self.c.fill_round_rect(r, radius, if hovered { th.accent_hover } else { th.accent });
             th.on_accent
         } else {
             let base = if th.dark { th.panel } else { th.panel_alt };
             self.c.fill_round_rect(r, radius, crate::gfx::mix(base, th.orange, if th.dark { 36 } else { 28 }));
-            let edge = if hovered { th.orange } else { with_alpha(th.orange, 115) };
+            let edge = if FLAT { 0 } else if hovered { th.orange } else { with_alpha(th.orange, 115) };
             self.c.outline_fade(r, radius as f32, 1.5 * s as f32, edge, edge, edge >> 24);
             if th.dark {
                 crate::gfx::mix(th.text, th.orange, 120)
@@ -739,10 +877,37 @@ impl<'a> Ui<'a> {
         }
     }
 
+    /// Flat look's toggle / choice: the buttons' grey and rounding; on (picked)
+    /// with a touch of green and a mark under it like the active tab's (the
+    /// fade in the field last used, grey in others), off with a touch of orange.
+    fn flat_toggle(&mut self, r: Rect, radius: i32, on: bool, hovered: bool) -> u32 {
+        let th = self.th;
+        let s = self.m.s;
+        let rad = radius.min(self.radius());
+        let (tint, k) = if on { (th.accent, if hovered { 70 } else { 40 }) } else { (th.orange, if hovered { 44 } else { 22 }) };
+        self.c.fill_round_rect(r, rad, crate::gfx::mix(th.button, tint, k));
+        if on {
+            let ul = Rect::new(r.x + rad.max(3 * s), r.bottom() - 3 * s, r.w - 2 * rad.max(3 * s), 2 * s);
+            if self.st.field_unfocused {
+                self.c.fill_round_rect(ul, s, with_alpha(th.text_faint, 160));
+            } else {
+                self.c.hline_fade(ul.x, ul.right(), ul.y, ul.h, th.accent, th.orange, 255);
+            }
+            th.text
+        } else if hovered {
+            th.text
+        } else {
+            th.text_dim
+        }
+    }
+
     /// One of a row of choices (only one is picked): picked = solid green,
     /// others plain buttons.
     pub fn choice_face(&mut self, r: Rect, radius: i32, picked: bool, b: &Btn) -> u32 {
         let th = self.th;
+        if FLAT {
+            return self.flat_toggle(r, radius, picked, b.hovered);
+        }
         if picked {
             self.c.fill_round_rect(r, radius, if b.hovered { th.accent_hover } else { th.accent });
             th.on_accent
@@ -774,13 +939,19 @@ impl<'a> Ui<'a> {
         };
         let rad = self.radius();
         self.c.fill_round_rect(r, rad, bg);
-        self.outline(r, rad, b.hovered || b.held);
+        if !FLAT {
+            self.outline(r, rad, b.hovered || b.held);
+        }
         self.text_center(r, label, th.text);
         b.clicked
     }
 
-    /// The main action: solid green with dark text.
+    /// The main action: solid green with dark text (flat look: the same plain
+    /// button as every other, like Import).
     pub fn accent_button(&mut self, wid: u64, r: Rect, label: &str) -> bool {
+        if FLAT {
+            return self.button(wid, r, label);
+        }
         let b = self.behave(wid, r);
         #[cfg(test)]
         audit::label(wid, label);
@@ -794,7 +965,7 @@ impl<'a> Ui<'a> {
         };
         let rad = self.radius();
         self.c.fill_round_rect(r, rad, bg);
-        if b.hovered || b.held {
+        if !FLAT && (b.hovered || b.held) {
             self.outline(r, rad, true);
         }
         self.text_center(r, label, th.on_accent);
@@ -806,6 +977,18 @@ impl<'a> Ui<'a> {
         let b = self.behave(wid, r);
         let th = self.th;
         let rad = self.radius().min(r.h / 3);
+        // Flat look: an "on" icon is a toggle like every other one (grey with a
+        // touch of green, underlined); tiny ones (channel eye / lock) skip the line.
+        if FLAT && on {
+            let col = if r.h >= 20 * self.m.s {
+                self.flat_toggle(r, rad, true, b.hovered)
+            } else {
+                self.c.fill_round_rect(r, rad, crate::gfx::mix(th.button, th.accent, if b.hovered { 120 } else { 90 }));
+                th.text
+            };
+            self.icon(r, icon, col);
+            return b.clicked;
+        }
         if on {
             self.c.fill_round_rect(r, rad, if b.hovered { th.accent_hover } else { th.accent });
         } else if b.held {
@@ -813,7 +996,7 @@ impl<'a> Ui<'a> {
         } else if b.hovered {
             self.c.fill_round_rect(r, rad, th.button_hover);
         }
-        if b.hovered || b.held {
+        if !FLAT && (b.hovered || b.held) {
             self.outline(r, rad, true);
         }
         let col = if on { th.on_accent } else if b.hovered { th.text } else { th.text_dim };
@@ -832,11 +1015,16 @@ impl<'a> Ui<'a> {
         let bx = Rect::new(r.x, r.cy() - box_sz / 2, box_sz, box_sz);
         if *value {
             self.c.fill_round_rect(bx, 3 * s, if b.hovered { th.accent_hover } else { th.accent });
-            self.outline(bx, 3 * s, true);
+            if !FLAT {
+                self.outline(bx, 3 * s, true);
+            }
             self.icon(bx.shrink(s), Icon::Check, th.on_accent);
         } else {
-            self.c.fill_round_rect(bx, 3 * s, if b.hovered { th.button_hover } else { th.panel_alt });
-            self.outline(bx, 3 * s, b.hovered);
+            let off = if FLAT { th.button } else { th.panel_alt };
+            self.c.fill_round_rect(bx, 3 * s, if b.hovered { th.button_hover } else { off });
+            if !FLAT {
+                self.outline(bx, 3 * s, b.hovered);
+            }
         }
         let tr = Rect::new(bx.right() + 6 * s, r.y, r.w - box_sz - 6 * s, r.h);
         self.text_left(tr, label, th.text);
@@ -856,8 +1044,11 @@ impl<'a> Ui<'a> {
         let s = self.m.s;
         let d = 12 * s;
         let bx = Rect::new(r.x, r.cy() - d / 2, d, d);
-        self.c.fill_round_rect(bx, d / 2, if b.hovered { th.button_hover } else { th.panel_alt });
-        self.outline(bx, d / 2, b.hovered || selected);
+        let off = if FLAT { th.button } else { th.panel_alt };
+        self.c.fill_round_rect(bx, d / 2, if b.hovered { th.button_hover } else { off });
+        if !FLAT {
+            self.outline(bx, d / 2, b.hovered || selected);
+        }
         if selected {
             let dot = bx.shrink(3 * s);
             self.c.fill_round_rect(dot, dot.w / 2, if b.hovered { th.accent_hover } else { th.accent });
@@ -961,7 +1152,9 @@ impl<'a> Ui<'a> {
             self.c.fill_round_rect(Rect::new(r.x, r.y, w.min(r.h), r.h), rad, th.accent);
             self.c.hline_fade(r.x + rad, r.x + w, r.y, r.h, th.accent, th.orange, 255);
         }
-        self.outline(r, rad, hot);
+        if !FLAT {
+            self.outline(r, rad, hot);
+        }
     }
 
     /// Section header with a disclosure chevron.
@@ -976,6 +1169,14 @@ impl<'a> Ui<'a> {
         if b.clicked {
             *open = !*open;
         }
+    }
+
+    /// `section` with a "?" at the right end of its header row.
+    pub fn section_help(&mut self, wid: u64, r: Rect, label: &str, open: &mut bool, title: &str, hint: &str) {
+        let q = r.h;
+        self.c.fill_rect(r, self.th.panel_header);
+        self.section(wid, Rect::new(r.x, r.y, r.w - q, r.h), label, open);
+        self.help(wid ^ 0x5EC7_10E1, Rect::new(r.right() - q, r.y, q, r.h), title, hint);
     }
 
     // ----- vector icons ----------------------------------------------------
@@ -1156,6 +1357,48 @@ impl<'a> Ui<'a> {
                 p.line(11.0, 6.0, 12.0, 3.5, 1.6);
                 p.line(13.0, 18.0, 12.0, 20.5, 1.6);
             }
+            Icon::Trash => {
+                p.line(4.5, 6.5, 19.5, 6.5, 1.8);
+                p.frame(9.0, 3.0, 6.0, 3.5, 1.5);
+                p.frame(6.5, 8.5, 11.0, 12.5, 1.8);
+                p.line(10.5, 11.5, 10.5, 18.0, 1.4);
+                p.line(13.5, 11.5, 13.5, 18.0, 1.4);
+            }
+            Icon::Sync => {
+                // Two arrows passing each other.
+                p.line(4.0, 8.0, 17.0, 8.0, 1.8);
+                p.poly(&[(20.5, 8.0), (16.0, 4.5), (16.0, 11.5)]);
+                p.line(7.0, 16.0, 20.0, 16.0, 1.8);
+                p.poly(&[(3.5, 16.0), (8.0, 12.5), (8.0, 19.5)]);
+            }
+            Icon::Quiet => {
+                // A waveform with a flat (quiet) stretch in the middle.
+                for (x, h) in [(3.5f32, 8.0f32), (6.0, 13.0), (8.5, 6.0), (15.5, 10.0), (18.0, 6.0), (20.5, 9.0)] {
+                    p.line(x, 12.0 - h / 2.0, x, 12.0 + h / 2.0, 1.6);
+                }
+                p.line(10.0, 12.0, 14.0, 12.0, 1.4);
+            }
+            Icon::Flag => {
+                p.line(6.0, 3.0, 6.0, 21.0, 1.8);
+                p.poly(&[(6.5, 3.5), (19.0, 7.5), (6.5, 11.5)]);
+            }
+            Icon::Marker => p.poly(&[(6.5, 4.0), (17.5, 4.0), (17.5, 14.0), (12.0, 20.0), (6.5, 14.0)]),
+            Icon::Censor => {
+                p.line(12.0, 4.5, 12.0, 19.5, 2.0);
+                p.line(5.5, 8.2, 18.5, 15.8, 2.0);
+                p.line(5.5, 15.8, 18.5, 8.2, 2.0);
+            }
+            Icon::Title => {
+                p.line(5.0, 5.5, 19.0, 5.5, 2.6);
+                p.line(12.0, 5.5, 12.0, 20.0, 2.6);
+            }
+            Icon::Follow => {
+                // The playhead, an arrow moving on with it.
+                p.line(8.0, 6.0, 8.0, 21.0, 1.8);
+                p.poly(&[(4.5, 3.0), (11.5, 3.0), (8.0, 7.0)]);
+                p.line(11.5, 13.0, 18.0, 13.0, 1.8);
+                p.poly(&[(21.0, 13.0), (17.0, 9.5), (17.0, 16.5)]);
+            }
         }
         if let Some(f) = faint {
             self.c.fill_polys(&f.v, with_alpha(col, ((col >> 24) * 140 / 255).max(1) as u8));
@@ -1265,6 +1508,29 @@ impl Shape {
         };
         self.push(shape(rx, ry), false);
         self.push(shape(rx - w * 1.6, ry - w), true);
+    }
+}
+
+#[cfg(test)]
+mod cursor_tests {
+    /// Every tool cursor: see-through round its shapes, the arrow solid near
+    /// its tip (the hotspot), the badge solid. TIEPHOID_CURSOR_OUT=<dir> writes
+    /// them as .rgba (32 x 32) to look at.
+    #[test]
+    fn tool_cursors_are_see_through_round_a_solid_arrow_and_badge() {
+        for k in 0..super::CURSOR_ICONS.len() as u8 {
+            let (px, n, hot) = super::cursor_art(k);
+            assert_eq!((px.len(), n, hot), (32 * 32, 32, (1, 1)));
+            let a = |x: usize, y: usize| px[y * n + x] >> 24;
+            assert_eq!(a(31, 0), 0, "top-right corner see-through");
+            assert_eq!(a(0, 31), 0, "bottom-left corner see-through");
+            assert!(a(3, 8) > 200, "the arrow is solid");
+            assert!(a(22, 22) > 200, "the badge is solid");
+            if let Some(dir) = std::env::var_os("TIEPHOID_CURSOR_OUT") {
+                let bytes: Vec<u8> = px.iter().flat_map(|p| [((p >> 16) & 255) as u8, ((p >> 8) & 255) as u8, (p & 255) as u8, (p >> 24) as u8]).collect();
+                std::fs::write(std::path::Path::new(&dir).join(format!("cursor{k}.rgba")), bytes).unwrap();
+            }
+        }
     }
 }
 

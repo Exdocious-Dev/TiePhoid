@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Platform abstraction layer.
 //!
 //! Each OS backend owns the native window and a [`Canvas`] framebuffer and
@@ -190,6 +192,8 @@ pub enum Cursor {
     Hand,
     /// No pointer (the full-screen player while the mouse rests).
     Hidden,
+    /// The arrow with the chosen tool's badge (`crate::ui::cursor_art`).
+    Tool(u8),
 }
 
 /// A video picture to composite under the UI at `rect` (window pixels).

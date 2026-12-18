@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Scene detection: where a clip's picture cuts to another shot, found by
 //! comparing each frame with the one before (a small luma thumbnail: how much
 //! the pixels and the brightness histogram change), and marked on the timeline.

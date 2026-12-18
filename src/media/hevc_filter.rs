@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! HEVC in-loop filters, applied to a whole decoded picture: deblocking
 //! (H.265 8.7.2) then sample adaptive offset (8.7.3). 4:2:0.
 

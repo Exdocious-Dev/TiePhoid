@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! HEVC / H.265 decoder, written from ITU-T H.265 (in progress: see
 //! the internal HEVC notes). Not used by the app yet; HEVC currently plays
 //! through the graphics card (Windows) and this will be the fallback.

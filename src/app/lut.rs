@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Colour look-up tables (.cube files: a 3D or 1D table of output colours),
 //! read with Tiephoid's own parser from the published text format, kept once
 //! loaded, and applied with trilinear interpolation.

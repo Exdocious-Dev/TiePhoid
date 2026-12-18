@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Audio files through the operating system's decoders (Windows Media
 //! Foundation): MP3, FLAC, WMA, ALAC, AIFF, AAC (.aac / .m4a) and whatever
 //! else Windows can play. Decoded to 16-bit PCM at the file's own rate;

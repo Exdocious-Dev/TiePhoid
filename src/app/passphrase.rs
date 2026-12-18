@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Supervisor pass phrases for offices. The phrase itself is never stored:
 //! only a salted, stretched SHA-256 fingerprint of it ("tp1$<salt>$<hash>"),
 //! compared when someone types the phrase again. Not strong security (the

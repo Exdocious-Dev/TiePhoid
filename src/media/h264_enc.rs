@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Tiephoid's own H.264 encoder (ITU-T H.264), so exports need nothing from
 //! the operating system. Constrained Baseline: I and P pictures, CAVLC.
 //!

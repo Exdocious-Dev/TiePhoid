@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! "Even out loudness" (loudness normalising): each selected
 //! audio clip is measured (ITU-R BS.1770 / EBU R 128, `media::loudness`) on a
 //! background thread, then its gain is set so talking tracks (Voice or CC)

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Speech models (Preferences > Training, the Transcript panel): which one
 //! transcribes, and training one on the user's own confirmed speech.
 //!

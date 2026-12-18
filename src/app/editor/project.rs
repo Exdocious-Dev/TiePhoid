@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Project files (`.tieproj`): Tiephoid's own plain-text format.
 //!
 //! One record per line: a record name, then tab-separated `key=value` fields

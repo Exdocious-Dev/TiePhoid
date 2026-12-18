@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Shared form layout and compact select controls.
 //!
 //! Labels sit right-aligned left of a shared vertical centre line (the longest
@@ -101,7 +103,9 @@ fn select_button(ui: &mut Ui, wid: u64, r: Rect, label: &str) -> bool {
         th.button
     };
     ui.c.fill_round_rect(r, rad, bg);
-    ui.outline(r, rad, hot);
+    if !super::FLAT {
+        ui.outline(r, rad, hot);
+    }
     let pad = SELECT_PAD_X * s;
     let text_r = Rect::new(r.x + pad, r.y, (r.w - pad - SELECT_CARET * s).max(0), r.h);
     ui.c.push_clip(text_r);

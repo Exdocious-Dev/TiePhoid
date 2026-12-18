@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! What reading a whole media file found out, kept on disk so the file need
 //! not be read again: where its key frames are, and per sound stream its
 //! waveform overview and where each packet is. Opening a project again then

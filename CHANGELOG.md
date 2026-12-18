@@ -4,6 +4,19 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** a new flat look: no outlines around fields and buttons; buttons are plain fills, and hovering shows a faint green wash. Toggles and picked choices are grey with a touch of green and a tab-style line under them (green to orange in the field you're working in, grey elsewhere); options that are off have a touch of orange.
+- **Changed:** every final action button (Import, Transcribe speech, Find quiet times, ...) looks the same, a plain grey button; the Library's view toggle matches Import, its search box is lighter, and Favourites is a checkbox under it.
+- **Changed:** instructions written out in panels are replaced by a **?** beside the section: hover for a short hint, click for more.
+- **Changed:** Transitions panel: Auto transitions on top, a Video / Sound switch, then the sections with Favourites first (empty Favourites hidden).
+- **Changed:** Titles panel: Custom and Defaults lists with categories, and a round + to make a new title (Custom only shows once you have titles of your own).
+- **Added:** custom-title categories: when saving a title from the designer, pick a category or type a new one; a category lasts while a title is in it.
+- **Added:** captions on the preview (the CC button beside the preview quality): small white text with a black outline at the bottom, only the lines being spoken; off by default, on in the Subtitles workspace.
+- **Added:** the pointer shows the tool you hold (Razor, Slip, Cut area, Highlight, Volume, Speed, Keyframe, Crop, Social, ...) on the timeline and, for Crop, on the preview.
+- **Changed:** smaller icon-only tool tiles (name and key in the tip) and icon buttons with tips above the timeline.
+- **Changed:** a dark edge around the preview picture.
+- **Changed:** Areas > Finish acts on: checkboxes under one another (Quiet times, Cut areas, Recommendations, Markers).
+- **Added:** Preferences > Quiet times: Save as profile with a name of your own (the same name replaces it), your profiles in the Profile list, and Delete for one you picked.
+- **Changed:** every source file carries a copyright and SPDX licence line (GPL-3.0-or-later, with the terms in NOTICE.md).
 - **Changed:** on the timeline a plain mouse wheel only scrolls up and down, never sideways (it used to go through time when there was nothing to scroll). Shift+wheel goes through time, Ctrl+wheel zooms.
 - **Fixed:** on the home screen, the dividers between the fields behind it no longer show a resize cursor or move.
 - **Changed:** a video (or other media) dropped on the home screen starts a new project with it and opens the editor (asking to save changes first if the open project has any), instead of adding it to the project behind the home screen.

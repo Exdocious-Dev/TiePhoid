@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Tiephoid's own AAC encoder (AAC-LC, ISO/IEC 14496-3), written for exports.
 //!
 //! Each frame of 1024 samples per channel: a sine-windowed MDCT of 2048,

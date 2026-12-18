@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Native Win32 backend. Talks to user32/gdi32/kernel32 directly via FFI.
 //! The framebuffer is blitted with `SetDIBitsToDevice` on WM_PAINT.
 
@@ -427,7 +429,7 @@ struct State {
     canvas: Canvas,
     hwnd: HWND,
     cursor: Cursor,
-    cursors: [HANDLE; 6],
+    cursors: Vec<HANDLE>,
     buttons_down: u32,
     tracking_leave: bool,
     animating: bool,
@@ -523,14 +525,28 @@ pub fn run(title: &str, width: i32, height: i32, app: Box<dyn App>) {
             canvas: Canvas::new(width.max(1), height.max(1)),
             hwnd: null_mut(),
             cursor: Cursor::Arrow,
-            cursors: [
-                LoadCursorW(null_mut(), res(32512)), // IDC_ARROW
-                LoadCursorW(null_mut(), res(32644)), // IDC_SIZEWE
-                LoadCursorW(null_mut(), res(32645)), // IDC_SIZENS
-                LoadCursorW(null_mut(), res(32646)), // IDC_SIZEALL
-                LoadCursorW(null_mut(), res(32649)), // IDC_HAND
-                null_mut(),                          // no pointer
-            ],
+            cursors: {
+                let mut v = vec![
+                    LoadCursorW(null_mut(), res(32512)), // IDC_ARROW
+                    LoadCursorW(null_mut(), res(32644)), // IDC_SIZEWE
+                    LoadCursorW(null_mut(), res(32645)), // IDC_SIZENS
+                    LoadCursorW(null_mut(), res(32646)), // IDC_SIZEALL
+                    LoadCursorW(null_mut(), res(32649)), // IDC_HAND
+                    null_mut(),                          // no pointer
+                ];
+                // The tool cursors: the arrow with a tool badge (our own art,
+                // as a cursor resource: hotspot, then the image and its mask).
+                for k in 0..crate::ui::CURSOR_ICONS.len() as u8 {
+                    let (px, n, (hx, hy)) = crate::ui::cursor_art(k);
+                    let mut bits = Vec::new();
+                    bits.extend_from_slice(&hx.to_le_bytes());
+                    bits.extend_from_slice(&hy.to_le_bytes());
+                    bits.extend_from_slice(&crate::icon::dib_of(&px, n));
+                    let h = CreateIconFromResourceEx(bits.as_ptr(), bits.len() as u32, 0, 0x0003_0000, n as i32, n as i32, 0);
+                    v.push(if h.is_null() { v[0] } else { h });
+                }
+                v
+            },
             buttons_down: 0,
             tracking_leave: false,
             animating: false,
@@ -928,6 +944,7 @@ fn cursor_index(c: Cursor) -> usize {
         Cursor::Move => 3,
         Cursor::Hand => 4,
         Cursor::Hidden => 5,
+        Cursor::Tool(k) => 6 + (k as usize).min(crate::ui::CURSOR_ICONS.len() - 1),
     }
 }
 

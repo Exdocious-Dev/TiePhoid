@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! JPEG encoder (ITU-T T.81 baseline sequential, Huffman), written from the
 //! specification: YCbCr 4:2:0 in, a JFIF file out. Used for proxy frames
 //! (every frame stands alone, so scrubbing never waits for a key frame).

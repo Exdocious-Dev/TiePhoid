@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Waveforms with the clip's effects (Preferences > Timeline > Effects in
 //! waveforms), for the look only. Level changes (gain, fades, keyframes, the
 //! channel's fader and level points) are drawn straight onto the file's

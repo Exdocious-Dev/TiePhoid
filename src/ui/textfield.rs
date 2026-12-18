@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Single-line text box with selection: typing replaces the selection;
 //! Ctrl+A selects all; arrows / Home / End move (Shift extends the
 //! selection, Ctrl moves by word); Backspace / Delete (Ctrl: a word).
@@ -546,7 +548,7 @@ impl TextField {
         }
         self.top = self.top.min(starts.len().saturating_sub(1));
         // A well with the border fade; turned round while typing or hovered.
-        ui.c.fill_round_rect(r, 4 * s, th.panel_alt);
+        ui.c.fill_round_rect(r, 4 * s, well(th));
         ui.outline(r, 4 * s, self.focused || hovered);
         ui.c.push_clip(inner);
         // Lined-up lines: faint guides at the edges and the middle.
@@ -636,7 +638,7 @@ impl TextField {
             ui.st.ring.tabbed(ring_k, back);
         }
         // A well with the border fade; turned round while typing or hovered.
-        ui.c.fill_round_rect(r, 4 * s, th.panel_alt);
+        ui.c.fill_round_rect(r, 4 * s, well(th));
         ui.outline(r, 4 * s, self.focused || hovered);
         self.draw_text(ui, r.shrink_xy(6 * s, 0), hint, "");
         ev
@@ -806,5 +808,15 @@ mod tests {
         assert_eq!(f.selection(), Some((4, 6)));
         keys(&mut f, &[], "TW");
         assert_eq!(f.text, "one TWo");
+    }
+}
+
+/// A text box's fill: in the flat look a step lighter than the panel (dark
+/// theme; the light theme's white already is), else the darker well.
+fn well(th: &crate::ui::theme::Theme) -> u32 {
+    if crate::ui::FLAT && th.dark {
+        crate::gfx::mix(th.panel, th.button, 110)
+    } else {
+        th.panel_alt
     }
 }

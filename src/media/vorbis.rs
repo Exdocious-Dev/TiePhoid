@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Vorbis I audio decoder, written from the Xiph.Org "Vorbis I specification":
 //! the three headers (identification, comment, setup: codebooks, floors,
 //! residues, mappings, modes) and audio packets (floor 1, residues 0 / 1 / 2,

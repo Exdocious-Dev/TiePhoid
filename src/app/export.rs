@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Export: render the timeline to an MP4 file (H.264 + AAC).
 //!
 //! A snapshot of the edit (clips, tracks, media, decoded audio) is rendered on

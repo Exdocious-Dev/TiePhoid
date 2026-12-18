@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Auto reframe for vertical: a wide clip panned to keep its subject in a
 //! 9:16 picture. Where the subject is comes from the picture itself (a small
 //! luma copy every quarter second: where it moves, and where its detail is,

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Tiephoid's own TrueType reader and anti-aliased rasteriser (no FreeType):
 //! enough of the format for the interface text - `head`, `maxp`, `hhea`,
 //! `hmtx`, `cmap` (formats 4 and 12), `loca`, `glyf` (simple and composite

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! GPU compositor using OpenGL (2.0+ with GLSL 1.20), loaded at runtime from
 //! the system driver - no third-party libraries. It:
 //!  * uploads the CPU-drawn UI canvas as a texture each frame,

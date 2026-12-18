@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Titles: designs (layers of text and pictures moved by keyframes, see
 //! design.rs) placed on the Titles banner bar (like Areas / Captions — not a
 //! video track). They act like clips there - select, move, trim, delete,

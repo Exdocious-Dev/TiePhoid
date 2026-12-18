@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! HEVC decoding of whole pictures (H.265 8.1 - 8.3): parameter sets, picture
 //! order count, reference picture sets and the decoded picture buffer,
 //! reference picture lists, RASL skipping, then each slice segment through

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Stabilization: a clip's camera shake measured (how the picture moves from
 //! one frame to the next, on a small luma copy: its shift from 3 x 3 regions,
 //! and from how they differ, its turn and zoom), the path smoothed, and the

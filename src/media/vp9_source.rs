@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! VP9 video with Tiephoid's own decoder, frame by frame in display order:
 //! the fallback when the PC has no VP9 decoder (no graphics card that decodes
 //! it, Linux). Same shape as the hardware reader and Av1Source: seek, then

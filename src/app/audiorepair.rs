@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Audio repair: mains hum and clicks taken out (next to noise reduction
 //! and the de-esser in a clip's audio effects).
 //!

@@ -6,7 +6,7 @@
 
 One download. Nothing else to install. Every format read by Tiephoid’s own code.
 
-`v0.4.0` · pre-release · Windows · Linux (in progress) · **0 dependencies** · GPL-3.0
+`v0.4.1` · pre-release · Windows · Linux (in progress) · **0 dependencies** · GPL-3.0
 
 <br>
 
@@ -84,12 +84,14 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 
 ### Titles, captions, review, export
 - Title designer (layers, keyframes, shadows, presets)  
-- Captions from speech · transcript tools · `.srt` / `.vtt` · censor  
+- Captions from speech, shown on the preview (**CC**) · transcript tools · `.srt` / `.vtt` · censor  
+- Your own title categories · Quiet times profiles you name and keep  
 - Quiet times · cut areas · highlights · Finish · chapters for YouTube  
 - Export MP4 (H.264 / HEVC / AV1) · own AAC + MP4 writer · platform presets · background queue  
 
 ### Look and feel
-- Neon Dark / Neon Light · dockable panels in sections · **Workspaces** · usable at every window size  
+- Neon Dark / Neon Light in a flat, quiet style · dockable panels in sections · **Workspaces** · usable at every window size  
+- The pointer shows the tool you hold · **?** beside a section explains it, so panels stay uncluttered  
 - Proxies · preview quality · OpenGL 2.1 or CPU · popups as their own windows  
 
 ---
@@ -139,6 +141,7 @@ Left hand on the keys, right hand on the mouse. Every shortcut is changeable in 
 | **W** | Slip | Slide footage inside a clip |
 | **F** | Cut area | Flag a stretch to cut · **Ctrl**: suggest |
 | **H** | Highlight | Keep a stretch as a highlight |
+| **B** | Social | Mark a stretch for Shorts / Reels / TikTok |
 | **V** | Volume | Volume zone / level point |
 | **G** | Speed | Speed ramp |
 | **E** | Keyframe | Picture keyframe at the playhead |

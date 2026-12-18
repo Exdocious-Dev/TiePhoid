@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Constant tables from the AV1 Bitstream & Decoding Process Specification
 //! (AOMedia, https://aomediacodec.github.io/av1-spec/). Generated from the
 //! spec source by a script - do not edit. Names match the specification.

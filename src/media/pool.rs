@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Worker threads kept for the whole run, for decoders that split a picture
 //! into many small jobs (starting threads for each picture costs more than
 //! some of the jobs themselves). `run(n, f)` calls `f(0)` .. `f(n - 1)` on

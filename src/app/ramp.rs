@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Speed zones: a clip's speed changing over its footage, like a volume zone
 //! changes its level. A zone is a list of keys on moments of the footage
 //! (source seconds) with a speed each; between two keys the speed goes

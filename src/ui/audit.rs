@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Test-only record of what a frame drew: every clickable widget (its rect,
 //! the clip it was drawn in, whether input was blocked, its label) and every
 //! line of text (its extent and clip). `check` turns that into a list of

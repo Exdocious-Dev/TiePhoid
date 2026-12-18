@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! AAC tables from ISO/IEC 14496-3 (Huffman codebooks 4.A.1-4.A.12,
 //! scalefactor band offsets 4.5.4, TNS max bands). Generated - do not edit.
 

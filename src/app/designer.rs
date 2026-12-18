@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The Title designer window: presets (built in and your own) on the left, a
 //! stage in the middle (the frame with room around it, so layers can wait
 //! outside and fly in), the layers and their settings on the right, and a
@@ -105,6 +107,10 @@ pub struct Designer {
     /// Saving as a custom title: the name being confirmed (the original's to
     /// replace it, a new one for a copy of its own).
     save_prompt: Option<TextField>,
+    /// Its category: one already in use (typed or picked from the list) or a
+    /// new one (made by saving into it); the list is open.
+    save_cat: TextField,
+    save_cat_list: bool,
     /// The selected layer's label being typed, and which layer it was loaded for.
     label: TextField,
     label_for: Option<usize>,
@@ -318,6 +324,8 @@ impl Designer {
             layer_drag: None,
             frame_rect: Rect::default(),
             save_prompt: None,
+            save_cat: TextField::default(),
+            save_cat_list: false,
             label: TextField::default(),
             label_for: None,
             layer_scroll: 0,
@@ -354,7 +362,7 @@ impl Designer {
     }
 
     pub fn typing(&self) -> bool {
-        self.text.focused || self.name.focused || self.label.focused || self.save_prompt.as_ref().is_some_and(|f| f.focused)
+        self.text.focused || self.name.focused || self.label.focused || self.save_prompt.as_ref().is_some_and(|f| f.focused) || (self.save_prompt.is_some() && self.save_cat.focused)
     }
 
     /// The playhead (seconds into the title).
@@ -622,6 +630,9 @@ impl Designer {
             f.set(if self.design.name.trim().is_empty() { "My title" } else { self.design.name.trim() });
             f.select_all();
             self.save_prompt = Some(f);
+            self.save_cat = TextField::default();
+            self.save_cat.set(self.design.category.trim());
+            self.save_cat_list = false;
         }
 
         // ---- stage: the frame with half a frame of room each side
@@ -1171,12 +1182,15 @@ impl Designer {
         let rh = ui.m.row_h;
         let f = self.save_prompt.as_mut()?;
         let w = (420 * s).min(over.w - 20 * s);
-        let h = rh * 4 + 40 * s;
+        let h = rh * 7 + 52 * s;
         let b = Rect::new(over.cx() - w / 2, over.cy() - h / 2, w, h);
         ui.popup_box(b);
         let inner = b.shrink_xy(14 * s, 12 * s);
         ui.text_left(Rect::new(inner.x, inner.y, inner.w, rh), "Save as a custom title", th.text);
         let fr = Rect::new(inner.x, inner.y + rh + 6 * s, inner.w, rh);
+        // (While the category list is open, it takes the clicks.)
+        let was = ui.blocked;
+        ui.blocked |= self.save_cat_list;
         let ev = f.ui(ui, fr, "Its name");
         let name = f.text.trim().to_string();
         let exists = !name.is_empty() && design::saved_presets().iter().any(|(_, d)| d.name.trim().eq_ignore_ascii_case(&name));
@@ -1188,17 +1202,67 @@ impl Designer {
             "A new name: saved as a custom title of its own".to_string()
         };
         ui.text_left(Rect::new(inner.x, fr.bottom() + 4 * s, inner.w, rh), &note, if exists { th.caution_text } else { th.text_faint });
+        // The category: type one (an existing name is used, a new one is made)
+        // or pick one from the list (v).
+        let cy = fr.bottom() + rh + 14 * s;
+        ui.text_left(Rect::new(inner.x, cy, inner.w, rh), "Category", th.text_dim);
+        let cats = super::titles_tab::custom_categories();
+        let lw = 80 * s;
+        let cf = Rect::new(inner.x + lw, cy, inner.w - lw - rh - 4 * s, rh);
+        let cev = self.save_cat.ui(ui, cf, super::titles_tab::NO_CATEGORY);
+        let vr = Rect::new(cf.right() + 4 * s, cy, rh, rh);
+        if !cats.is_empty() && ui.button(id("ds-save-cat-v"), vr, "v") {
+            self.save_cat_list = true;
+        }
+        ui.tip(vr, "Pick a category you already use");
+        let typed = self.save_cat.text.trim().to_string();
+        let cat = if typed.is_empty() { super::titles_tab::NO_CATEGORY.to_string() } else { typed };
+        let known = cats.iter().find(|c| c.eq_ignore_ascii_case(&cat)).cloned();
+        let cnote = match &known {
+            Some(c) => format!("Goes into \"{c}\""),
+            None => format!("A new category: \"{cat}\""),
+        };
+        ui.text_left(Rect::new(inner.x + lw, cy + rh + 4 * s, inner.w - lw, rh), &cnote, th.text_faint);
         let bw = 110 * s;
         let ok = Rect::new(inner.right() - bw, inner.bottom() - rh, bw, rh);
         let cancel = Rect::new(ok.x - bw - 8 * s, ok.y, bw, rh);
-        let go = ui.accent_button(id("ds-save-go"), ok, if exists { "Replace" } else { "Save" }) || ev.enter;
-        let drop = ui.button(id("ds-save-x"), cancel, "Cancel") || ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape);
+        let go = ui.accent_button(id("ds-save-go"), ok, if exists { "Replace" } else { "Save" }) || ev.enter || cev.enter;
+        let esc = ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape);
+        let drop = ui.button(id("ds-save-x"), cancel, "Cancel") || (esc && !self.save_cat_list);
+        ui.blocked = was;
+        // The list of categories in use, over the rest.
+        if self.save_cat_list {
+            let lr = Rect::new(cf.x, cf.bottom() + 2 * s, cf.w + rh + 4 * s, (cats.len() as i32 * rh + 8 * s).min(6 * rh));
+            ui.popup_box(lr);
+            for (i, c) in cats.iter().enumerate() {
+                let ir = Rect::new(lr.x + 4 * s, lr.y + 4 * s + i as i32 * rh, lr.w - 8 * s, rh);
+                if ir.bottom() > lr.bottom() {
+                    break;
+                }
+                let ib = ui.behave(id_n("ds-save-cat", i), ir);
+                if ib.hovered {
+                    ui.c.fill_round_rect(ir, 4 * s, th.menu_hover);
+                }
+                ui.text_left(ir.shrink_xy(6 * s, 0), c, th.text);
+                if ib.clicked {
+                    self.save_cat.set(c);
+                    self.save_cat_list = false;
+                }
+            }
+            if esc || (ui.inp.pressed[0] && !lr.contains(ui.inp.mx, ui.inp.my)) {
+                self.save_cat_list = false;
+            }
+            return None;
+        }
         if go && !name.is_empty() {
             self.save_prompt = None;
             self.design.name = name.clone();
+            // An existing category keeps its spelling; "My titles" is no category.
+            let cat = known.unwrap_or(cat);
+            self.design.category = if cat == super::titles_tab::NO_CATEGORY { String::new() } else { cat.clone() };
             self.name.set(&name);
             return Some(DesignerUi::Notify(match design::save_preset(&self.design, &name) {
-                Ok(_) => format!("Saved \"{name}\" as a custom title (Titles > Custom, in every project)"),
+                Ok(_) => format!("Saved \"{name}\" as a custom title (Titles > Custom > {cat})"),
                 Err(e) => format!("Could not save the custom title: {e}"),
             }));
         }

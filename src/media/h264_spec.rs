@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! H.264 / AVC tables from ITU-T Rec. H.264 (each section names its table).
 //! Where the standard gives a rule, the table is computed from it here
 //! (zig-zag scan, transIdxMPS, the 8x8 normalisation, chroma QP below 30);

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Title designs: layers of text and pictures moved by keyframes. Each
 //! keyframe holds a layer's place (its centre, as a share of the frame - it
 //! can sit outside the frame and fly in), scale and opacity, and how it moves
@@ -376,6 +378,9 @@ pub struct Design {
     pub roll: f32,
     /// Sounds at chosen moments (seconds from the title's start).
     pub sounds: Vec<TitleSound>,
+    /// The category a custom title is listed under (Titles > Custom); empty
+    /// for built-in ones. A category exists while a title is in it.
+    pub category: String,
 }
 
 /// A sound in a title: a file in the sounds folder, at `t` seconds, at `db`.
@@ -1614,6 +1619,9 @@ impl Design {
 
     pub fn to_text(&self) -> String {
         let mut o = format!("TIETITLE 1\nname={}\nlen={}\n", esc(&self.name), self.len);
+        if !self.category.trim().is_empty() {
+            o += &format!("category={}\n", esc(self.category.trim()));
+        }
         if self.roll > 0.0 {
             o += &format!("roll={}\n", self.roll);
         }
@@ -1683,12 +1691,13 @@ impl Design {
         if !lines.next()?.starts_with("TIETITLE") {
             return None;
         }
-        let mut d = Design { name: String::new(), layers: Vec::new(), len: 4.0, roll: 0.0, sounds: Vec::new() };
+        let mut d = Design { category: String::new(), name: String::new(), layers: Vec::new(), len: 4.0, roll: 0.0, sounds: Vec::new() };
         for line in lines {
             let Some((k, v)) = line.split_once('=') else { continue };
             let last = d.layers.last_mut();
             match (k, last) {
                 ("name", _) => d.name = unesc(v),
+                ("category", _) => d.category = unesc(v),
                 ("len", _) => d.len = v.parse().unwrap_or(4.0f64).clamp(0.2, 600.0),
                 ("roll", _) => d.roll = v.parse().unwrap_or(0.0f32).clamp(0.0, 2.0),
                 ("sound", _) => {
@@ -1886,14 +1895,14 @@ pub fn builtin_presets() -> Vec<Design> {
         l
     };
     let mut all = vec![
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Fly in".into(),
             len: 4.0,
             layers: vec![text("Your title", 0.12, 0xFFFF_FFFF, BASE_BLACK, 0, vec![key(0.0, -0.4, 0.5, 1.0, 1.0, Ease::Out), key(0.7, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.4, 0.5, 0.5, 1.0, 1.0, Ease::In), key(4.0, 1.4, 0.5, 1.0, 1.0, Ease::Linear)])],
         },
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Lower third".into(),
@@ -1903,49 +1912,49 @@ pub fn builtin_presets() -> Vec<Design> {
                 text("What they do", 0.035, 0xFFFF_D23C, 0, 0xD00A_120E, vec![key(0.15, -0.2, 0.88, 1.0, 1.0, Ease::Out), key(0.65, 0.2, 0.88, 1.0, 1.0, Ease::Linear), key(4.5, 0.2, 0.88, 1.0, 1.0, Ease::Linear), key(5.0, 0.2, 0.88, 1.0, 0.0, Ease::Linear)]),
             ],
         },
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Pop".into(),
             len: 3.0,
             layers: vec![text("WOW!", 0.18, 0xFFFF_D23C, BASE_BLACK, 0, vec![key(0.0, 0.5, 0.5, 0.2, 0.0, Ease::Back), key(0.35, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(2.6, 0.5, 0.5, 1.0, 1.0, Ease::In), key(3.0, 0.5, 0.5, 0.3, 0.0, Ease::Linear)])],
         },
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Fade".into(),
             len: 4.0,
             layers: vec![text("Chapter one", 0.09, 0xFFFF_FFFF, 0, 0, vec![key(0.0, 0.5, 0.5, 1.0, 0.0, Ease::InOut), key(0.8, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.2, 0.5, 0.5, 1.0, 1.0, Ease::InOut), key(4.0, 0.5, 0.5, 1.0, 0.0, Ease::Linear)])],
         },
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Rise".into(),
             len: 4.0,
             layers: vec![text("Rising up", 0.09, 0xFFFF_FFFF, BASE_BLACK, 0, vec![key(0.0, 0.5, 0.65, 1.0, 0.0, Ease::Out), key(0.6, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.4, 0.5, 0.5, 1.0, 1.0, Ease::In), key(4.0, 0.5, 0.35, 1.0, 0.0, Ease::Linear)])],
         },
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Thumbnail".into(),
             len: 1.0,
             layers: vec![text("Your title", 0.14, 0xFFFF_FFFF, BASE_BLACK, 0, vec![key(0.0, 0.5, 0.5, 1.0, 1.0, Ease::Linear)])],
         },
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Neon".into(),
             len: 4.0,
             layers: vec![text("NEON", 0.14, 0xFF3C_C8FF, 0xFFFF_64DC, 0, vec![key(0.0, 0.5, 0.5, 0.9, 0.0, Ease::Out), key(0.5, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(3.5, 0.5, 0.5, 1.0, 1.0, Ease::Linear), key(4.0, 0.5, 0.5, 1.1, 0.0, Ease::Linear)])],
         },
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Top banner".into(),
             len: 4.0,
             layers: vec![text("Breaking news", 0.05, BASE_BLACK, 0, 0xF0FF_D23C, vec![key(0.0, 0.5, -0.1, 1.0, 1.0, Ease::Out), key(0.5, 0.5, 0.1, 1.0, 1.0, Ease::Linear), key(3.5, 0.5, 0.1, 1.0, 1.0, Ease::In), key(4.0, 0.5, -0.1, 1.0, 1.0, Ease::Linear)])],
         },
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Corner tag".into(),
@@ -2016,7 +2025,7 @@ pub fn checklist() -> Design {
         text(6, "Goal 2", "No deaths", 0.045, 5, 5, true, 0.018),
         text(4, "Goal 1", "Beat the first boss", 0.045, 3, 5, true, 0.018),
     ];
-    let mut d = Design { name: "Checklist".into(), len: 6.0, roll: 0.0, sounds: Vec::new(), layers };
+    let mut d = Design { category: String::new(), name: "Checklist".into(), len: 6.0, roll: 0.0, sounds: Vec::new(), layers };
     // (The heading sits inside the card, at its top-left.)
     if let Some(a) = d.layers[1].anchor.as_mut() {
         a.gap = 0.0;
@@ -2052,7 +2061,7 @@ pub fn name_card() -> Design {
             *bold = l.id == 2;
         }
     }
-    Design { name: "Name card".into(), len: 5.0, roll: 0.0, sounds: Vec::new(), layers: vec![card, name, role] }
+    Design { category: String::new(), name: "Name card".into(), len: 5.0, roll: 0.0, sounds: Vec::new(), layers: vec![card, name, role] }
 }
 
 /// Ready-made titles for videos (subscribe, newsletter, credits, like and
@@ -2069,7 +2078,7 @@ pub fn template_presets() -> Vec<Design> {
         l.keys = keys;
         l
     };
-    let mut credits = Design {
+    let mut credits = Design { category: String::new(),
         roll: 0.12,
         sounds: Vec::new(),
         name: "Credits roll".into(),
@@ -2086,7 +2095,7 @@ pub fn template_presets() -> Vec<Design> {
     };
     credits.fit_roll();
     vec![
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Subscribe".into(),
@@ -2096,7 +2105,7 @@ pub fn template_presets() -> Vec<Design> {
                 text("Line", "New videos every week", 0.032, 0xFFFF_FFFF, 0, false, vec![key(0.3, 0.78, 0.9, 1.0, 0.0, Ease::Out), key(0.8, 0.78, 0.885, 1.0, 1.0, Ease::Linear), key(4.5, 0.78, 0.885, 1.0, 1.0, Ease::Linear), key(5.0, 0.78, 0.885, 1.0, 0.0, Ease::Linear)]),
             ],
         },
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Newsletter".into(),
@@ -2107,7 +2116,7 @@ pub fn template_presets() -> Vec<Design> {
             ],
         },
         credits,
-        Design {
+        Design { category: String::new(),
             roll: 0.0,
             sounds: Vec::new(),
             name: "Like and comment".into(),
@@ -2320,7 +2329,7 @@ mod tests {
         assert!(r > 50 && g == 0, "crossed: {g} {r}");
         // Just after a change it is still popping in: less of it.
         assert!(ink(1.03).0 < ink(1.5).0, "pops in");
-        let d = Design { name: "t".into(), len: 3.0, roll: 0.0, sounds: Vec::new(), layers: vec![l] };
+        let d = Design { category: String::new(), name: "t".into(), len: 3.0, roll: 0.0, sounds: Vec::new(), layers: vec![l] };
         assert_eq!(Design::from_text(&d.to_text()).unwrap(), {
             let mut d = d.clone();
             d.give_ids();
@@ -2332,7 +2341,7 @@ mod tests {
     /// smaller to fit inside its padding; a box that doesn't leaves them.
     #[test]
     fn a_squeezing_box_makes_what_is_in_it_fit() {
-        let mut d = Design { name: "t".into(), len: 3.0, roll: 0.0, sounds: Vec::new(), layers: Vec::new() };
+        let mut d = Design { category: String::new(), name: "t".into(), len: 3.0, roll: 0.0, sounds: Vec::new(), layers: Vec::new() };
         let mut b = Layer::shape("", 0.3, 0.1, 0xFF00_0000);
         b.id = 1;
         b.keys = vec![Key { x: 0.5, y: 0.5, ..Key::default() }];
@@ -2377,7 +2386,7 @@ mod tests {
     #[test]
     fn stretch_tint_and_mirror_are_saved() {
         use super::{Content, Design, Key, Layer};
-        let mut d = Design { name: "t".into(), layers: Vec::new(), len: 3.0, roll: 0.0, sounds: Vec::new() };
+        let mut d = Design { category: String::new(), name: "t".into(), layers: Vec::new(), len: 3.0, roll: 0.0, sounds: Vec::new() };
         let mut l = Layer::text("Pic", "", 0.1, 0);
         l.content = Content::Picture { path: "C:/x.png".into(), size: 0.4, tint: 0x80FF_0000, flip: true, stretch: true };
         l.keys = vec![Key { sx: 2.0, sy: 0.5, ..Key::default() }];
@@ -2459,7 +2468,7 @@ mod tests {
         let darkened = r.px.iter().zip(&plain.px).filter(|(a, b)| (**b >> 24) > 250 && (**b & 0xFF) > 240 && (**a & 0xFF) < 150).count();
         assert!(darkened > 20, "inner shadow inside the letter: {darkened}");
         // Saved and read back; an old file's "shadow=1" is the classic drop shadow.
-        let mut d = Design { name: "t".into(), layers: vec![make(soft, dark)], len: 2.0, roll: 0.0, sounds: Vec::new() };
+        let mut d = Design { category: String::new(), name: "t".into(), layers: vec![make(soft, dark)], len: 2.0, roll: 0.0, sounds: Vec::new() };
         let back = Design::from_text(&d.to_text()).unwrap();
         assert_eq!(back.layers[0].content, d.layers[0].content);
         let old = d.to_text().lines().map(|l| if l.starts_with("shadow=") { "shadow=1".to_string() } else if l.starts_with("inner=") { String::new() } else { l.to_string() }).collect::<Vec<_>>().join("
@@ -2500,7 +2509,7 @@ mod tests {
         follow_spans(&mut sp, "xx aaa bb ccc", "xx aaa  ccc");
         assert!(sp.is_empty());
         // Saved and read back.
-        let d = Design { name: "t".into(), layers: vec![with(vec![Span { a: 8, b: 11, align: 0, shift: -0.5 }])], len: 3.0, roll: 0.0, sounds: Vec::new() };
+        let d = Design { category: String::new(), name: "t".into(), layers: vec![with(vec![Span { a: 8, b: 11, align: 0, shift: -0.5 }])], len: 3.0, roll: 0.0, sounds: Vec::new() };
         let back = Design::from_text(&d.to_text()).unwrap();
         let Content::Text { spans, .. } = &back.layers[0].content else { panic!("text") };
         assert_eq!(spans, &vec![Span { a: 8, b: 11, align: 0, shift: -0.5 }]);
@@ -2513,7 +2522,7 @@ Right", 0.1, 0xFFFF_FFFF);
         if let super::Content::Text { lines, .. } = &mut l.content {
             *lines = vec![(0, -0.5), (2, 0.25)];
         }
-        let d = super::Design { name: "t".into(), layers: vec![l], len: 3.0, roll: 0.0, sounds: Vec::new() };
+        let d = super::Design { category: String::new(), name: "t".into(), layers: vec![l], len: 3.0, roll: 0.0, sounds: Vec::new() };
         let back = super::Design::from_text(&d.to_text()).unwrap();
         let super::Content::Text { lines, .. } = &back.layers[0].content else { panic!("text") };
         assert_eq!(lines, &vec![(0u8, -0.5f32), (2, 0.25)]);
@@ -2528,7 +2537,7 @@ Right", 0.1, 0xFFFF_FFFF);
         // No keyframe colour: the layer's own.
         let plain = super::Layer::text("a", "Hi", 0.1, 0xFFFF_FFFF);
         assert_eq!(plain.state(0.5).color, 0);
-        let mut d = super::Design { name: "t".into(), layers: vec![l], len: 3.0, roll: 0.0, sounds: Vec::new() };
+        let mut d = super::Design { category: String::new(), name: "t".into(), layers: vec![l], len: 3.0, roll: 0.0, sounds: Vec::new() };
         d.sounds.push(super::TitleSound { t: 0.5, name: "Whoosh up.wav".into(), db: -6.0 });
         let back = super::Design::from_text(&d.to_text()).unwrap();
         assert_eq!(back.sounds, d.sounds);
@@ -2564,7 +2573,7 @@ Right", 0.1, 0xFFFF_FFFF);
         assert!((solid as i32 - 400).abs() < 60, "{solid}");
         assert!(r.px.iter().all(|&c| c >> 24 == 0 || c & 0xFFFFFF == 0xFF0000));
         // Saved and read back.
-        let mut d = super::Design { name: "t".into(), layers: vec![super::Layer::text("a", "Hi", 0.1, 0xFFFF_FFFF)], len: 2.0, roll: 0.0, sounds: Vec::new() };
+        let mut d = super::Design { category: String::new(), name: "t".into(), layers: vec![super::Layer::text("a", "Hi", 0.1, 0xFFFF_FFFF)], len: 2.0, roll: 0.0, sounds: Vec::new() };
         d.layers[0].keys[0].rot = 33.0;
         let back = super::Design::from_text(&d.to_text()).unwrap();
         assert_eq!(back.layers[0].keys[0].rot, 33.0);

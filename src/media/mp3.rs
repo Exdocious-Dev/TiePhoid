@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! MPEG-1 / MPEG-2 / MPEG-2.5 Layer III audio decoder (ISO/IEC 11172-3 and
 //! 13818-3), written from the standards, and Layer II (MP2: broadcast and
 //! camcorder transport streams, DVDs) sharing its synthesis filterbank.

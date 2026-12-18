@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Tiephoid application: window chrome, docking workspace, menus, dialogs.
 
 pub mod audio;
@@ -507,7 +509,8 @@ impl Tiephoid {
         ed.voice_channels = p.voice_channels.clone();
         voice_people::apply_channel_people_to_tracks(&mut ed.tracks, &p.voice_people, &p.voice_channels);
         if startup {
-            ed.cap_show = p.cap_show;
+            // Captions on the picture start hidden (the CC button or Subtitles shows them).
+            ed.cap_show = dock::current_name(&self.dock).is_some_and(|n| n == "Subtitles");
             ed.cap_timeline = p.cap_timeline;
             ed.area_timeline = p.area_timeline;
             ed.hl_timeline = p.hl_timeline;
@@ -1311,7 +1314,8 @@ impl Tiephoid {
         // sits in front: block under it (so a pick never hits the scrubber).
         let form_sel_open = self.ui.select.is_some();
         let preview_menu_open = self.editor.preview_menu;
-        let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet || form_sel_open || preview_menu_open };
+        let help_open = self.ui.help.is_some();
+        let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet || form_sel_open || preview_menu_open || help_open };
 
         // --- splitters (none while the home screen covers the fields) ----------
         if self.home.is_some() {
@@ -1356,7 +1360,7 @@ impl Tiephoid {
         if let Some(h) = self.home.as_mut() {
             let has_project = self.project_path.is_some() || !self.editor.clips.is_empty();
             let was = ui.blocked;
-            ui.blocked = self.menu.is_open() || self.ask.is_some() || self.browser.is_some() || self.ws_prompt.is_some() || (self.prefs_dialog.is_some() && !self.pop_windows) || self.designer.is_some();
+            ui.blocked = help_open || self.menu.is_open() || self.ask.is_some() || self.browser.is_some() || self.ws_prompt.is_some() || (self.prefs_dialog.is_some() && !self.pop_windows) || self.designer.is_some();
             let outs = h.draw(&mut ui, ws_outer, &self.prefs.recent, has_project, self.project_path.as_deref());
             ui.blocked = was;
             for o in outs {
@@ -2182,6 +2186,7 @@ impl Tiephoid {
             }
         }
 
+        ui.help_popup();
         self.tip_wait = ui.draw_tip();
         if self.input.released[0] {
             ui.st.active = 0;
@@ -2972,7 +2977,9 @@ fn draw_field(ui: &mut Ui, dock: &mut Dock, ed: &mut Editor, slot: Place, fr: Re
     }
     if let Some(p) = field.active_panel() {
         ui.c.push_clip(content);
+        ui.st.field_unfocused = !focused;
         panels::draw(ui, ed, p, content, actions);
+        ui.st.field_unfocused = false;
         ui.c.pop_clip();
     }
     // Content never pokes out past the rounded corners; then the outline.
@@ -3777,6 +3784,14 @@ mod tests {
             }
         }
         // TIEPHOID_SHOT_TRANSCRIPT=1: the Transcript panel with a few lines.
+        // TIEPHOID_SHOT_CC=1: a caption at the playhead, shown on the picture,
+        // and the Razor tool chosen.
+        if std::env::var("TIEPHOID_SHOT_CC").is_ok() {
+            let t = app.editor.program.position;
+            app.editor.add_caption(t, "This line is spoken right now");
+            app.editor.cap_show = true;
+            app.editor.tool = crate::app::editor::Tool::Razor;
+        }
         if std::env::var("TIEPHOID_SHOT_TRANSCRIPT").is_ok() {
             app.dock.show(crate::app::panels::PanelId::Transcript);
             // (Models to pick from beside Transcribe.)
@@ -3948,8 +3963,8 @@ mod tests {
                 app.designer = Some(designer::Designer::new(None, design::builtin_presets()[1].clone()));
             }
             // TIEPHOID_SHOT_SEL=<n>: layer n selected.
-            if let (Ok(n), Some(dz)) = (std::env::var("TIEPHOID_SHOT_SEL"), app.designer.take()) {
-                app.designer = Some(dz.shot_select(n.parse().unwrap_or(0)));
+            if let Ok(n) = std::env::var("TIEPHOID_SHOT_SEL") {
+                app.designer = app.designer.take().map(|dz| dz.shot_select(n.parse().unwrap_or(0)));
             }
             if std::env::var("TIEPHOID_SHOT_WORD").is_ok() {
                 if let Some(d) = app.designer.as_mut() {
@@ -3957,6 +3972,7 @@ mod tests {
                 }
             }
             app.input.mods.alt = std::env::var("TIEPHOID_SHOT_ALT").is_ok();
+            app.on_event(Event::Resize);
             app.frame(&mut c);
         }
         app.frame(&mut c);
@@ -5286,11 +5302,29 @@ mod tests {
                     app.menu.sub = it.next().map(|r| (n, r));
                 }
             }
+            // TIEPHOID_SHOT_TITLES=1: the Titles panel; "custom": with two
+            // custom titles in categories (saved in the test settings folder).
+            if let Ok(v) = std::env::var("TIEPHOID_SHOT_TITLES") {
+                app.dock.show(crate::app::panels::PanelId::Titles);
+                if v == "custom" {
+                    for (n, c) in [("Intro card", "Intros"), ("Outro card", "Outros")] {
+                        let mut d = crate::app::design::builtin_presets()[1].clone();
+                        d.category = c.into();
+                        let _ = crate::app::design::save_preset(&d, n);
+                    }
+                }
+            }
+            // TIEPHOID_SHOT_HELP=1: the how-to popup a "?" opens.
+            if std::env::var_os("TIEPHOID_SHOT_HELP").is_some() {
+                app.ui.help = Some("Transitions".into());
+            }
             // TIEPHOID_SHOT_AUTOTR=1: the Transitions panel with Auto transitions open and on.
             if std::env::var_os("TIEPHOID_SHOT_AUTOTR").is_some() {
                 app.dock.show(crate::app::panels::PanelId::Transitions);
-                app.editor.auto_tr_open = true;
-                app.editor.smooth.enabled = true;
+                // "closed": the section shut (the panel's own layout).
+                let open = std::env::var("TIEPHOID_SHOT_AUTOTR").is_ok_and(|v| v != "closed");
+                app.editor.auto_tr_open = open;
+                app.editor.smooth.enabled = open;
             }
             // TIEPHOID_SHOT_TRACKP=1: the tracking panel with two tracked subjects
             // (a box and a point; one with an unsure stretch) on the first video clip.

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The Transcript panel (View > Panels > Transcript): the whole transcript as
 //! editable lines next to the picture, and the quiet-time detection beside it.
 //!
@@ -1228,8 +1230,8 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
     if ui.button(id("cs-reset"), Rect::new(r.x, y, 140 * s, rh), "Default style") {
         st = super::captions::CaptionStyle::default();
     }
-    ui.text_wrap(Rect::new(r.x, y + rh + 6 * s, r.w, 3 * rh), "Used when captions are burned into exports (Burn into exports). In the preview, captions read as text under the picture. Each line can go to the top (v) or take a speaker's colour (o) in the Transcript.", th.text_faint);
-    tv.style_h = y + rh + 6 * s + 3 * rh - r.y;
+    ui.help(id("cs-help"), Rect::new(r.x + 140 * s + 6 * s, y, rh, rh), "Caption style", "The look of captions burned into exports. Per line: top (v) or a speaker's colour (o) in the Transcript.");
+    tv.style_h = y + rh + 6 * s - r.y;
     ui.c.pop_clip();
     let _ = panel;
     if st != ed.cap_style {

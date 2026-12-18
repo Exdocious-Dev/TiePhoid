@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! AV1 decoder stage 4: inter frames (AV1 spec 5.11.7 - 5.11.30, 7.10.2,
 //! 7.11.3). Mode info for inter frames, reference frame selection, motion
 //! vector prediction (the "find MV stack" process), motion vector reading and

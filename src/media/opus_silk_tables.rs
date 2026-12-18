@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! SILK (Opus) tables from the RFC 6716 reference implementation's data files:
 //! entropy coding CDFs, codebooks, pitch contours and the resampler's filters.
 #![allow(dead_code)]

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Colour match: one clip's look brought to another's. A picture of each
 //! (decoded in the background), the reference as it shows with its own
 //! grade; then the clip's brightness, contrast, gamma, warmth, tint and

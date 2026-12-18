@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! A colour wheel with a triangle inside: the ring picks the hue; the
 //! triangle (corners: the pure colour, white and black) picks how strong and
 //! how light. Drawn per pixel into the canvas (no textures needed).

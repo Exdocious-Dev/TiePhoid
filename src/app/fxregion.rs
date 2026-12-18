@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Effects placed over part of a track: a sound effect or a picture effect
 //! (or a colour grade, the "colour floater") from one time to another, eased
 //! in and out. They live on the track, so they move with it.

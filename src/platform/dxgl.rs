@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! WGL_NV_DX_interop helpers: share D3D11 textures with OpenGL without a CPU
 //! round-trip (Windows GPU path).
 //!

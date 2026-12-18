@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Interlaced H.264 with field pictures (PAFF, ITU-T H.264 8.2): a field is
 //! decoded as a picture of half the height (all prediction, transforms and
 //! deblocking as for a frame, with field scans, field CABAC contexts and

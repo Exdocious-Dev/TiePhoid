@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Noise reduction for voices: the clip's steady background (fans, hiss,
 //! room tone) is measured once over the whole clip (the quiet floor of each
 //! frequency band), then each moment's spectrum is turned down where it is

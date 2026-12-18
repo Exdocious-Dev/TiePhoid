@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The Effects and Transitions panels: tiles (each with a picture, a star for
 //! Favourites at the top, and a listen button on sounds):
 //! * Effects: colour grading (looks, colour, picture, position) and sound
@@ -391,7 +393,11 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
     let (tabs, rest) = if trans { (Rect::default(), r) } else { r.take_top(rh + 2 * pad) };
     let names: &[&str] = if trans { &[] } else { &["Effects", "Colour"] };
     // (The Transitions panel has no tabs: guard the division.)
-    let tw = (tabs.w - (names.len() as i32 + 1) * pad) / (names.len() as i32).max(1);
+    let q = if trans { 0 } else { rh };
+    let tw = (tabs.w - q - (names.len() as i32 + 1) * pad) / (names.len() as i32).max(1);
+    if !trans {
+        ui.help(id("fx-help"), Rect::new(tabs.right() - q - pad / 2, tabs.y + pad, q, rh), "Effects", "Click a tile: it goes on the selected clips. Drag it onto a clip. Fine-tune in the Inspector.");
+    }
     if !trans && ed.fx_tab as usize >= names.len() {
         ed.fx_tab = 0;
     }
@@ -412,22 +418,23 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
     }
     // Effects and Transitions can both be on screen: each keeps its own scroll.
     let (mut scroll, mut total_h) = if trans { (ed.tr_scroll, ed.tr_total) } else { (ed.fx_scroll, ed.fx_total) };
-    let (hint_r, rest) = rest.take_top(rh);
-    let hint = if trans { "Click: on the selected clips. Drag: onto a cut." } else { "Click: on the selected clips. Drag: onto a clip." };
-    ui.text_left(hint_r.shrink_xy(pad, 0), hint, th.text_faint);
-    let (foot, list) = rest.take_bottom(2 * (ui.m.text_h() + 4 * s) + pad);
+    let list = rest;
 
     // Sections of tiles.
     let mut sections: Vec<(String, Vec<Tile>)> = Vec::new();
     let tile = |fid: &str, label: &str, kind: TileKind| Tile { fid: fid.to_string(), label: label.to_string(), kind };
     let sounds = super::sounds::list_cached();
-    if trans {
-        let mut fav: Vec<Tile> = KINDS.iter().filter(|k| ed.fav_fx.iter().any(|f| f == k.id)).map(|k| tile(k.id, k.label, TileKind::Transition)).collect();
-        fav.extend(ed.fav_fx.iter().filter_map(|f| f.strip_prefix("snd:")).map(|n| tile(&format!("snd:{n}"), n, TileKind::Sound)));
+    if trans && ed.tr_tab == 0 {
+        // Video: favourites on top, then the kinds.
+        let fav: Vec<Tile> = KINDS.iter().filter(|k| ed.fav_fx.iter().any(|f| f == k.id)).map(|k| tile(k.id, k.label, TileKind::Transition)).collect();
         sections.push(("Favourites".into(), fav));
         for g in GROUPS {
-            sections.push((format!("Video: {g}"), KINDS.iter().filter(|k| k.group == g).map(|k| tile(k.id, k.label, TileKind::Transition)).collect()));
+            sections.push((g.to_string(), KINDS.iter().filter(|k| k.group == g).map(|k| tile(k.id, k.label, TileKind::Transition)).collect()));
         }
+    } else if trans {
+        // Sound: favourite sounds on top, then all of them.
+        let fav: Vec<Tile> = ed.fav_fx.iter().filter_map(|f| f.strip_prefix("snd:")).map(|n| tile(&format!("snd:{n}"), n, TileKind::Sound)).collect();
+        sections.push(("Favourites".into(), fav));
         sections.push(("Sound transitions".into(), sounds.iter().map(|n| tile(&format!("snd:{n}"), n, TileKind::Sound)).collect()));
     } else {
         let mut fav: Vec<Tile> = VIDEO_EFFECTS.iter().filter(|e| ed.fav_fx.iter().any(|f| f == e.0)).map(|e| tile(e.0, e.1, TileKind::Picture)).collect();
@@ -453,14 +460,28 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
     let thumb_h = tile_w * 9 / 16;
     let tile_h = thumb_h + ui.m.text_h() + 8 * s;
     ui.c.push_clip(list);
-    let mut hovered_desc: Option<String> = None;
     let t_anim = crate::ui::anim_time();
     let x0 = list.x + pad;
     let mut y = list.y - scroll;
-    let tab_key = if trans { "t" } else { "e" };
+    let tab_key = if trans { if ed.tr_tab == 0 { "t" } else { "ts" } } else { "e" };
     for (si, (name, tiles)) in sections.iter().enumerate() {
-        // Transition controls go at the top of the Transitions tab.
-        if trans && si == 1 {
+        // At the top of the Transitions panel: Auto transitions, then Video /
+        // Sound, then the length new ones get.
+        if trans && si == 0 {
+            y = auto_section(ui, ed, x0, y, inner_w, list.w, list.x, out);
+            let half = (inner_w - rh - 2 * pad) / 2;
+            for (k, name) in ["Video", "Sound"].iter().enumerate() {
+                let tr = Rect::new(x0 + k as i32 * (half + pad), y, half, rh);
+                let b = ui.press(id_n("tr-tab", k), tr);
+                let on = ed.tr_tab as usize == k;
+                let col = ui.choice_face(tr, ui.radius(), on, &b);
+                ui.text_center(tr, name, col);
+                if b.clicked && !on {
+                    ed.tr_tab = k as u8;
+                }
+            }
+            ui.help(id("tr-help"), Rect::new(x0 + inner_w - rh, y, rh, rh), "Transitions", if ed.tr_tab == 0 { "Click a tile: it goes on the selected clips' cuts. Drag it onto a cut." } else { "Sounds that play with a transition. Click: on the selected clips' transitions; drag onto a cut." });
+            y += rh + 6 * s;
             let row = Rect::new(x0, y, inner_w, rh);
             ui.text_left(Rect::new(row.x, row.y, 150 * s, rh), "New transitions last", th.text_dim);
             let bw = rh;
@@ -474,14 +495,22 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
                 ed.tr_dur = ((ed.tr_dur + 0.1) * 10.0).round().min(40.0) / 10.0;
                 out.push(Action::FxPrefsChanged);
             }
-            y += rh + 2 * s;
-            y = auto_section(ui, ed, x0, y, inner_w, list.w, list.x, out);
+            y += rh + 4 * s;
+        }
+        // No favourites yet: no Favourites section at all.
+        if name == "Favourites" && tiles.is_empty() {
+            continue;
         }
         let key = format!("{tab_key}:{name}");
         let mut open = !ed.fx_closed.contains(&key);
         let hr = Rect::new(list.x, y, list.w, rh);
         if hr.bottom() >= list.y && hr.y <= list.bottom() {
-            ui.section(id_n("fx-head", si + 1000 * trans as usize), hr, &format!("{name}  ({})", tiles.len()), &mut open);
+            let label = format!("{name}  ({})", tiles.len());
+            if name == "Favourites" {
+                ui.section_help(id_n("fx-head", si + 1000 * trans as usize), hr, &label, &mut open, "Favourites", "The star on any tile keeps it here, on top.");
+            } else {
+                ui.section(id_n("fx-head", si + 1000 * trans as usize), hr, &label, &mut open);
+            }
             if open {
                 ed.fx_closed.remove(&key);
             } else {
@@ -504,9 +533,6 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
             y += rh + 4 * s;
         }
         if tiles.is_empty() {
-            let msg = if name == "Favourites" { "The star on any tile keeps it here." } else { "Nothing here yet." };
-            ui.text_left(Rect::new(x0, y, inner_w, rh), msg, th.text_faint);
-            y += rh;
             continue;
         }
         for (i, t) in tiles.iter().enumerate() {
@@ -543,9 +569,6 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
             ui.c.pop_clip();
             let desc = if let Some(n) = t.fid.strip_prefix("snd:") { format!("{n}: a sound for transitions. Click: on the selected clips' transitions; drag onto a cut.") } else { desc_of(&t.fid).to_string() };
             ui.tip(tr, &desc);
-            if hot {
-                hovered_desc = Some(desc);
-            }
             if sb.clicked {
                 if fav {
                     ed.fav_fx.retain(|f| *f != t.fid);
@@ -579,12 +602,6 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
         y += rows * (tile_h + gap) + 4 * s;
     }
     total_h = y + scroll - list.y;
-    ui.c.pop_clip();
-    ui.c.hline(foot.x, foot.right(), foot.y, 1, th.border);
-    let text = hovered_desc.unwrap_or_else(|| if trans { "The star keeps a transition or sound in Favourites (Quiet times and \"every cut\" use them).".into() } else { "Fine-tune a clip's effects in the Inspector. Fades: drag the bumpers on audio clips.".into() });
-    let fr = foot.shrink_xy(pad, pad / 2);
-    ui.c.push_clip(fr);
-    ui.text_wrap(fr, &text, th.text_faint);
     ui.c.pop_clip();
     if trans {
         (ed.tr_scroll, ed.tr_total) = (scroll, total_h);
@@ -2193,7 +2210,7 @@ fn auto_section(ui: &mut Ui, ed: &mut Editor, x0: i32, mut y: i32, inner_w: i32,
     let s = ui.s();
     let rh = ui.m.row_h;
     let mut open = ed.auto_tr_open;
-    ui.section(id("fx-auto-head"), Rect::new(list_x, y, list_w, rh), "Auto transitions", &mut open);
+    ui.section_help(id("fx-auto-head"), Rect::new(list_x, y, list_w, rh), "Auto transitions", &mut open, "Auto transitions", "Cuts get a transition (and sound) by themselves.");
     ed.auto_tr_open = open;
     y += rh + 2 * s;
     if !open {

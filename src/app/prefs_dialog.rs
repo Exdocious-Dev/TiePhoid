@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Options > Preferences: a category list on the left, settings on the right
 //! (each with a short description), and the key map editor. Edits a draft;
 //! Apply / OK store it, Cancel throws it away.
@@ -37,6 +39,10 @@ pub struct PrefsDialog {
     train_person: u8,
     /// Last training status line (Add / Start).
     train_note: Option<String>,
+    /// Quiet times: the name to save the settings as a profile of your own,
+    /// and what the last save / delete said.
+    qprof_name: crate::ui::textfield::TextField,
+    qprof_note: Option<String>,
     /// A recording being checked on its own thread.
     train_job: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     /// Minutes in the training lists (read when the page opens and after adding).
@@ -114,6 +120,8 @@ impl PrefsDialog {
             train_srt: Default::default(),
             train_person: 0,
             train_note: None,
+            qprof_name: Default::default(),
+            qprof_note: None,
             train_job: None,
             train_mins: None,
             project_lines: (0, 0, false),
@@ -900,7 +908,9 @@ fn word_table(ui: &mut Ui, r: Rect, y: &mut i32, key: &str, words: &[String]) ->
             gone = Some(i);
         }
     }
-    ui.c.stroke_rect(tr, 1, th.border);
+    if !crate::ui::FLAT {
+        ui.c.stroke_rect(tr, 1, th.border);
+    }
     *y += tr.h + 4 * s;
     gone
 }
@@ -1511,13 +1521,50 @@ impl PrefsDialog {
         heading(ui, r, y, "Quiet times");
         let p = &mut self.draft;
         let cur = QuietSettings { threshold_db: p.quiet_threshold, keep_around: p.quiet_keep, min_speech: p.quiet_min_speech, min_quiet: p.quiet_min_quiet };
-        let names: Vec<&str> = PROFILES.iter().map(|(n, _)| *n).chain(std::iter::once("Custom")).collect();
-        let mut i = profile_of(&cur).unwrap_or(PROFILES.len()) as u8;
-        if choice(ui, r, y, "Profile", "Starting points; moving a setting below makes it Custom.", "p-qprof", &names, &mut i) {
-            if let Some((_, q)) = PROFILES.get(i as usize) {
+        // The built-in profiles, then yours; Custom when the settings match none.
+        let mine = super::quiet::user_profiles();
+        let mine_at = mine.iter().position(|(_, q)| *q == cur);
+        let names: Vec<&str> = PROFILES.iter().map(|(n, _)| *n).chain(mine.iter().map(|(n, _)| n.as_str())).chain(std::iter::once("Custom")).collect();
+        let mut i = profile_of(&cur).or(mine_at.map(|k| k + PROFILES.len())).unwrap_or(names.len() - 1) as u8;
+        if choice(ui, r, y, "Profile", "Starting points (built in, then yours); moving a setting below makes it Custom.", "p-qprof", &names, &mut i) {
+            let pick = PROFILES.get(i as usize).map(|(_, q)| *q).or_else(|| mine.get((i as usize).wrapping_sub(PROFILES.len())).map(|(_, q)| *q));
+            if let Some(q) = pick {
                 (p.quiet_threshold, p.quiet_keep, p.quiet_min_speech, p.quiet_min_quiet) = (q.threshold_db, q.keep_around, q.min_speech, q.min_quiet);
             }
         }
+        // Save these settings as a profile of your own (named; the same name replaces it).
+        {
+            let s = ui.s();
+            let cr = row_rects(ui, r, y, "Save as profile", "Name these settings to pick them again here and in Quiet times (the same name replaces it).", 280 * s);
+            let bw = 70 * s;
+            let fr = Rect::new(cr.x, cr.y, cr.w - bw - 6 * s, cr.h);
+            let ev = self.qprof_name.ui(ui, fr, "Its name");
+            let br = Rect::new(fr.right() + 6 * s, cr.y, bw, cr.h);
+            if ui.button(id("p-qprof-save"), br, "Save") || ev.enter {
+                let name = self.qprof_name.text.trim().to_string();
+                self.qprof_note = Some(match super::quiet::save_profile(&name, cur) {
+                    Ok(()) => {
+                        self.qprof_name.set("");
+                        format!("Saved \"{name}\": it's in the Profile list")
+                    }
+                    Err(e) => e,
+                });
+            }
+            if let Some((name, _)) = mine_at.and_then(|k| mine.get(k)) {
+                let dr = row_rects(ui, r, y, &format!("Your profile \"{name}\""), "Delete it from the list (the settings stay as they are).", 90 * s);
+                if ui.button(id("p-qprof-del"), dr, "Delete") {
+                    self.qprof_note = Some(match super::quiet::delete_profile(name) {
+                        Ok(()) => format!("Deleted \"{name}\""),
+                        Err(e) => e,
+                    });
+                }
+            }
+            if let Some(n) = &self.qprof_note {
+                ui.text_left(Rect::new(r.x + 4 * s, *y - 4 * s, r.w, 18 * s), n, ui.th.text_dim);
+                *y += 18 * s;
+            }
+        }
+        let p = &mut self.draft;
         if let Some(v) = slider_row(ui, r, y, "Talking above", "Louder than this counts as talking (and 8 dB over the clip's own background).", "p-qthr", p.quiet_threshold, -60.0, -20.0, 1.0, "dB") {
             p.quiet_threshold = v;
         }

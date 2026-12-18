@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! HEVC intra prediction (ITU-T H.265 8.4.2, 8.4.4.2): reference sample
 //! substitution and filtering, planar, DC and the 33 angular modes, and the
 //! luma / chroma mode derivation. Part of the HEVC decoder (see hevc.rs).

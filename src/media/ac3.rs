@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Tiephoid's own AC-3 (Dolby Digital) decoder, written from ATSC A/52:2018
 //! (sections 5 and 7): sync frames, exponents, the parametric bit allocation,
 //! mantissas (grouped and plain), coupling, rematrixing, dynamic range

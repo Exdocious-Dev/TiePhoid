@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! E-AC-3 AHT vector quantization tables (A/52 Annex E, Tables E4.1 - E4.7), generated
 //! from the specification text.
 

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! OpenGL 4.3 compute for number crunching (speech-model training), through
 //! the system's OpenGL driver: an off-screen context on a hidden window, no
 //! third-party libraries. Windows only for now; elsewhere `Gl::new` fails and

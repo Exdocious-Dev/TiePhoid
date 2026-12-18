@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Installing Tiephoid on this computer: the program in a folder the user
 //! picks, the `.tieproj` file association (double-click a project to open it),
 //! menu / desktop shortcuts, and (Windows) an entry in the installed apps list

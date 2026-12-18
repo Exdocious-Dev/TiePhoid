@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Menu / panel `Action` handling for `Tiephoid` (split from `mod.rs` for C2).
 
 use super::browser::FileBrowser;
@@ -512,6 +514,8 @@ impl Tiephoid {
                     if let Some(f) = d.fx_tab {
                         self.editor.fx_tab = f;
                     }
+                    // Captions on the picture only in Subtitles (the CC button turns them on anywhere).
+                    self.editor.cap_show = name == "Subtitles";
                     self.dock = d;
                     let about = dock::builtin_about(&name);
                     self.status = if about.is_empty() { format!("Workspace: {name}") } else { format!("Workspace: {name} ({about})") };

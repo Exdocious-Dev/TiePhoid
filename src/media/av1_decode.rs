@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! AV1 decoder stage 3: tile decoding of intra frames (AV1 spec 5.11, 7.11.2,
 //! 7.12, 7.13, 8.2, 8.3). Written to follow the specification closely; names
 //! mirror the spec so each step can be checked against it.

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Socials: timeline ranges for Shorts / Reels / vertical export.
 //! Like highlights they mark a stretch on the ruler, but they do not freeze
 //! clips. Object tracking for Vertical / Zoom writes **social** (blue)

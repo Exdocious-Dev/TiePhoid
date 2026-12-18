@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! MPEG transport streams (.ts, and .m2ts / .mts from camcorders with their
 //! 4-byte time prefix), read with Tiephoid's own code from ISO/IEC 13818-1:
 //! the program tables (PAT, PMT), then each stream's PES packets put back

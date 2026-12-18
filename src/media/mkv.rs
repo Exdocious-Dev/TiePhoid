@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Matroska / WebM demuxer (EBML). Handles SimpleBlock and BlockGroup,
 //! Xiph / EBML / fixed lacing, unknown-size clusters (live recordings), and
 //! cue-based seeking with a cluster-scan fallback.

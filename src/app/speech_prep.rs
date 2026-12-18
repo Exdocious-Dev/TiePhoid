@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Speech train-prep helpers and edit-bench variants.
 //!
 //! Wall-clock 16 kHz mono for `.tielist` labeling. The **matched STT domain**

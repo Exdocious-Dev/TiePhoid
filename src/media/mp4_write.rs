@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Tiephoid's own MP4 writer (ISO/IEC 14496-12 base media file format, with
 //! the AVC / HEVC sample entries of 14496-15, the AV1 one of the AV1-in-ISOBMFF
 //! binding and the AAC one of 14496-14).

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Speech-model training **and recognising** on the GPU with our own OpenGL
 //! compute shaders. Same maths as the CPU path in `speech.rs` (checked by a
 //! test): the batch is padded to its longest clip, and every activation past a

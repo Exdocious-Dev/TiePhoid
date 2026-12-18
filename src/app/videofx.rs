@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Video effects on a clip, Tiephoid's own: brightness, contrast, saturation
 //! (black and white = no saturation), blur and sharpen. Applied to the
 //! exported frame (planar Y'CbCr 4:2:0) and to the preview (RGB), with the same

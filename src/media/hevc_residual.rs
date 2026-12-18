@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! HEVC residual_coding (H.265 7.3.8.11) with its context selection
 //! (9.3.4.2.4 - 9.3.4.2.7) and binarisations (9.3.3). Part of the HEVC
 //! decoder; written, compiled and unit-checked, but NOT yet verified against

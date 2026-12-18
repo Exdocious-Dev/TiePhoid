@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Built-in file browser: File > Import Media, Open Project and Save
 //! Project As. Cross-platform and dependency-free (no native dialogs).
 //!
@@ -537,7 +539,9 @@ impl FileBrowser {
                 let focused = self.focus == Focus::Name;
                 ui.text_left(Rect::new(footer.x, fr.y, lw, rh), name_lbl, th.text_dim);
                 ui.c.fill_round_rect(fr, 3 * s, th.panel_alt);
-                ui.c.stroke_rect(fr, 1, if focused { th.accent } else { th.border });
+                if focused || !crate::ui::FLAT {
+                    ui.c.stroke_rect(fr, 1, if focused { th.accent } else { th.border });
+                }
                 let tr = fr.shrink_xy(8 * s, 0);
                 self.name.focused = focused;
                 self.name.mouse(ui, tr);

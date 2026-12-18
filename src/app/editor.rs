@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Editor (project / sequence) state shared by the panels: media pool,
 //! tracks, clips, transport, tools, selection and undo history.
 
@@ -964,6 +966,8 @@ pub struct Editor {
     pub cuts_dd: Option<(u8, i32, i32)>,
     /// The Transitions panel's Auto transitions section is open (closed by default).
     pub auto_tr_open: bool,
+    /// The Transitions panel shows video transitions (0) or sounds (1).
+    pub tr_tab: u8,
     /// A level point being dragged: (track, index).
     pub level_drag: Option<(usize, usize)>,
     /// A duck handle being dragged: (track, duck, part 0 start / 1 end / 2 level, fades with Ctrl).
@@ -993,6 +997,8 @@ pub struct Editor {
     pub tr_total: i32,
     /// The Titles panel's scroll.
     pub titles_scroll: i32,
+    /// The Titles panel's content height last frame (for its scroll bar).
+    pub titles_total: i32,
     /// The Areas panel's scroll.
     pub areas_scroll: i32,
     /// Areas panel tab: 0 areas, 1 Quiet times.
@@ -1222,6 +1228,7 @@ impl Default for Editor {
             quiet_dd: None,
             cuts_dd: None,
             auto_tr_open: false,
+            tr_tab: 0,
             smooth: Default::default(),
             smooth_seed: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
             fav_fx: Vec::new(),
@@ -1235,6 +1242,7 @@ impl Default for Editor {
             tr_scroll: 0,
             tr_total: 0,
             titles_scroll: 0,
+            titles_total: 0,
             areas_scroll: 0,
             areas_tab: 0,
             finish_kinds: [true, true, true, false],

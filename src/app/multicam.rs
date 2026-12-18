@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Multicam: several camera angles of the same moment (synced by sound with
 //! Sync, or lined up by hand), cut between while playing.
 //!

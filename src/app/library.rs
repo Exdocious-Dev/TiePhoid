@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Media Library panel: Videos / Audio sections, thumbnail grid or list,
 //! automatic folders for files that belong together (same date/time stamp
 //! or the same first words, e.g. an OBS recording and its separate mic
@@ -598,14 +600,15 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     // One square control, split on the diagonal: thumbnails in
     // the top-left half, list in the bottom-right; the lit half is the current
     // view. Click anywhere on it to switch.
-    let sz = bar.h + 4 * s;
-    let tg = Rect::new(bar.right() - sz, bar.y - 2 * s, sz, sz);
+    let sz = if crate::ui::FLAT { bar.h } else { bar.h + 4 * s };
+    let tg = Rect::new(bar.right() - sz, if crate::ui::FLAT { bar.y } else { bar.y - 2 * s }, sz, sz);
     let bt = ui.behave(id("lib-view"), tg);
     ui.tip(tg, "Switch between thumbnails and the list");
     if bt.clicked {
         ed.lib.view = if ed.lib.view == LibView::Grid { LibView::List } else { LibView::Grid };
     }
-    ui.c.fill_round_rect(tg, 3 * s, if bt.hovered { th.button_hover } else { th.button });
+    let tg_rad = if crate::ui::FLAT { ui.radius().min(sz / 3) } else { 3 * s };
+    ui.c.fill_round_rect(tg, tg_rad, if bt.hovered { th.button_hover } else { th.button });
     let (x0, y0, x1, y1) = (tg.x + s, tg.y + s, tg.right() - s, tg.bottom() - s);
     let lit = with_alpha(th.accent, 150);
     if ed.lib.view == LibView::Grid {
@@ -613,8 +616,10 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     } else {
         ui.c.fill_triangle([(x1, y0), (x1, y1), (x0, y1)], lit);
     }
-    ui.c.line(x1, y0, x0, y1, s.max(1), th.border);
-    ui.c.stroke_rect(tg, 1, if bt.hovered { th.accent_hover } else { th.border });
+    ui.c.line(x1, y0, x0, y1, s.max(1), if crate::ui::FLAT { th.panel } else { th.border });
+    if bt.hovered || !crate::ui::FLAT {
+        ui.c.stroke_rect(tg, 1, if bt.hovered { th.accent_hover } else { th.border });
+    }
     // Grid glyph (top-left) and list glyph (bottom-right).
     let q = sz / 4;
     let gcol = if ed.lib.view == LibView::Grid { th.text } else { th.text_faint };
@@ -653,29 +658,58 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     }
 
     // ---- filter + remove row
-    let (frow, rest) = rest.take_top(rh + pad);
-    // Favourites only: a star chip beside the filter.
-    let fav_label = format!("Favourites ({})", ed.media.iter().filter(|m| m.in_library && ed.favourites.contains(&m.id)).count());
-    let fw = super::timeline_popups::chip_w(ui, &fav_label);
-    let room = frow.w - 2 * pad;
-    let show_chip = room > fw + 120 * s;
-    let fr = Rect::new(frow.x + pad, frow.y, if show_chip { room - fw - 6 * s } else { room }, rh);
-    ed.lib.filter.ui(ui, fr, "Filter by name");
-    if show_chip {
-        let cr = Rect::new(fr.right() + 6 * s, frow.y, fw, rh);
-        ui.tip(cr, "Show only the files marked as favourites (right-click a file: Mark as favourite)");
-        if super::timeline_popups::chip(ui, id("lib-favs"), cr, &fav_label, ed.lib.favs_only) {
-            ed.lib.favs_only = !ed.lib.favs_only;
+    let (frow, mut rest) = rest.take_top(rh + pad);
+    let mut remove_now = false;
+    if crate::ui::FLAT {
+        // The filter across the row; under it Favourites as a tick box, and
+        // on the same row Remove (with a selection) and the "?".
+        let fr = Rect::new(frow.x + pad, frow.y, frow.w - 2 * pad, rh);
+        ed.lib.filter.ui(ui, fr, "Filter by name");
+        let (fav_row, rest2) = rest.take_top(rh + pad);
+        let help_r = Rect::new(fav_row.right() - pad - rh, fav_row.y, rh, rh);
+        ui.help(id("lib-help"), help_r, "Media Library", "Double-click a file or drag it to the timeline. Right-click for more.");
+        let mut right = help_r.x - 4 * s;
+        let nsel = ed.lib.selection.len();
+        if nsel > 0 {
+            let rm_label = if nsel > 1 { format!("Remove ({nsel})") } else { "Remove".into() };
+            let w = ui.measure(&rm_label) + 20 * s;
+            let rmr = Rect::new(right - w, fav_row.y, w, rh);
+            if ui.button(id("lib-remove"), rmr, &rm_label) {
+                remove_now = true;
+            }
+            right = rmr.x - 4 * s;
         }
+        let n_fav = ed.media.iter().filter(|m| m.in_library && ed.favourites.contains(&m.id)).count();
+        let cr = Rect::new(fav_row.x + pad, fav_row.y, right - fav_row.x - pad, rh);
+        ui.tip(cr, "Show only the files marked as favourites (right-click a file: Mark as favourite)");
+        let mut on = ed.lib.favs_only;
+        ui.checkbox(id("lib-favs"), cr, &format!("Favourites ({n_fav})"), &mut on);
+        ed.lib.favs_only = on;
+        rest = rest2;
     } else {
-        ed.lib.favs_only = false;
+        // Favourites only: a star chip beside the filter.
+        let fav_label = format!("Favourites ({})", ed.media.iter().filter(|m| m.in_library && ed.favourites.contains(&m.id)).count());
+        let fw = super::timeline_popups::chip_w(ui, &fav_label);
+        let room = frow.w - 2 * pad;
+        let show_chip = room > fw + 120 * s;
+        let fr = Rect::new(frow.x + pad, frow.y, if show_chip { room - fw - 6 * s } else { room }, rh);
+        ed.lib.filter.ui(ui, fr, "Filter by name");
+        if show_chip {
+            let cr = Rect::new(fr.right() + 6 * s, frow.y, fw, rh);
+            ui.tip(cr, "Show only the files marked as favourites (right-click a file: Mark as favourite)");
+            if super::timeline_popups::chip(ui, id("lib-favs"), cr, &fav_label, ed.lib.favs_only) {
+                ed.lib.favs_only = !ed.lib.favs_only;
+            }
+        } else {
+            ed.lib.favs_only = false;
+        }
     }
-    let (srow, body) = rest.take_top(rh + pad);
+    let (srow, body) = if crate::ui::FLAT { (Rect::default(), rest) } else { rest.take_top(rh + pad) };
     let nsel = ed.lib.selection.len();
     let rm_label = if nsel > 1 { format!("Remove ({nsel})") } else { "Remove".into() };
     let rmr = Rect::new(srow.x + pad, srow.y + pad / 2, ui.measure(&rm_label) + 20 * s, rh - pad / 2);
-    let mut remove_now = false;
-    if nsel > 0 {
+    if crate::ui::FLAT {
+    } else if nsel > 0 {
         if ui.button(id("lib-remove"), rmr, &rm_label) {
             remove_now = true;
         }

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Background video frame cache for the preview monitors.
 //!
 //! Every stream gets a key-frame index; key frames are decoded on worker

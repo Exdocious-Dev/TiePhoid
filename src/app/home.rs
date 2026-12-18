@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The home screen: recent projects, New project / Open, and offices (one per
 //! series; see office.rs) with their episodes, "New episode" and settings.
 //! Shown at start-up and from File > Home; it covers the panels until a
@@ -396,8 +398,11 @@ impl Home {
         ui.outline(r, 8 * s, false);
         let title_r = Rect::new(r.x + 10 * s, r.y + 8 * s, r.w - 20 * s, rh + 4 * s);
         ui.text_left_x10(title_r, title, th.text, 13);
-        ui.text_left(Rect::new(r.x + 10 * s, title_r.bottom() + 2 * s, r.w - 20 * s, rh), hint, th.text_faint);
-        let top = title_r.bottom() + rh + 10 * s;
+        // The hint behind a "?" beside the title.
+        let tw = crate::gfx::font::measure_x10(title, s * 13);
+        let q = ui.help_size();
+        ui.help(crate::ui::id(title) ^ 0x4E1F, Rect::new(title_r.x + tw + 8 * s, title_r.cy() - q / 2, q, q), title, hint);
+        let top = title_r.bottom() + 8 * s;
         (Rect::new(r.x + 6 * s, top, r.w - 12 * s, (r.bottom() - top - 6 * s).max(0)), title_r)
     }
 

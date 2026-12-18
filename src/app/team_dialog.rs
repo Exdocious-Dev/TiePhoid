@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The Team dialog (status bar > Team, on an office episode): who is working
 //! on the episode now, the work orders (who has taken it or a part of it),
 //! and everyone's notes on it.

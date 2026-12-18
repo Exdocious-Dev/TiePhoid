@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! AV1 bitstream layer (AV1 spec section 5): OBU framing and the sequence
 //! header. This is stage 1 of the Tiephoid AV1 decoder; frame header and
 //! tile decoding build on these structures.

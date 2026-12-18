@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! DEFLATE (RFC 1951) / gzip (RFC 1952) decompression and a streaming tar
 //! reader, written from the specifications. Streams: nothing is unpacked to disk.
 

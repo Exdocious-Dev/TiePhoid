@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Quiet times: where nobody on a Voice track is talking.
 //!
 //! The audio comes from Tiephoid's own decoding (the same samples playback

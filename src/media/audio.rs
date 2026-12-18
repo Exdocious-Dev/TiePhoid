@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Audio for one stream: timeline-aligned stereo samples (frame 0 is
 //! presentation time 0 of the file) plus a peak overview for waveforms.
 //!

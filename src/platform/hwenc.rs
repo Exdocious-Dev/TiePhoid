@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Video export encoding through the operating system (hardware where the
 //! GPU has an encoder, e.g. Intel Arc): H.264 / HEVC / AV1 pictures written to
 //! an MP4 file by Windows Media Foundation's sink writer, called through raw

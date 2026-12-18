@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! JPEG decoder (ITU-T T.81 / JFIF), written from the specification:
 //! baseline and extended sequential (Huffman) and progressive (spectral
 //! selection and successive approximation), restart markers, greyscale and

@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! CELT (Opus) tables for the 48 kHz / 960-sample mode, from the RFC 6716 reference
 //! implementation's mode data (the bands' log2 sizes in 1/8 bits, the pulse caches,
 //! the per-band maximums) and Table 57 (the static allocation).

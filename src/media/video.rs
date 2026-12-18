@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Video frame access for the editor: a key-frame index per AV1 stream,
 //! decoding via the in-house AV1 decoder and YUV -> RGB conversion.
 

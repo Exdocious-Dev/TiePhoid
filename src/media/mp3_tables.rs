@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! MPEG audio Layer III Huffman tables (ISO/IEC 11172-3 Annex B, Table B.7).
 //! Generated - do not edit. Each entry: (code, length) for (x, y) in row-major order.
 

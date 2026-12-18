@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Working together in an office (a shared offices folder): who has which
 //! episode open and which part of it they've taken, who saved it last, and
 //! saves that never overwrite someone else's newer save.

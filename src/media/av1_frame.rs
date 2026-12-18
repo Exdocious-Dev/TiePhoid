@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! AV1 decoder stage 2: frame header parsing (AV1 spec 5.9 / 6.8) with the
 //! reference-frame state that persists between frames (7.20 / 7.21), plus
 //! tile-group framing (5.11.1). Coefficient/symbol decoding builds on this.

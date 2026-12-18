@@ -1,3 +1,5 @@
+// Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
+// SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! MSB-first bit reader used by the codec parsers (AV1, AAC, H.264).
 
 #[derive(Clone)]
