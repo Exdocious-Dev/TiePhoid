@@ -10,3 +10,5 @@
 # Every speech model and its backups (trained partly on private voices): never in the repository
 /assets/*.tiem
 *.tiem.bak
+# Linux download made by packaging/linux/make-tarball.sh
+/dist/

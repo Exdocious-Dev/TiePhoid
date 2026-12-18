@@ -6,7 +6,7 @@
 
 One download. Nothing else to install. Every format read by Tiephoid’s own code.
 
-`v0.4.1` · pre-release · Windows · Linux (in progress) · **0 dependencies** · GPL-3.0
+`v0.4.1` · pre-release · Windows · Linux · **0 dependencies** · GPL-3.0
 
 <br>
 
@@ -44,7 +44,9 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 
 ## Get started
 
-1. **Download** `tiephoid.exe` from the [latest release](https://github.com/Exdocious-Dev/TiePhoid/releases/latest) and run it.
+1. **Download** from the [latest release](https://github.com/Exdocious-Dev/TiePhoid/releases/latest) and run it:
+   - **Windows:** `tiephoid.exe`.
+   - **Linux:** `tiephoid-<version>-linux-x86_64.tar.gz`, then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
 2. **Optional — install:** *Help > About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
 3. **Optional — speech captions:** put `speech.tiem` in `%APPDATA%\Tiephoid` (or beside the exe). Without it, everything else still works.
 
@@ -197,7 +199,7 @@ tiephoid --transcribe speech.tiem file
 <details>
 <summary><b>Linux</b></summary>
 
-Builds on X11 / XWayland (`libx11-dev` / `libX11-devel`). Sound via ALSA. *About > Install* for the current user. See [`docs/linux-compatibility.md`](docs/linux-compatibility.md).
+Runs on X11 or Wayland (XWayland); libX11 and ALSA are loaded when needed, so a missing one is reported instead of stopping the start. *Help > About > Install* adds it to your menu (current user, no password). Make the download with `packaging/linux/make-tarball.sh` (run on Linux from the repository root; build on Ubuntu 20.04 for the glibc 2.31 floor). See [`docs/linux-compatibility.md`](docs/linux-compatibility.md).
 
 </details>
 

@@ -5,6 +5,26 @@ install (same rule as Windows, where the C runtime is built into the .exe).
 This note lists where the current Linux build falls short, what can fix each
 case, and what the user should be told when a case can't be fixed.
 
+## Status (18 Dec 2026)
+
+- **The download is a `.tar.gz`**: `tiephoid-<version>-linux-x86_64.tar.gz` with the program,
+  `start-tiephoid.sh`, `README-LINUX.txt`, `LICENSE` and `NOTICE.md`, made by
+  `packaging/linux/make-tarball.sh` (on Linux, from the repository root; same archive for the same
+  binary). CI's `linux-release-old` job makes it on Ubuntu 20.04 (glibc 2.31); built on Ubuntu 22.04
+  (WSL) it needs glibc 2.34. The script reads the floor from the binary and writes it into the launcher
+  and the readme.
+- **`start-tiephoid.sh`** (plain POSIX sh) checks what Linux checks before a program starts, where
+  Tiephoid can't show a message itself: NixOS, musl, glibc too old, no desktop (command-line switches
+  still run without one). Each case gets one short message (a zenity / kdialog / notify-send dialog
+  when there's no terminal). Tried in WSL: each case exits 1 with its message; `--probe` through it works.
+- Done since the November tests: libX11 loaded with `dlopen` (fix 2), startup errors in a dialog
+  (fix 3), `_NET_WM_PID` + `WM_CLIENT_MACHINE`, SIGTERM saves and removes `session.lock`, piped
+  output ending quietly (SIGPIPE default; `--probe | head` exits 141, no crash.log).
+- An AppImage is not made: its standard runtime (MIT) would ship inside the file. The tar.gz needs
+  nothing more: the program is one file and Help > About > Install adds the menu entry and icon.
+- Left: the glibc 2.31 floor needs a 20.04 build (CI, or an Ubuntu 20.04 WSL distro); a real-hardware
+  check (live USB of Ubuntu / Fedora: sound, speed, window manager); fixes 4-7 below.
+
 ## Test results (WSL2 Ubuntu 22.04, 18 Nov 2026)
 
 Built and run in WSL2 + WSLg on Ubuntu 22.04.5 (glibc 2.35), Rust 1.100.0,

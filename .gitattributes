@@ -1,2 +1,5 @@
 # Test media and their reference decodes: bytes exactly as made (no line-ending changes).
 tests/fixtures/** binary
+
+# Linux packaging scripts run on Linux: always LF, also in a Windows checkout.
+*.sh text eol=lf

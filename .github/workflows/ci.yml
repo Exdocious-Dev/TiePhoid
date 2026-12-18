@@ -29,7 +29,8 @@ jobs:
           RUSTFLAGS: -D warnings
         run: cargo test --profile fast --locked
 
-  # A Linux release build made on Ubuntu 20.04 (glibc 2.31), so it starts on 2020-and-newer systems;
+  # The Linux download, built on Ubuntu 20.04 (glibc 2.31) so it starts on 2020-and-newer systems:
+  # tiephoid-<version>-linux-x86_64.tar.gz (+ .sha256) from packaging/linux/make-tarball.sh,
   # downloadable from the run's artifacts.
   linux-release-old:
     runs-on: ubuntu-latest
@@ -47,11 +48,16 @@ jobs:
         run: |
           curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Release build
-        run: cargo build --release --locked
-      - name: glibc needed
-        run: objdump -T target/release/tiephoid | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
+      - name: Release build and package
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          sh packaging/linux/make-tarball.sh dist
+      - name: The launcher runs here (no display: it must say so and stop)
+        run: |
+          mkdir t && tar xzf dist/*.tar.gz -C t
+          ! env -u DISPLAY -u WAYLAND_DISPLAY sh t/*/start-tiephoid.sh
+          sh t/*/start-tiephoid.sh --probe tests/fixtures/codecs/h264.mp4
       - uses: actions/upload-artifact@v4
         with:
           name: tiephoid-linux-x86_64
-          path: target/release/tiephoid
+          path: dist/*

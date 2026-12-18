@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** a Linux download, `tiephoid-<version>-linux-x86_64.tar.gz`: unpack and run `./start-tiephoid.sh`, which first checks that this Linux can run Tiephoid (glibc version, musl, NixOS, a desktop) and says what to do if not. README-LINUX.txt inside explains the rest.
 - **Changed:** a new flat look: no outlines around fields and buttons; buttons are plain fills, and hovering shows a faint green wash. Toggles and picked choices are grey with a touch of green and a tab-style line under them (green to orange in the field you're working in, grey elsewhere); options that are off have a touch of orange.
 - **Changed:** every final action button (Import, Transcribe speech, Find quiet times, ...) looks the same, a plain grey button; the Library's view toggle matches Import, its search box is lighter, and Favourites is a checkbox under it.
 - **Changed:** instructions written out in panels are replaced by a **?** beside the section: hover for a short hint, click for more.
