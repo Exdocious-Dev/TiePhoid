@@ -3,3 +3,4 @@ tests/fixtures/** binary
 
 # Linux packaging scripts run on Linux: always LF, also in a Windows checkout.
 *.sh text eol=lf
+packaging/linux/** text eol=lf
