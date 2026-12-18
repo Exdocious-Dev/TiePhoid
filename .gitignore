@@ -10,5 +10,13 @@
 # Every speech model and its backups (trained partly on private voices): never in the repository
 /assets/*.tiem
 *.tiem.bak
+# Speech transcripts (own recordings' text) and private recordings
+*.tielist
+/samples/
+# Local-only bits: agent settings, secrets, shortcuts
+/local/
+/.claude/
+.env*
+*.lnk
 # Linux download made by packaging/linux/make-tarball.sh
 /dist/
