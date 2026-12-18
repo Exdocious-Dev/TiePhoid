@@ -10,9 +10,9 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 
 <br>
 
-<img src="docs/images/editor.png" alt="Tiephoid in Neon Dark: library, preview, inspector, tools, timeline and mixer" width="100%">
+<img src="docs/images/editor.png" alt="Tiephoid in Neon Dark: library, preview, inspector, the timeline with its tools on top, and mixer" width="100%">
 
-<sub>Neon Dark — library, preview, inspector, tools, timeline and mixer</sub>
+<sub>Neon Dark — library, preview, inspector, the timeline with its tools on top, and mixer</sub>
 
 <br>
 
