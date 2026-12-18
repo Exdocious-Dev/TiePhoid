@@ -141,10 +141,10 @@ Left hand on the keys, right hand on the mouse. Every shortcut is changeable in 
 | **Q** | Select | Move and trim · **Alt**+edge: ripple |
 | **W** | Slip | Slide footage inside a clip |
 | **E** | Social | Mark a stretch for Shorts / Reels / TikTok |
-| **R** | Razor | Split at the pointer · **R R**: split at the playhead |
+| **R** | Speed | Speed ramp · **R R**: speed zone at the playhead |
 | **T** | Volume | Volume zone / level point |
 | **A** | Cut area | Flag a stretch to cut · **Ctrl**: suggest |
-| **S** | Speed | Speed ramp |
+| **S** | Razor | Split at the pointer · **S S**: split at the playhead |
 | **D** | Keyframe | Picture keyframe · **D D**: at the playhead |
 | **F** | Crop / position | On the preview |
 | **G** | Marker | Marker at the playhead |
