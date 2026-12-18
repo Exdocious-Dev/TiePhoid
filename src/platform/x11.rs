@@ -475,6 +475,7 @@ extern "C" fn on_term(_: c_int) {
 }
 
 const KeyPress: c_int = 2;
+const KeyRelease: c_int = 3;
 const ButtonPress: c_int = 4;
 const ButtonRelease: c_int = 5;
 const MotionNotify: c_int = 6;
@@ -522,6 +523,7 @@ fn uri_list_paths(text: &str) -> Vec<std::path::PathBuf> {
 }
 
 const EVENT_MASK: c_long = (1 << 0)   // KeyPress
+    | (1 << 1)   // KeyRelease
     | (1 << 2)   // ButtonPress
     | (1 << 3)   // ButtonRelease
     | (1 << 5)   // LeaveWindow
@@ -556,7 +558,8 @@ fn map_keysym(ks: c_ulong) -> Option<Key> {
         0x5b => Key::Char('['),
         0x5d => Key::Char(']'),
         0x60 => Key::Char('`'),
-        0xffbe..=0xffc9 => Key::F((ks - 0xffbe + 1) as u8),
+        // F1-F24 (F13 and up: pen buttons, macro pads).
+        0xffbe..=0xffd5 => Key::F((ks - 0xffbe + 1) as u8),
         0x30..=0x39 | 0x61..=0x7a => Key::Char(ks as u8 as char),
         0x41..=0x5a => Key::Char((ks as u8 as char).to_ascii_lowercase()),
         _ => return None,
@@ -946,6 +949,13 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                         }
                     }
                     redraw
+                }
+                KeyRelease => {
+                    let mut k = ev.button;
+                    match map_keysym(XLookupKeysym(&mut k, 0)) {
+                        Some(key) => send(app, Event::KeyUp { key }),
+                        None => false,
+                    }
                 }
                 LeaveNotify => send(app, Event::MouseLeave),
                 FocusOut => send(app, Event::FocusLost),

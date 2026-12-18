@@ -8,6 +8,53 @@
 
 
 pub mod color_wheel;
+
+/// Whether `k` reads as a key or a combination ("R", "Shift+Delete", "Ctrl+Shift+L").
+fn key_like(k: &str) -> bool {
+    let k = k.trim();
+    !k.is_empty() && k.len() <= 16 && !k.contains(' ') && k.split('+').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ',' | '.' | '/' | ';' | '`')) && (p.len() <= 1 || p.chars().next().is_some_and(|c| c.is_ascii_uppercase())))
+}
+
+/// A tip's parts: its heading (name, key) and the lines under it. Tips written
+/// "Name\tKey\nline\nline" are taken as they are; "Name (Key): what it does" and
+/// "Name: what it does" (a short name) get the same layout; anything else is
+/// a plain paragraph.
+pub(crate) fn tip_parts(text: &str) -> (Option<(String, String)>, Vec<String>) {
+    let name_key = |t: &str| -> (String, String) {
+        let t = t.trim();
+        if let Some((n, k)) = t.split_once('\t') {
+            return (n.trim().to_string(), k.trim().to_string());
+        }
+        if let Some(open) = t.rfind(" (").filter(|_| t.ends_with(')')) {
+            let k = &t[open + 2..t.len() - 1];
+            if key_like(k) {
+                return (t[..open].trim().to_string(), k.to_string());
+            }
+        }
+        (t.to_string(), String::new())
+    };
+    if text.contains('\n') || text.contains('\t') {
+        let mut it = text.split('\n');
+        let head = name_key(it.next().unwrap_or(""));
+        return (Some(head), it.map(|l| l.to_string()).filter(|l| !l.trim().is_empty()).collect());
+    }
+    if let Some((pre, rest)) = text.split_once(": ") {
+        let words = pre.split_whitespace().count();
+        let plain = !pre.contains(['.', ',', '"', ';']) || pre.trim_end().ends_with(')');
+        if pre.len() <= 40 && words <= 6 && plain && !rest.trim().is_empty() {
+            let (n, k) = name_key(pre);
+            if !n.contains(['.', ',', '"', ';']) {
+                let mut body = rest.trim().to_string();
+                if let Some(c) = body.get(..1) {
+                    body = c.to_uppercase() + &body[1..];
+                }
+                return (Some((n, k)), vec![body]);
+            }
+        }
+    }
+    (None, vec![text.to_string()])
+}
+
 #[cfg(test)]
 pub mod audit;
 pub mod form;
@@ -148,6 +195,12 @@ pub struct UiState {
     /// The field being drawn is not the one last used (flat look: picked
     /// toggles get a grey mark under them instead of the fade).
     pub field_unfocused: bool,
+    /// Popups drawn over the rest (a bar's drop-down): what sits under them
+    /// leaves the pointer alone. Gathered this frame, used the next.
+    pub cover: Vec<Rect>,
+    pub cover_prev: Vec<Rect>,
+    /// Drawing the popup itself (it does react).
+    pub on_cover: bool,
     /// A focused text field drew its caret this frame (it blinks: ask for a wake-up).
     pub caret_shown: bool,
     /// Something drew a moving preview this frame (a hovered effect tile): keep
@@ -361,13 +414,7 @@ pub enum Icon {
     Link,
     Unlink,
     Trash,
-    Sync,
-    Quiet,
-    Flag,
     Marker,
-    Censor,
-    Title,
-    Follow,
 }
 
 /// Seconds since Tiephoid started, for animations (small, so an f32 keeps
@@ -401,6 +448,25 @@ impl<'a> Ui<'a> {
             && self.inp.inside
             && r.contains(self.inp.mx, self.inp.my)
             && self.c.clip().contains(self.inp.mx, self.inp.my)
+            && !self.under_cover()
+    }
+
+    /// The pointer is over a popup drawn over the rest (see `cover`), and this
+    /// isn't that popup: leave it alone.
+    pub fn under_cover(&self) -> bool {
+        !self.st.on_cover && self.st.cover_prev.iter().any(|c| c.contains(self.inp.mx, self.inp.my))
+    }
+
+    /// `r` is a popup over the rest: from the next frame on, what's under it
+    /// doesn't react to the pointer (draw the popup between `cover_begin` and
+    /// `cover_end`, last).
+    pub fn cover_begin(&mut self, r: Rect) {
+        self.st.cover.push(r);
+        self.st.on_cover = true;
+    }
+
+    pub fn cover_end(&mut self) {
+        self.st.on_cover = false;
     }
 
     /// Generic press/release behaviour for a clickable rect.
@@ -702,6 +768,8 @@ impl<'a> Ui<'a> {
     /// ~0.45 s. Returns true while waiting (keep drawing frames).
     pub fn draw_tip(&mut self) -> bool {
         self.st.hot_prev = std::mem::take(&mut self.st.hot);
+        self.st.cover_prev = std::mem::take(&mut self.st.cover);
+        self.st.on_cover = false;
         let want = self.st.tip.take();
         let Some(text) = want.filter(|_| !self.inp.down.iter().any(|d| *d)) else {
             self.st.tip_seen = None;
@@ -723,10 +791,16 @@ impl<'a> Ui<'a> {
         let th = self.th;
         let full = self.c.bounds();
         let max_w = (320 * s).min(full.w - 20 * s);
-        let lines = font::wrap(&text, max_w - 16 * s, s);
-        let w = lines.iter().map(|l| font::measure(l, s)).max().unwrap_or(0) + 16 * s;
+        // One layout for every tip: the name on the left, its key on the right,
+        // what it does in short lines under it (or a plain paragraph).
+        let (head, body) = tip_parts(&text);
+        let key_txt = head.as_ref().filter(|(_, k)| !k.is_empty()).map(|(_, k)| format!("({k})"));
+        let head_w = head.as_ref().map(|(t, _)| font::measure(t, s) + key_txt.as_ref().map(|k| 18 * s + font::measure(k, s)).unwrap_or(0)).unwrap_or(0);
+        let lines: Vec<String> = body.iter().flat_map(|l| font::wrap(l, max_w - 16 * s, s)).collect();
+        let w = lines.iter().map(|l| font::measure(l, s)).max().unwrap_or(0).max(head_w).min(max_w - 16 * s).max(head_w) + 16 * s;
         let lh = self.m.text_h() + 4 * s;
-        let h = lines.len() as i32 * lh + 10 * s;
+        let head_h = if head.is_some() { lh + if lines.is_empty() { 0 } else { 2 * s } } else { 0 };
+        let h = head_h + lines.len() as i32 * lh + 10 * s;
         let mut x = self.inp.mx + 14 * s;
         let mut y = self.inp.my + 20 * s;
         if x + w > full.right() - 4 * s {
@@ -739,12 +813,27 @@ impl<'a> Ui<'a> {
         self.c.push_clip(full);
         self.popup_box(b);
         let mut ty = b.y + 5 * s;
+        if let Some((title, _)) = &head {
+            self.c.text(b.x + 8 * s, ty + 2 * s, title, s, th.text);
+            if let Some(k) = &key_txt {
+                self.c.text(b.right() - 8 * s - font::measure(k, s), ty + 2 * s, k, s, th.accent_hover);
+            }
+            ty += head_h;
+        }
+        let body_col = if head.is_some() { th.text_dim } else { th.text };
         for l in &lines {
-            self.c.text(b.x + 8 * s, ty + 2 * s, l, s, th.text);
+            self.c.text(b.x + 8 * s, ty + 2 * s, l, s, body_col);
             ty += lh;
         }
         self.c.pop_clip();
         false
+    }
+
+    /// A tip in the standard layout: "Name\tKey\nwhat it does\nmore" (the key
+    /// optional). Built from the tool's name, its key as bound now, and its lines.
+    pub fn tip_named(&mut self, r: Rect, name: &str, key: &str, lines: &str) {
+        let t = if lines.is_empty() { format!("{name}\t{key}") } else { format!("{name}\t{key}\n{lines}") };
+        self.tip(r, &t);
     }
 
     pub fn text_center(&mut self, r: Rect, s: &str, color: u32) {
@@ -1364,41 +1453,7 @@ impl<'a> Ui<'a> {
                 p.line(10.5, 11.5, 10.5, 18.0, 1.4);
                 p.line(13.5, 11.5, 13.5, 18.0, 1.4);
             }
-            Icon::Sync => {
-                // Two arrows passing each other.
-                p.line(4.0, 8.0, 17.0, 8.0, 1.8);
-                p.poly(&[(20.5, 8.0), (16.0, 4.5), (16.0, 11.5)]);
-                p.line(7.0, 16.0, 20.0, 16.0, 1.8);
-                p.poly(&[(3.5, 16.0), (8.0, 12.5), (8.0, 19.5)]);
-            }
-            Icon::Quiet => {
-                // A waveform with a flat (quiet) stretch in the middle.
-                for (x, h) in [(3.5f32, 8.0f32), (6.0, 13.0), (8.5, 6.0), (15.5, 10.0), (18.0, 6.0), (20.5, 9.0)] {
-                    p.line(x, 12.0 - h / 2.0, x, 12.0 + h / 2.0, 1.6);
-                }
-                p.line(10.0, 12.0, 14.0, 12.0, 1.4);
-            }
-            Icon::Flag => {
-                p.line(6.0, 3.0, 6.0, 21.0, 1.8);
-                p.poly(&[(6.5, 3.5), (19.0, 7.5), (6.5, 11.5)]);
-            }
             Icon::Marker => p.poly(&[(6.5, 4.0), (17.5, 4.0), (17.5, 14.0), (12.0, 20.0), (6.5, 14.0)]),
-            Icon::Censor => {
-                p.line(12.0, 4.5, 12.0, 19.5, 2.0);
-                p.line(5.5, 8.2, 18.5, 15.8, 2.0);
-                p.line(5.5, 15.8, 18.5, 8.2, 2.0);
-            }
-            Icon::Title => {
-                p.line(5.0, 5.5, 19.0, 5.5, 2.6);
-                p.line(12.0, 5.5, 12.0, 20.0, 2.6);
-            }
-            Icon::Follow => {
-                // The playhead, an arrow moving on with it.
-                p.line(8.0, 6.0, 8.0, 21.0, 1.8);
-                p.poly(&[(4.5, 3.0), (11.5, 3.0), (8.0, 7.0)]);
-                p.line(11.5, 13.0, 18.0, 13.0, 1.8);
-                p.poly(&[(21.0, 13.0), (17.0, 9.5), (17.0, 16.5)]);
-            }
         }
         if let Some(f) = faint {
             self.c.fill_polys(&f.v, with_alpha(col, ((col >> 24) * 140 / 255).max(1) as u8));

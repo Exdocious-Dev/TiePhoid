@@ -295,9 +295,11 @@ impl Default for Dock {
         d.put(Slot::Left, &[PanelId::MediaLibrary, PanelId::Effects, PanelId::Transitions, PanelId::Titles]);
         d.put(Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview, PanelId::Tracking]);
         d.put(Slot::Right, &[PanelId::Inspector, PanelId::History, PanelId::Transcript, PanelId::Areas]);
-        d.put(Slot::BottomLeft, &[PanelId::Tools]);
+        // (The tools are on the timeline bar; the Tools panel, with the less used
+        // tools and actions, is in View and comes back bottom left.)
         d.put(Slot::BottomCenter, &[PanelId::Timeline]);
         d.put(Slot::BottomRight, &[PanelId::AudioMeters]);
+        d.home[PanelId::Tools.index()] = Place::of(Slot::BottomLeft);
         d
     }
 }
@@ -1033,7 +1035,6 @@ impl Dock {
                 let mut d = Dock::empty();
                 d.put(Slot::Center, &[PanelId::Tracking]);
                 d.put_parts(Slot::Right, false, &[(&[PanelId::TimelinePreview], 0.45), (&[PanelId::Inspector, PanelId::History], 0.55)]);
-                d.put(Slot::BottomLeft, &[PanelId::Tools]);
                 d.put(Slot::BottomCenter, &[PanelId::Timeline]);
                 d.home[PanelId::MediaPreview.index()] = Place::of(Slot::Right);
                 d.weights = [0.16, 0.6, 0.4, 0.12, 0.88, 0.16];
@@ -1049,7 +1050,6 @@ impl Dock {
                 d.put_parts(Slot::Left, false, &[(&[PanelId::Areas], 0.5), (&[PanelId::Transcript], 0.5)]);
                 d.put(Slot::Center, &[PanelId::TimelinePreview, PanelId::MediaPreview]);
                 d.put(Slot::Right, &[PanelId::Inspector, PanelId::Titles, PanelId::History]);
-                d.put(Slot::BottomLeft, &[PanelId::Tools]);
                 d.put(Slot::BottomCenter, &[PanelId::Timeline]);
                 d.weights = [0.26, 0.48, 0.26, 0.12, 0.88, 0.16];
                 d.upper_frac = 0.62;
@@ -1061,7 +1061,6 @@ impl Dock {
                 let mut d = Dock::empty();
                 d.put(Slot::Left, &[PanelId::MediaLibrary, PanelId::Titles]);
                 d.put_parts(Slot::Center, true, &[(&[PanelId::MediaPreview], 0.5), (&[PanelId::TimelinePreview], 0.5)]);
-                d.put(Slot::BottomLeft, &[PanelId::Tools]);
                 d.put(Slot::BottomCenter, &[PanelId::Timeline]);
                 d.weights = [0.28, 0.72, 0.22, 0.12, 0.88, 0.16];
                 d.upper_frac = 0.58;

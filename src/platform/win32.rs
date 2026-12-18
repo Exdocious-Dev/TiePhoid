@@ -495,7 +495,8 @@ fn map_vk(vk: usize) -> Option<Key> {
         0x2E => Key::Delete,
         0x30..=0x39 => Key::Char((b'0' + (vk - 0x30) as u8) as char),
         0x41..=0x5A => Key::Char((b'a' + (vk - 0x41) as u8) as char),
-        0x70..=0x7B => Key::F((vk - 0x70 + 1) as u8),
+        // F1-F24 (F13 and up: pen buttons, macro pads).
+        0x70..=0x87 => Key::F((vk - 0x70 + 1) as u8),
         0xBB | 0x6B => Key::Plus,
         0xBD | 0x6D => Key::Minus,
         0xBC => Key::Char(','),
@@ -1266,6 +1267,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // UTF-16 unit; surrogate pairs (emoji) are not needed by the font.
             if let Some(c) = char::from_u32(wp as u32).filter(|c| !c.is_control()) {
                 send(st, Event::Text(c));
+            }
+            0
+        }
+        0x0101 /* WM_KEYUP */ => {
+            if let Some(key) = map_vk(wp) {
+                send(st, Event::KeyUp { key });
             }
             0
         }

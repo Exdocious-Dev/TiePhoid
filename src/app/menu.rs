@@ -145,6 +145,12 @@ pub enum Action {
     ShowCaption(usize),
     /// Highlights: around the playhead, In to Out, the selected clips; place one (insert = make room).
     HighlightAround,
+    /// A keyboard command, from a button (the Tools panel's actions).
+    Command(super::prefs::Cmd),
+    /// Keyframe the clip at the playhead (the Keyframe tool pressed again).
+    KeyframeHere,
+    /// Transcribe speech (or stop it when it is running).
+    Transcribe,
     HighlightSelected,
     PlaceHighlight(u64, bool),
     /// Social around the playhead / selection / In–Out.
@@ -717,7 +723,8 @@ mod tests {
         let list = entries(3, &cx);
         let groups: Vec<(&str, &str)> = list.iter().filter_map(|e| if let Entry::Sub { label, note, .. } = e { Some((label.as_str(), note.as_str())) } else { None }).collect();
         assert_eq!(groups.len(), super::super::panels::PANEL_GROUPS.len() + 1, "{groups:?}");
-        assert_eq!(groups[0], ("Editing", "6 of 6"));
+        // (The Tools panel is hidden by default: the tools are on the timeline bar.)
+        assert_eq!(groups[0], ("Editing", "5 of 6"));
         assert!(groups.iter().any(|g| g.0 == "Timeline lanes"));
         // Every panel is in exactly one group.
         for p in PanelId::ALL {

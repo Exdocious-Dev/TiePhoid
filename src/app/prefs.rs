@@ -114,6 +114,10 @@ pub enum Cmd {
     GoOut,
     Back10Frames,
     Forward10Frames,
+    /// Captions from speech (Transcribe speech; again: stop).
+    Transcribe,
+    /// The Finish dialog.
+    Finish,
 }
 
 pub struct CmdInfo {
@@ -151,7 +155,7 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::ClearInOut, "clear_in_out", "Clear In / Out", "Playback", &["Alt+X"]),
     c(Cmd::Loop, "loop", "Loop playback on / off", "Playback", &["Alt+L"]),
     c(Cmd::Mute, "mute", "Mute / unmute", "Playback", &["M"]),
-    c(Cmd::Split, "split", "Split at the playhead", "Editing", &["S"]),
+    c(Cmd::Split, "split", "Split at the playhead (also: R twice)", "Editing", &[]),
     c(Cmd::Delete, "delete", "Delete", "Editing", &["Delete", "Backspace"]),
     c(Cmd::RippleDelete, "ripple_delete", "Ripple delete", "Editing", &["Shift+Delete", "Shift+Backspace"]),
     c(Cmd::Undo, "undo", "Undo", "Editing", &["Ctrl+Z"]),
@@ -163,22 +167,24 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::SelectAll, "select_all", "Select all", "Editing", &["Ctrl+A"]),
     c(Cmd::Link, "link", "Link clips", "Editing", &["Ctrl+L"]),
     c(Cmd::Unlink, "unlink", "Unlink clips", "Editing", &["Ctrl+Shift+L"]),
-    c(Cmd::AddMarker, "add_marker", "Add / remove a marker", "Editing", &["Shift+M"]),
-    c(Cmd::ToolSelect, "tool_select", "Select tool", "Tools", &["A"]),
+    c(Cmd::AddMarker, "add_marker", "Add / remove a marker", "Editing", &["G", "Shift+M"]),
+    c(Cmd::ToolSelect, "tool_select", "Select tool", "Tools", &["Q"]),
     c(Cmd::ToolRazor, "tool_razor", "Razor tool", "Tools", &["R"]),
     c(Cmd::ToolRipple, "tool_ripple", "Ripple edit (Select tool)", "Tools", &[]),
     c(Cmd::ToolSlip, "tool_slip", "Slip tool", "Tools", &["W"]),
-    c(Cmd::ToolDuck, "tool_duck", "Volume tool", "Tools", &["V"]),
+    c(Cmd::ToolDuck, "tool_duck", "Volume tool", "Tools", &["T"]),
     c(Cmd::ToolHighlight, "tool_highlight", "Highlight tool", "Tools", &["H"]),
-    c(Cmd::ToolSocial, "tool_social", "Social tool (Shorts / vertical ranges)", "Tools", &["B"]),
+    c(Cmd::ToolSocial, "tool_social", "Social tool (Shorts / vertical ranges)", "Tools", &["E"]),
     c(Cmd::Highlight, "highlight", "Highlight 1 s each side of the playhead", "Editing", &["Shift+H"]),
     c(Cmd::Fullscreen, "fullscreen", "Full screen preview", "Playback", &["F11"]),
-    c(Cmd::ToolArea, "tool_area", "Cut area tool", "Tools", &["F"]),
+    c(Cmd::ToolArea, "tool_area", "Cut area tool", "Tools", &["A"]),
     c(Cmd::ToolSuggest, "tool_suggest", "Suggest cut (Cut area tool)", "Tools", &[]),
-    c(Cmd::ToolSpeed, "tool_speed", "Speed ramp tool", "Tools", &["G"]),
-    c(Cmd::ToolKeyframe, "tool_keyframe", "Keyframe tool", "Tools", &["E"]),
-    c(Cmd::ToolCrop, "tool_crop", "Crop / position tool", "Tools", &["C"]),
-    c(Cmd::QuietTimes, "quiet_times", "Quiet times window", "Editing", &["Q"]),
+    c(Cmd::ToolSpeed, "tool_speed", "Speed ramp tool", "Tools", &["S"]),
+    c(Cmd::ToolKeyframe, "tool_keyframe", "Keyframe tool", "Tools", &["D"]),
+    c(Cmd::ToolCrop, "tool_crop", "Crop / position tool", "Tools", &["F"]),
+    c(Cmd::QuietTimes, "quiet_times", "Quiet times window", "Editing", &["1"]),
+    c(Cmd::Transcribe, "transcribe", "Transcribe speech (captions from the CC channels; again: stop)", "Editing", &["2"]),
+    c(Cmd::Finish, "finish", "Finish (cut the flagged areas for good)", "Editing", &["4"]),
     c(Cmd::CutFillers, "cut_fillers", "Cut filler words (from the captions)", "Editing", &[]),
     c(Cmd::HoldLastFrame, "hold_last_frame", "Hold the last frame of the selected video clip", "Editing", &[]),
     c(Cmd::DuckUnderVoices, "duck_under_voices", "Lower the music under the voices", "Editing", &[]),
@@ -189,7 +195,7 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::RampFast, "ramp_fast", "Speed ramp up to 2x at the playhead", "Editing", &[]),
     c(Cmd::FollowUnder, "follow_under", "The selected clip follows what is under it (from the playhead)", "Editing", &[]),
     c(Cmd::TrackShape, "track_shape", "Track the selected clip's shape (its blur / mask follows the subject)", "Editing", &[]),
-    c(Cmd::SwitchSubject, "switch_subject", "Switch tracked subject here (from the playhead)", "Editing", &["T"]),
+    c(Cmd::SwitchSubject, "switch_subject", "Switch tracked subject here (from the playhead)", "Editing", &["3"]),
     c(Cmd::AdjustmentLayer, "adjustment_layer", "Add an adjustment layer (its look grades every clip under it)", "Editing", &[]),
     c(Cmd::ReframeVertical, "reframe_vertical", "Reframe the selected clip for vertical (follow the subject)", "Editing", &[]),
     c(Cmd::MakeMulticam, "make_multicam", "Make a multicam from the selected clips (one per camera)", "Multicam", &[]),
@@ -222,6 +228,24 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::Back10Frames, "back_10_frames", "Back 10 frames", "Playback", &["Alt+Left"]),
     c(Cmd::Forward10Frames, "forward_10_frames", "Forward 10 frames", "Playback", &["Alt+Right"]),
 ];
+
+/// Keys that can be the common key (Preferences > Keyboard): ones no command
+/// uses by default, and F13-F24 (pen buttons and macro pads send them).
+pub const COMMON_KEYS: &[Key] = &[
+    Key::Char('z'), Key::Char('x'), Key::Char('c'), Key::Char('v'), Key::Char('b'), Key::Char('`'), Key::Tab,
+    Key::F(13), Key::F(14), Key::F(15), Key::F(16), Key::F(17), Key::F(18), Key::F(19), Key::F(20),
+];
+
+/// A key's name as Preferences shows it ("Z", "F13", "Tab").
+pub fn key_label(k: Key) -> String {
+    key_name(k)
+}
+
+/// The key layout these defaults are (saved as keys.layout).
+const KEY_LAYOUT: u32 = 3;
+/// Commands whose keys changed in layout 3 (besides every tool): saved keys
+/// from before go back to the new defaults once.
+const CHANGED_IN_LAYOUT_3: &[&str] = &["split", "add_marker", "quiet_times", "switch_subject", "transcribe", "finish"];
 
 pub fn info(cmd: Cmd) -> &'static CmdInfo {
     CMDS.iter().find(|i| i.cmd == cmd).expect("every command is listed")
@@ -474,6 +498,12 @@ pub struct Prefs {
     /// picture (tracking, effects, captions, areas) gets a section of its own
     /// beside the Timeline Preview instead of covering it as a tab.
     pub smart_panels: bool,
+    /// The tools moved onto the timeline bar (2026-12-18): the Tools panel was
+    /// hidden once in the layout from before (View brings it back).
+    pub tools_on_bar: bool,
+    /// The common key: held, it works as Shift (with clicks and with keys), so
+    /// a pen's button or a macro pad can give the Shift actions. None: Shift only.
+    pub common_key: Option<Key>,
     pub undo_steps: usize,
     /// Autosave interval in minutes (0 = off).
     pub autosave_min: u8,
@@ -612,6 +642,8 @@ impl Default for Prefs {
             ui_scale: 0,
             smooth_text: true,
             smart_panels: true,
+            tools_on_bar: false,
+            common_key: None,
             undo_steps: 200,
             autosave_min: 2,
             recent: Vec::new(),
@@ -791,9 +823,10 @@ impl Prefs {
 
     pub fn from_text(text: &str) -> Prefs {
         let mut p = Prefs::default();
-        // Settings from before the left-hand key layout (keys.layout 2, 2026-12-04):
-        // their tool keys go back to the new defaults once.
-        let new_layout = text.lines().any(|l| l.split_once('=').is_some_and(|(k, v)| k.trim() == "keys.layout" && v.trim() == "2"));
+        // Settings from before a key layout change go back to its new defaults once:
+        // layout 2 (2026-12-04, left-hand tools), layout 3 (2026-12-18, QWERT / ASDFG / 1234).
+        let layout: u32 = text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "keys.layout").and_then(|(_, v)| v.trim().parse().ok()).unwrap_or(1);
+        let kept = |id: &str| layout >= KEY_LAYOUT || !(id.starts_with("tool_") || CHANGED_IN_LAYOUT_3.contains(&id));
         let b = |v: &str| matches!(v, "true" | "on" | "yes" | "1");
         for line in text.lines() {
             let line = line.trim();
@@ -813,6 +846,8 @@ impl Prefs {
                 "general.status_bar" => {}
                 "general.smooth_text" => p.smooth_text = b(v),
                 "general.smart_panels" => p.smart_panels = b(v),
+                "general.tools_on_bar" => p.tools_on_bar = b(v),
+                "keys.common" => p.common_key = key_from(v).filter(|k| COMMON_KEYS.contains(k)),
                 "general.undo_steps" => p.undo_steps = num(10_000).map(|n| (n as usize).max(10)).unwrap_or(p.undo_steps),
                 "general.autosave_min" => p.autosave_min = num(60).map(|n| n as u8).unwrap_or(p.autosave_min),
                 "recent" => {
@@ -920,7 +955,7 @@ impl Prefs {
                 }
                 _ => {
                     if let Some(id) = k.strip_prefix("keys.") {
-                        if let Some(ci) = CMDS.iter().find(|i| i.id == id && (new_layout || !i.id.starts_with("tool_"))) {
+                        if let Some(ci) = CMDS.iter().find(|i| i.id == id && kept(i.id)) {
                             let combos: Vec<Combo> = v.split(',').filter(|s| !s.trim().is_empty()).filter_map(Combo::parse).collect();
                             if let Some((_, cs)) = p.keys.binds.iter_mut().find(|(c, _)| *c == ci.cmd) {
                                 *cs = combos;
@@ -948,6 +983,7 @@ impl Prefs {
         kv("general.ui_scale", self.ui_scale.to_string());
         kv("general.smooth_text", self.smooth_text.to_string());
         kv("general.smart_panels", self.smart_panels.to_string());
+        kv("general.tools_on_bar", self.tools_on_bar.to_string());
         kv("general.undo_steps", self.undo_steps.to_string());
         kv("general.autosave_min", self.autosave_min.to_string());
         for r in &self.recent {
@@ -1024,7 +1060,8 @@ impl Prefs {
             kv("voice.channel", format!("{c}|{id}"));
         }
         kv("voice.model", self.speech_model.clone());
-        kv("keys.layout", "2".into());
+        kv("keys.layout", KEY_LAYOUT.to_string());
+        kv("keys.common", self.common_key.map(key_name).unwrap_or_else(|| "None".into()));
         for (cmd, combos) in &self.keys.binds {
             let list: Vec<String> = combos.iter().map(|c| c.file_label()).collect();
             kv(&format!("keys.{}", info(*cmd).id), list.join(", "));
@@ -1075,12 +1112,41 @@ mod tests {
         }
     }
 
+    /// Layout 3: Q W E R T / A S D F G H / 1 2 3 4; settings from an older layout
+    /// get the new keys for what moved, and keep their other choices.
+    #[test]
+    fn the_qwert_layout_and_its_move_from_before() {
+        let km = Keymap::default();
+        let key = |c: Cmd| km.hint(c);
+        for (c, k) in [
+            (Cmd::ToolSelect, "Q"), (Cmd::ToolSlip, "W"), (Cmd::ToolSocial, "E"), (Cmd::ToolRazor, "R"), (Cmd::ToolDuck, "T"),
+            (Cmd::ToolArea, "A"), (Cmd::ToolSpeed, "S"), (Cmd::ToolKeyframe, "D"), (Cmd::ToolCrop, "F"), (Cmd::AddMarker, "G"), (Cmd::ToolHighlight, "H"),
+            (Cmd::QuietTimes, "1"), (Cmd::Transcribe, "2"), (Cmd::SwitchSubject, "3"), (Cmd::Finish, "4"),
+        ] {
+            assert_eq!(key(c), k, "{}", info(c).id);
+        }
+        assert_eq!(key(Cmd::Split), "", "split at the playhead is R twice");
+        // Layout 2 settings: the moved keys come back to the new ones, the rest stays.
+        let old = Prefs::from_text("keys.layout = 2\nkeys.tool_select = A\nkeys.quiet_times = Q\nkeys.mute = Ctrl+M\n");
+        assert_eq!(old.keys.hint(Cmd::ToolSelect), "Q");
+        assert_eq!(old.keys.hint(Cmd::QuietTimes), "1");
+        assert_eq!(old.keys.hint(Cmd::Mute), "Ctrl+M");
+        // Saved as layout 3, read back as it is; the common key too.
+        let mut p = Prefs::from_text("keys.layout = 3\nkeys.tool_select = A\n");
+        assert_eq!(p.keys.hint(Cmd::ToolSelect), "A");
+        p.common_key = Some(Key::F(13));
+        let back = Prefs::from_text(&p.to_text());
+        assert_eq!(back.keys.hint(Cmd::ToolSelect), "A");
+        assert_eq!(back.common_key, Some(Key::F(13)));
+        assert_eq!(Prefs::from_text("keys.common = Q\n").common_key, None, "only the offered keys");
+    }
+
     #[test]
     fn shortcuts_are_found_by_action_or_key() {
         let km = Keymap::default();
         let found = |q: &str| -> Vec<&str> { CMDS.iter().filter(|ci| key_search(q, ci, km.combos(ci.cmd))).map(|ci| ci.id).collect() };
-        // The D key with any modifier (Ctrl+D duplicates), not Delete or Down.
-        assert_eq!(found(":d"), vec!["duplicate"]);
+        // The D key with any modifier (Ctrl+D duplicates, D the Keyframe tool), not Delete or Down.
+        assert_eq!(found(":d"), vec!["duplicate", "tool_keyframe"]);
         assert!(found(":down").contains(&"prev_edge") && found(":down").contains(&"prev_marker"));
         assert_eq!(found(":ctrl+down"), vec!["prev_marker"], "one exact combo");
         assert!(found("down arrow").contains(&"prev_edge"), "what people call it");

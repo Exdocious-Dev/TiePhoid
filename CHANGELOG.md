@@ -4,6 +4,12 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** the common tools are on the timeline bar beside the time (Select, Razor, Slip, Cut area, Volume, Highlight, Social, Speed, Keyframe, Crop), then Transcribe, Delete (Shift-click: ripple delete), Link / Unlink and Markers. The Tools panel is hidden (View > Tools brings it back) and holds the less used actions.
+- **Changed:** new keys: Q Select, W Slip, E Social, R Razor (R twice: split at the playhead), T Volume, A Cut area, S Speed, D Keyframe, F Crop, G Marker, H Highlight, 1 Quiet times, 2 Transcribe, 3 Switch subject, 4 Finish. Esc always goes back to Select. Settings from before get the new keys; your other choices stay.
+- **Changed:** Razor, Cut area, Highlight, Social and Keyframe go back to Select once used.
+- **Changed:** tips show the name with the key on the right and a few short lines under it.
+- **Added:** Preferences > Keyboard > Common key: a key (or a pen or macro-pad button) that works as Shift while held.
+- **Changed:** the timeline's lane and follow / loop switches are in a Show menu at the top right of the timeline (hover to open, click to keep it open); clicks on the menu never reach what is under it.
 - **Added:** a Linux download, `tiephoid-<version>-linux-x86_64.tar.gz`: unpack and run `./start-tiephoid.sh`, which first checks that this Linux can run Tiephoid (glibc version, musl, NixOS, a desktop) and says what to do if not. README-LINUX.txt inside explains the rest.
 - **Changed:** a new flat look: no outlines around fields and buttons; buttons are plain fills, and hovering shows a faint green wash. Toggles and picked choices are grey with a touch of green and a tab-style line under them (green to orange in the field you're working in, grey elsewhere); options that are off have a touch of orange.
 - **Changed:** every final action button (Import, Transcribe speech, Find quiet times, ...) looks the same, a plain grey button; the Library's view toggle matches Import, its search box is lighter, and Favourites is a checkbox under it.

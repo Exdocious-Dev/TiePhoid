@@ -55,56 +55,45 @@ impl Tool {
             Tool::Crop => "Crop / position",
         }
     }
-    /// The short name under its icon.
-    pub fn short(self) -> &'static str {
-        match self {
-            Tool::Select => "Select",
-            Tool::Razor => "Razor",
-            Tool::Ripple => "Ripple",
-            Tool::Slip => "Slip",
-            Tool::Area => "Cut area",
-            Tool::Suggest => "Suggest",
-            Tool::Duck => "Volume",
-            Tool::Highlight => "Highlight",
-            Tool::Shot => "Social",
-            Tool::Speed => "Speed",
-            Tool::Keyframe => "Keyframe",
-            Tool::Crop => "Crop",
-        }
-    }
-    /// What it does, for its tooltip.
+    /// What it does, for its tooltip: short lines under its name (the key is
+    /// shown beside the name).
     pub fn help(self) -> &'static str {
         match self {
-            Tool::Select => "Select, move and trim clips. Drag empty space to box-select; Ctrl adds to the selection.",
-            Tool::Razor => "Click a clip to split it there (the linked clips too). Shift: no snapping.",
-            Tool::Ripple => "Press anywhere on a clip and drag: its end moves and everything after it follows. Alt+drag picks the nearer edge instead.",
-            Tool::Slip => "Drag inside a clip to change which part of the footage plays, without moving it.",
-            Tool::Area => "Drag across the timeline to flag an area to cut. It's left out when playing and exporting; Finish cuts it for good.",
-            Tool::Suggest => "Drag across the timeline to suggest a cut (open: nothing changes until someone closes its flag).",
-            Tool::Duck => "Drag across an audio channel for a volume zone there (-12 dB to start; drag its middle up to +12 dB); click for a level point.",
-            Tool::Highlight => "Drag across the timeline to highlight that stretch (kept for previews and replays; it shows in the Media Library).",
-            Tool::Shot => "Drag across the timeline to mark a Social (blue strip): a range for Shorts / Reels / vertical export. Vertical / Zoom tracking writes blue keys used only when you export that Social.",
-            Tool::Speed => "Drag across a clip for a speed ramp there; click a clip for one around that moment, or click its ramp's line to add a point. Drag the points and the middles; Alt+click a point for its exact moment and speed in the Inspector.",
-            Tool::Keyframe => "Click a clip to keyframe its picture as it is at that moment (position, size, crop, turn, opacity), then change it with the Crop tool or the Inspector. Click a keyframe's diamond to go there; Alt+click removes it (orange or blue). To clear all Vertical / Zoom (blue) keys: right-click the clip or use Subject > Clear framing keys.",
-            Tool::Crop => "On the program preview, the selected clip: drag inside to move it, a corner to resize (Shift: free shape), a side to crop it, Alt+drag to turn it. A keyframed clip changes its keyframe at the playhead. On the timeline it selects like Select.",
+            Tool::Select => "Select, move and trim clips\nDrag empty space to box-select\nCtrl adds to the selection · Alt+edge ripples",
+            Tool::Razor => "Split clip at mouse position\nShift to ignore snapping\nDouble press for split at playhead",
+            Tool::Ripple => "Drag a clip's end: everything after it follows\nAlt picks the nearer edge",
+            Tool::Slip => "Drag inside a clip to change which part plays\nThe clip stays where it is",
+            Tool::Area => "Drag across the timeline to flag an area to cut\nCtrl: suggest a cut instead\nShift to ignore snapping",
+            Tool::Suggest => "Drag across the timeline to suggest a cut\nNothing changes until its flag is closed",
+            Tool::Duck => "Drag across an audio channel for a volume zone\nClick for a level point\nShift to ignore snapping",
+            Tool::Highlight => "Drag across the timeline to keep a highlight\nShift to ignore snapping\nDouble press for 1 s each side of the playhead",
+            Tool::Shot => "Drag across the timeline to mark a Social\n(a range for Shorts / Reels / vertical export)\nShift to ignore snapping",
+            Tool::Speed => "Drag across a clip for a speed ramp\nClick a ramp's line to add a point\nDouble press for a speed zone at the playhead",
+            Tool::Keyframe => "Click a clip to keyframe its picture there\nClick a diamond to go there · Alt+click removes it\nDouble press to keyframe at the playhead",
+            Tool::Crop => "On the preview: drag to move, corner to resize\nSide to crop · Alt+drag to turn\nShift: free shape",
         }
+    }
+    /// Whether the tool goes back to Select once it has done its job (a cut,
+    /// a mark, a keyframe); the others stay picked for more of the same.
+    pub fn one_shot(self) -> bool {
+        matches!(self, Tool::Razor | Tool::Area | Tool::Suggest | Tool::Highlight | Tool::Shot | Tool::Keyframe)
     }
     /// The default key (before Preferences are read; tests).
     pub fn key(self) -> char {
         match self {
-            // Left hand on the keys, right hand on the mouse.
-            Tool::Select => 'a',
-            Tool::Razor => 'r',
-            Tool::Ripple => ' ',
+            // Left hand on the keys (Q W E R T / A S D F G H), right hand on the mouse.
+            Tool::Select => 'q',
             Tool::Slip => 'w',
-            Tool::Area => 'f',
-            Tool::Suggest => ' ',
-            Tool::Duck => 'v',
+            Tool::Shot => 'e',
+            Tool::Razor => 'r',
+            Tool::Duck => 't',
+            Tool::Area => 'a',
+            Tool::Speed => 's',
+            Tool::Keyframe => 'd',
+            Tool::Crop => 'f',
             Tool::Highlight => 'h',
-            Tool::Shot => 'b',
-            Tool::Speed => 'g',
-            Tool::Keyframe => 'e',
-            Tool::Crop => 'c',
+            Tool::Ripple => ' ',
+            Tool::Suggest => ' ',
         }
     }
 }
@@ -624,6 +613,8 @@ pub struct Editor {
     pub tool: Tool,
     /// Each tool's key as bound in Preferences (shown on the tool tiles).
     pub tool_keys: Vec<(Tool, String)>,
+    /// Every command's key as bound now ("" for none), for tooltips.
+    pub cmd_keys: Vec<(super::prefs::Cmd, String)>,
     pub snapping: bool,
     /// Timeline zoom in pixels per second at UI scale 1.
     pub zoom: f64,
@@ -643,6 +634,9 @@ pub struct Editor {
     pub zoom_pinned: bool,
     /// The zoom buttons are showing (the pointer went to the magnifier).
     pub zoom_open: bool,
+    /// The timeline bar's Show menu (lanes, Follow, Loop): open now, kept open by a click.
+    pub show_open: bool,
+    pub show_pinned: bool,
     /// Timeline look and wheel behaviour (Preferences).
     pub view: ViewPrefs,
     /// Undo steps kept.
@@ -1045,6 +1039,7 @@ impl Default for Editor {
             source_duration: 0.0,
             tool: Tool::Select,
             tool_keys: Vec::new(),
+            cmd_keys: Vec::new(),
             snapping: true,
             zoom: 20.0,
             scroll: 0.0,
@@ -1053,6 +1048,8 @@ impl Default for Editor {
             tl_split: None,
             zoom_pinned: false,
             zoom_open: false,
+            show_open: false,
+            show_pinned: false,
             view: ViewPrefs::default(),
             undo_limit: 200,
             hold_secs: 2.0,
@@ -1297,6 +1294,15 @@ impl Editor {
     }
 
     /// The key shown for `tool`: as bound in Preferences, else its default.
+    /// A command's key as bound now (its first one), or the default before
+    /// Preferences are read.
+    pub fn key_hint(&self, cmd: super::prefs::Cmd) -> String {
+        match self.cmd_keys.iter().find(|(c, _)| *c == cmd) {
+            Some((_, k)) => k.clone(),
+            None => super::prefs::info(cmd).defaults.first().map(|d| d.to_string()).unwrap_or_default(),
+        }
+    }
+
     pub fn tool_key(&self, tool: Tool) -> String {
         match self.tool_keys.iter().find(|(t, _)| *t == tool) {
             Some((_, k)) => k.clone(),

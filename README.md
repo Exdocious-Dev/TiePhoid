@@ -138,19 +138,21 @@ Left hand on the keys, right hand on the mouse. Every shortcut is changeable in 
 
 | Key | Tool | Does |
 |:---:|---|---|
-| **A** | Select | Move and trim · **Alt**+edge: ripple |
-| **R** | Razor | Split a clip |
+| **Q** | Select | Move and trim · **Alt**+edge: ripple |
 | **W** | Slip | Slide footage inside a clip |
-| **F** | Cut area | Flag a stretch to cut · **Ctrl**: suggest |
+| **E** | Social | Mark a stretch for Shorts / Reels / TikTok |
+| **R** | Razor | Split at the pointer · **R R**: split at the playhead |
+| **T** | Volume | Volume zone / level point |
+| **A** | Cut area | Flag a stretch to cut · **Ctrl**: suggest |
+| **S** | Speed | Speed ramp |
+| **D** | Keyframe | Picture keyframe · **D D**: at the playhead |
+| **F** | Crop / position | On the preview |
+| **G** | Marker | Marker at the playhead |
 | **H** | Highlight | Keep a stretch as a highlight |
-| **B** | Social | Mark a stretch for Shorts / Reels / TikTok |
-| **V** | Volume | Volume zone / level point |
-| **G** | Speed | Speed ramp |
-| **E** | Keyframe | Picture keyframe at the playhead |
-| **C** | Crop / position | On the preview |
-| **Q** | Quiet times | Find silence |
-| **S** | Split | Split at the playhead |
-| **T** | Switch subject | Tracking: follow the picked subject from here |
+| **1** / **2** / **3** / **4** | Quiet times / Transcribe / Switch subject / Finish | |
+| **Esc** | | Back to Select |
+
+The common tools sit on the timeline bar beside the time; less used actions are in **View > Tools**. One-shot tools (Razor, Cut area, Highlight, Social, Keyframe) go back to Select when done. **Options > Preferences > Keyboard > Common key** turns a key (or a pen / macro-pad button) into a second Shift.
 
 | Do this | To |
 |---|---|

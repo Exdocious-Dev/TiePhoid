@@ -5,6 +5,7 @@
 use super::audio::AudioState;
 use super::editor::{timecode, Clip, DragKind, Edge, Editor, Tool, TrackKind};
 use super::menu::Action;
+use super::prefs::Cmd;
 use super::panels::{db_label, PanelId, FADER_MAX_DB, ZONE_MAX_DB, ZONE_SPAN};
 use crate::gfx::{font, rgb, with_alpha, Rect};
 use crate::media::audio::PEAK_BLOCK;
@@ -285,186 +286,134 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
     // Equal-width digits: the time and the buttons after it hold still while playing.
     let tc_w = ui.text_tabular(row.x, row, &tc, th.accent_hover);
     let bs = row.h;
-    // Right side first (it keeps its place): Follow, Loop, Snap, then visibility.
-    // Narrow timelines (e.g. 420 wide): short labels; chips that still don't fit are dropped
-    // (Transcript / Preferences still toggle the same flags).
-    let mut rx = row.right();
+    // One row: the time | the tools | the edits used most || Snap, Show (the rest:
+    // less used tools and actions are in the Tools panel; lanes, Follow and Loop
+    // in the Show menu).
+    let gap = 4 * s;
+    // Right side first (it keeps its place): Show, then Snap.
+    let show_w = ui.measure("Show v") + 16 * s;
+    let show_r = Rect::new(row.right() - show_w, row.y, show_w, bs);
+    let sb = ui.behave(id("tl-show"), show_r);
+    if sb.clicked {
+        ed.show_pinned = !ed.show_pinned;
+    }
+    // The menu under the button, right-aligned with it.
+    let show_rows: [(&str, &str, u8); 6] = [
+        ("Captions lane", "The Captions lane between video and audio (also Transcript > Show on timeline)", 0),
+        ("Areas lane", "Cut areas, quiet times and suggestions above the clips", 1),
+        ("Highlights lane", "Highlights above the clips", 2),
+        ("Socials lane", "Socials (ranges for Shorts / Reels) above the clips", 3),
+        ("Follow playhead", "The timeline scrolls along while playing", 4),
+        ("Loop", "Play round again (between In and Out when they're set)", 5),
+    ];
+    let rh = ui.m.row_h;
+    let pop_w = show_rows.iter().map(|(l, _, _)| ui.measure(l)).max().unwrap_or(0) + 50 * s;
+    let pop = Rect::new(show_r.right() - pop_w, show_r.bottom() + 2 * s, pop_w, show_rows.len() as i32 * rh + 10 * s);
+    let show_zone = Rect::new(pop.x.min(show_r.x), show_r.y, pop.right().max(show_r.right()) - pop.x.min(show_r.x), pop.bottom() - show_r.y);
+    let stay = ed.show_open && show_zone.contains(ui.inp.mx, ui.inp.my) && ui.inp.inside && !ui.blocked;
+    ed.show_open = ed.show_pinned || sb.hovered || stay;
+    let show_open = ed.show_open;
+    ui.tip_named(show_r, "Show", "", "What the timeline shows: the Captions, Areas,\nHighlights and Socials lanes; Follow playhead; Loop\nClick to keep it open");
+    let open_face = crate::ui::Btn { hovered: sb.hovered || show_open, held: sb.held, clicked: false };
+    ui.button_face(show_r, ui.radius(), &open_face, true);
+    ui.text_center(show_r, "Show v", if show_open { th.text } else { th.text_dim });
+    let mut rx = show_r.x - gap;
     let left_keep = row.x + tc_w + 14 * s + 36 * s;
-    let flat = crate::ui::FLAT;
-    let fl = if row.w < 560 * s { "Follow" } else { "Follow playhead" };
-    let fw = if flat { bs } else { super::timeline_popups::chip_w(ui, fl) };
-    if rx - fw >= left_keep {
-        rx -= fw;
-        let fr = Rect::new(rx, row.y, fw, bs);
-        let hit = if flat { icon_chip(ui, id("tl-follow"), fr, Icon::Follow, ed.follow) } else { super::timeline_popups::chip(ui, id("tl-follow"), fr, fl, ed.follow) };
-        if flat {
-            ui.tip(fr, "Follow playhead: the timeline scrolls along while playing");
-        }
-        if hit {
-            ed.follow = !ed.follow;
-        }
-    }
-    let lw = if flat { bs } else { super::timeline_popups::chip_w(ui, "Loop") };
-    if rx - lw - 6 * s >= left_keep {
-        rx -= lw + 6 * s;
-        let lr = Rect::new(rx, row.y, lw, bs);
-        let hit = if flat { icon_chip(ui, id("tl-loop"), lr, Icon::Loop, ed.program.looping) } else { super::timeline_popups::chip(ui, id("tl-loop"), lr, "Loop", ed.program.looping) };
-        if flat {
-            ui.tip(lr, "Loop: play round again (between In and Out when they're set)");
-        }
-        if hit {
-            out.push(Action::ToggleLoop);
-        }
-    }
-    if rx - bs - 6 * s >= left_keep {
-        rx -= bs + 6 * s;
-        ui.tip(Rect::new(rx, row.y, bs, bs), "Snapping (N): clips, the playhead, markers and flags pull to each other's edges. Hold Shift while dragging to place freely.");
+    if rx - bs >= left_keep {
+        rx -= bs;
         let sr = Rect::new(rx, row.y, bs, bs);
-        let hit = if flat { icon_chip(ui, id("tl-snap"), sr, Icon::Magnet, ed.snapping) } else { ui.icon_button(id("tl-snap"), sr, Icon::Magnet, ed.snapping) };
-        if hit {
+        ui.tip_named(sr, "Snapping", &ed.key_hint(Cmd::ToggleSnapping), "Clips, the playhead, markers and flags pull to each other's edges\nHold Shift while dragging to place freely");
+        if icon_chip(ui, id("tl-snap"), sr, Icon::Magnet, ed.snapping) {
             ed.snapping = !ed.snapping;
         }
-    }
-    // Visibility chips (left of Snap). Placed right→left so L→R reads
-    // Captions · Areas · Highlights · Socials.
-    for (wid, label, short, tip, on) in [
-        ("tl-vis-shot", "Socials", "Soc", "Show Social strips inside the Areas bar. Off: hidden, not clickable (default on).", ed.shot_timeline),
-        ("tl-vis-hl", "Highlights", "HL", "Show highlight strips inside the Areas bar. Off: hidden, not clickable (default on).", ed.hl_timeline),
-        ("tl-vis-areas", "Areas", "Ar", "Show the Areas bar under the ruler (cut / quiet / review, and Highlights / Socials when those chips are on). Off: hidden, not clickable.", ed.area_timeline),
-        ("tl-vis-cc", "Captions", "CC", "Show the Captions lane between video and audio (same as Transcript > Show on timeline). Off: hidden, not clickable.", ed.cap_timeline),
-    ] {
-        let full_w = if flat { bs } else { super::timeline_popups::chip_w(ui, label) };
-        let short_w = if flat { bs } else { super::timeline_popups::chip_w(ui, short) };
-        let (lab, cw) = if rx - full_w - 6 * s >= left_keep {
-            (label, full_w)
-        } else if rx - short_w - 6 * s >= left_keep {
-            (short, short_w)
-        } else {
-            continue;
-        };
-        rx -= cw + 6 * s;
-        let cr = Rect::new(rx, row.y, cw, bs);
-        ui.tip(cr, &if flat { format!("{label}: {tip}") } else { tip.to_string() });
-        let icon = match wid {
-            "tl-vis-cc" => Icon::Captions,
-            "tl-vis-areas" => Icon::AreaCut,
-            "tl-vis-hl" => Icon::Star,
-            _ => Icon::Social,
-        };
-        let hit = if flat { icon_chip(ui, id(wid), cr, icon, on) } else { super::timeline_popups::chip(ui, id(wid), cr, lab, on) };
-        if hit {
-            match wid {
-                "tl-vis-cc" => ed.cap_timeline = !ed.cap_timeline,
-                "tl-vis-areas" => ed.area_timeline = !ed.area_timeline,
-                "tl-vis-hl" => ed.hl_timeline = !ed.hl_timeline,
-                _ => ed.shot_timeline = !ed.shot_timeline,
-            }
-        }
+        rx -= gap;
     }
     let seq = format!("{}x{} @ {} fps", ed.width, ed.height, crate::media::fmt_fps(ed.fps));
     let sw = ui.measure(&seq);
-    let mut left_limit = rx - 10 * s;
+    let mut left_limit = rx - 6 * s;
     if left_limit - sw - 12 * s > row.x + 640 * s {
         left_limit -= sw + 12 * s;
         ui.text_left(Rect::new(left_limit + 6 * s, row.y, sw + 6 * s, row.h), &seq, th.text_faint);
     }
-    // Left: edit buttons (those that don't fit are left out).
-    let mut x = row.x + tc_w + 14 * s;
-    let has_sel = !ed.selected.is_empty();
-    let n_markers = ed.markers.len();
-    let markers_label = if n_markers > 0 { format!("Markers ({n_markers})") } else { "Markers".to_string() };
-    let (n_quiet, _, _) = ed.quiet_counts();
-    let quiet_label = if ed.quiet.job.is_some() { "Quiet ...".to_string() } else if n_quiet > 0 { format!("Quiet ({n_quiet})") } else { "Quiet".to_string() };
-    let n_flags = ed.areas.len();
-    let finish_label = if n_flags > 0 { format!("Finish ({n_flags})") } else { "Finish".to_string() };
-    // (label, enabled, what it does)
-    // One Link / Unlink toggle: links clips from different groups, unlinks a linked group.
-    let link_state = ed.link_toggle_state(&ed.selected);
-    let link_label = if link_state == Some(false) { "Unlink" } else { "Link" };
-    let buttons: [(&str, bool, u8); 11] = [
-        ("Split", true, 0),
-        ("Delete", has_sel, 1),
-        ("Ripple Delete", has_sel, 2),
-        (link_label, link_state.is_some(), 3),
-        ("Sync", true, 5),
-        (&quiet_label, true, 6),
-        (&finish_label, n_flags > 0, 7),
-        (&markers_label, true, 8),
-        ("CC", true, 9),
-        ("Censor", true, 10),
-        ("Titles", true, 11),
-    ];
-    for (label, enabled, what) in buttons {
-        let w = if flat { bs } else { ui.measure(label) + 16 * s };
-        if x + w > left_limit {
+    // A thin divider between groups (the | of the bar).
+    let divider = |ui: &mut Ui, x: i32| ui.c.vline(x, row.y + 4 * s, row.bottom() - 4 * s, s.max(1), with_alpha(th.text_faint, 150));
+    let mut x = row.x + tc_w + 10 * s;
+    divider(ui, x);
+    x += 8 * s;
+    // The tools, most used first (those that don't fit are left out: the Tools panel has them all).
+    const BAR_TOOLS: [Tool; 10] = [Tool::Select, Tool::Razor, Tool::Slip, Tool::Area, Tool::Duck, Tool::Highlight, Tool::Shot, Tool::Speed, Tool::Keyframe, Tool::Crop];
+    for t in BAR_TOOLS {
+        if x + bs > left_limit {
             break;
         }
-        let br = Rect::new(x, row.y, w, bs);
-        let b = ui.behave(id_n("tl-tool", what as usize), br);
-        ui.tip(br, match what {
-            0 => "Split (S): cut the clips under the playhead (the selected ones, if any are there)",
-            1 => "Delete the selected clips, leaving a gap (Delete)",
-            2 => "Ripple Delete: delete the selected clips and close the gap (Shift+Delete)",
-            3 => match link_state {
-                Some(false) => "Unlink: the selected clips stop moving and cutting together (Ctrl+Shift+L)",
-                Some(true) => "Link: the selected clips move and cut together (Ctrl+L)",
-                None => "Link / Unlink: select clips from two groups to link them, or a linked clip to unlink it",
+        let tr = Rect::new(x, row.y, bs, bs);
+        ui.tip_named(tr, &format!("{} tool", t.name()), &ed.tool_key(t), t.help());
+        if icon_chip(ui, id(&format!("tl-tool-{}", t.name())), tr, super::panels::tool_icon(t), ed.tool == t) {
+            super::panels::pick_tool(ed, t, out);
+        }
+        x += bs + gap;
+    }
+    x += 4 * s;
+    if x + bs <= left_limit {
+        divider(ui, x - gap / 2 - 2 * s);
+    }
+    x += 4 * s;
+    // The edits used most.
+    let has_sel = !ed.selected.is_empty();
+    let n_markers = ed.markers.len();
+    let link_state = ed.link_toggle_state(&ed.selected);
+    let listening = ed.speech.is_some();
+    let shift = ui.inp.mods.shift;
+    for what in 0..4u8 {
+        if x + bs > left_limit {
+            break;
+        }
+        let br = Rect::new(x, row.y, bs, bs);
+        let enabled = match what {
+            1 => has_sel,
+            2 => link_state.is_some(),
+            _ => true,
+        };
+        match what {
+            0 => {
+                let pct = ed.speech.as_ref().map(|j| j.progress.load(std::sync::atomic::Ordering::Relaxed) / 10).unwrap_or(0);
+                let lines = if listening { format!("Listening: {pct}%\nPress again to stop") } else { "Captions from the channels marked CC\n(right-click a channel's name to mark it)".to_string() };
+                ui.tip_named(br, if listening { "Stop transcribing" } else { "Transcribe speech" }, &ed.key_hint(Cmd::Transcribe), &lines);
+            }
+            1 => ui.tip_named(br, if shift { "Ripple delete" } else { "Delete" }, &ed.key_hint(if shift { Cmd::RippleDelete } else { Cmd::Delete }), "Delete the selected clips (leaves a gap)\nShift-click: ripple delete (closes the gap)"),
+            2 => match link_state {
+                Some(false) => ui.tip_named(br, "Unlink", &ed.key_hint(Cmd::Unlink), "The selected clips stop moving and cutting together"),
+                Some(true) => ui.tip_named(br, "Link", &ed.key_hint(Cmd::Link), "The selected clips move and cut together"),
+                None => ui.tip_named(br, "Link / Unlink", "", "Select clips from two groups to link them,\nor a linked clip to unlink it"),
             },
-            5 => "Sync: select the video and the audio you recorded separately, then click: the audio is moved to match by its sound, and linked",
-            6 => "Quiet times (Q): find where nobody on a Voice channel is talking and flag it to cut",
-            7 => "Finish: cut every closed flag for good, dismiss open ones (one undo step)",
-            8 => "Markers: add one at the playhead, rename, remove, or jump to one",
-            9 => "CC: the Captions window: type and time captions, export .srt, burn them into exports",
-            10 => "Censor: mask foul words in the captions (\"f***\") and mute them on the CC channels (one undo step)",
-            _ => "Titles: open the Title designer to make a title (presets, your own, text and pictures, keyframed movement)",
-        });
-        ui.button_face(br, ui.radius(), &b, enabled);
-        if flat {
+            _ => ui.tip_named(br, "Markers", &ed.key_hint(Cmd::AddMarker), "Add one at the playhead, rename, remove,\nor jump to one"),
+        }
+        let hit = if what == 0 {
+            icon_chip(ui, id_n("tl-tool", 20), br, Icon::Mic, listening)
+        } else {
+            let b = ui.behave(id_n("tl-tool", 20 + what as usize), br);
+            ui.button_face(br, ui.radius(), &b, enabled);
             let icon = match what {
-                0 => Icon::Razor,
-                1 => Icon::Trash,
-                2 => Icon::Ripple,
-                3 => if link_state == Some(false) { Icon::Unlink } else { Icon::Link },
-                5 => Icon::Sync,
-                6 => Icon::Quiet,
-                7 => Icon::Flag,
-                8 => Icon::Marker,
-                9 => Icon::Captions,
-                10 => Icon::Censor,
-                _ => Icon::Title,
+                1 => if shift && has_sel { Icon::Ripple } else { Icon::Trash },
+                2 => if link_state == Some(false) { Icon::Unlink } else { Icon::Link },
+                _ => Icon::Marker,
             };
             ui.icon(br.shrink(s), icon, if !enabled { th.text_faint } else if b.hovered { th.text } else { th.text_dim });
-            // A count (quiet times, flags, markers) as a small number in the corner.
-            if let Some(n) = label.rsplit_once('(').and_then(|(_, n)| n.trim_end_matches(')').parse::<usize>().ok()) {
-                let t = n.to_string();
-                ui.text(br.right() - ui.measure(&t) - s, br.y - s, &t, th.accent_hover);
-            }
-        } else {
-            ui.text_center(br, label, if enabled { th.text } else { th.text_faint });
+            b.clicked && enabled
+        };
+        if what == 3 && n_markers > 0 {
+            let t = n_markers.to_string();
+            ui.text(br.right() - ui.measure(&t) - s, br.y - s, &t, th.accent_hover);
         }
-        if b.clicked && enabled {
+        if hit {
             match what {
-                0 => out.push(Action::Split),
-                1 => out.push(Action::Delete),
-                2 => out.push(Action::RippleDelete),
-                3 => out.push(if link_state == Some(false) { Action::Unlink } else { Action::Link }),
-                5 => out.push(Action::Sync),
-                6 => out.push(Action::OpenQuiet),
-                7 => out.push(Action::Finish),
-                8 => ed.markers_menu = Some((br.x, br.bottom() + 2 * s)),
-                9 => out.push(Action::OpenCaptions),
-                10 => out.push(Action::Notify(ed.censor())),
-                11 => out.push(Action::OpenTitleDesigner(None)),
-                _ => {}
+                0 => out.push(Action::Transcribe),
+                1 => out.push(if shift { Action::RippleDelete } else { Action::Delete }),
+                2 => out.push(if link_state == Some(false) { Action::Unlink } else { Action::Link }),
+                _ => ed.markers_menu = Some((br.x, br.bottom() + 2 * s)),
             }
         }
-        x += w + 4 * s;
-        if what == 3 || what == 7 {
-            if !flat {
-                ui.c.vline(x + 2 * s, row.y + 3 * s, row.bottom() - 3 * s, 1, th.border);
-            }
-            x += 8 * s;
-        }
+        x += bs + gap;
     }
     ui.c.hline(body.x, body.right(), body.y, 1, th.border);
 
@@ -1667,11 +1616,17 @@ Put the file back, or use Replace media."));
                 ui.c.pop_clip();
                 if !ui.inp.down[0] && ed.tool == Tool::Highlight {
                     ed.area_new = None;
-                    let msg = if b - a >= 0.2 && ed.add_highlight(a, b).is_some() { format!("Highlighted {:.1} s (in the Media Library under Highlights)", b - a) } else { "Drag across the timeline to highlight a stretch (at least 0.2 s)".to_string() };
+                    let msg = if b - a >= 0.2 && ed.add_highlight(a, b).is_some() {
+                        job_done(ed);
+                        format!("Highlighted {:.1} s (in the Media Library under Highlights)", b - a)
+                    } else {
+                        "Drag across the timeline to highlight a stretch (at least 0.2 s)".to_string()
+                    };
                     out.push(Action::Notify(msg));
                 } else if !ui.inp.down[0] && ed.tool == Tool::Shot {
                     ed.area_new = None;
                     let msg = if b - a >= 0.2 && ed.add_shot(a, b).is_some() {
+                        job_done(ed);
                         format!("Social {:.1} s — Vertical / Zoom tracking writes blue keys; export this Social to use them", b - a)
                     } else {
                         "Drag across the timeline to mark a Social (at least 0.2 s)".to_string()
@@ -1689,7 +1644,10 @@ Put the file back, or use Replace media."));
                         )));
                     } else {
                         let msg = match ed.add_area(a, b, MarkKind::Cut, "", true) {
-                            Some(_) => "Area flagged to cut: left out when playing; click its strip to keep it, Finish cuts it".to_string(),
+                            Some(_) => {
+                                job_done(ed);
+                                "Area flagged to cut: left out when playing; click its strip to keep it, Finish cuts it".to_string()
+                            }
                             None => "Drag across the timeline to mark an area or select keyframes (at least 0.2 s)".to_string(),
                         };
                         if !mods.ctrl {
@@ -1700,7 +1658,11 @@ Put the file back, or use Replace media."));
                 } else if !ui.inp.down[0] {
                     ed.area_new = None;
                     let (kind, closed) = if !suggest { (MarkKind::Cut, true) } else { (MarkKind::Review, false) };
-                    let msg = match ed.add_area(a, b, kind, "", closed) {
+                    let added = ed.add_area(a, b, kind, "", closed);
+                    if added.is_some() {
+                        job_done(ed);
+                    }
+                    let msg = match added {
                         Some(_) if closed => "Area flagged to cut: left out when playing; click its strip to keep it, Finish cuts it".to_string(),
                         Some(_) => "Suggested cut added (open: nothing is cut until its flag is closed)".to_string(),
                         None => "Drag across the timeline to mark an area (at least 0.2 s)".to_string(),
@@ -1767,6 +1729,7 @@ Put the file back, or use Replace media."));
                     ui.c.pop_clip();
                     if pressed && ed.razor_at(cid, t) {
                         out.push(Action::Notify(format!("Split at {}", ed.timecode(t))));
+                        job_done(ed);
                     }
                 }
             }
@@ -1855,6 +1818,7 @@ Put the file back, or use Replace media."));
                                 let (nx, nf) = (super::compose::keyed(&c, t), super::compose::keyed_fx(&c, t));
                                 super::compose::set_key(&mut ed.clips[ci], t, &nx, &nf, half);
                                 ed.program.position = t;
+                                job_done(ed);
                                 out.push(Action::Notify("Keyframe added: change the picture here (Crop tool on the preview, or the Inspector); it eases to the next keyframe".into()));
                             }
                         }
@@ -2063,6 +2027,42 @@ Put the file back, or use Replace media."));
         if ui.hover(lanes_all) && !ui.blocked && ui.st.cursor != Cursor::ResizeV {
             ui.st.cursor = c;
         }
+    }
+
+    // ---- the Show menu, over everything (what's under it leaves the pointer alone)
+    if show_open {
+        ui.cover_begin(show_zone);
+        ui.popup_box(pop);
+        let mut y = pop.y + 5 * s;
+        for (label, tip, k) in show_rows {
+            let cr = Rect::new(pop.x + 10 * s, y, pop.w - 20 * s, rh);
+            let mut on = match k {
+                0 => ed.cap_timeline,
+                1 => ed.area_timeline,
+                2 => ed.hl_timeline,
+                3 => ed.shot_timeline,
+                4 => ed.follow,
+                _ => ed.program.looping,
+            };
+            let key = match k {
+                4 => ed.key_hint(Cmd::ToggleFollow),
+                5 => ed.key_hint(Cmd::Loop),
+                _ => String::new(),
+            };
+            ui.tip_named(cr, label, &key, tip);
+            if ui.checkbox(id_n("tl-show-row", k as usize), cr, label, &mut on) {
+                match k {
+                    0 => ed.cap_timeline = on,
+                    1 => ed.area_timeline = on,
+                    2 => ed.hl_timeline = on,
+                    3 => ed.shot_timeline = on,
+                    4 => ed.follow = on,
+                    _ => out.push(Action::ToggleLoop),
+                }
+            }
+            y += rh;
+        }
+        ui.cover_end();
     }
 }
 
@@ -4367,6 +4367,13 @@ pub(crate) fn area_inspector(ui: &mut Ui, ed: &mut Editor, i: usize, r: Rect, kx
 
 /// A square toggle with an icon (the flat look's timeline switches): the
 /// toggles' face, the icon in its text colour.
+/// A one-shot tool (Razor, the marking tools, Keyframe) has done its job: back to Select.
+fn job_done(ed: &mut Editor) {
+    if ed.tool.one_shot() {
+        ed.tool = Tool::Select;
+    }
+}
+
 fn icon_chip(ui: &mut Ui, wid: u64, r: Rect, icon: Icon, on: bool) -> bool {
     let b = ui.press(wid, r);
     let col = ui.chip_face(r, ui.radius(), on, b.hovered);

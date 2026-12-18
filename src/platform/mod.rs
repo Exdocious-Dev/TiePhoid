@@ -110,6 +110,8 @@ pub enum Event {
     /// Horizontal: positive = scroll right.
     Wheel { delta: f32, horizontal: bool, mods: Mods },
     KeyDown { key: Key, mods: Mods },
+    /// A key let go (the "common key" held like Shift needs it).
+    KeyUp { key: Key },
     /// A typed character (keyboard layout and Shift applied), for text fields.
     Text(char),
     /// The window changed size (the next frame has the new size).

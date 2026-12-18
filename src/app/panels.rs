@@ -1532,7 +1532,7 @@ fn history(ui: &mut Ui, ed: &mut Editor, r: Rect) {
 // ---------------------------------------------------------------------------
 // Tools
 
-fn tool_icon(t: Tool) -> Icon {
+pub(crate) fn tool_icon(t: Tool) -> Icon {
     match t {
         Tool::Select => Icon::Pointer,
         Tool::Razor => Icon::Razor,
@@ -1547,6 +1547,30 @@ fn tool_icon(t: Tool) -> Icon {
         Tool::Highlight => Icon::Star,
         Tool::Shot => Icon::Social,
     }
+}
+
+/// Picks a tool (its key, its tile, its button on the timeline bar). Picking the
+/// tool already in hand does its job at the playhead and goes back to Select:
+/// Razor splits there, Highlight keeps 1 s each side, Speed adds a speed zone,
+/// Keyframe keys the clip there.
+pub(crate) fn pick_tool(ed: &mut Editor, t: Tool, out: &mut Vec<Action>) {
+    ed.area_new = None;
+    if ed.tool == t && t != Tool::Select {
+        let again = match t {
+            Tool::Razor => Some(Action::Split),
+            Tool::Highlight => Some(Action::HighlightAround),
+            Tool::Speed => Some(Action::Command(super::prefs::Cmd::SpeedZone)),
+            Tool::Keyframe => Some(Action::KeyframeHere),
+            _ => None,
+        };
+        if let Some(a) = again {
+            ed.tool = Tool::Select;
+            out.push(a);
+        }
+        return;
+    }
+    ed.tool = t;
+    out.push(Action::Notify(format!("Tool: {}", t.name())));
 }
 
 /// The cursor for a tool (the arrow with its badge); none for Select.
@@ -1648,8 +1672,43 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
     }
     let y = body.y + row * (bs + gap);
-    // Tiles only — help is on each tile's hover tip (no bottom information strip).
-    let total = y + bs - body.y + 8 * s;
+    // Actions: the jobs used less often (each a plain button; they wrap).
+    use super::prefs::Cmd;
+    let n_flags = ed.areas.len();
+    let acts: [(&str, &str, Option<Cmd>, u8); 15] = [
+        ("Captions", "Type and time captions, export .srt, burn them into exports", None, 0),
+        ("Quiet times", "Find where nobody on a Voice channel is talking and flag it to cut", Some(Cmd::QuietTimes), 1),
+        ("Finish", "Cut every closed flag for good, dismiss open ones (one undo step)", Some(Cmd::Finish), 2),
+        ("Sync", "Select the video and the audio recorded separately:\nthe audio moves to match by its sound, and is linked", None, 3),
+        ("Censor", "Mask foul words in the captions and mute them\non the CC channels (one undo step)", None, 4),
+        ("New title", "The Title designer: presets, your own, text and pictures,\nkeyframed movement", None, 5),
+        ("Cut fillers", "Cut filler words (\"um\", \"uh\") as areas", Some(Cmd::CutFillers), 6),
+        ("Music under voices", "Lower the music where someone talks", Some(Cmd::DuckUnderVoices), 7),
+        ("Mark beats", "Markers on the beats of the selected music clip", Some(Cmd::MarkBeats), 8),
+        ("Hold last frame", "Hold the selected video clip's last frame", Some(Cmd::HoldLastFrame), 9),
+        ("Match colours", "Match the selected clip's colours to the clip before", Some(Cmd::MatchColours), 10),
+        ("Reframe vertical", "Reframe the selected clip for vertical, following the subject", Some(Cmd::ReframeVertical), 11),
+        ("Adjustment layer", "A layer whose look grades every clip under it", Some(Cmd::AdjustmentLayer), 12),
+        ("Make multicam", "A multicam from the selected clips (one per camera)", Some(Cmd::MakeMulticam), 13),
+        ("Save as template", "Save the selected clips as an intro / outro template", Some(Cmd::SaveTemplate), 14),
+    ];
+    let ah = ui.m.row_h;
+    let head_y = y + bs + 12 * s;
+    let mut act_places: Vec<Rect> = Vec::new();
+    {
+        let (mut ax, mut ay) = (body.x, head_y + 20 * s);
+        for (label, _, _, _) in acts.iter() {
+            let w = ui.measure(label) + 16 * s;
+            if ax > body.x && ax + w > body.right() - 6 * s {
+                ax = body.x;
+                ay += ah + 5 * s;
+            }
+            act_places.push(Rect::new(ax, ay, w, ah));
+            ax += w + 5 * s;
+        }
+    }
+    let acts_bottom = act_places.last().map(|r| r.bottom()).unwrap_or(head_y);
+    let total = acts_bottom - body.y + 8 * s;
     let mut ts = ed.tools_scroll;
     ui.vscroll(id("tools-bar"), body, &mut ts, total, bs + gap);
     ed.tools_scroll = ts;
@@ -1665,17 +1724,41 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
         let tool = t;
         let key = ed.tool_key(tool);
-        let label = if crate::ui::FLAT { "" } else { tool.short() };
-        let (clicked, _hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), label, &key, ed.tool == tool, accent);
+        // Symbol only (the name and key are in its tip).
+        let (clicked, _hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), "", "", ed.tool == tool, accent);
         if clicked {
-            ed.tool = tool;
+            pick_tool(ed, tool, out);
         }
-        let tip = if key.is_empty() {
-            format!("{} — {}", tool.name(), tool.help())
-        } else {
-            format!("{} ({key}) — {}", tool.name(), tool.help())
-        };
-        ui.tip(br, &tip);
+        ui.tip_named(br, &format!("{} tool", tool.name()), &key, tool.help());
+    }
+    let hy = head_y + dy;
+    if hy + 18 * s > body.y && hy < body.bottom() {
+        ui.text_left(Rect::new(body.x, hy, body.w, 18 * s), "Actions", th.text_faint);
+    }
+    for (i, (label, tip, cmd, what)) in acts.iter().enumerate() {
+        let ar = act_places[i];
+        let ar = Rect::new(ar.x, ar.y + dy, ar.w, ar.h);
+        if ar.bottom() < body.y || ar.y > body.bottom() {
+            continue;
+        }
+        let key = cmd.map(|c| ed.key_hint(c)).unwrap_or_default();
+        ui.tip_named(ar, label, &key, tip);
+        let enabled = *what != 2 || n_flags > 0;
+        let b = ui.behave(id_n("tools-act", *what as usize), ar);
+        ui.button_face(ar, ui.radius(), &b, enabled);
+        ui.text_center(ar, label, if enabled { th.text } else { th.text_faint });
+        if b.clicked && enabled {
+            out.push(match (what, cmd) {
+                (0, _) => Action::OpenCaptions,
+                (1, _) => Action::OpenQuiet,
+                (2, _) => Action::Finish,
+                (3, _) => Action::Sync,
+                (4, _) => Action::Notify(ed.censor()),
+                (5, _) => Action::OpenTitleDesigner(None),
+                (_, Some(c)) => Action::Command(*c),
+                _ => continue,
+            });
+        }
     }
     ui.c.pop_clip();
     if total > body.h {

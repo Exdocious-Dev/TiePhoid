@@ -766,6 +766,23 @@ impl PrefsDialog {
         let note = "Click a shortcut: x removes it, clicking it again changes it (press the new keys). + adds one. Red = used twice.";
         ui.text_left(Rect::new(r.x, *y, r.w, 18 * s), note, th.text_faint);
         *y += 22 * s;
+        // The common key: held, it works as Shift with every click and key (a pen's
+        // button, a macro pad key, or a key the other hand reaches easily).
+        {
+            use crate::app::prefs::{key_label, COMMON_KEYS};
+            let mut labels: Vec<String> = vec!["None (Shift only)".into()];
+            labels.extend(COMMON_KEYS.iter().map(|k| key_label(*k)));
+            let opts: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
+            let mut v = self.draft.common_key.and_then(|k| COMMON_KEYS.iter().position(|c| *c == k)).map(|i| i + 1).unwrap_or(0) as u8;
+            let users = self.draft.common_key.map(|k| self.draft.keys.users(&Combo::new(k, Default::default()), None)).unwrap_or_default();
+            let desc = match users.first() {
+                Some(c) => format!("Held, it works as Shift (Shift-click, Shift+key). It no longer runs {}", info(*c).label),
+                None => "Held, it works as Shift with every click and key: set a pen button or a macro pad key to it".to_string(),
+            };
+            if choice(ui, r, y, "Common key", &desc, "p-common-key", &opts, &mut v) {
+                self.draft.common_key = if v == 0 { None } else { COMMON_KEYS.get(v as usize - 1).copied() };
+            }
+        }
         let sr = Rect::new(r.x, *y, (r.w - 10 * s).min(360 * s), 24 * s);
         self.search.ui(ui, sr, "Search actions or keys (:d = the D key, down, page down)");
         *y += 30 * s;

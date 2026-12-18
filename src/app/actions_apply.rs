@@ -690,6 +690,43 @@ impl Tiephoid {
                     self.raise_popup(POP_QUIET);
                 }
             }
+            Action::Command(cmd) => {
+                let mut more = Vec::new();
+                self.run_command(cmd, &mut more);
+                for m in more {
+                    self.apply(m);
+                }
+            }
+            Action::Transcribe => {
+                let ed = &mut self.editor;
+                if let Some(j) = &ed.speech {
+                    j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.status = "Stopping the transcription".into();
+                } else {
+                    self.status = match ed.start_speech() {
+                        Ok(m) | Err(m) => m,
+                    };
+                }
+            }
+            Action::KeyframeHere => {
+                use crate::app::editor::TrackKind;
+                let ed = &mut self.editor;
+                let t = ed.program.position;
+                let under = |c: &crate::app::editor::Clip| c.kind == TrackKind::Video && c.start <= t && t < c.end();
+                let pick = ed.clips.iter().position(|c| under(c) && ed.selected.contains(&c.id)).or_else(|| ed.clips.iter().enumerate().filter(|(_, c)| under(c)).min_by_key(|(_, c)| c.track).map(|(i, _)| i));
+                self.status = match pick {
+                    Some(ci) => {
+                        let c = ed.clips[ci].clone();
+                        let t = ed.snap_frame(t).clamp(c.start, c.end());
+                        let half = 0.5 / ed.fps.max(1.0);
+                        ed.record_edit("Add keyframe");
+                        let (nx, nf) = (super::compose::keyed(&c, t), super::compose::keyed_fx(&c, t));
+                        super::compose::set_key(&mut ed.clips[ci], t, &nx, &nf, half);
+                        "Keyframe added at the playhead: change the picture here (Crop tool on the preview, or the Inspector)".into()
+                    }
+                    None => "Put the playhead over a video clip to keyframe it".into(),
+                };
+            }
             Action::Finish => {
                 self.menu.close();
                 self.finish_dlg = Some([true, true]);

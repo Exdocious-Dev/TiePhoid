@@ -153,6 +153,10 @@ pub struct Tiephoid {
     export_since: Option<std::time::Instant>,
     /// A tooltip is waiting to show (keep drawing frames).
     tip_wait: bool,
+    /// The common key (Preferences > Keyboard) is held: it works as Shift.
+    common_held: bool,
+    /// Shift itself, as the last event had it (the common key adds to it).
+    real_shift: bool,
     /// The window is full screen (follows `editor.fullscreen`), and since when.
     fullscreen_window: bool,
     fullscreen_since: std::time::Instant,
@@ -259,6 +263,8 @@ impl Tiephoid {
             export_bg: None,
             export_since: None,
             tip_wait: false,
+            common_held: false,
+            real_shift: false,
             fullscreen_window: false,
             fullscreen_since: std::time::Instant::now(),
             sound_preview: None,
@@ -422,6 +428,14 @@ impl Tiephoid {
                 }
             }
         }
+        // The tools are on the timeline bar now: the layout from before hides the
+        // Tools panel once (View > Tools brings it back).
+        if startup && !cfg!(test) && !p.tools_on_bar {
+            self.dock.hide(PanelId::Tools);
+            dock::remember_last(&self.dock);
+            self.prefs.tools_on_bar = true;
+            self.save_prefs();
+        }
         // The tool tiles show the keys as bound now.
         self.editor.tool_keys = [
             (Tool::Select, Cmd::ToolSelect),
@@ -440,6 +454,7 @@ impl Tiephoid {
         .into_iter()
         .map(|(t, c)| (t, p.keys.hint(c)))
         .collect();
+        self.editor.cmd_keys = prefs::CMDS.iter().map(|i| (i.cmd, p.keys.hint(i.cmd))).collect();
         crate::platform::audio_out::set_device(&p.audio_device);
         crate::ui::theme::set(&p.theme);
         office::set_root(&p.offices_dir);
@@ -579,9 +594,16 @@ impl Tiephoid {
             let (tr, d) = me.transport();
             Editor::step(tr, frames, fps, d);
         };
-        let tool = |me: &mut Self, t: Tool| {
-            me.editor.tool = t;
-            me.status = format!("Tool: {}", t.name());
+        let tool = |me: &mut Self, actions: &mut Vec<Action>, t: Tool| {
+            // (Pressed again: the tool's job at the playhead, back to Select.)
+            let mut more = Vec::new();
+            panels::pick_tool(&mut me.editor, t, &mut more);
+            for a in more {
+                match a {
+                    Action::Notify(m) => me.status = m,
+                    a => actions.push(a),
+                }
+            }
         };
         match cmd {
             Cmd::PlayPause => {
@@ -641,25 +663,27 @@ impl Tiephoid {
             Cmd::Link => actions.push(Action::Link),
             Cmd::Unlink => actions.push(Action::Unlink),
             Cmd::AddMarker => actions.push(Action::AddMarker),
-            Cmd::ToolSelect => tool(self, Tool::Select),
-            Cmd::ToolRazor => tool(self, Tool::Razor),
+            Cmd::ToolSelect => tool(self, actions, Tool::Select),
+            Cmd::ToolRazor => tool(self, actions, Tool::Razor),
             // (The Ripple trim and Suggest tools are gone: Alt+drag ripples, Ctrl+Cut area suggests.)
-            Cmd::ToolRipple => tool(self, Tool::Select),
-            Cmd::ToolSlip => tool(self, Tool::Slip),
-            Cmd::ToolDuck => tool(self, Tool::Duck),
-            Cmd::ToolHighlight => tool(self, Tool::Highlight),
-            Cmd::ToolSocial => tool(self, Tool::Shot),
+            Cmd::ToolRipple => tool(self, actions, Tool::Select),
+            Cmd::ToolSlip => tool(self, actions, Tool::Slip),
+            Cmd::ToolDuck => tool(self, actions, Tool::Duck),
+            Cmd::ToolHighlight => tool(self, actions, Tool::Highlight),
+            Cmd::ToolSocial => tool(self, actions, Tool::Shot),
             Cmd::Highlight => actions.push(Action::HighlightAround),
             Cmd::Fullscreen => {
                 let src = self.focused_is_source();
                 self.editor.fullscreen = if self.editor.fullscreen.is_some() { None } else { Some(!src) };
             }
-            Cmd::ToolArea => tool(self, Tool::Area),
-            Cmd::ToolSuggest => tool(self, Tool::Area),
-            Cmd::ToolSpeed => tool(self, Tool::Speed),
-            Cmd::ToolKeyframe => tool(self, Tool::Keyframe),
-            Cmd::ToolCrop => tool(self, Tool::Crop),
+            Cmd::ToolArea => tool(self, actions, Tool::Area),
+            Cmd::ToolSuggest => tool(self, actions, Tool::Area),
+            Cmd::ToolSpeed => tool(self, actions, Tool::Speed),
+            Cmd::ToolKeyframe => tool(self, actions, Tool::Keyframe),
+            Cmd::ToolCrop => tool(self, actions, Tool::Crop),
             Cmd::QuietTimes => actions.push(Action::OpenQuiet),
+            Cmd::Transcribe => actions.push(Action::Transcribe),
+            Cmd::Finish => actions.push(Action::Finish),
             Cmd::CutFillers => self.status = self.editor.cut_fillers_msg(),
             Cmd::DuckUnderVoices => self.status = self.editor.duck_under_voices(),
             Cmd::SaveTemplate => actions.push(Action::SaveTemplate),
@@ -1129,6 +1153,12 @@ impl Tiephoid {
                     self.tpl_prompt = None;
                 }
                 continue; // the name box reads its own keys
+            }
+            // Esc always puts the Select tool back in hand (besides closing what it closes).
+            if k == Key::Escape && self.editor.tool != Tool::Select {
+                self.editor.tool = Tool::Select;
+                self.editor.area_new = None;
+                self.status = "Select tool".into();
             }
             if k == Key::Escape && self.editor.color_picker.is_some() {
                 self.editor.color_picker = None;
@@ -2694,6 +2724,52 @@ impl Tiephoid {
     }
 }
 
+/// The common key (Preferences > Keyboard): held, it is Shift for every
+/// click and key; its own press and release go no further (it types as
+/// usual in a text box). None: the event is used up.
+fn common_key_event(app: &mut Tiephoid, e: Event) -> Option<Event> {
+    let ck = app.prefs.common_key;
+    let held = app.common_held;
+    match e {
+        Event::KeyDown { key, mods } if ck == Some(key) && !app.ui.caret_shown => {
+            app.common_held = true;
+            app.real_shift = mods.shift;
+            app.input.mods.shift = true;
+            None
+        }
+        Event::KeyUp { key } if ck == Some(key) => {
+            app.common_held = false;
+            app.input.mods.shift = app.real_shift;
+            (!held).then_some(e)
+        }
+        Event::FocusLost => {
+            app.common_held = false;
+            Some(e)
+        }
+        Event::KeyDown { key, mut mods } => {
+            app.real_shift = mods.shift;
+            mods.shift |= held;
+            Some(Event::KeyDown { key, mods })
+        }
+        Event::MouseDown { button, x, y, mut mods } => {
+            app.real_shift = mods.shift;
+            mods.shift |= held;
+            Some(Event::MouseDown { button, x, y, mods })
+        }
+        Event::Wheel { delta, horizontal, mut mods } => {
+            app.real_shift = mods.shift;
+            mods.shift |= held;
+            Some(Event::Wheel { delta, horizontal, mods })
+        }
+        Event::Mods(mut m) => {
+            app.real_shift = m.shift;
+            m.shift |= held;
+            Some(Event::Mods(m))
+        }
+        e => Some(e),
+    }
+}
+
 /// An input event into an `Input` (shared by the main window and popups).
 fn feed_input(inp: &mut Input, e: &Event) {
     match *e {
@@ -3335,6 +3411,7 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> bool {
 
 impl App for Tiephoid {
     fn on_event(&mut self, e: Event) -> bool {
+        let Some(e) = common_key_event(self, e) else { return true };
         match e {
             Event::MouseMove { x, y } => {
                 self.input.mx = x;
@@ -3375,6 +3452,7 @@ impl App for Tiephoid {
                 self.input.mods = mods;
             }
             Event::Text(c) => self.input.text.push(c),
+            Event::KeyUp { .. } => {}
             Event::Resize => {}
             Event::MouseLeave => {
                 if !self.input.down.iter().any(|d| *d) {
@@ -3896,6 +3974,11 @@ mod tests {
         }
         app.editor.zoom = 6.0;
         app.editor.zoom_pinned = std::env::var("TIEPHOID_SHOT_PIN").is_ok();
+        // TIEPHOID_SHOT_SHOW=1: the timeline's Show menu open; TIEPHOID_SHOT_TOOLS=1: the Tools panel shown.
+        app.editor.show_pinned = std::env::var("TIEPHOID_SHOT_SHOW").is_ok();
+        if std::env::var("TIEPHOID_SHOT_TOOLS").is_ok() {
+            app.dock.show(PanelId::Tools);
+        }
         app.on_event(Event::Resize);
         let mut c = Canvas::new(1440, 860);
         let t0 = std::time::Instant::now();
