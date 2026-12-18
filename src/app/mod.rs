@@ -3435,8 +3435,9 @@ impl App for Tiephoid {
                 self.input.mods = mods;
                 self.input.button_event(button, true, x, y);
             }
-            Event::FilesDropped { paths, x, y } => {
-                // A project dropped on the window opens; media is imported.
+            Event::FilesDropped { paths, .. } => {
+                // A project dropped on the window opens; media only goes into the
+                // Media Library (never straight onto the timeline: drag it from there).
                 let (projects, media): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| browser::is_project(p));
                 if let Some(p) = projects.first() {
                     self.guard(project_ops::Then::OpenPath(p.clone()));
@@ -3447,7 +3448,7 @@ impl App for Tiephoid {
                     return true;
                 }
                 if !media.is_empty() {
-                    self.import_paths(&media, Some((x, y)));
+                    self.import_paths(&media, None);
                     self.ask_library(&media);
                 }
             }
@@ -4862,6 +4863,49 @@ mod tests {
             assert_eq!(matches!(out.window, Some(crate::platform::WindowCmd::Attention)), want, "{secs} s, notice {on}");
             assert!(app.export_since.is_none());
         }
+    }
+
+    /// Files dragged in from outside only go into the Media Library, wherever
+    /// they are dropped (the timeline too): nothing is placed on the timeline.
+    #[test]
+    fn files_dropped_from_outside_only_import() {
+        let mut c = Canvas::new(1440, 860);
+        let mut app = Tiephoid::new(Vec::new());
+        app.home = None;
+        app.editor.add_ask = false;
+        let dir = std::env::temp_dir().join(format!("tiephoid-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let n: u32 = 8000;
+        let mut w = Vec::new();
+        w.extend_from_slice(b"RIFF");
+        w.extend_from_slice(&(36 + n * 2).to_le_bytes());
+        w.extend_from_slice(b"WAVEfmt ");
+        w.extend_from_slice(&16u32.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&1u16.to_le_bytes());
+        w.extend_from_slice(&8000u32.to_le_bytes());
+        w.extend_from_slice(&16000u32.to_le_bytes());
+        w.extend_from_slice(&2u16.to_le_bytes());
+        w.extend_from_slice(&16u16.to_le_bytes());
+        w.extend_from_slice(b"data");
+        w.extend_from_slice(&(n * 2).to_le_bytes());
+        w.resize(w.len() + n as usize * 2, 0);
+        let f = dir.join("dropped.wav");
+        std::fs::write(&f, &w).unwrap();
+        app.frame(&mut c);
+        // Dropped over the timeline (low in the window).
+        app.on_event(Event::FilesDropped { paths: vec![f.clone()], x: 600, y: 720 });
+        let t = std::time::Instant::now();
+        while app.import_job.is_some() && t.elapsed().as_secs() < 30 {
+            app.update_audio();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        for _ in 0..3 {
+            app.frame(&mut c);
+        }
+        assert!(app.editor.media.iter().any(|m| m.info.file_name() == "dropped.wav"), "in the Media Library");
+        assert!(app.editor.clips.is_empty(), "nothing put on the timeline");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A folder imports in the background: the window carries on, the

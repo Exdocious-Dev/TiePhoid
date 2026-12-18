@@ -736,7 +736,8 @@ pub struct Editor {
     pub follow: bool,
     /// Copied clips (whole linked groups).
     pub clipboard: Vec<Copied>,
-    /// Files dropped onto the window this frame: (media ids, x, y).
+    /// Library files dropped on the timeline this frame: (media ids, x, y).
+    /// (Files dragged in from outside only go into the Media Library.)
     pub dropped: Option<(Vec<u64>, i32, i32)>,
     pub history: Vec<String>,
     undo: Vec<Snapshot>,
