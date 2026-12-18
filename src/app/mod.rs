@@ -3213,10 +3213,10 @@ fn draw_color_picker(ui: &mut Ui, ed: &mut Editor) -> bool {
 /// Returns true when the dialog should close.
 /// The project's support (donation) page, opened by Help > About > Support
 /// Tiephoid. License condition: this button and link stay in every copy and
-/// changed version, reached the same way. (Placeholder until the page exists.)
-/// The support website, once there is one ("" until then: the support page
-/// that comes with the program, SUPPORT.md, is shown instead).
-pub const SUPPORT_URL: &str = "";
+/// changed version, reached the same way.
+/// The support page: SUPPORT.md on GitHub for now (the ways to support are
+/// kept up to date there). "" would show the copy built into the program.
+pub const SUPPORT_URL: &str = "https://github.com/Exdocious-Dev/TiePhoid/blob/main/SUPPORT.md";
 
 /// The support page as a small web page: SUPPORT.md (built into the program).
 pub fn support_page_html() -> String {
@@ -4261,9 +4261,11 @@ mod tests {
         assert!(!app.editor.markers.iter().any(|m| m.name.ends_with("Big opening")));
     }
 
-    /// The support page comes with the program (until the website): SUPPORT.md as HTML.
+    /// Both Support buttons open SUPPORT.md on GitHub; the copy built into the
+    /// program (SUPPORT.md as HTML) stays for when there is no link.
     #[test]
     fn the_support_page_comes_with_the_program() {
+        assert!(SUPPORT_URL.starts_with("https://github.com/Exdocious-Dev/TiePhoid/") && SUPPORT_URL.ends_with("SUPPORT.md"));
         let h = support_page_html();
         assert!(h.contains("<h1>Supporting Tiephoid</h1>"));
         assert!(h.contains("<b>") && !h.contains("**"));
