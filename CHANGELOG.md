@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Fixed:** the Finish the edit dialog took no clicks (what was under it got them), so it could not be closed. Every dialog and popup now takes its own clicks while open, and keys no longer reach the timeline under Finish.
 - **Changed:** version 1.0, shown as v1.0 beside the name.
 - **Changed:** the README pictures show a new example edit (CC0 footage and music), each split down the middle: Neon Dark on the left, Neon Light on the right. The roadmap lists the bigger plans after 1.0.
 - **Added:** every **?** opens a how-to: what the section is for, how to use it, and everyday examples.

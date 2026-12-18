@@ -7,7 +7,7 @@ use super::*;
 type Setup = Box<dyn Fn(&mut Tiephoid)>;
 
 /// Every state of the window the UI tests look at.
-pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots"];
+pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "finish", "about", "help", "recent-list", "workspace-name"];
 
 /// Closes whatever an earlier state opened.
 pub(super) fn clear(app: &mut Tiephoid) {
@@ -25,6 +25,11 @@ pub(super) fn clear(app: &mut Tiephoid) {
     app.team_dialog = None;
     app.lib_prompt = None;
     app.ask = None;
+    app.finish_dlg = None;
+    app.modal = None;
+    app.ui.help = None;
+    app.list_window = None;
+    app.ws_prompt = None;
 }
 
 /// The ways to set up one of `STATES`.
@@ -266,6 +271,11 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
             app.team.others = Vec::new();
             app.team_dialog = Some(team_dialog::TeamDialog::default());
         })),
+        "finish" => variants.push(Box::new(|app: &mut Tiephoid| app.finish_dlg = Some([true, true]))),
+        "about" => variants.push(Box::new(|app: &mut Tiephoid| app.modal = Some(Modal::About))),
+        "help" => variants.push(Box::new(|app: &mut Tiephoid| app.ui.help = Some("Auto transitions".into()))),
+        "recent-list" => variants.push(Box::new(|app: &mut Tiephoid| app.list_window = Some(ListWindow { kind: project_ops::ListKind::Recent, scroll: 0 }))),
+        "workspace-name" => variants.push(Box::new(|app: &mut Tiephoid| app.apply(Action::SaveWorkstation))),
         "library-prompt" => variants.push(Box::new(|app: &mut Tiephoid| {
             app.lib_prompt = Some(((1..=4).map(|i| (PathBuf::from(format!("C:/Music/Theme song {i}.mp3")), i % 2 == 1)).collect(), libstore::Scope::Global, 0));
         })),
@@ -296,6 +306,47 @@ thread_local! {
 
 const W: i32 = 1440;
 const H: i32 = 860;
+
+/// Every dialog and popup takes its own clicks while it is open: a real
+/// press on its red x closes it (nothing under it gets the click first), and
+/// the project is untouched.
+#[test]
+fn every_dialog_closes_with_its_x() {
+    SEALED.set(true);
+    type Open = fn(&Tiephoid) -> bool;
+    let cases: [(&str, &str, Open); 15] = [
+        ("finish", "fin-x", |a| a.finish_dlg.is_some()),
+        ("about", "modal-x", |a| a.modal.is_some()),
+        ("help", "help-x", |a| a.ui.help.is_some()),
+        ("recent-list", "list-x", |a| a.list_window.is_some()),
+        ("workspace-name", "ws-x", |a| a.ws_prompt.is_some()),
+        ("save-conflict", "ask-x", |a| a.ask.is_some()),
+        ("library-prompt", "libq-x", |a| a.lib_prompt.is_some()),
+        ("prefs", "pref-x", |a| a.prefs_dialog.is_some()),
+        ("export", "exp-x", |a| a.export_dialog.is_some()),
+        ("picker-128", "pick-x", |a| a.editor.pending_add.is_some()),
+        ("quiet", "quiet-x", |a| a.quiet_win.is_some()),
+        ("captions", "cc-x", |a| a.cc_win.is_some()),
+        ("designer", "ds-x", |a| a.designer.is_some()),
+        ("install", "inst-x", |a| a.install_dialog.is_some()),
+        ("team", "team-x", |a| a.team_dialog.is_some()),
+    ];
+    for (state, x, open) in cases {
+        let setup = variants(state).into_iter().next().unwrap_or_else(|| panic!("no setup for {state}"));
+        let mut c = Canvas::new(W, H);
+        let mut app = editor_app();
+        setup(&mut app);
+        app.frame(&mut c);
+        app.frame(&mut c);
+        assert!(open(&app), "{state}: open");
+        let before = app.editor.project_text(None, true);
+        let ws = widgets(&mut app, &mut c);
+        let Some(w) = ws.iter().find(|w| w.0 == crate::ui::id(x)) else { panic!("{state}: no close box {x} to click") };
+        press(&mut app, &mut c, (w.1.x + w.1.w / 2, w.1.y + w.1.h / 2), 0);
+        assert!(!open(&app), "{state}: the x did not close it");
+        assert_eq!(app.editor.project_text(None, true), before, "{state}: a click went through to the project");
+    }
+}
 
 fn editor_app() -> Tiephoid {
     let mut app = Tiephoid::new(Vec::new());

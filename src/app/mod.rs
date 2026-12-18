@@ -1090,6 +1090,28 @@ impl Tiephoid {
         self.dock.field(self.dock.focus).active_panel() == Some(PanelId::MediaPreview)
     }
 
+    /// A dialog, menu or popup is open in the main window: what's under it
+    /// takes no clicks (every one belongs here, so none can be clicked through).
+    fn dialog_open(&self) -> bool {
+        self.menu.is_open()
+            || self.modal.is_some()
+            || self.ws_prompt.is_some()
+            || self.install_dialog.is_some()
+            || self.lib_prompt.is_some()
+            || self.team_dialog.is_some()
+            || self.finish_dlg.is_some()
+            || self.editor.lib.shelf_ui.info.is_some()
+            || self.browser.is_some()
+            || (self.export_dialog.is_some() && !self.pop_windows)
+            || (self.prefs_dialog.is_some() && !self.pop_windows)
+            || self.ask.is_some()
+            || self.list_window.is_some()
+            || self.editor.pending_add.is_some()
+            || self.editor.chan_fx.is_some()
+            || self.editor.menu_open()
+            || self.editor.color_picker.is_some()
+    }
+
     fn handle_keys(&mut self, actions: &mut Vec<Action>) {
         let keys: Vec<(Key, Mods)> = self.input.keys.clone();
         for (k, m) in keys {
@@ -1112,7 +1134,7 @@ impl Tiephoid {
                 }
                 continue;
             }
-            if self.ask.is_some() || self.list_window.is_some() {
+            if self.ask.is_some() || self.list_window.is_some() || self.finish_dlg.is_some() {
                 continue; // the dialog reads its own keys
             }
             if self.editor.pending_add.is_some() || self.editor.menu_open() || self.editor.chan_fx.is_some() {
@@ -1297,22 +1319,7 @@ impl Tiephoid {
         // Dialogs in their own windows leave the main window working (they can
         // go behind it); drawn over it, they take its input.
         let designer_popped = self.designer_popped();
-        let overlay = self.menu.is_open()
-            || self.modal.is_some()
-            || self.ws_prompt.is_some()
-            || self.install_dialog.is_some()
-            || self.lib_prompt.is_some()
-            || self.team_dialog.is_some()
-            || self.editor.lib.shelf_ui.info.is_some()
-            || self.browser.is_some()
-            || (self.export_dialog.is_some() && !self.pop_windows)
-            || (self.prefs_dialog.is_some() && !self.pop_windows)
-            || self.ask.is_some()
-            || self.list_window.is_some()
-            || self.editor.pending_add.is_some()
-            || self.editor.chan_fx.is_some()
-            || self.editor.menu_open()
-            || self.editor.color_picker.is_some();
+        let overlay = self.dialog_open();
         // Quick windows (Quiet times, Captions) close when clicked off, unless
         // pinned or something of theirs (a dropdown, a dialog) is open.
         if (self.input.pressed[0] || self.input.pressed[1]) && !overlay && self.editor.quiet_dd.is_none() && (self.designer.is_none() || designer_popped) {
@@ -1390,7 +1397,7 @@ impl Tiephoid {
         if let Some(h) = self.home.as_mut() {
             let has_project = self.project_path.is_some() || !self.editor.clips.is_empty();
             let was = ui.blocked;
-            ui.blocked = help_open || self.menu.is_open() || self.ask.is_some() || self.browser.is_some() || self.ws_prompt.is_some() || (self.prefs_dialog.is_some() && !self.pop_windows) || self.designer.is_some();
+            ui.blocked = help_open || overlay || self.designer.is_some();
             let outs = h.draw(&mut ui, ws_outer, &self.prefs.recent, has_project, self.project_path.as_deref());
             ui.blocked = was;
             for o in outs {
@@ -3681,7 +3688,7 @@ impl App for Tiephoid {
         let b = &self.bar_layout;
         // The empty part of the title bar drags the window (not while a dialog
         // or menu is open, so clicks there still close it).
-        let overlay = self.menu.is_open() || self.ask.is_some() || self.browser.is_some() || self.prefs_dialog.is_some() || self.export_dialog.is_some();
+        let overlay = self.dialog_open();
         if !overlay && y >= 0 && y < b.height && x > b.menus_end && x < b.buttons_x {
             HitArea::Caption
         } else {
