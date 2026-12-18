@@ -348,6 +348,34 @@ fn every_dialog_closes_with_its_x() {
     }
 }
 
+/// G and Shift+G both pick the Marker tool; the second press says what lands at
+/// the playhead (G a marker, Shift+G a chapter) and goes back to Select.
+#[test]
+fn g_and_shift_g_markers_and_chapters() {
+    use super::editor::{MarkerKind, Tool};
+    use super::prefs::Cmd;
+    let count = |app: &Tiephoid, k: MarkerKind| app.editor.markers.iter().filter(|m| m.kind == k).count();
+    for (first, second, chapter) in [(Cmd::ToolMarker, Cmd::ToolMarker, false), (Cmd::ToolMarker, Cmd::ToolChapter, true), (Cmd::ToolChapter, Cmd::ToolMarker, false), (Cmd::ToolChapter, Cmd::ToolChapter, true)] {
+        let mut app = editor_app();
+        app.editor.program.position = 6.0;
+        let (m0, c0) = (count(&app, MarkerKind::Editor), count(&app, MarkerKind::Chapter));
+        let mut acts = Vec::new();
+        app.run_command(first, &mut acts);
+        assert_eq!(app.editor.tool, Tool::Marker, "{first:?} picks the Marker tool");
+        app.run_command(second, &mut acts);
+        assert_eq!(app.editor.tool, Tool::Select, "{first:?} then {second:?}: back to Select");
+        for a in acts {
+            app.apply(a);
+        }
+        if chapter {
+            assert_eq!(count(&app, MarkerKind::Chapter), c0 + 2, "{first:?} {second:?}: Intro and a chapter at 6 s");
+            assert!(app.editor.name_at_playhead.is_some(), "its name box opens");
+        } else {
+            assert_eq!(count(&app, MarkerKind::Editor), m0 + 1, "{first:?} {second:?}: a marker at 6 s");
+        }
+    }
+}
+
 fn editor_app() -> Tiephoid {
     let mut app = Tiephoid::new(Vec::new());
     let a = super::editor::tests_support::add(&mut app.editor, 2, 10.0);

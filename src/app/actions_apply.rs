@@ -391,6 +391,14 @@ impl Tiephoid {
                 let added = self.editor.toggle_marker(t);
                 self.status = format!("Marker {} at {}", if added { "added" } else { "removed" }, self.editor.timecode(t));
             }
+            Action::AddChapter => {
+                let t = self.editor.program.position;
+                if let Some(i) = self.editor.add_chapter(t) {
+                    // The timeline opens its name box at the playhead.
+                    self.editor.name_at_playhead = Some(i);
+                    self.status = format!("Chapter at {}: type its name, Enter to keep it", self.editor.timecode(t));
+                }
+            }
             Action::MarkIn => {
                 let t = self.editor.program.position;
                 self.editor.set_mark_in(t);

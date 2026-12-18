@@ -4,6 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Added:** the Marker tool (G, or Shift+G): click the timeline for a marker, Shift+click for a YouTube chapter (its name box opens). With the tool in hand, G drops a marker at the playhead and Shift+G a chapter, then back to Select. Add Chapter is in the Edit menu too.
+- **Changed:** the chapters file beside an export starts with "CHAPTERS:" and uses 00:00 times, ready to paste into a YouTube description.
 - **Fixed:** the Finish the edit dialog took no clicks (what was under it got them), so it could not be closed. Every dialog and popup now takes its own clicks while open, and keys no longer reach the timeline under Finish.
 - **Changed:** version 1.0, shown as v1.0 beside the name.
 - **Changed:** the README pictures show a new example edit (CC0 footage and music), each split down the middle: Neon Dark on the left, Neon Light on the right. The roadmap lists the bigger plans after 1.0.

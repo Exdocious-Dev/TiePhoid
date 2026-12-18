@@ -556,9 +556,11 @@ impl ExportJob {
                     }
                     // Markers as YouTube chapters, when there are enough of them.
                     if let Some(c) = super::chapters::youtube_chapters(&self.markers, self.range) {
-                        let how = "YouTube chapters for this video.\nIn YouTube Studio: open the video's details and paste the lines below (from 0:00 on) into the description. YouTube shows them as chapters on the progress bar.\n\n";
+                        let how = "YouTube chapters for this video (from the chapter markers, Shift+G).\nIn YouTube Studio: open the video's details and paste the block below (CHAPTERS: and the times) into the description. YouTube shows them as chapters on the progress bar.\n\n";
                         if let Err(e) = std::fs::write(self.path.with_extension("chapters.txt"), format!("{how}{c}")) {
                             extra += &format!("; the chapters file could not be written: {e}");
+                        } else {
+                            extra += "; YouTube chapters in the .chapters.txt beside it";
                         }
                     }
                     let secs = t0.elapsed().as_secs_f64();

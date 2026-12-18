@@ -98,7 +98,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 - Title designer (layers, keyframes, shadows, presets)  
 - Captions from speech, shown on the preview (**CC**) · transcript tools · `.srt` / `.vtt` · censor  
 - Your own title categories · Quiet times profiles you name and keep  
-- Quiet times · cut areas · highlights · Finish · chapters for YouTube  
+- Quiet times · cut areas · highlights · Finish · chapters for YouTube (a paste-ready CHAPTERS: list beside each export)  
 - Export MP4 (H.264 / HEVC / AV1) · own AAC + MP4 writer · platform presets · background queue  
 
 ### Look and feel
@@ -162,7 +162,7 @@ Left hand on the keys, right hand on the mouse. Every shortcut is changeable in 
 | **S** | Razor | Split at the pointer · **S S**: split at the playhead |
 | **D** | Keyframe | Picture keyframe · **D D**: at the playhead |
 | **F** | Crop / position | On the preview |
-| **G** | Marker | Marker at the playhead |
+| **G** | Marker | Click: marker · **Shift**+click: YouTube chapter · then **G**: marker at the playhead, **Shift+G**: chapter there (**Shift+G** picks the tool too) |
 | **H** | Highlight | Keep a stretch as a highlight |
 | **1** / **2** / **3** / **4** | Quiet times / Transcribe / Switch subject / Finish | |
 | **Esc** | | Back to Select |

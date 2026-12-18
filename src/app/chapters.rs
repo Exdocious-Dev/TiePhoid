@@ -21,17 +21,18 @@ impl Editor {
     }
 }
 
-/// "m:ss", or "h:mm:ss" when the video runs an hour or more.
+/// "mm:ss", or "hh:mm:ss" when the video runs an hour or more.
 fn stamp(t: f64, long: bool) -> String {
     let s = t.max(0.0).floor() as u64;
     if long {
-        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+        format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
     } else {
-        format!("{}:{:02}", s / 60, s % 60)
+        format!("{:02}:{:02}", s / 60, s % 60)
     }
 }
 
-/// The chapter list for markers in `range` (played time), or None when
+/// The chapter list ("CHAPTERS:" then "00:00 Intro" lines, ready to paste into
+/// a YouTube description) for markers in `range` (played time), or None when
 /// YouTube wouldn't accept it (fewer than three chapters of 10 s or more).
 pub fn youtube_chapters(markers: &[(f64, String)], range: (f64, f64)) -> Option<String> {
     let (a, b) = range;
@@ -61,7 +62,7 @@ pub fn youtube_chapters(markers: &[(f64, String)], range: (f64, f64)) -> Option<
     }
     let long = len >= 3600.0;
     let lines: Vec<String> = out.iter().enumerate().map(|(i, (t, n))| format!("{} {}", stamp(*t, long), if n.is_empty() { format!("Chapter {}", i + 1) } else { n.clone() })).collect();
-    Some(lines.join("\n") + "\n")
+    Some(format!("CHAPTERS:\n{}\n", lines.join("\n")))
 }
 
 #[cfg(test)]
@@ -91,14 +92,14 @@ mod tests {
         let m = |v: &[(f64, &str)]| v.iter().map(|(t, n)| (*t, n.to_string())).collect::<Vec<_>>();
         // Intro added, a too-close marker dropped, unnamed numbered.
         let c = youtube_chapters(&m(&[(30.0, "Boss"), (35.0, "skip me"), (95.0, ""), (200.0, "End")]), (0.0, 300.0)).unwrap();
-        assert_eq!(c, "0:00 Intro\n0:30 Boss\n1:35 Chapter 3\n3:20 End\n");
+        assert_eq!(c, "CHAPTERS:\n00:00 Intro\n00:30 Boss\n01:35 Chapter 3\n03:20 End\n");
         // A marker at 0.4 s becomes 0:00; a last chapter shorter than 10 s goes.
         let c = youtube_chapters(&m(&[(0.4, "Start"), (60.0, "Mid"), (120.0, "Late"), (295.0, "Too late")]), (0.0, 300.0)).unwrap();
-        assert_eq!(c, "0:00 Start\n1:00 Mid\n2:00 Late\n");
+        assert_eq!(c, "CHAPTERS:\n00:00 Start\n01:00 Mid\n02:00 Late\n");
         // Too few: nothing.
         assert!(youtube_chapters(&m(&[(30.0, "Only")]), (0.0, 300.0)).is_none());
         // In to Out: times from the range start; hours when long.
         let c = youtube_chapters(&m(&[(100.0, "A"), (1000.0, "B"), (4000.0, "C")]), (100.0, 5000.0)).unwrap();
-        assert_eq!(c, "0:00:00 A\n0:15:00 B\n1:05:00 C\n");
+        assert_eq!(c, "CHAPTERS:\n00:00:00 A\n00:15:00 B\n01:05:00 C\n");
     }
 }

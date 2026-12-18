@@ -315,7 +315,7 @@ pub struct Btn {
 }
 
 /// The tools' icons, in the order of `Cursor::Tool`'s number (`cursor_art`).
-pub const CURSOR_ICONS: [Icon; 11] = [Icon::Razor, Icon::Ripple, Icon::Slip, Icon::AreaCut, Icon::AreaSuggest, Icon::Speaker, Icon::Gauge, Icon::Diamond, Icon::CropCorners, Icon::Star, Icon::Social];
+pub const CURSOR_ICONS: [Icon; 12] = [Icon::Razor, Icon::Ripple, Icon::Slip, Icon::AreaCut, Icon::AreaSuggest, Icon::Speaker, Icon::Gauge, Icon::Diamond, Icon::CropCorners, Icon::Star, Icon::Social, Icon::Marker];
 
 /// A tool cursor's picture: the usual arrow (its tip the hotspot, so clicks
 /// land where they always did) with the tool's icon on a dark disc at its lower

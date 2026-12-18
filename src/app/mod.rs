@@ -450,6 +450,7 @@ impl Tiephoid {
             (Tool::Speed, Cmd::ToolSpeed),
             (Tool::Keyframe, Cmd::ToolKeyframe),
             (Tool::Crop, Cmd::ToolCrop),
+            (Tool::Marker, Cmd::ToolMarker),
         ]
         .into_iter()
         .map(|(t, c)| (t, p.keys.hint(c)))
@@ -663,6 +664,7 @@ impl Tiephoid {
             Cmd::Link => actions.push(Action::Link),
             Cmd::Unlink => actions.push(Action::Unlink),
             Cmd::AddMarker => actions.push(Action::AddMarker),
+            Cmd::AddChapter => actions.push(Action::AddChapter),
             Cmd::ToolSelect => tool(self, actions, Tool::Select),
             Cmd::ToolRazor => tool(self, actions, Tool::Razor),
             // (The Ripple trim and Suggest tools are gone: Alt+drag ripples, Ctrl+Cut area suggests.)
@@ -681,6 +683,13 @@ impl Tiephoid {
             Cmd::ToolSpeed => tool(self, actions, Tool::Speed),
             Cmd::ToolKeyframe => tool(self, actions, Tool::Keyframe),
             Cmd::ToolCrop => tool(self, actions, Tool::Crop),
+            Cmd::ToolMarker => tool(self, actions, Tool::Marker),
+            // Shift+G picks the Marker tool too; with it in hand, a chapter at the playhead.
+            Cmd::ToolChapter if self.editor.tool == Tool::Marker => {
+                self.editor.tool = Tool::Select;
+                actions.push(Action::AddChapter);
+            }
+            Cmd::ToolChapter => tool(self, actions, Tool::Marker),
             Cmd::QuietTimes => actions.push(Action::OpenQuiet),
             Cmd::Transcribe => actions.push(Action::Transcribe),
             Cmd::Finish => actions.push(Action::Finish),

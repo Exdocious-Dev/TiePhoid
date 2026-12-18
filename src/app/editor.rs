@@ -36,6 +36,9 @@ pub enum Tool {
     Keyframe,
     /// Move, resize, crop and turn the selected clip on the program preview.
     Crop,
+    /// Click the timeline for a marker there; Shift+click for a YouTube chapter
+    /// (named as it lands).
+    Marker,
 }
 
 impl Tool {
@@ -53,6 +56,7 @@ impl Tool {
             Tool::Speed => "Speed ramp",
             Tool::Keyframe => "Keyframe",
             Tool::Crop => "Crop / position",
+            Tool::Marker => "Marker",
         }
     }
     /// What it does, for its tooltip: short lines under its name (the key is
@@ -71,6 +75,7 @@ impl Tool {
             Tool::Speed => "Drag across a clip for a speed ramp\nClick a ramp's line to add a point\nDouble press for a speed zone at the playhead",
             Tool::Keyframe => "Click a clip to keyframe its picture there\nClick a diamond to go there · Alt+click removes it\nDouble press to keyframe at the playhead",
             Tool::Crop => "On the preview: drag to move, corner to resize\nSide to crop · Alt+drag to turn\nShift: free shape",
+            Tool::Marker => "Click the timeline for a marker there\nShift+click for a YouTube chapter (type its name)\nThen G: a marker at the playhead · Shift+G: a chapter there",
         }
     }
     /// Whether the tool goes back to Select once it has done its job (a cut,
@@ -92,6 +97,7 @@ impl Tool {
             Tool::Keyframe => 'd',
             Tool::Crop => 'f',
             Tool::Highlight => 'h',
+            Tool::Marker => 'g',
             Tool::Ripple => ' ',
             Tool::Suggest => ' ',
         }
@@ -790,6 +796,8 @@ pub struct Editor {
     pub marker_menu: Option<(i32, i32, usize)>,
     /// The small box naming a marker (a new chapter, or Rename...): where, which.
     pub marker_naming: Option<(i32, i32, usize)>,
+    /// A chapter just added from the keys: the timeline opens its name box at the playhead.
+    pub name_at_playhead: Option<usize>,
     pub naming_field: crate::ui::textfield::TextField,
     /// Flagged areas (quiet times, cuts by hand, reviewer's cuts), by start.
     pub areas: Vec<areas::Area>,
@@ -1136,6 +1144,7 @@ impl Default for Editor {
             marker_field: Default::default(),
             marker_menu: None,
             marker_naming: None,
+            name_at_playhead: None,
             naming_field: Default::default(),
             areas: Vec::new(),
             invalid: Vec::new(),

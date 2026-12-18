@@ -674,7 +674,7 @@ pub fn draw_markers_menu(ui: &mut Ui, ed: &mut Editor) -> Option<f64> {
     let list = ui.vscroll(id("markers-bar"), list, &mut ed.markers_scroll, n * rh, rh * 2);
     ui.c.push_clip(list);
     if n == 0 {
-        ui.text_left(Rect::new(list.x + 8 * s, list.y, list.w, rh), "No markers yet (M adds one)", th.text_faint);
+        ui.text_left(Rect::new(list.x + 8 * s, list.y, list.w, rh), "No markers yet (G adds one, Shift+G a chapter)", th.text_faint);
     }
     let fps = ed.fps;
     let mut rename: Option<(usize, String)> = None;

@@ -341,7 +341,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
     divider(ui, x);
     x += 8 * s;
     // The tools, most used first (those that don't fit are left out: the Tools panel has them all).
-    const BAR_TOOLS: [Tool; 10] = [Tool::Select, Tool::Razor, Tool::Slip, Tool::Area, Tool::Duck, Tool::Highlight, Tool::Shot, Tool::Speed, Tool::Keyframe, Tool::Crop];
+    const BAR_TOOLS: [Tool; 11] = [Tool::Select, Tool::Razor, Tool::Slip, Tool::Area, Tool::Duck, Tool::Highlight, Tool::Shot, Tool::Speed, Tool::Keyframe, Tool::Crop, Tool::Marker];
     for t in BAR_TOOLS {
         if x + bs > left_limit {
             break;
@@ -386,7 +386,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
                 Some(true) => ui.tip_named(br, "Link", &ed.key_hint(Cmd::Link), "The selected clips move and cut together"),
                 None => ui.tip_named(br, "Link / Unlink", "", "Select clips from two groups to link them,\nor a linked clip to unlink it"),
             },
-            _ => ui.tip_named(br, "Markers", &ed.key_hint(Cmd::AddMarker), "Add one at the playhead, rename, remove,\nor jump to one"),
+            _ => ui.tip_named(br, "Markers", "", "Add one at the playhead, rename, remove,\nor jump to one\nG: Marker tool (click: marker, Shift+click: chapter)\nThen G: marker at the playhead · Shift+G: chapter"),
         }
         let hit = if what == 0 {
             icon_chip(ui, id_n("tl-tool", 20), br, Icon::Mic, listening)
@@ -1712,6 +1712,26 @@ Put the file back, or use Replace media."));
                 }
             }
         }
+        Tool::Marker => {
+            // Click the timeline: a marker there; Shift+click: a chapter, named as it lands.
+            if lane_hover {
+                let t = snap_time(ed, ed.snap_frame(x2t(mx).max(0.0)), pxps, 6.0 * s as f64);
+                let xx = t2x(t);
+                ui.c.push_clip(lanes);
+                ui.c.vline(xx, lanes.y, lanes.bottom(), s.max(1), if mods.shift { th.mark_area } else { th.accent });
+                ui.c.pop_clip();
+                if pressed {
+                    if !mods.shift {
+                        let added = ed.toggle_marker(t);
+                        out.push(Action::Notify(format!("Marker {} at {}", if added { "added" } else { "removed" }, ed.timecode(t))));
+                    } else if let Some(i) = ed.add_chapter(t) {
+                        let x = xx.clamp(lanes.x, (lanes.right() - 220 * s).max(lanes.x));
+                        ed.name_marker(i, x, my + 6 * s);
+                        out.push(Action::Notify(format!("Chapter at {}: type its name, Enter to keep it", ed.timecode(t))));
+                    }
+                }
+            }
+        }
         Tool::Razor => {
             if lane_hover {
                 let t = snap_time(ed, ed.snap_frame(x2t(mx)), pxps, if mods.shift { 0.0 } else { 6.0 * s as f64 });
@@ -2018,6 +2038,11 @@ Put the file back, or use Replace media."));
         ui.c.push_clip(lanes_all);
         playhead(ui, px, ruler, lanes.bottom());
         ui.c.pop_clip();
+    }
+    // A chapter added from the keys: its name box under the ruler, at the playhead.
+    if let Some(i) = ed.name_at_playhead.take() {
+        let x = px.clamp(lanes.x, (lanes.right() - 220 * s).max(lanes.x));
+        ed.name_marker(i, x, ruler.bottom() + 2 * s);
     }
 
     // ---- the chosen tool on the pointer, over the lanes and the bars above

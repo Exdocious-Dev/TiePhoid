@@ -1546,13 +1546,14 @@ pub(crate) fn tool_icon(t: Tool) -> Icon {
         Tool::Crop => Icon::CropCorners,
         Tool::Highlight => Icon::Star,
         Tool::Shot => Icon::Social,
+        Tool::Marker => Icon::Marker,
     }
 }
 
 /// Picks a tool (its key, its tile, its button on the timeline bar). Picking the
 /// tool already in hand does its job at the playhead and goes back to Select:
 /// Razor splits there, Highlight keeps 1 s each side, Speed adds a speed zone,
-/// Keyframe keys the clip there.
+/// Keyframe keys the clip there, Marker drops a marker there.
 pub(crate) fn pick_tool(ed: &mut Editor, t: Tool, out: &mut Vec<Action>) {
     ed.area_new = None;
     if ed.tool == t && t != Tool::Select {
@@ -1561,6 +1562,7 @@ pub(crate) fn pick_tool(ed: &mut Editor, t: Tool, out: &mut Vec<Action>) {
             Tool::Highlight => Some(Action::HighlightAround),
             Tool::Speed => Some(Action::Command(super::prefs::Cmd::SpeedZone)),
             Tool::Keyframe => Some(Action::KeyframeHere),
+            Tool::Marker => Some(Action::AddMarker),
             _ => None,
         };
         if let Some(a) = again {
@@ -1644,7 +1646,7 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let groups: [(&[Tool], u32); 4] = [
         (&[Tool::Select, Tool::Razor, Tool::Slip], th.accent),
         (&[Tool::Crop, Tool::Keyframe], th.keyframe),
-        (&[Tool::Area, Tool::Highlight, Tool::Shot], th.mark_area),
+        (&[Tool::Area, Tool::Highlight, Tool::Shot, Tool::Marker], th.mark_area),
         (&[Tool::Duck, Tool::Speed], th.mark_duck),
     ];
     // Columns on a fixed grid.
@@ -2810,10 +2812,30 @@ mod tests {
     }
 
     #[test]
+    fn marker_tool_click_and_shift_click() {
+        use crate::app::editor::{MarkerKind, Tool};
+        // Shift+click on the timeline: a chapter there, its name box open; a click: a marker.
+        let mut h = Harness::new();
+        h.ed.tool = Tool::Marker;
+        let (x, y) = (h.x(5.0), h.y(0));
+        h.drag((x, y), (x, y), 0, Mods { shift: true, ..Mods::default() });
+        let ch: Vec<f64> = h.ed.markers.iter().filter(|m| m.kind == MarkerKind::Chapter).map(|m| m.t).collect();
+        assert_eq!(ch.len(), 2, "Intro at 0:00 and the clicked one: {ch:?}");
+        assert!((ch[1] - 5.0).abs() < 0.2, "{ch:?}");
+        assert!(h.ed.marker_naming.is_some(), "the name box opens");
+        assert_eq!(h.ed.tool, Tool::Marker, "it stays picked for more");
+        h.ed.marker_naming = None;
+        h.ed.naming_field.focused = false;
+        let x = h.x(3.0);
+        h.click((x, y));
+        assert!(h.ed.markers.iter().any(|m| m.kind == MarkerKind::Editor && (m.t - 3.0).abs() < 0.2));
+    }
+
+    #[test]
     fn every_tool_shows_on_the_pointer_over_the_timeline() {
         use crate::app::editor::Tool;
         use crate::platform::Cursor;
-        let all = [Tool::Razor, Tool::Ripple, Tool::Slip, Tool::Area, Tool::Suggest, Tool::Duck, Tool::Highlight, Tool::Shot, Tool::Speed, Tool::Keyframe, Tool::Crop];
+        let all = [Tool::Razor, Tool::Ripple, Tool::Slip, Tool::Area, Tool::Suggest, Tool::Duck, Tool::Highlight, Tool::Shot, Tool::Speed, Tool::Keyframe, Tool::Crop, Tool::Marker];
         for t in all {
             let mut h = Harness::new();
             h.ed.tool = t;

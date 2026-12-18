@@ -55,6 +55,7 @@ pub enum Cmd {
     Link,
     Unlink,
     AddMarker,
+    AddChapter,
     ToolSelect,
     ToolRazor,
     ToolRipple,
@@ -70,6 +71,8 @@ pub enum Cmd {
     ToolSpeed,
     ToolKeyframe,
     ToolCrop,
+    ToolMarker,
+    ToolChapter,
     QuietTimes,
     CutFillers,
     HoldLastFrame,
@@ -167,7 +170,8 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::SelectAll, "select_all", "Select all", "Editing", &["Ctrl+A"]),
     c(Cmd::Link, "link", "Link clips", "Editing", &["Ctrl+L"]),
     c(Cmd::Unlink, "unlink", "Unlink clips", "Editing", &["Ctrl+Shift+L"]),
-    c(Cmd::AddMarker, "add_marker", "Add / remove a marker", "Editing", &["G", "Shift+M"]),
+    c(Cmd::AddMarker, "add_marker", "Add / remove a marker", "Editing", &["Shift+M"]),
+    c(Cmd::AddChapter, "add_chapter", "Add a YouTube chapter at the playhead (also: G or Shift+G, then Shift+G)", "Editing", &[]),
     c(Cmd::ToolSelect, "tool_select", "Select tool", "Tools", &["Q"]),
     c(Cmd::ToolRazor, "tool_razor", "Razor tool", "Tools", &["S"]),
     c(Cmd::ToolRipple, "tool_ripple", "Ripple edit (Select tool)", "Tools", &[]),
@@ -182,6 +186,8 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::ToolSpeed, "tool_speed", "Speed ramp tool", "Tools", &["R"]),
     c(Cmd::ToolKeyframe, "tool_keyframe", "Keyframe tool", "Tools", &["D"]),
     c(Cmd::ToolCrop, "tool_crop", "Crop / position tool", "Tools", &["F"]),
+    c(Cmd::ToolMarker, "tool_marker", "Marker tool; with it in hand: a marker at the playhead", "Tools", &["G"]),
+    c(Cmd::ToolChapter, "tool_chapter", "Marker tool; with it in hand: a chapter at the playhead", "Tools", &["Shift+G"]),
     c(Cmd::QuietTimes, "quiet_times", "Quiet times window", "Editing", &["1"]),
     c(Cmd::Transcribe, "transcribe", "Transcribe speech (captions from the CC channels; again: stop)", "Editing", &["2"]),
     c(Cmd::Finish, "finish", "Finish (cut the flagged areas for good)", "Editing", &["4"]),
@@ -242,12 +248,15 @@ pub fn key_label(k: Key) -> String {
 }
 
 /// The key layout these defaults are (saved as keys.layout).
-const KEY_LAYOUT: u32 = 4;
+const KEY_LAYOUT: u32 = 5;
 /// Commands whose keys changed in layout 3 (besides every tool): saved keys
 /// from before go back to the new defaults once.
 const CHANGED_IN_LAYOUT_3: &[&str] = &["split", "add_marker", "quiet_times", "switch_subject", "transcribe", "finish"];
 /// Layout 4: Razor on S (S twice splits at the playhead), Speed on R.
 const CHANGED_IN_LAYOUT_4: &[&str] = &["tool_razor", "tool_speed"];
+/// Layout 5: G and Shift+G pick the Marker tool; pressed again with it in hand,
+/// G drops a marker at the playhead, Shift+G a chapter.
+const CHANGED_IN_LAYOUT_5: &[&str] = &["add_marker"];
 
 pub fn info(cmd: Cmd) -> &'static CmdInfo {
     CMDS.iter().find(|i| i.cmd == cmd).expect("every command is listed")
@@ -830,7 +839,8 @@ impl Prefs {
         let layout: u32 = text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "keys.layout").and_then(|(_, v)| v.trim().parse().ok()).unwrap_or(1);
         let kept = |id: &str| {
             layout >= KEY_LAYOUT
-                || (layout == 3 && !CHANGED_IN_LAYOUT_4.contains(&id))
+                || (layout == 4 && !CHANGED_IN_LAYOUT_5.contains(&id))
+                || (layout == 3 && !CHANGED_IN_LAYOUT_4.contains(&id) && !CHANGED_IN_LAYOUT_5.contains(&id))
                 || (layout < 3 && !(id.starts_with("tool_") || CHANGED_IN_LAYOUT_3.contains(&id)))
         };
         let b = |v: &str| matches!(v, "true" | "on" | "yes" | "1");
@@ -1126,7 +1136,7 @@ mod tests {
         let key = |c: Cmd| km.hint(c);
         for (c, k) in [
             (Cmd::ToolSelect, "Q"), (Cmd::ToolSlip, "W"), (Cmd::ToolSocial, "E"), (Cmd::ToolRazor, "S"), (Cmd::ToolDuck, "T"),
-            (Cmd::ToolArea, "A"), (Cmd::ToolSpeed, "R"), (Cmd::ToolKeyframe, "D"), (Cmd::ToolCrop, "F"), (Cmd::AddMarker, "G"), (Cmd::ToolHighlight, "H"),
+            (Cmd::ToolArea, "A"), (Cmd::ToolSpeed, "R"), (Cmd::ToolKeyframe, "D"), (Cmd::ToolCrop, "F"), (Cmd::ToolMarker, "G"), (Cmd::ToolChapter, "Shift+G"), (Cmd::ToolHighlight, "H"),
             (Cmd::QuietTimes, "1"), (Cmd::Transcribe, "2"), (Cmd::SwitchSubject, "3"), (Cmd::Finish, "4"),
         ] {
             assert_eq!(key(c), k, "{}", info(c).id);
@@ -1141,7 +1151,11 @@ mod tests {
         // Layout 3 settings: Razor and Speed swap, the rest stays.
         let l3 = Prefs::from_text("keys.layout = 3\nkeys.tool_razor = R\nkeys.tool_speed = S\nkeys.tool_select = A\n");
         assert_eq!((l3.keys.hint(Cmd::ToolRazor), l3.keys.hint(Cmd::ToolSpeed), l3.keys.hint(Cmd::ToolSelect)), ("S".into(), "R".into(), "A".into()));
-        let mut p = Prefs::from_text("keys.layout = 4\nkeys.tool_select = A\n");
+        // Layout 4 settings: G moves from Add marker to the Marker tool, Shift+G is the Chapter tool.
+        let l4 = Prefs::from_text("keys.layout = 4\nkeys.add_marker = G, Shift+M\nkeys.tool_select = A\n");
+        assert_eq!((l4.keys.hint(Cmd::ToolMarker), l4.keys.hint(Cmd::ToolChapter), l4.keys.hint(Cmd::AddMarker)), ("G".into(), "Shift+G".into(), "Shift+M".into()));
+        assert_eq!(l4.keys.hint(Cmd::ToolSelect), "A");
+        let mut p = Prefs::from_text("keys.layout = 5\nkeys.tool_select = A\n");
         assert_eq!(p.keys.hint(Cmd::ToolSelect), "A");
         p.common_key = Some(Key::F(13));
         let back = Prefs::from_text(&p.to_text());
