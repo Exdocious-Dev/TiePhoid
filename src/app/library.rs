@@ -1509,6 +1509,7 @@ mod tests {
     fn append_goes_to_the_end() {
         use crate::app::editor::tests_support::add;
         let mut ed = Editor::default();
+        ed.add_ask = false; // straight on, not through the audio track picker
         let a = add(&mut ed, 1, 5.0);
         let b = add(&mut ed, 1, 3.0);
         assert_eq!(append(&mut ed, &[a, b]), 2);

@@ -4,6 +4,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
+- **Changed:** every video with sound now opens the audio track picker as it goes onto the timeline (before, only videos with several audio tracks did), so its channel, voice and CC are set right away. Sound files, titles and silent videos still go straight on.
 - **Changed:** the common tools are on the timeline bar beside the time (Select, Razor, Slip, Cut area, Volume, Highlight, Social, Speed, Keyframe, Crop), then Transcribe, Delete (Shift-click: ripple delete), Link / Unlink and Markers. The Tools panel is hidden (View > Tools brings it back) and holds the less used actions.
 - **Changed:** new keys: Q Select, W Slip, E Social, R Speed, T Volume, A Cut area, S Razor (S twice: split at the playhead), D Keyframe, F Crop, G Marker, H Highlight, 1 Quiet times, 2 Transcribe, 3 Switch subject, 4 Finish. Esc always goes back to Select. Settings from before get the new keys; your other choices stay.
 - **Changed:** Razor, Cut area, Highlight, Social and Keyframe go back to Select once used.

@@ -2204,9 +2204,10 @@ impl Editor {
     /// anything is in the way, room is made: everything from that point on
     /// moves along by the file's length (linked clips stay together). Nothing
     /// is ever overwritten.
-    /// Put a file on the timeline, through the audio track picker when it has
-    /// several audio streams (and the picker is on). Files asked for while the
-    /// picker is open wait their turn.
+    /// Put a file on the timeline, through the audio track picker when it is a
+    /// video with sound (and the picker is on), so its channels, voice and CC are
+    /// set as it comes in. Sound files, titles and silent videos go straight on.
+    /// Files asked for while the picker is open wait their turn.
     pub fn request_add(&mut self, media: u64, at: f64, target: Option<usize>) -> bool {
         if self.pending_add.is_some() {
             self.add_queue.push_back((media, at, target, self.place));
@@ -2214,7 +2215,7 @@ impl Editor {
         }
         let Some(item) = self.media_item(media).cloned() else { return false };
         let n_audio = item.info.audio().count();
-        if !self.add_ask || n_audio < 2 {
+        if !self.add_ask || item.info.video().is_none() || n_audio == 0 {
             return self.insert_media(media, at, target);
         }
         let plan = self.default_plan(media, target);
@@ -3248,6 +3249,33 @@ mod tests {
     /// Drops: never onto Titles; Ctrl = a free / new track, nothing moves;
     /// Ctrl with A1 and A2 busy where the file goes: it lands on A3 and A4,
     /// and the picker is told so (the same `audio_slots`).
+    /// Every video with sound asks (channels, voice, CC); sound files and
+    /// silent videos go straight on, and so does everything with asking off.
+    #[test]
+    fn videos_with_sound_always_ask() {
+        let mut e = Editor::default();
+        let one = add(&mut e, 1, 5.0);
+        assert!(e.request_add(one, 0.0, None));
+        assert!(e.pending_add.is_some() && e.clips.is_empty(), "one audio track: asked");
+        e.pending_add = None;
+        let silent = add(&mut e, 0, 5.0);
+        e.request_add(silent, 0.0, None);
+        assert!(e.pending_add.is_none() && e.clips.len() == 1, "no sound: straight on");
+        let mut song = fake_media(0, 5.0);
+        song.streams = vec![{
+            let mut s = crate::media::StreamInfo::new(0, 1, StreamKind::Audio);
+            s.sample_rate = 48000;
+            s
+        }];
+        song.path = "song.mp3".into();
+        let song = e.add_media(song, vec![true]);
+        e.request_add(song, 10.0, None);
+        assert!(e.pending_add.is_none() && e.clips.len() == 2, "sound file: straight on ({} clips, asked {})", e.clips.len(), e.pending_add.is_some());
+        e.add_ask = false;
+        e.request_add(one, 20.0, None);
+        assert!(e.pending_add.is_none() && e.clips.len() == 4, "asking off: straight on");
+    }
+
     #[test]
     fn ctrl_drop_lands_on_the_free_tracks_the_picker_shows() {
         let mut e = Editor::default();

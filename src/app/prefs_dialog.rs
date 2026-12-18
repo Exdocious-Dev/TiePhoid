@@ -539,8 +539,8 @@ impl PrefsDialog {
 
     fn page_import(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
         let p = &mut self.draft;
-        heading(ui, r, y, "Files with several audio tracks");
-        toggle(ui, r, y, "Ask which audio tracks to use", "When a recording with several audio tracks (OBS, cameras) goes onto the timeline, choose which tracks, onto which channels, with which flags.", "p-ask", &mut p.import_ask);
+        heading(ui, r, y, "Videos with sound");
+        toggle(ui, r, y, "Ask which audio tracks to use", "When a video with sound goes onto the timeline, choose which audio tracks, onto which channels, and which are voices / get captions. Sound files and titles go straight on.", "p-ask", &mut p.import_ask);
         let mut all = p.import_all_audio as u8;
         if choice(ui, r, y, "Tracks ticked at first", "Which audio tracks start ticked (or come in directly when not asking): the ones listed below, or every one.", "p-all", &["Listed", "All audio"], &mut all) {
             p.import_all_audio = all == 1;
