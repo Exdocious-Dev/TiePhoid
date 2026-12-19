@@ -52,7 +52,7 @@ jobs:
         run: |
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           sh packaging/linux/make-tarball.sh dist
-      - name: The launcher runs here (no display: it must say so and stop)
+      - name: "The launcher runs here (no display: it must say so and stop)"
         run: |
           mkdir t && tar xzf dist/*.tar.gz -C t
           ! env -u DISPLAY -u WAYLAND_DISPLAY sh t/*/start-tiephoid.sh
