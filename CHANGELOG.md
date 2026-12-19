@@ -2,8 +2,11 @@
 
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
-## [Unreleased]
+## [1.0.0]
 
+- **Added:** tiephoid.exe carries its product name, version and copyright (Properties > Details).
+- **Added:** SECURITY.md, CONTRIBUTING.md and a code signing policy in the README; downloads, problem reports and ideas go through tiephoid.com.
+- **Added:** releases are built by GitHub Actions from the public source, as drafts published by hand.
 - **Changed:** both Support buttons (the reminder at the bottom right and Help > About > Support Tiephoid) open tiephoid.com/support; Ko-fi and PayPal are listed in SUPPORT.md and the README.
 - **Changed:** the built-in word list for captions is made only from Mozilla Common Voice sentences (CC0).
 - **Changed:** files dragged in from outside Tiephoid only go into the Media Library, wherever they are dropped; drag them from there onto the timeline.
