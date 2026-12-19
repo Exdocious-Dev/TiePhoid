@@ -1,6 +1,7 @@
 // Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
 // SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
-//! Build script: embeds the Tiephoid icon in the Windows .exe.
+//! Build script: embeds the Tiephoid icon and the file details (product name,
+//! version) in the Windows .exe.
 //!
 //! The icon is drawn by src/icon.rs (shared with the app). Here it is
 //! rendered at every size and written as a compiled resource file (.res)
@@ -34,6 +35,65 @@ fn icon_res() -> Vec<u8> {
     for art in FILE_ARTS {
         icon_group(&mut v, art.resource(), &mut next, &|n| file_icon_pixels(art, n));
     }
+    const RT_VERSION: u16 = 16;
+    entry(&mut v, RT_VERSION, 1, 0x0030, 0x0409, &version_info());
+    v
+}
+
+/// The file details Windows shows under Properties > Details (VS_VERSIONINFO).
+/// Code signing checks the product name and version too. The version is Cargo.toml's.
+fn version_info() -> Vec<u8> {
+    let ver = std::env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
+    let part = |k: &str| std::env::var(k).ok().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+    let high = part("CARGO_PKG_VERSION_MAJOR") << 16 | part("CARGO_PKG_VERSION_MINOR");
+    let low = part("CARGO_PKG_VERSION_PATCH") << 16;
+    // VS_FIXEDFILEINFO: signature, layout 1.0, file and product version, flags
+    // mask, flags, Windows NT, a program, no subtype, no date.
+    let fixed: Vec<u8> = [0xFEEF_04BD, 0x0001_0000, high, low, high, low, 0x3F, 0, 0x0004_0004, 1, 0, 0, 0u32]
+        .iter()
+        .flat_map(|n| n.to_le_bytes())
+        .collect();
+    let texts: Vec<Vec<u8>> = [
+        ("CompanyName", "Exdocious"),
+        ("FileDescription", "Tiephoid"),
+        ("FileVersion", ver.as_str()),
+        ("InternalName", "tiephoid"),
+        ("LegalCopyright", "Copyright (C) 2026 Exdocious. GNU GPL v3 or later."),
+        ("OriginalFilename", "tiephoid.exe"),
+        ("ProductName", "Tiephoid"),
+        ("ProductVersion", ver.as_str()),
+    ]
+    .iter()
+    .map(|(k, t)| {
+        let t: Vec<u8> = t.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()).collect();
+        version_node(k, true, &t, &[])
+    })
+    .collect();
+    // US English (0x0409), Unicode (1200 = 0x04B0).
+    let table = version_node("040904B0", true, &[], &texts);
+    let strings = version_node("StringFileInfo", true, &[], &[table]);
+    let lang = version_node("Translation", false, &[0x09, 0x04, 0xB0, 0x04], &[]);
+    let vars = version_node("VarFileInfo", true, &[], &[lang]);
+    version_node("VS_VERSION_INFO", false, &fixed, &[strings, vars])
+}
+
+/// One block of the file details: sizes, kind, name, value, then the blocks
+/// inside it, each starting on a 4-byte boundary.
+fn version_node(key: &str, text: bool, value: &[u8], inside: &[Vec<u8>]) -> Vec<u8> {
+    let pad = |v: &mut Vec<u8>| v.resize(v.len().next_multiple_of(4), 0);
+    let value_len = if text { value.len() / 2 } else { value.len() }; // text counts characters
+    let mut v = vec![0, 0];
+    v.extend_from_slice(&(value_len as u16).to_le_bytes());
+    v.extend_from_slice(&(text as u16).to_le_bytes());
+    v.extend(key.encode_utf16().chain([0]).flat_map(|c| c.to_le_bytes()));
+    pad(&mut v);
+    v.extend_from_slice(value);
+    for n in inside {
+        pad(&mut v);
+        v.extend_from_slice(n);
+    }
+    let len = v.len() as u16;
+    v[..2].copy_from_slice(&len.to_le_bytes());
     v
 }
 
