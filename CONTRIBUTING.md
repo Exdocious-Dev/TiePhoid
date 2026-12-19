@@ -2,9 +2,10 @@
 
 Thank you for helping.
 
-- **Problems:** https://tiephoid.com/report/ or [GitHub Issues](https://github.com/Exdocious-Dev/TiePhoid/issues).
-  Security problems go [in private](SECURITY.md).
-- **Ideas:** https://tiephoid.com/ideas/
+- **Problems:** [GitHub Issues](https://github.com/Exdocious-Dev/TiePhoid/issues) (public, needs an account) or
+  https://tiephoid.com/report/ (private, no account), whichever suits you. Security problems go
+  [in private](SECURITY.md).
+- **Ideas:** GitHub Issues too, or the board at https://tiephoid.com/ideas/
 - **Code:** for anything bigger than a small fix, please open an issue first.
 
 ## Licence

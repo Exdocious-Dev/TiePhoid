@@ -13,4 +13,9 @@ playback, more tools and fixes for the problems people report.
   right of the window.
   Both open the website's support page.
 
+Found a problem or have an idea? Both ways are fine:
+
+- Problems: https://github.com/Exdocious-Dev/TiePhoid/issues (public) or https://tiephoid.com/report/ (private, no account)
+- Ideas: https://github.com/Exdocious-Dev/TiePhoid/issues or https://tiephoid.com/ideas/
+
 Every copy and changed version keeps these ways to support the project (see [NOTICE.md](NOTICE.md)).

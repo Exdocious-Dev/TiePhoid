@@ -56,7 +56,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
    - **Linux:** [`tiephoid-<version>-linux-x86_64.tar.gz`](https://tiephoid.com/download/linux), then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
 2. **Optional — install:** *Help > About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
 3. **Optional — speech captions:** put `speech.tiem` in `%APPDATA%\Tiephoid` (or beside the exe). Without it, everything else still works. The speech model is early work and gets better over time (see the [roadmap](ROADMAP.md)).
-4. **Stuck?** Every **?** in the editor opens a short how-to with examples. Still stuck, or found a problem? [Report it](https://tiephoid.com/report/) or [open an issue](https://github.com/Exdocious-Dev/TiePhoid/issues). Have an [idea](https://tiephoid.com/ideas/)? Anything else: support@tiephoid.com.
+4. **Stuck?** Every **?** in the editor opens a short how-to with examples. Found a problem, or have an idea? See [Problems and ideas](#problems-and-ideas).
 
 **Where things live**
 
@@ -250,6 +250,19 @@ src/media/        containers + own decoders / encoders + speech
 You don't have to take anyone's word for what Tiephoid does. All of its source code is in this repository, with no outside packages to follow: read it, build it yourself, or run the repository through an AI or any audit tool you trust. The author has been auditing it this way throughout development, to keep it safe for everyone who uses it. Found something? Please [report it](https://tiephoid.com/report/) or [open an issue](https://github.com/Exdocious-Dev/TiePhoid/issues); security problems go [in private](SECURITY.md).
 
 Each release lists SHA-256 checksums (`SHA256SUMS.txt`), so you can check that a download is the file that was published: `certutil -hashfile tiephoid.exe SHA256` on Windows, `sha256sum -c SHA256SUMS.txt --ignore-missing` on Linux.
+
+---
+
+## Problems and ideas
+
+Use whichever suits you.
+
+| | On GitHub (public, needs an account) | On the website (no account) |
+|---|---|---|
+| **Report a problem** | [GitHub Issues](https://github.com/Exdocious-Dev/TiePhoid/issues) | [tiephoid.com/report](https://tiephoid.com/report/) (private) |
+| **Share an idea** | [GitHub Issues](https://github.com/Exdocious-Dev/TiePhoid/issues) | [tiephoid.com/ideas](https://tiephoid.com/ideas/) (public board with voting; can be marked private) |
+
+A crash log can contain your user name and folder names: look through it before you attach it, above all in a public issue. Anything else: support@tiephoid.com.
 
 ---
 
