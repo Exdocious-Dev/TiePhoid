@@ -243,6 +243,14 @@ src/media/        containers + own decoders / encoders + speech
 
 ---
 
+## Check it yourself
+
+You don't have to take anyone's word for what Tiephoid does. All of its source code is in this repository, with no outside packages to follow: read it, build it yourself, or run the repository through an AI or any audit tool you trust. The author has been auditing it this way throughout development, to keep it safe for everyone who uses it. Found something? Please [open an issue](https://github.com/Exdocious-Dev/TiePhoid/issues).
+
+Each release lists SHA-256 checksums (`SHA256SUMS.txt`), so you can check that a download is the file that was published: `certutil -hashfile tiephoid.exe SHA256` on Windows, `sha256sum -c SHA256SUMS.txt --ignore-missing` on Linux.
+
+---
+
 ## License and support
 
 Tiephoid is **free and open source** under the **GNU GPL v3 or later** ([LICENSE](LICENSE)), with additional terms in [NOTICE.md](NOTICE.md). Use it, study it, change it, share it — including for paid video work. No purchases, ever.
@@ -250,6 +258,8 @@ Tiephoid is **free and open source** under the **GNU GPL v3 or later** ([LICENSE
 ### Please support Tiephoid
 
 Every decoder, effect and tool is written for Tiephoid. If it helps you make videos, please support it: **Help > About > Support Tiephoid**, or the reminder at the bottom right of the window — details in [SUPPORT.md](SUPPORT.md).
+
+**[tiephoid.com/support](https://tiephoid.com/support)** · **[Ko-fi](https://www.ko-fi.com/exdocious_dev)** · **[PayPal](https://www.paypal.biz/exdocious0)**
 
 <sub>Tiephoid can use your CPU, GPU and disks heavily. It comes with no warranty (see NOTICE.md). Problems are fixed as and when they can be.</sub>
 

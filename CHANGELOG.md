@@ -4,7 +4,8 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 ## [Unreleased]
 
-- **Changed:** both Support buttons (the reminder at the bottom right and Help > About > Support Tiephoid) open the support page on GitHub, where the ways to support Tiephoid are kept up to date.
+- **Changed:** both Support buttons (the reminder at the bottom right and Help > About > Support Tiephoid) open tiephoid.com/support; Ko-fi and PayPal are listed in SUPPORT.md and the README.
+- **Changed:** the built-in word list for captions is made only from Mozilla Common Voice sentences (CC0).
 - **Changed:** files dragged in from outside Tiephoid only go into the Media Library, wherever they are dropped; drag them from there onto the timeline.
 - **Added:** the Marker tool (G, or Shift+G): click the timeline for a marker, Shift+click for a YouTube chapter (its name box opens). With the tool in hand, G drops a marker at the playhead and Shift+G a chapter, then back to Select. Add Chapter is in the Edit menu too.
 - **Changed:** the chapters file beside an export starts with "CHAPTERS:" and uses 00:00 times, ready to paste into a YouTube description.

@@ -181,7 +181,6 @@ extern "system" {
 extern "system" {
     fn DragAcceptFiles(h: HWND, accept: i32);
     fn DragQueryFileW(drop: HANDLE, i: u32, buf: *mut u16, len: u32) -> u32;
-    fn DragQueryPoint(drop: HANDLE, pt: *mut POINT) -> i32;
     fn DragFinish(drop: HANDLE);
 }
 
@@ -1289,10 +1288,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 buf.truncate(got as usize);
                 paths.push(std::path::PathBuf::from(std::ffi::OsString::from_wide(&buf)));
             }
-            let mut pt = POINT::default();
-            DragQueryPoint(hdrop, &mut pt);
             DragFinish(hdrop);
-            send(st, Event::FilesDropped { paths, x: pt.x, y: pt.y });
+            send(st, Event::FilesDropped { paths });
             0
         }
         WM_KILLFOCUS => {

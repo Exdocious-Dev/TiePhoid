@@ -101,8 +101,8 @@ pub struct Mods {
 
 #[derive(Clone, Debug)]
 pub enum Event {
-    /// Files dropped from the OS file manager at window position (x, y).
-    FilesDropped { paths: Vec<std::path::PathBuf>, x: i32, y: i32 },
+    /// Files dropped from the OS file manager (anywhere on the window).
+    FilesDropped { paths: Vec<std::path::PathBuf> },
     MouseMove { x: i32, y: i32 },
     MouseDown { button: MouseButton, x: i32, y: i32, mods: Mods },
     MouseUp { button: MouseButton, x: i32, y: i32 },

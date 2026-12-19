@@ -771,9 +771,8 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
             let version: c_ulong = 5;
             XChangeProperty(d, win, xdnd_aware, XA_ATOM, 32, 0, &version as *const c_ulong as *const u8, 1);
         }
-        // The drag's source window and where the pointer is (window pixels).
+        // The drag's source window.
         let mut dnd_source: Window = 0;
-        let mut dnd_at = (0i32, 0i32);
         let root = XRootWindow(d, screen);
         let del_name = CString::new("WM_DELETE_WINDOW").unwrap();
         let mut wm_delete = XInternAtom(d, del_name.as_ptr(), 0);
@@ -973,10 +972,6 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                         false
                     } else if c.message_type == xdnd_position {
                         dnd_source = c.data[0] as Window;
-                        let (rx, ry) = (((c.data[2] as c_ulong >> 16) & 0xFFFF) as c_int, (c.data[2] as c_ulong & 0xFFFF) as c_int);
-                        let (mut wx, mut wy, mut child) = (0, 0, 0 as Window);
-                        (xlib().XTranslateCoordinates)(d, root, win, rx, ry, &mut wx, &mut wy, &mut child);
-                        dnd_at = (wx, wy);
                         // Accepted anywhere, as a copy.
                         reply(dnd_source, xdnd_status, [win as c_long, 1, 0, 0, xdnd_copy as c_long]);
                         false
@@ -1017,7 +1012,7 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                     if paths.is_empty() {
                         false
                     } else {
-                        send(app, Event::FilesDropped { paths, x: dnd_at.0, y: dnd_at.1 })
+                        send(app, Event::FilesDropped { paths })
                     }
                 }
                 _ => false,

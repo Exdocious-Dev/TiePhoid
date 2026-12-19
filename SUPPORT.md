@@ -6,9 +6,11 @@ scratch: every format, effect and tool is Tiephoid's own code, and that takes a 
 **If Tiephoid helps you make your videos, please support it** so it can keep growing: new formats, faster
 playback, more tools and fixes for the problems people report.
 
+- Website: https://tiephoid.com/support
+- Ko-fi: https://www.ko-fi.com/exdocious_dev
+- PayPal: https://www.paypal.biz/exdocious0
 - In the program: **Help > About > Support Tiephoid**, or the **support Tiephoid** reminder at the bottom
   right of the window.
-- This page is the support page: both Support buttons open it here on GitHub, and the ways to support
-  Tiephoid are listed here as they are added.
+  Both open the website's support page.
 
 Every copy and changed version keeps these ways to support the project (see [NOTICE.md](NOTICE.md)).

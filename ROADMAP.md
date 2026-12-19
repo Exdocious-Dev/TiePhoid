@@ -10,6 +10,8 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 4. **Linux**: hardware decoding.
 5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
 
+6. **A signed Windows download**: `tiephoid.exe` with a verified publisher.
+
 ## Later
 
 - **Creator art packs**: transparent ProRes 4444 video, glowing and outlined text, a 9:16 safe-zone guide.
@@ -29,7 +31,6 @@ Bigger pieces for after 1.0. They take time and care, and will come step by step
 - **AI features, privacy first**: help with editing later on. Tiephoid is open source, so this has to be designed
   with care: your media, voices and keys stay yours, nothing leaves your PC unless you choose it, and no
   personal data is ever collected.
-- **Supporting Tiephoid**: official ways to support the project with a donation, added over time.
 
 ## Done
 

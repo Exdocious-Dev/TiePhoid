@@ -3214,9 +3214,9 @@ fn draw_color_picker(ui: &mut Ui, ed: &mut Editor) -> bool {
 /// The project's support (donation) page, opened by Help > About > Support
 /// Tiephoid. License condition: this button and link stay in every copy and
 /// changed version, reached the same way.
-/// The support page: SUPPORT.md on GitHub for now (the ways to support are
-/// kept up to date there). "" would show the copy built into the program.
-pub const SUPPORT_URL: &str = "https://github.com/Exdocious-Dev/TiePhoid/blob/main/SUPPORT.md";
+/// The support page on Tiephoid's website (the ways to support are kept up to
+/// date there). "" would show the copy built into the program.
+pub const SUPPORT_URL: &str = "https://tiephoid.com/support";
 
 /// The support page as a small web page: SUPPORT.md (built into the program).
 pub fn support_page_html() -> String {
@@ -3435,7 +3435,7 @@ impl App for Tiephoid {
                 self.input.mods = mods;
                 self.input.button_event(button, true, x, y);
             }
-            Event::FilesDropped { paths, .. } => {
+            Event::FilesDropped { paths } => {
                 // A project dropped on the window opens; media only goes into the
                 // Media Library (never straight onto the timeline: drag it from there).
                 let (projects, media): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| browser::is_project(p));
@@ -4261,11 +4261,11 @@ mod tests {
         assert!(!app.editor.markers.iter().any(|m| m.name.ends_with("Big opening")));
     }
 
-    /// Both Support buttons open SUPPORT.md on GitHub; the copy built into the
+    /// Both Support buttons open Tiephoid's support page; the copy built into the
     /// program (SUPPORT.md as HTML) stays for when there is no link.
     #[test]
     fn the_support_page_comes_with_the_program() {
-        assert!(SUPPORT_URL.starts_with("https://github.com/Exdocious-Dev/TiePhoid/") && SUPPORT_URL.ends_with("SUPPORT.md"));
+        assert_eq!(SUPPORT_URL, "https://tiephoid.com/support");
         let h = support_page_html();
         assert!(h.contains("<h1>Supporting Tiephoid</h1>"));
         assert!(h.contains("<b>") && !h.contains("**"));
@@ -4895,8 +4895,9 @@ mod tests {
         let f = dir.join("dropped.wav");
         std::fs::write(&f, &w).unwrap();
         app.frame(&mut c);
-        // Dropped over the timeline (low in the window).
-        app.on_event(Event::FilesDropped { paths: vec![f.clone()], x: 600, y: 720 });
+        // Dropped with the pointer over the timeline (low in the window).
+        app.on_event(Event::MouseMove { x: 600, y: 720 });
+        app.on_event(Event::FilesDropped { paths: vec![f.clone()] });
         let t = std::time::Instant::now();
         while app.import_job.is_some() && t.elapsed().as_secs() < 30 {
             app.update_audio();
@@ -5085,7 +5086,7 @@ mod tests {
         // Nothing unsaved: straight into a new project with the file.
         let mut app = Tiephoid::new(Vec::new());
         assert!(app.home.is_some());
-        app.on_event(Event::FilesDropped { paths: vec![wav.clone()], x: 700, y: 400 });
+        app.on_event(Event::FilesDropped { paths: vec![wav.clone()] });
         app.frame(&mut c);
         assert!(app.home.is_none(), "the editor opens");
         assert!(app.ask.is_none());
@@ -5096,7 +5097,7 @@ mod tests {
         let mut h = home::Home::default();
         h.refresh();
         app.home = Some(h);
-        app.on_event(Event::FilesDropped { paths: vec![wav.clone()], x: 700, y: 400 });
+        app.on_event(Event::FilesDropped { paths: vec![wav.clone()] });
         app.frame(&mut c);
         assert!(app.ask.is_some(), "save changes? first");
         assert_eq!(app.editor.clips.len(), clips);
