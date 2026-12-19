@@ -3216,7 +3216,7 @@ fn draw_color_picker(ui: &mut Ui, ed: &mut Editor) -> bool {
 /// changed version, reached the same way.
 /// The support page on Tiephoid's website (the ways to support are kept up to
 /// date there). "" would show the copy built into the program.
-pub const SUPPORT_URL: &str = "https://tiephoid.com/support";
+pub const SUPPORT_URL: &str = "https://tiephoid.com/support/";
 
 /// The support page as a small web page: SUPPORT.md (built into the program).
 pub fn support_page_html() -> String {
@@ -4265,7 +4265,7 @@ mod tests {
     /// program (SUPPORT.md as HTML) stays for when there is no link.
     #[test]
     fn the_support_page_comes_with_the_program() {
-        assert_eq!(SUPPORT_URL, "https://tiephoid.com/support");
+        assert_eq!(SUPPORT_URL, "https://tiephoid.com/support/");
         let h = support_page_html();
         assert!(h.contains("<h1>Supporting Tiephoid</h1>"));
         assert!(h.contains("<b>") && !h.contains("**"));

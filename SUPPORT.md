@@ -6,7 +6,7 @@ scratch: every format, effect and tool is Tiephoid's own code, and that takes a 
 **If Tiephoid helps you make your videos, please support it** so it can keep growing: new formats, faster
 playback, more tools and fixes for the problems people report.
 
-- Website: https://tiephoid.com/support
+- Website: https://tiephoid.com/support/
 - Ko-fi: https://www.ko-fi.com/exdocious_dev
 - PayPal: https://www.paypal.biz/exdocious0
 - In the program: **Help > About > Support Tiephoid**, or the **support Tiephoid** reminder at the bottom
