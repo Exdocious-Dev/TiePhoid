@@ -7,7 +7,7 @@
 One download. Nothing else to install. Every format read by Tiephoid’s own code.
 
 <a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/release-v1.0-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Release v1.0"></a>
-<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/download-latest%20release-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Download the latest release"></a>
+<a href="https://tiephoid.com/downloads/"><img src="https://img.shields.io/badge/download-latest%20release-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Download the latest release"></a>
 <a href="#get-started"><img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-0969da?labelColor=24292f&logo=linux&logoColor=white" alt="Windows and Linux"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-f0962a?labelColor=24292f&logo=gnu&logoColor=white" alt="GPL-3.0 licence"></a>
 <br>
@@ -51,12 +51,12 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 
 ## Get started
 
-1. **Download** from the [latest release](https://github.com/Exdocious-Dev/TiePhoid/releases/latest) and run it:
-   - **Windows:** `tiephoid.exe`.
-   - **Linux:** `tiephoid-<version>-linux-x86_64.tar.gz`, then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
+1. **Download** from [tiephoid.com/downloads](https://tiephoid.com/downloads/) (or the [latest release](https://github.com/Exdocious-Dev/TiePhoid/releases/latest) on GitHub) and run it:
+   - **Windows:** [`tiephoid.exe`](https://tiephoid.com/download/windows).
+   - **Linux:** [`tiephoid-<version>-linux-x86_64.tar.gz`](https://tiephoid.com/download/linux), then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
 2. **Optional — install:** *Help > About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
 3. **Optional — speech captions:** put `speech.tiem` in `%APPDATA%\Tiephoid` (or beside the exe). Without it, everything else still works. The speech model is early work and gets better over time (see the [roadmap](ROADMAP.md)).
-4. **Stuck?** Every **?** in the editor opens a short how-to with examples.
+4. **Stuck?** Every **?** in the editor opens a short how-to with examples. Still stuck, or found a problem? [Report it](https://tiephoid.com/report/) or [open an issue](https://github.com/Exdocious-Dev/TiePhoid/issues). Have an [idea](https://tiephoid.com/ideas/)? Anything else: support@tiephoid.com.
 
 **Where things live**
 
@@ -240,14 +240,31 @@ src/media/        containers + own decoders / encoders + speech
 | [`CHANGELOG.md`](CHANGELOG.md) | What’s in each version |
 | [`docs/linux-compatibility.md`](docs/linux-compatibility.md) | Linux status |
 | [`SUPPORT.md`](SUPPORT.md) | Supporting the project |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Helping with code, reports and ideas |
+| [`SECURITY.md`](SECURITY.md) | Reporting a security problem in private |
 
 ---
 
 ## Check it yourself
 
-You don't have to take anyone's word for what Tiephoid does. All of its source code is in this repository, with no outside packages to follow: read it, build it yourself, or run the repository through an AI or any audit tool you trust. The author has been auditing it this way throughout development, to keep it safe for everyone who uses it. Found something? Please [open an issue](https://github.com/Exdocious-Dev/TiePhoid/issues).
+You don't have to take anyone's word for what Tiephoid does. All of its source code is in this repository, with no outside packages to follow: read it, build it yourself, or run the repository through an AI or any audit tool you trust. The author has been auditing it this way throughout development, to keep it safe for everyone who uses it. Found something? Please [report it](https://tiephoid.com/report/) or [open an issue](https://github.com/Exdocious-Dev/TiePhoid/issues); security problems go [in private](SECURITY.md).
 
 Each release lists SHA-256 checksums (`SHA256SUMS.txt`), so you can check that a download is the file that was published: `certutil -hashfile tiephoid.exe SHA256` on Windows, `sha256sum -c SHA256SUMS.txt --ignore-missing` on Linux.
+
+---
+
+## Code signing policy
+
+Tiephoid is applying to SignPath Foundation for code signing. **Until that is in place, the Windows download is not signed**, and Windows may warn about an unknown publisher. Once it is, this applies to every signed release:
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers:** [Exdocious](https://github.com/Exdocious-Dev)
+- **Approvers:** [Exdocious](https://github.com/Exdocious-Dev)
+
+Signed files are built by GitHub Actions from the source code in this repository ([release.yml](.github/workflows/release.yml)), and an approver approves each release by hand. Changes from anyone else are reviewed before they go in.
+
+**Privacy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Tiephoid has no accounts, telemetry or update checks; its buttons that open a web page use your own browser, and shared Offices only use the folder or shared drive you choose.
 
 ---
 
@@ -259,7 +276,7 @@ Tiephoid is **free and open source** under the **GNU GPL v3 or later** ([LICENSE
 
 Every decoder, effect and tool is written for Tiephoid. If it helps you make videos, please support it: **Help > About > Support Tiephoid**, or the reminder at the bottom right of the window — details in [SUPPORT.md](SUPPORT.md).
 
-**[tiephoid.com/support](https://tiephoid.com/support)** · **[Ko-fi](https://www.ko-fi.com/exdocious_dev)** · **[PayPal](https://www.paypal.biz/exdocious0)**
+**[tiephoid.com/support](https://tiephoid.com/support/)** · **[Ko-fi](https://www.ko-fi.com/exdocious_dev)** · **[PayPal](https://www.paypal.biz/exdocious0)**
 
 <sub>Tiephoid can use your CPU, GPU and disks heavily. It comes with no warranty (see NOTICE.md). Problems are fixed as and when they can be.</sub>
 
