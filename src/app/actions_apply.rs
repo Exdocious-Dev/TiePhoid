@@ -705,11 +705,21 @@ impl Tiephoid {
                     self.apply(m);
                 }
             }
+            Action::CutFillers => {
+                let ed = &mut self.editor;
+                if ed.words.is_empty() && ed.captions.is_empty() && super::captions::model_path().is_none() {
+                    self.ask_for_voice_model();
+                } else {
+                    self.status = ed.cut_fillers_msg();
+                }
+            }
             Action::Transcribe => {
                 let ed = &mut self.editor;
                 if let Some(j) = &ed.speech {
                     j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.status = "Stopping the transcription".into();
+                } else if super::captions::model_path().is_none() {
+                    self.ask_for_voice_model();
                 } else {
                     self.status = match ed.start_speech() {
                         Ok(m) | Err(m) => m,

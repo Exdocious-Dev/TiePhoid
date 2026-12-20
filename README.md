@@ -7,7 +7,7 @@
 One download. Nothing else to install. Every format read by Tiephoid’s own code.
 
 <a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/release-v1.0-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Release v1.0"></a>
-<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/download-latest%20release-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Download the latest release"></a>
+<a href="https://tiephoid.com/downloads/"><img src="https://img.shields.io/badge/download-latest%20release-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Download the latest release"></a>
 <a href="#get-started"><img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-0969da?labelColor=24292f&logo=linux&logoColor=white" alt="Windows and Linux"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-f0962a?labelColor=24292f&logo=gnu&logoColor=white" alt="GPL-3.0 licence"></a>
 <br>
@@ -40,10 +40,10 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 | | |
 |---|---|
 | **One file, ready to run** | Download `tiephoid.exe` and open it — from a folder or a flash drive. Optional install if you want Start menu and `.tieproj` double-click. |
-| **Nothing locked in** | Projects are plain `.tieproj` files. Never encrypted. Your media stays yours. Free forever (GPL-3.0). |
+| **Nothing locked in** | Projects are plain `.tieproj` files. Never encrypted. Your media stays yours. Open source (GPL-3.0). |
 | **Reads what you shoot** | H.264 (incl. 10-bit and 4:2:2), HEVC, AV1, VP9, MKV/MP4/MOV, camcorder `.ts` / `.mts`, and common sound — decoded by Tiephoid itself, checked against official test streams. |
 | **Built for series work** | **Offices** keep episodes, media, sounds, backups and exports together. Shared drives: saves that merge instead of overwrite, who’s on which episode, work orders and notes. |
-| **Edit the way you talk** | Captions from speech, cut fillers, edit by deleting words in the transcript, Quiet times, Finish when the cut list is ready. |
+| **Quick to a tight cut** | The common tools on the timeline bar with left-hand keys, Quiet times to find the silences, cut areas, speed ramps, and Finish when the cut list is ready. |
 | **Made for shorts too** | Subject tracking with Zoom / vertical 9:16 follow, reframe, compound clips, platform export presets (YouTube, Shorts / Reels / TikTok, Instagram, Podcast). |
 | **Comfortable on any PC** | Neon Dark / Neon Light, the common tools right on the timeline bar, dockable panels split into sections, workspaces for each kind of work (editing, colour, subtitles, tracking, social clipping and more), proxies, OpenGL or CPU drawing. Every shortcut can be changed. |
 
@@ -51,12 +51,12 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 
 ## Get started
 
-1. **Download** from the [latest release](https://github.com/Exdocious-Dev/TiePhoid/releases/latest) and run it:
-   - **Windows:** `tiephoid.exe`.
-   - **Linux:** `tiephoid-<version>-linux-x86_64.tar.gz`, then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
+1. **Download** from [tiephoid.com/downloads](https://tiephoid.com/downloads/) (or the [latest release](https://github.com/Exdocious-Dev/TiePhoid/releases/latest) on GitHub) and run it:
+   - **Windows:** [`tiephoid.exe`](https://tiephoid.com/download/windows).
+   - **Linux:** [`tiephoid-<version>-linux-x86_64.tar.gz`](https://tiephoid.com/download/linux), then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
 2. **Optional — install:** *Help > About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
-3. **Optional — speech captions:** put `speech.tiem` in `%APPDATA%\Tiephoid` (or beside the exe). Without it, everything else still works. The speech model is early work and gets better over time (see the [roadmap](ROADMAP.md)).
-4. **Stuck?** Every **?** in the editor opens a short how-to with examples.
+3. **Optional — captions from speech:** an early extra that needs a separately downloaded voice model; none comes with the program, and none is out yet. Models will be listed at [tiephoid.com/downloads](https://tiephoid.com/downloads/#voice-models): put one in `%APPDATA%\Tiephoid\models` (Linux: `~/.config/tiephoid/models`) or beside the program. Everything else works without it.
+4. **Stuck?** Every **?** in the editor opens a short how-to with examples. Found a problem, or have an idea? See [Problems and ideas](#problems-and-ideas).
 
 **Where things live**
 
@@ -83,7 +83,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 - Trim, ripple, roll, slip, slide · split · groups  
 - Every video's audio tracks set as it comes in: which channel, voice, captions  
 - **Speed ramps** that stretch the timeline under the pointer (0.25x–4x, freeze, reverse, keep pitch)  
-- **Edit by text**, cut fillers, multicam, hold last frame  
+- Multicam · hold last frame  
 - Compound clips · adjustment layers (graded as one picture)  
 - Keyframed position, size, crop, turn, opacity, blend modes  
 - Masks, chroma key, **subject tracking** (points / several subjects, Zoom & vertical follow, Switch subject with **3**)  
@@ -96,7 +96,8 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 
 ### Titles, captions, review, export
 - Title designer (layers, keyframes, shadows, presets)  
-- Captions from speech, shown on the preview (**CC**) · transcript tools · `.srt` / `.vtt` · censor  
+- Captions typed or imported (`.srt` / `.vtt`), shown on the preview (**CC**) · censor  
+- Optional and early: captions from speech, cut fillers and edit by text, with a separately downloaded voice model  
 - Your own title categories · Quiet times profiles you name and keep  
 - Quiet times · cut areas · highlights · Finish · chapters for YouTube (a paste-ready CHAPTERS: list beside each export)  
 - Export MP4 (H.264 / HEVC / AV1) · own AAC + MP4 writer · platform presets · background queue  
@@ -141,7 +142,6 @@ Every format below is read by Tiephoid’s own code from the published specifica
 | Container | **MPEG-TS** (`.ts`, `.m2ts`, `.mts`) | Camcorder / broadcast |
 | Audio | **AAC, MP3, MP2, FLAC, WAV, AIFF, Opus, Vorbis, AC-3, E-AC-3** | |
 | Still | **PNG, JPEG** | Titles and stills |
-| Speech | **Own model** | Captions from speech (`speech.tiem`) |
 
 <sub>WMA still uses Windows for now. The last rare H.264 kinds (11 to 14-bit, RGB) are on the [roadmap](ROADMAP.md).</sub>
 
@@ -199,7 +199,7 @@ tiephoid --av1-decode file.mkv NUL
 tiephoid --hw-decode file.mkv NUL
 tiephoid --loudness file.mkv 1
 tiephoid --export-test media out.mp4 10
-tiephoid --transcribe speech.tiem file
+tiephoid --transcribe speech.tiem file     # the model brings its own word list
 ```
 
 | Switch | Does |
@@ -236,30 +236,60 @@ src/media/        containers + own decoders / encoders + speech
 
 | Doc | |
 |---|---|
-| [`ROADMAP.md`](ROADMAP.md) | What’s next, and the bigger plans (speech models, Blender assets, privacy-first AI) |
+| [`ROADMAP.md`](ROADMAP.md) | What’s next, and the bigger plans (Blender assets, speech, privacy-first AI) |
 | [`CHANGELOG.md`](CHANGELOG.md) | What’s in each version |
 | [`docs/linux-compatibility.md`](docs/linux-compatibility.md) | Linux status |
 | [`SUPPORT.md`](SUPPORT.md) | Supporting the project |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Helping with code, reports and ideas |
+| [`SECURITY.md`](SECURITY.md) | Reporting a security problem in private |
 
 ---
 
 ## Check it yourself
 
-You don't have to take anyone's word for what Tiephoid does. All of its source code is in this repository, with no outside packages to follow: read it, build it yourself, or run the repository through an AI or any audit tool you trust. The author has been auditing it this way throughout development, to keep it safe for everyone who uses it. Found something? Please [open an issue](https://github.com/Exdocious-Dev/TiePhoid/issues).
+You don't have to take anyone's word for what Tiephoid does. All of its source code is in this repository, with no outside packages to follow: read it, build it yourself, or run the repository through an AI or any audit tool you trust. The author has been auditing it this way throughout development, to keep it safe for everyone who uses it. Found something? Please [report it](https://tiephoid.com/report/) or [open an issue](https://github.com/Exdocious-Dev/TiePhoid/issues); security problems go [in private](SECURITY.md).
 
 Each release lists SHA-256 checksums (`SHA256SUMS.txt`), so you can check that a download is the file that was published: `certutil -hashfile tiephoid.exe SHA256` on Windows, `sha256sum -c SHA256SUMS.txt --ignore-missing` on Linux.
 
 ---
 
+## Problems and ideas
+
+Use whichever suits you.
+
+| | On GitHub (public, needs an account) | On the website (no account) |
+|---|---|---|
+| **Report a problem** | [GitHub Issues](https://github.com/Exdocious-Dev/TiePhoid/issues) | [tiephoid.com/report](https://tiephoid.com/report/) (private) |
+| **Share an idea** | [GitHub Issues](https://github.com/Exdocious-Dev/TiePhoid/issues) | [tiephoid.com/ideas](https://tiephoid.com/ideas/) (public board with voting; can be marked private) |
+
+A crash log can contain your user name and folder names: look through it before you attach it, above all in a public issue. Anything else: support@tiephoid.com.
+
+---
+
+## Code signing policy
+
+Tiephoid is applying to SignPath Foundation for code signing. **Until that is in place, the Windows download is not signed**, and Windows may warn about an unknown publisher. Once it is, this applies to every signed release:
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+- **Committers and reviewers:** [Exdocious](https://github.com/Exdocious-Dev)
+- **Approvers:** [Exdocious](https://github.com/Exdocious-Dev)
+
+Signed files are built by GitHub Actions from the source code in this repository ([release.yml](.github/workflows/release.yml)), and an approver approves each release by hand. Changes from anyone else are reviewed before they go in.
+
+**Privacy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Tiephoid has no accounts, telemetry or update checks; its buttons that open a web page use your own browser, and shared Offices only use the folder or shared drive you choose.
+
+---
+
 ## License and support
 
-Tiephoid is **free and open source** under the **GNU GPL v3 or later** ([LICENSE](LICENSE)), with additional terms in [NOTICE.md](NOTICE.md). Use it, study it, change it, share it — including for paid video work. No purchases, ever.
+Tiephoid is **free and open source** under the **GNU GPL v3 or later** ([LICENSE](LICENSE)), with additional terms in [NOTICE.md](NOTICE.md). Use it, study it, change it, share it — including for paid video work. Supporting it is voluntary.
 
 ### Please support Tiephoid
 
 Every decoder, effect and tool is written for Tiephoid. If it helps you make videos, please support it: **Help > About > Support Tiephoid**, or the reminder at the bottom right of the window — details in [SUPPORT.md](SUPPORT.md).
 
-**[tiephoid.com/support](https://tiephoid.com/support)** · **[Ko-fi](https://www.ko-fi.com/exdocious_dev)** · **[PayPal](https://www.paypal.biz/exdocious0)**
+**[tiephoid.com/support](https://tiephoid.com/support/)** · **[Ko-fi](https://www.ko-fi.com/exdocious_dev)** · **[PayPal](https://www.paypal.biz/exdocious0)**
 
 <sub>Tiephoid can use your CPU, GPU and disks heavily. It comes with no warranty (see NOTICE.md). Problems are fixed as and when they can be.</sub>
 

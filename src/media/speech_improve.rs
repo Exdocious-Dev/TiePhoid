@@ -83,6 +83,8 @@ pub fn average_checkpoints(paths: &[&Path]) -> Result<Model, String> {
         }
     }
     let mut out = base;
+    // Its details and words were one of the models', not this mix's.
+    out.pack = None;
     for l in &mut out.layers {
         for w in l.w.iter_mut().chain(l.b.iter_mut()) {
             *w = 0.0;

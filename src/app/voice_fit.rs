@@ -38,6 +38,8 @@ const SEEN: usize = 20;
 
 /// The model used when none is picked (or the one picked is gone).
 pub const STANDARD: &str = "speech.tiem";
+/// A word list file's name (optional: one is built in).
+pub const WORDS: &str = "words.tielm";
 const CHECKPOINT: &str = "fit-checkpoint.tiem";
 const STATE: &str = "fit-state.txt";
 
@@ -146,6 +148,21 @@ pub fn resolve(models: Option<&Path>, settings: Option<&Path>, pick: &str) -> Op
 /// The model transcription uses now.
 pub fn model_in_use() -> Option<PathBuf> {
     resolve(models_dir().as_deref(), super::prefs::config_dir().as_deref(), &pick())
+}
+
+/// A word list file for `model`, instead of the built-in one: one of the same name beside it (`speech.tielm`), else
+/// `words.tielm` beside it, in the models or settings folder, or beside the program.
+/// None: the one built into the program is used.
+pub fn words_for(model: &Path, models: Option<&Path>, settings: Option<&Path>) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    let mut c = vec![model.with_extension("tielm")];
+    c.extend([model.parent(), models, settings, exe.as_deref().and_then(Path::parent)].into_iter().flatten().map(|d| d.join(WORDS)));
+    c.into_iter().find(|p| p.is_file())
+}
+
+/// The word list file transcription uses now with `model`, when there is one.
+pub fn words_in_use(model: &Path) -> Option<PathBuf> {
+    words_for(model, models_dir().as_deref(), super::prefs::config_dir().as_deref())
 }
 
 /// speech.tiem (when the one picked can't be read).
@@ -525,7 +542,7 @@ fn learn(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event), train
     drop(current);
     let mut model = match model {
         Some(m) => m,
-        None => Model::load(&o.models.join(&o.file)).map_err(|e| format!("{}: {e}", display_name(&o.file)))?,
+        None => Model::load_to_train(&o.models.join(&o.file)).map_err(|e| format!("{}: {e}", display_name(&o.file)))?,
     };
     let mut adam = Adam::new(&model);
     let mut gpu = if o.cpu {
@@ -1025,6 +1042,23 @@ mod tests {
         assert_eq!(stamp(1_797_516_333), "17-12-2026_14-05-33");
         assert_eq!(stamp(951_782_400), "29-02-2000_00-00-00");
         assert_eq!(stamp_now().len(), "17-12-2026_14-05-33".len());
+    }
+
+    /// The word list is found beside the model (its own name first), then in the settings folder.
+    #[test]
+    fn the_word_list_is_found_on_disk() {
+        let d = std::env::temp_dir().join(format!("tie-words-for-{}", std::process::id()));
+        let (models, settings) = (d.join("models"), d.join("settings"));
+        std::fs::create_dir_all(&models).unwrap();
+        std::fs::create_dir_all(&settings).unwrap();
+        let m = models.join(STANDARD);
+        let find = || words_for(&m, Some(&models), Some(&settings));
+        assert_eq!(find(), None);
+        for p in [settings.join(WORDS), models.join(WORDS), models.join("speech.tielm")] {
+            std::fs::write(&p, b"x").unwrap();
+            assert_eq!(find(), Some(p));
+        }
+        let _ = std::fs::remove_dir_all(d);
     }
 
     #[test]

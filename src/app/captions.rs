@@ -445,7 +445,7 @@ impl Editor {
     /// Cut fillers, in words for the status bar.
     pub fn cut_fillers_msg(&mut self) -> String {
         if self.words.is_empty() && self.captions.is_empty() {
-            return "No captions yet: Speech to text (Transcript panel) first, then Cut fillers".into();
+            return "No captions yet: Transcribe speech (Transcript panel) first, then Cut fillers".into();
         }
         match self.cut_fillers() {
             (0, _) => "No new filler words found (\"um\", \"uh\"...: the list is in Preferences > Captions)".into(),
@@ -494,17 +494,22 @@ pub fn models_where() -> String {
     super::voice_fit::models_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the models folder in your settings".into())
 }
 
+/// The message when there is no voice model on this PC.
+pub fn no_model() -> String {
+    format!("Speech features (early) need a voice model, a separate download ({}). Put it in {}", super::VOICE_MODELS_SHOWN, models_where())
+}
+
 /// The model picked in Preferences, read; when it can't be (gone, damaged), the
-/// speech.tiem instead. None is built in (it would be most of the download).
+/// speech.tiem instead. None is built in: models are separate downloads.
 ///
 /// Captions → Transcribe does **not** call this on the UI thread (roadmap C8):
 /// `start_speech` only checks [`model_path`] there and loads inside the worker.
 pub fn load_model() -> Result<crate::media::speech::Model, String> {
-    let Some(p) = model_path() else {
-        return Err(format!("No speech model yet: put a speech.tiem in {}, then Transcribe again", models_where()));
-    };
+    let Some(p) = model_path() else { return Err(no_model()) };
     match crate::media::speech::Model::load(&p) {
         Ok(m) => Ok(m),
+        // Said plainly, not hidden behind another model.
+        Err(e) if e == crate::media::speech::NEEDS_UPDATE => Err(e),
         Err(e) => match super::voice_fit::standard_model().filter(|s| *s != p) {
             Some(s) => crate::media::speech::Model::load(&s).map_err(|e2| format!("{}: {e}; speech.tiem: {e2}", p.display())),
             None => Err(format!("{}: {e}", p.display())),
@@ -672,7 +677,7 @@ impl Editor {
         }
         // Cheap existence check only — do not `Model::load` / `load_model` here (C8).
         if model_path().is_none() {
-            return Err(format!("No speech model yet: put a speech.tiem in {}, then Transcribe again", models_where()));
+            return Err(no_model());
         }
         let mut clips = Vec::new();
         // Freeze frames are silent; sped-up clips are heard at their natural pace;
@@ -700,7 +705,7 @@ impl Editor {
             let model = match load_model() {
                 Ok(m) => m,
                 Err(e) => {
-                    let msg = if e.contains("No speech model") {
+                    let msg = if e == no_model() || e == crate::media::speech::NEEDS_UPDATE {
                         e
                     } else {
                         format!("Could not load the speech model: {e}")
@@ -709,6 +714,8 @@ impl Editor {
                     return;
                 }
             };
+            let beside = model_path().and_then(|m| super::voice_fit::words_in_use(&m));
+            let lm = model.words(beside.as_deref());
             let mut done = 0.0;
             let mut used_gpu = false;
             let mut words: Vec<(usize, crate::media::speech::Word)> = Vec::new();
@@ -721,7 +728,7 @@ impl Editor {
                 pcm.read((inp * 48_000.0) as i64, &mut buf);
                 let mono = crate::media::speech::from_48k_stereo(&buf);
                 let report = |f: f64| p2.store((((done + f * dur) / total) * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
-                let (got, on_gpu) = crate::media::speech::transcribe_with_device(&model, &mono, &c2, &report);
+                let (got, on_gpu) = crate::media::speech::transcribe_with_device(&model, lm.as_ref(), &mono, &c2, &report);
                 if on_gpu {
                     used_gpu = true;
                 }
@@ -1372,6 +1379,8 @@ pub struct CaptionsWindow {
 }
 
 pub enum CaptionsUi {
+    /// Captions from speech was clicked.
+    Transcribe,
     None,
     Close,
     Notify(String),
@@ -1571,11 +1580,9 @@ impl CaptionsWindow {
                 j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         } else if ui.button(id("cc-speech"), auto, "Captions from speech") {
-            res = CaptionsUi::Notify(match ed.start_speech() {
-                Ok(m) | Err(m) => m,
-            });
+            res = CaptionsUi::Transcribe;
         }
-        ui.tip(auto, if have { "Listens to the channels marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet." } else { "Needs Tiephoid's speech model: put a speech.tiem in the models folder in your settings (Preferences > Training shows where). None is there yet." });
+        ui.tip(auto, if have { "Listens to the channels marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet. It is early: check the lines." } else { "An early, optional extra. Needs a voice model, a separate download: click to see where to get one." });
         if ed.captions.is_empty() {
             ui.c.fill_round_rect(cr, 4 * s, with_alpha(th.button, 110));
             ui.text_center(cr, clear, th.text_faint);
@@ -1814,8 +1821,29 @@ mod tests {
         // Test config_dir has no speech.tiem.
         let _ = std::fs::remove_file(crate::app::prefs::config_dir().unwrap().join("speech.tiem"));
         let err = e.start_speech().unwrap_err();
-        assert!(err.contains("speech.tiem") || err.contains("No speech model"), "{err}");
+        assert!(err.contains("voice model") && err.contains("tiephoid.com/downloads"), "{err}");
         assert!(e.speech.is_none());
+    }
+
+    /// With no voice model on the PC, Transcribe and Cut fillers say one is needed
+    /// and where to get it, and nothing starts. Captions that are there still work.
+    #[test]
+    fn speech_features_ask_for_a_voice_model() {
+        use crate::app::menu::Action;
+        let _turn = MODEL_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = std::fs::remove_file(crate::app::prefs::config_dir().unwrap().join("speech.tiem"));
+        assert!(model_path().is_none(), "no voice model comes with the program");
+        for a in [Action::Transcribe, Action::CutFillers] {
+            let mut app = crate::app::Tiephoid::new(Vec::new());
+            app.apply(a);
+            assert!(matches!(app.ask, Some(crate::app::project_ops::Ask::VoiceModel)));
+            assert!(app.status.contains("voice model") && app.editor.speech.is_none(), "{}", app.status);
+        }
+        // Captions that are there (an .srt) work without a model.
+        let mut app = crate::app::Tiephoid::new(Vec::new());
+        app.editor.add_caption(0.0, "um hello there");
+        app.apply(Action::CutFillers);
+        assert!(app.ask.is_none() && app.status.contains("Flagged 1"), "{}", app.status);
     }
 
     /// C8: Transcribe returns at once; a bad .tiem is loaded on the worker and

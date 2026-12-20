@@ -1,10 +1,10 @@
 // Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
 // SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! The one window a copy of Tiephoid that isn't installed opens with:
-//! Welcome, then Run portable (the licence first, every time) or Install /
-//! Update (the licence the first time, or only what changed in it since the
-//! version the user accepted), the options, the install itself and how it
-//! went, all as pages of this window. Cancel / Decline close Tiephoid.
+//! Welcome, then Run portable (it starts straight away) or Install / Update
+//! (the options, the install itself and how it went), all as pages of this
+//! window. Cancel closes Tiephoid. The licence is never something to accept:
+//! Help > About shows it, for information only (GNU GPL v3, section 9).
 //! Help > Install Tiephoid... opens it at the options.
 //!
 //! Where it goes: for everyone `<Program Files>\Exdocious\<their choice>`,
@@ -13,7 +13,7 @@
 //! always opens `.tieproj` projects; a portable one never registers anything.
 
 use crate::gfx::{font, with_alpha, Rect};
-use crate::platform::install::{self, Asked, Installed, Place, Plan, LICENCE_VERSION};
+use crate::platform::install::{self, Asked, Installed, Place, Plan};
 use crate::ui::textfield::TextField;
 use crate::ui::{id, id_n, Ui};
 
@@ -68,22 +68,12 @@ fn licence_text() -> String {
     format!("{}\n\n\nThe licence in full:\n\n{}", paragraphs(&notice), paragraphs(include_str!("../../LICENSE")))
 }
 
-/// Only what changed in the licence since version `from` (an update).
-fn licence_changes_text(from: u32) -> String {
-    let mut t = format!("The licence has changed since the version you accepted (licence {from}). What is new:\n\n");
-    for (v, what) in install::licence_changes_since(from) {
-        t += &format!("Licence {v}: {what}\n\n");
-    }
-    t += "The whole licence stays in LICENSE and NOTICE.md beside the program and in Help > About.";
-    t
-}
-
 /// What the app does when the window is done.
 pub enum InstallUi {
     None,
-    /// Cancel or Decline at the start: Tiephoid closes.
+    /// Cancel at the start: Tiephoid closes.
     Quit,
-    /// Run as it is (the licence accepted).
+    /// Run as it is, from here.
     RunPortable,
     /// Installed: start the installed copy (and close this one).
     StartInstalled(std::path::PathBuf),
@@ -93,22 +83,13 @@ pub enum InstallUi {
     Minimize,
 }
 
-/// Where the licence page leads.
-#[derive(Clone, Copy, PartialEq)]
-enum After {
-    Portable,
-    Options,
-    /// The installed copy's page (update / repair it, or remove it and install again).
-    Existing,
-}
-
 enum Page {
     Welcome,
     /// Tiephoid is installed: keep it as it is (update / repair in place) or
     /// remove it and install again.
     Existing { keep: bool },
-    /// The licence (in full, or only what changed since `from`).
-    Licence { after: After, from: Option<u32> },
+    /// The licence, to read (Help > About > Licence): nothing depends on it.
+    Licence,
     Options,
     /// Choosing the folder: where it is, the new folder being named.
     Browse { cur: std::path::PathBuf, naming: Option<TextField>, scroll: i32 },
@@ -126,7 +107,6 @@ enum Page {
 
 pub struct InstallDialog {
     page: Page,
-    accepted: bool,
     place: Place,
     /// The part of the folder after the fixed start (the whole path for Custom).
     rest: TextField,
@@ -165,7 +145,6 @@ impl InstallDialog {
         let others = install::find_copies().into_iter().filter(|c| installed.as_ref().is_none_or(|i| !same_dir(&i.plan.dir, &c.dir))).collect();
         InstallDialog {
             page: Page::Welcome,
-            accepted: false,
             place,
             rest,
             start_menu: true,
@@ -210,21 +189,19 @@ impl InstallDialog {
         ui.checkbox(id("inst-remove-others"), r, "Remove these copies", &mut self.remove_others);
     }
 
-    /// Help > Install Tiephoid... (running portable: the licence was accepted).
+    /// Help > Install Tiephoid... (running portable).
     pub fn from_help() -> InstallDialog {
-        InstallDialog { page: Page::Options, accepted: true, in_app: true, ..InstallDialog::welcome() }
+        InstallDialog { page: Page::Options, in_app: true, ..InstallDialog::welcome() }
     }
 
     /// Help > Uninstall Tiephoid...: a page that asks before anything is removed.
     pub fn uninstall() -> InstallDialog {
-        InstallDialog { page: Page::Uninstall { sure: false }, accepted: true, in_app: true, ..InstallDialog::welcome() }
+        InstallDialog { page: Page::Uninstall { sure: false }, in_app: true, ..InstallDialog::welcome() }
     }
 
-    /// The licence page (the usability audit looks at it).
-    #[cfg(test)]
-    pub fn on_licence(mut self) -> InstallDialog {
-        self.page = Page::Licence { after: After::Options, from: None };
-        self
+    /// Help > About > Licence: the licence, for information only.
+    pub fn licence() -> InstallDialog {
+        InstallDialog { page: Page::Licence, in_app: true, ..InstallDialog::welcome() }
     }
 
     /// The installed copy's page (the usability audit looks at it).
@@ -232,7 +209,7 @@ impl InstallDialog {
     pub fn on_existing(mut self) -> InstallDialog {
         let mut plan = Plan::new(false);
         plan.data_beside = true;
-        self.installed = Some(Installed { plan, version: "0.1.2".into(), licence: LICENCE_VERSION });
+        self.installed = Some(Installed { plan, version: "0.1.2".into() });
         self.page = Page::Existing { keep: true };
         self
     }
@@ -429,8 +406,7 @@ impl InstallDialog {
                 }
                 ui.tip(left, "Run Tiephoid as it is, from here (e.g. a flash drive): nothing is installed, and its settings stay in a Data folder beside it");
                 if ui.button(id("inst-portable"), left, "Run portable") {
-                    self.accepted = false;
-                    self.page = Page::Licence { after: After::Portable, from: None };
+                    out = InstallUi::RunPortable;
                 }
                 if ui.button(id("inst-cancel"), right(0), "Cancel") {
                     out = InstallUi::Quit;
@@ -438,50 +414,20 @@ impl InstallDialog {
                 let label = self.install_label();
                 ui.tip(right(1), "Install Tiephoid on this computer: menu and desktop shortcuts, and .tieproj projects open with a double-click");
                 if ui.accent_button(id("inst-go"), right(1), label) {
-                    self.accepted = false;
-                    self.page = match (&self.installed, label) {
-                        // Installed: its page (the licence's changes first, if any).
-                        (Some(i), "Update" | "Repair") if i.licence >= LICENCE_VERSION => {
-                            self.accepted = true;
-                            Page::Existing { keep: true }
-                        }
-                        (Some(i), "Update" | "Repair") => Page::Licence { after: After::Existing, from: (i.licence > 0).then_some(i.licence) },
-                        _ => Page::Licence { after: After::Options, from: None },
+                    self.page = match label {
+                        "Update" | "Repair" => Page::Existing { keep: true },
+                        _ => Page::Options,
                     };
                 }
             }
-            Page::Licence { after, from } => {
+            Page::Licence => {
                 let mut y = inner.y;
-                let title = if from.is_some() { "What changed in the licence" } else { "Licence" };
-                ui.c.text(inner.x, y, title, 2 * s, th.text);
+                ui.c.text(inner.x, y, "Licence", 2 * s, th.text);
                 y += font::line_height(2 * s) + 8 * s;
-                let text = match from {
-                    Some(f) => licence_changes_text(f),
-                    None => licence_text(),
-                };
-                let boxr = Rect::new(inner.x, y, inner.w, row_y - y - rh - 18 * s);
-                self.text_box(ui, boxr, &text);
-                let cr = Rect::new(inner.x, boxr.bottom() + 8 * s, inner.w, rh);
-                if ui.checkbox(id("inst-accept"), cr, "I have read and accept the licence and the hardware and data notice", &mut self.accepted) {
-                    self.error = None;
-                }
-                ui.tip(left, if self.in_app { "Back without accepting" } else { "Not accepting closes Tiephoid" });
-                if ui.button(id("inst-decline"), left, "Decline") {
-                    out = if self.in_app { InstallUi::Closed } else { InstallUi::Quit };
-                }
+                let boxr = Rect::new(inner.x, y, inner.w, row_y - y - 10 * s);
+                self.text_box(ui, boxr, &licence_text());
                 if ui.accent_button(id("inst-continue"), right(0), "Continue") {
-                    if !self.accepted {
-                        self.error = Some("Tick \"I accept\" to carry on, or Decline".into());
-                    } else {
-                        match after {
-                            After::Portable => out = InstallUi::RunPortable,
-                            After::Options => self.page = Page::Options,
-                            After::Existing => self.page = Page::Existing { keep: true },
-                        }
-                    }
-                }
-                if let Some(e) = &self.error {
-                    ui.text_left(Rect::new(left.right() + 10 * s, row_y, right(0).x - left.right() - 20 * s, bh), e, th.warn_text);
+                    out = InstallUi::Closed;
                 }
             }
             Page::Existing { keep } => {
@@ -981,16 +927,14 @@ impl InstallDialog {
 mod tests {
     use super::*;
 
-    /// The licence text as shown, and only the changes on an update.
+    /// The licence text as shown in Help > About > Licence.
     #[test]
-    fn licence_texts() {
+    fn licence_text_is_readable() {
         let t = licence_text();
         assert!(t.contains("GNU GENERAL PUBLIC LICENSE") && t.contains("Hardware and data"));
         assert!(!t.contains("](") && !t.contains("**"), "Markdown marks taken out");
-        assert!(t.lines().any(|l| l.starts_with("1. Author attribution") && l.contains("closable for the session")));
-        assert!(t.lines().any(|l| l.starts_with("2. Origin")));
-        let c = licence_changes_text(0);
-        assert!(c.contains("Licence 1:") && !c.contains("GNU GENERAL PUBLIC LICENSE"));
+        assert!(t.lines().any(|l| l.starts_with("1. Origin")));
+        assert!(t.contains("not a condition of the licence"));
     }
 
     /// Each choice starts from its own default; the desktop shortcut is on.
@@ -1013,7 +957,7 @@ mod tests {
     #[test]
     fn install_button_names_the_situation() {
         let mut d = InstallDialog::welcome();
-        let mk = |v: &str| Some(Installed { plan: Plan::new(false), version: v.into(), licence: LICENCE_VERSION });
+        let mk = |v: &str| Some(Installed { plan: Plan::new(false), version: v.into() });
         d.installed = mk("0.0.1");
         assert_eq!(d.install_label(), "Update");
         d.installed = mk(env!("CARGO_PKG_VERSION"));

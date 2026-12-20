@@ -5,11 +5,11 @@
 /CLAUDE.md
 /RULES.md
 /docs/internal/
-# Speech model trained partly on private recordings (users add their own speech.tiem)
-/assets/speech.tiem
-# Every speech model and its backups (trained partly on private voices): never in the repository
-/assets/*.tiem
+# Voice models: separate downloads, never in the repository (the plain word list is built in)
+*.tiem
 *.tiem.bak
+*.tielm
+!/assets/words.tielm
 # Speech transcripts (own recordings' text) and private recordings
 *.tielist
 /samples/

@@ -497,9 +497,6 @@ pub struct Prefs {
     /// Your name: needed when the offices folder is on another computer, so
     /// the people sharing it see who added or changed what.
     pub user_name: String,
-    /// The licence was accepted (the version it was accepted in): the first
-    /// start's question isn't asked again.
-    pub licence_accepted: String,
     /// Interface scale: 0 = automatic (DPI), else 1..=4.
     pub ui_scale: u8,
     /// Smooth interface text (the system font, anti-aliased) or the pixel font.
@@ -649,7 +646,6 @@ impl Default for Prefs {
             theme: "neon_dark".into(),
             offices_dir: String::new(),
             user_name: String::new(),
-            licence_accepted: String::new(),
             ui_scale: 0,
             smooth_text: true,
             smart_panels: true,
@@ -856,7 +852,6 @@ impl Prefs {
                 "general.theme" => p.theme = v.to_string(),
                 "general.offices_dir" => p.offices_dir = v.to_string(),
                 "general.user_name" => p.user_name = v.to_string(),
-                "general.licence_accepted" => p.licence_accepted = v.to_string(),
                 "general.ui_scale" => p.ui_scale = num(4).map(|n| n as u8).unwrap_or(p.ui_scale),
                 // (The status bar can't be hidden any more: an old setting is ignored.)
                 "general.status_bar" => {}
@@ -995,7 +990,6 @@ impl Prefs {
         kv("general.theme", self.theme.clone());
         kv("general.offices_dir", self.offices_dir.clone());
         kv("general.user_name", self.user_name.clone());
-        kv("general.licence_accepted", self.licence_accepted.clone());
         kv("general.ui_scale", self.ui_scale.to_string());
         kv("general.smooth_text", self.smooth_text.to_string());
         kv("general.smart_panels", self.smart_panels.to_string());
