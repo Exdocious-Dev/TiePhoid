@@ -55,6 +55,8 @@ pub enum Ask {
     /// "Delete <what>?" before something that can't be undone; `then` runs on Delete.
     /// Enter and Escape both cancel.
     Delete { what: String, then: Box<super::menu::Action> },
+    /// A speech feature was used with no voice model on this PC: where to get one.
+    VoiceModel,
 }
 
 /// A list window: every recent project, or every autosave.
@@ -165,11 +167,20 @@ pub fn list_autosaves() -> Vec<AutoSave> {
 }
 
 impl Tiephoid {
+    /// No voice model on this PC: says so and where to get one.
+    pub fn ask_for_voice_model(&mut self) {
+        if let Some(d) = super::voice_fit::models_dir() {
+            let _ = std::fs::create_dir_all(d); // there to put it in; when it can't be made, the message still helps
+        }
+        self.status = super::captions::no_model();
+        self.ask = Some(Ask::VoiceModel);
+    }
+
     /// Called once by `main` when the window opens: starts the session marker,
     /// offers to recover a crashed session, and opens a project given on the
     /// command line. (Tests construct the app without this.)
     pub fn start_session(&mut self, project: Option<PathBuf>) {
-        // The first start: after the licence is accepted (finish_first_start).
+        // The first start: once Run portable is chosen (finish_first_start).
         if let Some(h) = self.held_start.as_mut() {
             h.1 = project;
             h.2 = true;
@@ -651,6 +662,11 @@ impl Tiephoid {
                 }
                 _ => self.status = "Kept for now - File > Recover Autosaves lists it".into(),
             },
+            Ask::VoiceModel => {
+                if choice == 0 {
+                    super::open_page(super::VOICE_MODELS_URL);
+                }
+            }
             Ask::Delete { then, .. } => {
                 if choice == 0 {
                     self.apply(*then);
@@ -877,6 +893,16 @@ fn ask_text(ask: &Ask, title: &str) -> (String, Vec<String>, Vec<&'static str>) 
             lines.push("Replace: theirs is kept in Backups first. Open theirs: your changes are let go.".into());
             ("Someone else saved this".into(), lines, buttons)
         }
+        Ask::VoiceModel => (
+            "A voice model is needed".into(),
+            vec![
+                "Speech features are an early, optional extra, and need a voice model.".into(),
+                format!("It is a separate download: {}", super::VOICE_MODELS_SHOWN),
+                "Put the model and its word list in this folder, then try again:".into(),
+                super::captions::models_where(),
+            ],
+            vec!["Get a model", "Close"],
+        ),
         Ask::Delete { what, .. } => {
             let mut head = format!("Delete {what}?");
             if let Some(c) = head.get(..1) {

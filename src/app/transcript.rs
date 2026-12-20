@@ -285,7 +285,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let confirmed_n = super::captions::training_material(&ed.captions).len();
     let confirm_label = format!("Confirmed {confirmed_n} / {lines_n}");
     let confirm_tip = format!("{confirmed_n} of {lines_n} lines are confirmed. Click to confirm every line at once (for a whole import you trust, or after you have checked them all); one line at a time: the tick on each line. Only confirmed lines are used for voice training. One undo step");
-    let speech_tip = "Listens only to the audio channels marked CC Captions (right-click a channel's name to mark it) with Tiephoid's own recogniser and adds lines where there are none. With no channel marked, it doesn't run.";
+    let speech_tip = "Listens only to the audio channels marked CC Captions (right-click a channel's name to mark it) with Tiephoid's own recogniser and adds lines where there are none. With no channel marked, it doesn't run. An early, optional extra: check the lines.";
     // The models to transcribe with (beside the button).
     let models = super::voice_fit::models_now();
     let picked = super::voice_fit::pick();
@@ -335,9 +335,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             if let Some(j) = &ed.speech {
                 j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
-                out.push(Action::Notify(match ed.start_speech() {
-                    Ok(m) | Err(m) => m,
-                }));
+                out.push(Action::Transcribe);
             }
         }
         Some(2) => out.push(Action::ImportSrt),
@@ -393,7 +391,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             }
         }
         Some(5) => out.push(Action::Notify(ed.censor())),
-        Some(8) => out.push(Action::Notify(ed.cut_fillers_msg())),
+        Some(8) => out.push(Action::CutFillers),
         Some(6) => {
             let (r, f) = ed.flag_retakes_and_foul();
             out.push(Action::Notify(if r + f == 0 { "No new retakes or foul words found in the captions".into() } else { format!("Flagged {r} retake(s) and {f} line(s) with foul words (blue suggestions on the timeline; Areas panel lists them)") }));
@@ -471,7 +469,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let list = Rect::new(r.x, y, r.w, (r.bottom() - y).max(rh * 2));
     ui.c.fill_rect(list, th.panel_alt);
     if n == 0 {
-        let msg = if listening { format!("Listening... {pct}%") } else { "No lines yet: Transcribe speech, or + for a line".to_string() };
+        let msg = if listening { format!("Listening... {pct}%") } else if super::captions::model_path().is_none() { "No lines yet: + for a line, or Transcribe speech (needs a voice model)".to_string() } else { "No lines yet: Transcribe speech, or + for a line".to_string() };
         ui.text_center(list, &msg, th.text_faint);
         return;
     }

@@ -38,7 +38,9 @@ Where things are kept
 
   Settings      ~/.config/tiephoid
   Projects      .tieproj files you save (plain text, never encrypted)
-  Speech model  optional, for captions from speech: put speech.tiem in
+  Voice model   optional, for captions from speech (early), a separate download:
+                https://tiephoid.com/downloads/#voice-models
+                Put the model (.tiem) and word list (.tielm) in
                 ~/.config/tiephoid/models
 
 

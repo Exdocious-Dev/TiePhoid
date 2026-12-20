@@ -436,25 +436,17 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
-/// The built-in word list, set up for decoding (light word scores: they
-/// help a little at this model's accuracy; measured with --eval-speech).
-pub fn builtin_words() -> Option<&'static Lm> {
-    static W: std::sync::OnceLock<Option<Lm>> = std::sync::OnceLock::new();
-    W.get_or_init(|| {
-        Lm::from_bytes(BUILTIN_WORDS).ok().map(|mut l| {
-            // Measured on held-out clips (your voice and public): 0.15 beats
-            // 0.2 and higher; more weight turns unclear words into wrong ones.
-            l.alpha = 0.15;
-            l.beta = 1.5;
-            l
-        })
-    })
-    .as_ref()
+/// A word list file, set up for decoding (light word scores: they help a little at
+/// this model's accuracy; measured with --eval-speech). Word lists are optional
+/// downloads beside the model, never built in; without one, words come letter by letter.
+pub fn load_words(path: &Path) -> Result<Lm, String> {
+    let mut l = Lm::load(path)?;
+    // Measured on held-out clips: 0.15 beats 0.2 and higher; more weight turns
+    // unclear words into wrong ones.
+    l.alpha = 0.15;
+    l.beta = 1.5;
+    Ok(l)
 }
-
-/// The word list built into tiephoid.exe (small). The speech model itself is
-/// a file the user adds (see captions::load_model), not built in.
-pub static BUILTIN_WORDS: &[u8] = include_bytes!("../../assets/words.tielm");
 
 /// Per-frame normalisation of [C][T] across channels: (normalised, 1/std per frame).
 pub fn frame_norm(x: &[f32], c: usize, t: usize) -> (Vec<f32>, Vec<f32>) {
@@ -896,8 +888,8 @@ fn quiet_cut(pcm: &[f32], want: usize) -> usize {
 }
 
 /// Decode logits into words (beam / greedy + unsure + wall-clock times).
-fn words_from_logits(logits: &[f32], to: usize) -> Vec<Word> {
-    let words = match builtin_words() {
+fn words_from_logits(logits: &[f32], to: usize, lm: Option<&Lm>) -> Vec<Word> {
+    let words = match lm {
         Some(lm) => beam_decode(logits, to, lm, 24),
         None => greedy(logits, to),
     };
@@ -918,14 +910,14 @@ fn words_from_logits(logits: &[f32], to: usize) -> Vec<Word> {
 
 /// One piece's words (times from the piece's start, **wall-clock**).
 /// Applies `stt_preprocess` so decode matches the train domain. CPU forward.
-fn transcribe_piece(model: &Model, pcm: &[f32]) -> Vec<Word> {
+fn transcribe_piece(model: &Model, lm: Option<&Lm>, pcm: &[f32]) -> Vec<Word> {
     let pcm = stt_preprocess(pcm);
     let (f, t) = features(&pcm);
     if t <= 10 {
         return Vec::new();
     }
     let (logits, to) = super::speech_improve::infer_maybe_fp16(model, &f, t);
-    words_from_logits(&logits, to)
+    words_from_logits(&logits, to, lm)
 }
 
 /// Quiet-cut piece ranges for a PCM buffer (same cuts GPU and CPU use).
@@ -941,17 +933,17 @@ fn transcribe_pieces(pcm: &[f32]) -> Vec<(usize, usize)> {
 
 /// GPU-first recognising (standing rule): OpenGL compute forward when a
 /// compute context opens; else several CPU cores. Force CPU with `TIEPHOID_STT_CPU=1`.
-/// Returns (words, used_gpu).
-pub fn transcribe_with_device(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> (Vec<Word>, bool) {
+/// `lm`: the word list, when there is one. Returns (words, used_gpu).
+pub fn transcribe_with_device(model: &Model, lm: Option<&Lm>, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> (Vec<Word>, bool) {
     if std::env::var_os("TIEPHOID_STT_CPU").is_none() {
         if let Ok(mut gpu) = super::speech_gpu::GpuTrainer::new(model) {
-            return (transcribe_with_gpu(&mut gpu, pcm, cancel, progress), true);
+            return (transcribe_with_gpu(&mut gpu, lm, pcm, cancel, progress), true);
         }
     }
-    (transcribe_with_cpu(model, pcm, cancel, progress), false)
+    (transcribe_with_cpu(model, lm, pcm, cancel, progress), false)
 }
 
-fn transcribe_with_gpu(gpu: &mut super::speech_gpu::GpuTrainer, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
+fn transcribe_with_gpu(gpu: &mut super::speech_gpu::GpuTrainer, lm: Option<&Lm>, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
     let pieces = transcribe_pieces(pcm);
     let mut out = Vec::new();
     let mut done = 0usize;
@@ -965,7 +957,7 @@ fn transcribe_with_gpu(gpu: &mut super::speech_gpu::GpuTrainer, pcm: &[f32], can
             Vec::new()
         } else {
             let (logits, to) = gpu.infer(&f, t);
-            words_from_logits(&logits, to)
+            words_from_logits(&logits, to, lm)
         };
         let off = a as f64 / RATE as f64;
         for w in words {
@@ -979,7 +971,7 @@ fn transcribe_with_gpu(gpu: &mut super::speech_gpu::GpuTrainer, pcm: &[f32], can
 }
 
 /// CPU path: pieces recognised on several cores at once.
-fn transcribe_with_cpu(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
+fn transcribe_with_cpu(model: &Model, lm: Option<&Lm>, pcm: &[f32], cancel: &AtomicBool, progress: &dyn Fn(f64)) -> Vec<Word> {
     let pieces = transcribe_pieces(pcm);
     // A core is left for playback and drawing.
     let threads = std::thread::available_parallelism().map_or(2, |n| n.get().saturating_sub(1)).clamp(1, 8).min(pieces.len().max(1));
@@ -995,7 +987,7 @@ fn transcribe_with_cpu(model: &Model, pcm: &[f32], cancel: &AtomicBool, progress
                     break;
                 }
                 let (a, b) = pieces[i];
-                if tx.send((i, transcribe_piece(model, &pcm[a..b]))).is_err() {
+                if tx.send((i, transcribe_piece(model, lm, &pcm[a..b]))).is_err() {
                     break;
                 }
             });
@@ -2016,21 +2008,44 @@ pub fn beam_decode(logits: &[f32], t: usize, lm: &Lm, width: usize) -> Vec<Word>
         .collect()
 }
 
+/// The model named by TIEPHOID_SPEECH_MODEL. No model comes with the source, so
+/// tests that need a real one skip themselves without it.
+#[cfg(test)]
+fn test_model() -> Option<Model> {
+    let p = std::env::var_os("TIEPHOID_SPEECH_MODEL")?;
+    Some(Model::load(Path::new(&p)).expect("TIEPHOID_SPEECH_MODEL is a speech model"))
+}
+
 #[cfg(test)]
 mod half_tests {
     use super::*;
 
+    /// A word list file is read and set up for decoding; a damaged or missing one is refused.
     #[test]
-    fn half_floats_round_trip_and_the_builtin_model_loads() {
+    fn word_list_files_load_or_are_refused() {
+        let dir = std::env::temp_dir().join(format!("tie-words-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("words.tielm");
+        Lm::build(&["cut the clip".to_string(), "cut the sound".to_string()]).save(&p).unwrap();
+        let l = load_words(&p).unwrap();
+        assert_eq!((l.len(), l.alpha, l.beta), (4, 0.15, 1.5));
+        assert!(l.score(Some("cut"), "the") > l.score(Some("cut"), "sound"));
+        std::fs::write(&p, b"not a word list").unwrap();
+        assert!(load_words(&p).is_err());
+        assert!(load_words(&dir.join("none.tielm")).is_err());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn half_floats_round_trip_and_a_model_loads() {
         for v in [0.0f32, 1.0, -2.5, 0.333_333, 65504.0, 1e-5, -7.25e-3, 1e-9] {
             let back = f16_to_f32(f32_to_f16(v));
             assert!((back - v).abs() <= v.abs() * 1e-3 + 1e-7, "{v} -> {back}");
         }
-        // The model kept in the source tree (not built into the program) still loads.
-        if let Ok(m) = Model::load(std::path::Path::new("assets/speech.tiem")) {
+        // A real model, when there is one on this PC.
+        if let Some(m) = test_model() {
             assert!(m.params() > 0 && m.norm);
         }
-        assert!(Lm::from_bytes(BUILTIN_WORDS).expect("built-in word list").len() > 1000);
     }
 }
 
@@ -2107,15 +2122,15 @@ mod speed_tests {
     /// Pieces recognised side by side give the words of one after another.
     #[test]
     fn pieces_side_by_side_give_the_same_words() {
-        let Ok(m) = Model::load(std::path::Path::new("assets/speech.tiem")) else { return };
+        let Some(m) = super::test_model() else { return };
         let pcm = noise(75, 3);
-        let together = transcribe_with_device(&m, &pcm, &AtomicBool::new(false), &|_| {}).0;
+        let together = transcribe_with_device(&m, None, &pcm, &AtomicBool::new(false), &|_| {}).0;
         let mut alone = Vec::new();
         let mut at = 0;
         while at < pcm.len() {
             let end = quiet_cut(&pcm, at + 30 * RATE).max(at + 1);
             let off = at as f64 / RATE as f64;
-            alone.extend(transcribe_piece(&m, &pcm[at..end]).into_iter().map(|w| (w.text, w.start + off)));
+            alone.extend(transcribe_piece(&m, None, &pcm[at..end]).into_iter().map(|w| (w.text, w.start + off)));
             at = end;
         }
         let together: Vec<(String, f64)> = together.into_iter().map(|w| (w.text, w.start)).collect();

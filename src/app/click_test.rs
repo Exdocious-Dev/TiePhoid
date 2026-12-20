@@ -7,7 +7,7 @@ use super::*;
 type Setup = Box<dyn Fn(&mut Tiephoid)>;
 
 /// Every state of the window the UI tests look at.
-pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "finish", "about", "help", "recent-list", "workspace-name"];
+pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "finish", "about", "voice-model", "help", "recent-list", "workspace-name"];
 
 /// Closes whatever an earlier state opened.
 pub(super) fn clear(app: &mut Tiephoid) {
@@ -273,6 +273,7 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
         })),
         "finish" => variants.push(Box::new(|app: &mut Tiephoid| app.finish_dlg = Some([true, true]))),
         "about" => variants.push(Box::new(|app: &mut Tiephoid| app.modal = Some(Modal::About))),
+        "voice-model" => variants.push(Box::new(|app: &mut Tiephoid| app.ask_for_voice_model())),
         "help" => variants.push(Box::new(|app: &mut Tiephoid| app.ui.help = Some("Auto transitions".into()))),
         "recent-list" => variants.push(Box::new(|app: &mut Tiephoid| app.list_window = Some(ListWindow { kind: project_ops::ListKind::Recent, scroll: 0 }))),
         "workspace-name" => variants.push(Box::new(|app: &mut Tiephoid| app.apply(Action::SaveWorkstation))),
@@ -283,7 +284,7 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
         "install-others" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome().with_others()))),
         "install-others-existing" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome().with_others().on_existing()))),
         "install-browse" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::from_help().on_browse()))),
-        "install-licence" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::welcome().on_licence()))),
+        "install-licence" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::licence()))),
         "install" => variants.push(Box::new(|app: &mut Tiephoid| app.install_dialog = Some(install_dialog::InstallDialog::from_help()))),
         "caption-style" => variants.push(Box::new(|app: &mut Tiephoid| {
             app.dock.show(crate::app::panels::PanelId::Transcript);
@@ -314,13 +315,14 @@ const H: i32 = 860;
 fn every_dialog_closes_with_its_x() {
     SEALED.set(true);
     type Open = fn(&Tiephoid) -> bool;
-    let cases: [(&str, &str, Open); 15] = [
+    let cases: [(&str, &str, Open); 17] = [
         ("finish", "fin-x", |a| a.finish_dlg.is_some()),
         ("about", "modal-x", |a| a.modal.is_some()),
         ("help", "help-x", |a| a.ui.help.is_some()),
         ("recent-list", "list-x", |a| a.list_window.is_some()),
         ("workspace-name", "ws-x", |a| a.ws_prompt.is_some()),
         ("save-conflict", "ask-x", |a| a.ask.is_some()),
+        ("voice-model", "ask-x", |a| a.ask.is_some()),
         ("library-prompt", "libq-x", |a| a.lib_prompt.is_some()),
         ("prefs", "pref-x", |a| a.prefs_dialog.is_some()),
         ("export", "exp-x", |a| a.export_dialog.is_some()),
@@ -329,6 +331,7 @@ fn every_dialog_closes_with_its_x() {
         ("captions", "cc-x", |a| a.cc_win.is_some()),
         ("designer", "ds-x", |a| a.designer.is_some()),
         ("install", "inst-x", |a| a.install_dialog.is_some()),
+        ("install-licence", "inst-x", |a| a.install_dialog.is_some()),
         ("team", "team-x", |a| a.team_dialog.is_some()),
     ];
     for (state, x, open) in cases {

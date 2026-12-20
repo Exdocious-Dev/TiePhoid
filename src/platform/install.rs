@@ -4,7 +4,7 @@
 //! picks, the `.tieproj` file association (double-click a project to open it),
 //! menu / desktop shortcuts, and (Windows) an entry in the installed apps list
 //! to uninstall it. No installer program: the app's Install dialog (Help >
-//! Install Tiephoid...) gathers the choices (a `Plan`, the licence accepted)
+//! Install Tiephoid...) gathers the choices (a `Plan`)
 //! and `tiephoid --install <plan>` does it.
 //!
 //! * Windows, for everyone: `C:\Program Files\Tiephoid` by default; needs
@@ -22,22 +22,6 @@
 //! Where shared offices are and the user's name are part of those settings.
 
 use std::path::{Path, PathBuf};
-
-/// The licence's version: raised when its terms change, so an update shows
-/// the user what changed (LICENCE_CHANGES) before they carry on.
-pub const LICENCE_VERSION: u32 = 1;
-
-/// What each licence version changed, in a sentence or two (shown on update:
-/// only the versions newer than the one the user accepted).
-pub const LICENCE_CHANGES: &[(u32, &str)] = &[(
-    1,
-    "Tiephoid became free and open source: the GNU General Public License version 3 or later, with additional terms that keep Help > About > Support Tiephoid and the support reminder in every copy, mark changed versions as changed, and grant no right to the Tiephoid name or logo. A notice says the authors are not responsible for hardware failures or lost data.",
-)];
-
-/// The changes since licence version `from` (the one the user accepted).
-pub fn licence_changes_since(from: u32) -> Vec<(u32, &'static str)> {
-    LICENCE_CHANGES.iter().filter(|(v, _)| *v > from).copied().collect()
-}
 
 /// Where an install can go: a fixed start the user can't change, and the
 /// part after it that they choose.
@@ -115,8 +99,6 @@ pub fn version_key(v: &str) -> (u32, u32, u32) {
 pub struct Installed {
     pub plan: Plan,
     pub version: String,
-    /// The licence version accepted for it (0: none recorded: the full licence is shown).
-    pub licence: u32,
 }
 
 /// A copy of Tiephoid on this computer: one the system lists as installed,
@@ -204,8 +186,7 @@ pub fn find_installed() -> Option<Installed> {
         p
     });
     let version = field("version=").or_else(|| c.listed_version.clone()).unwrap_or_else(|| "0.0.0".into());
-    let licence = field("licence_version=").and_then(|v| v.parse().ok()).unwrap_or(0);
-    Some(Installed { plan, version, licence })
+    Some(Installed { plan, version })
 }
 
 /// (for everyone, folder, version) of each installed apps entry.
@@ -320,7 +301,7 @@ pub fn run_here_portable() -> Result<PathBuf, String> {
         dir.join(PORTABLE),
         format!("tiephoid-portable	version=1
 Settings and data are kept in the Data folder beside the program.
-licence=GPL-3.0-or-later with NOTICE.md (accepted)
+licence=GPL-3.0-or-later with NOTICE.md
 since={secs}
 "),
     )
@@ -434,6 +415,7 @@ pub fn install_replacing(plan: &Plan, old: Option<&Plan>, migrate: bool, remove_
         unix::unregister()?;
         if o.dir != plan.dir {
             let _ = std::fs::remove_file(o.dir.join(RECORD));
+            remove_licence_files(&o.dir);
             let exe = o.dir.join(exe_name());
             if std::fs::remove_file(&exe).is_err() {
                 #[cfg(windows)]
@@ -487,6 +469,9 @@ pub fn gather(plan: &Plan, copies: &[Found], registry: bool) -> String {
                     let _ = std::fs::remove_dir_all(&data);
                 }
             }
+        }
+        if c.dir.join(RECORD).is_file() {
+            remove_licence_files(&c.dir);
         }
         for f in [exe_name().to_string(), format!("{}.prev", exe_name()), RECORD.to_string(), PORTABLE.to_string()] {
             let p = c.dir.join(&f);
@@ -568,12 +553,46 @@ fn install_files(plan: &Plan, me: &Path) -> Result<PathBuf, String> {
     }
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_secs());
     let record = format!(
-        "tiephoid-install\tversion=1\nplan={}\nversion={}\nlicence=GPL-3.0-or-later with NOTICE.md (accepted when installing)\nlicence_version={LICENCE_VERSION}\ninstalled={secs}\n",
+        "tiephoid-install\tversion=1\nplan={}\nversion={}\nlicence=GPL-3.0-or-later with NOTICE.md\ninstalled={secs}\n",
         plan.to_arg(),
         env!("CARGO_PKG_VERSION")
     );
+    write_licence_files(dir);
     crate::app::safe_write::write_atomic(dir.join(RECORD), record).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(exe)
+}
+
+/// The licence files that come with every install: (name, text, how ours starts).
+const LICENCE_FILES: [(&str, &str, &str); 2] = [
+    ("LICENSE", include_str!("../../LICENSE"), "GNU GENERAL PUBLIC LICENSE"),
+    ("NOTICE.md", include_str!("../../NOTICE.md"), "# Tiephoid: licence notice"),
+];
+
+/// Not there yet, or put there by Tiephoid (a chosen folder may hold another program's).
+fn ours_or_missing(p: &Path, start: &str) -> bool {
+    !p.exists() || std::fs::read_to_string(p).is_ok_and(|t| t.trim_start().starts_with(start))
+}
+
+/// The licence beside the installed program (it is in the program too: Help > About).
+fn write_licence_files(dir: &Path) {
+    for (name, text, start) in LICENCE_FILES {
+        let p = dir.join(name);
+        if ours_or_missing(&p, start) {
+            let _ = std::fs::write(p, text); // the program carries the text as well
+        }
+    }
+}
+
+fn remove_licence_files(dir: &Path) {
+    if !dir.join("NOTICE.md").is_file() {
+        return; // (no notice of ours: a LICENSE there is another program's)
+    }
+    for (name, _, start) in LICENCE_FILES {
+        let p = dir.join(name);
+        if ours_or_missing(&p, start) {
+            let _ = std::fs::remove_file(p); // left behind when it can't be: harmless
+        }
+    }
 }
 
 /// `--install <plan>`: copy the program, register the file type, shortcuts
@@ -605,6 +624,7 @@ pub fn uninstall() -> Result<String, String> {
     unix::unregister()?;
     let exe = plan.dir.join(exe_name());
     let _ = std::fs::remove_file(plan.dir.join(RECORD));
+    remove_licence_files(&plan.dir);
     // A running program file can't be deleted on Windows. For everyone: removed
     // at the next restart (needs the administrator rights it was run with). Just
     // for me: a moment after this program has closed (the system's command
@@ -1074,8 +1094,6 @@ mod plan_tests {
         assert!(place_dir(Place::Custom, "relative").is_err());
         assert!(version_key("0.1.10") > version_key("0.1.9"));
         assert!(version_key("0.2.0") > version_key("0.1.99"));
-        assert_eq!(licence_changes_since(0).len(), LICENCE_CHANGES.len());
-        assert!(licence_changes_since(LICENCE_VERSION).is_empty());
     }
 
     /// A clean reinstall into a new folder moves the old install's Data folder
@@ -1181,7 +1199,15 @@ mod plan_tests {
         let rec = std::fs::read_to_string(p.dir.join(RECORD)).unwrap();
         let back = rec.lines().find_map(|l| l.strip_prefix("plan=")).and_then(Plan::from_arg).unwrap();
         assert_eq!(back, p);
-        assert!(rec.contains("accepted"));
+        assert!(rec.contains("GPL-3.0-or-later") && !rec.contains("accepted"), "the licence is never something to accept");
+        // The licence comes along, and goes again; someone else's LICENSE stays as it is.
+        assert!(std::fs::read_to_string(p.dir.join("LICENSE")).unwrap().contains("GNU GENERAL PUBLIC LICENSE"));
+        remove_licence_files(&p.dir);
+        assert!(!p.dir.join("LICENSE").exists() && !p.dir.join("NOTICE.md").exists());
+        std::fs::write(p.dir.join("LICENSE"), "another program's").unwrap();
+        write_licence_files(&p.dir);
+        remove_licence_files(&p.dir);
+        assert_eq!(std::fs::read_to_string(p.dir.join("LICENSE")).unwrap(), "another program's");
         assert!(p.dir.join("Data").is_dir());
         // No models folder and no permissions changed: the models live in the user's own settings.
         assert!(!p.dir.join("models").exists());

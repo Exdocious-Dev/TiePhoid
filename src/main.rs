@@ -1176,7 +1176,7 @@ fn build_lm(args: &[String]) -> i32 {
 fn eval_speech(args: &[String]) -> i32 {
     use media::speech::*;
     let (Some(m), Some(l)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: tiephoid --eval-speech <model.tiem> <words.tielm> <archive | list>... [--alpha 0.6] [--beta 1.5] [--out <wer-gate.txt>]");
+        eprintln!("usage: tiephoid --eval-speech <model.tiem> <words.tielm> <archive | list>... [--alpha 0.6] [--beta 1.5] [--out <wer-gate.txt>]\nModels (.tiem) and word lists (.tielm) are separate downloads: {}", app::VOICE_MODELS_URL);
         return 2;
     };
     let mut archives = Vec::new();
@@ -1562,24 +1562,27 @@ fn prep_speech_train(args: &[String]) -> i32 {
     }
 }
 
-/// `--transcribe <model.tiem> <file> [audio stream] [--out words.txt]`:
+/// `--transcribe <model.tiem> <file> [audio stream] [--words words.tielm] [--out words.txt]`
+/// (models and word lists are separate downloads; without --words, one beside the model is used):
 /// prints the words with their times (and writes `--out` when given — needed
 /// on Windows GUI builds where redirected stdout may be empty).
 fn transcribe(args: &[String]) -> i32 {
     use media::speech::*;
     let mut stream = None;
     let mut out_path = None;
+    let mut words_path = None;
     let mut paths = Vec::new();
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--out" => out_path = it.next().map(|s| s.as_str()),
+            "--words" => words_path = it.next().map(std::path::PathBuf::from),
             s if s.parse::<usize>().is_ok() && paths.len() >= 2 && stream.is_none() => stream = s.parse().ok(),
             _ => paths.push(a.as_str()),
         }
     }
     let (Some(m), Some(a)) = (paths.first(), paths.get(1)) else {
-        eprintln!("usage: tiephoid --transcribe <model.tiem> <audio or video file> [audio stream] [--out words.txt]");
+        eprintln!("usage: tiephoid --transcribe <model.tiem> <audio or video file> [audio stream] [--words words.tielm] [--out words.txt]\nModels (.tiem) and word lists (.tielm) are separate downloads: {}", app::VOICE_MODELS_URL);
         return 2;
     };
     let model = match Model::load(std::path::Path::new(m)) {
@@ -1597,7 +1600,18 @@ fn transcribe(args: &[String]) -> i32 {
         }
     };
     let cancel = std::sync::atomic::AtomicBool::new(false);
-    let (words, on_gpu) = media::speech::transcribe_with_device(&model, &pcm, &cancel, &|_| {});
+    let lm = match words_path {
+        Some(p) => match load_words(&p) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("{}: {e}", p.display());
+                return 1;
+            }
+        },
+        None => app::voice_fit::words_for(std::path::Path::new(m), None, None).and_then(|p| load_words(&p).ok()),
+    };
+    eprintln!("{}", if lm.is_some() { "with a word list" } else { "no word list: letter by letter" });
+    let (words, on_gpu) = media::speech::transcribe_with_device(&model, lm.as_ref(), &pcm, &cancel, &|_| {});
     eprintln!("{}", if on_gpu { "recognising on the GPU" } else { "recognising on the CPU (no compute GPU, or TIEPHOID_STT_CPU=1)" });
     let mut text = String::new();
     for w in &words {

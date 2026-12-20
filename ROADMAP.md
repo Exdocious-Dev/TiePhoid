@@ -23,11 +23,12 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 Bigger pieces for after 1.0. They take time and care, and will come step by step.
 
-- **Speech models for transcription**: Tiephoid comes with its own speech-to-text model. It works, but needs a lot
-  more work: more accurate captions and filler detection, and each language needs its own training and time. It
-  will improve over many versions.
 - **Blender for assets**: making titles, backgrounds, lower thirds and other assets in Blender, created and changed
   on the fly from inside Tiephoid and placed straight on the timeline.
+- **Speech, an optional extra**: captions from speech is early and gets better over time. Each step starts with the
+  data: base models made from well-recorded, accurately transcribed public speech with an open licence, then improved
+  with lines you have checked and confirmed yourself. A new model comes out only when it is clearly better on a fixed
+  test set. One language at a time, each a separate download. Everything stays on your PC unless you choose to share.
 - **AI features, privacy first**: help with editing later on. Tiephoid is open source, so this has to be designed
   with care: your media, voices and keys stay yours, nothing leaves your PC unless you choose it, and no
   personal data is ever collected.

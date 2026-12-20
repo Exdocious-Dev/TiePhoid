@@ -120,12 +120,12 @@ pub struct Tiephoid {
     ws_prompt: Option<(crate::ui::textfield::TextField, String)>,
     /// The name box is for a template (the selection's text, the library it goes in).
     tpl_prompt: Option<(String, libstore::Scope)>,
-    /// Help > Install Tiephoid...: the licence and the choices.
+    /// Help > Install Tiephoid...: the choices (and About > Licence, to read).
     install_dialog: Option<install_dialog::InstallDialog>,
     /// Music just imported: which to keep in a library (ticked), and which one.
     lib_prompt: Option<(Vec<(PathBuf, bool)>, libstore::Scope, i32)>,
-    /// The first start, until the licence is accepted: the files to open and
-    /// the session to start (nothing opens before).
+    /// The first start, until Run portable or Install is chosen: the files to open
+    /// and the session to start (nothing opens before).
     held_start: Option<(Vec<PathBuf>, Option<PathBuf>, bool)>,
     /// The first window's size asked of the system (it is only the dialog).
     compact_sent: Option<(i32, i32)>,
@@ -309,8 +309,7 @@ impl Tiephoid {
         app.apply_prefs(true);
         app.mark_saved();
         // A copy that isn't installed starts with its one window: Run portable
-        // (the licence first, every time), Install / Update, or Cancel; nothing
-        // else opens before. (TIEPHOID_NO_WELCOME=1 skips it while developing.)
+        // (straight away), Install / Update, or Cancel; nothing else opens before. (TIEPHOID_NO_WELCOME=1 skips it while developing.)
         let first = !cfg!(test) && !crate::platform::install::is_installed() && std::env::var_os("TIEPHOID_NO_WELCOME").is_none();
         if first {
             app.install_dialog = Some(install_dialog::InstallDialog::welcome());
@@ -338,11 +337,9 @@ impl Tiephoid {
         }
     }
 
-    /// The licence accepted at the first start: remembered, then what was held
-    /// back opens and the session starts.
+    /// Run portable chosen at the first start: what was held back opens and the
+    /// session starts.
     fn finish_first_start(&mut self) {
-        self.prefs.licence_accepted = VERSION.to_string();
-        save_prefs_into(&self.prefs, &mut self.status);
         if let Some((files, project, session)) = self.held_start.take() {
             self.open_start_files(files);
             if session {
@@ -351,7 +348,7 @@ impl Tiephoid {
         }
     }
 
-    /// A frame of the first start: only the licence and the choice, on the
+    /// A frame of the first start: only the choice, on the
     /// plain background (nothing of the editor behind it).
     fn first_start_frame(&mut self, canvas: &mut Canvas) -> FrameOutput {
         let th = crate::ui::theme::current();
@@ -693,7 +690,7 @@ impl Tiephoid {
             Cmd::QuietTimes => actions.push(Action::OpenQuiet),
             Cmd::Transcribe => actions.push(Action::Transcribe),
             Cmd::Finish => actions.push(Action::Finish),
-            Cmd::CutFillers => self.status = self.editor.cut_fillers_msg(),
+            Cmd::CutFillers => actions.push(Action::CutFillers),
             Cmd::DuckUnderVoices => self.status = self.editor.duck_under_voices(),
             Cmd::SaveTemplate => actions.push(Action::SaveTemplate),
             Cmd::MatchColours => actions.push(Action::MatchColours),
@@ -1299,7 +1296,7 @@ impl Tiephoid {
         // What the libraries need to know: the project's file and who is working.
         self.editor.project_file = self.project_path.clone();
         self.sync_user_name();
-        // The first start: the licence before anything else.
+        // The first start: how to run it, before anything else.
         if self.install_dialog.as_ref().is_some_and(|d| d.first_start()) {
             return self.first_start_frame(canvas);
         }
@@ -1660,6 +1657,7 @@ impl Tiephoid {
                 captions::CaptionsUi::None => {}
                 captions::CaptionsUi::Close => self.cc_win = None,
                 captions::CaptionsUi::Notify(m) => self.status = m,
+                captions::CaptionsUi::Transcribe => actions.push(Action::Transcribe),
             }
             ui.blocked = was;
         }
@@ -1939,8 +1937,13 @@ impl Tiephoid {
         // --- modal dialogs -------------------------------------------------------
         if let Some(md) = self.modal {
             ui.blocked = false;
-            if draw_modal(&mut ui, md) {
-                self.modal = None;
+            match draw_modal(&mut ui, md) {
+                ModalUi::None => {}
+                ModalUi::Close => self.modal = None,
+                ModalUi::Licence => {
+                    self.modal = None;
+                    self.install_dialog = Some(install_dialog::InstallDialog::licence());
+                }
             }
         }
         let mut to_import = None;
@@ -3212,8 +3215,7 @@ fn draw_color_picker(ui: &mut Ui, ed: &mut Editor) -> bool {
 
 /// Returns true when the dialog should close.
 /// The project's support (donation) page, opened by Help > About > Support
-/// Tiephoid. License condition: this button and link stay in every copy and
-/// changed version, reached the same way.
+/// Tiephoid.
 /// The support page on Tiephoid's website (the ways to support are kept up to
 /// date there). "" would show the copy built into the program.
 pub const SUPPORT_URL: &str = "https://tiephoid.com/support/";
@@ -3246,6 +3248,20 @@ pub fn support_page_html() -> String {
         }
     }
     format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>Support Tiephoid</title><style>body{{font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.5;background:#101418;color:#e8ece8}}h1{{color:#5cff8a}}b{{color:#ffb050}}</style></head><body>{body}</body></html>")
+}
+
+/// Where voice models and their word lists are downloaded (they never come with the program).
+pub const VOICE_MODELS_URL: &str = "https://tiephoid.com/downloads/#voice-models";
+/// The same, as written in messages.
+pub const VOICE_MODELS_SHOWN: &str = "tiephoid.com/downloads";
+
+/// Opens a page of Tiephoid's website in the browser.
+fn open_page(url: &str) {
+    if cfg!(test) {
+        return; // (nothing opens on the desktop from a test)
+    }
+    let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let _ = std::process::Command::new(prog).arg(url).spawn(); // a browser not opening leaves nothing to undo
 }
 
 /// Opens the support page: the website when there is one, else the page that
@@ -3335,7 +3351,7 @@ fn support_pill(ui: &mut Ui, inner: Rect) -> SupportPill {
     ui.c.fill_triangle([(hx - k - k / 6, hy - k / 6), (hx + k + k / 6, hy - k / 6), (hx, hy + k)], heart);
     ui.text_left(Rect::new(hx + k + 8 * s, r.y, main.right() - hx - k - 8 * s, r.h), SUPPORT_TEXT, if b.hovered || glow.is_some_and(|a| a > 60) { th.text } else { th.text_dim });
     ui.close_face(xr.shrink(3 * s), xb.hovered);
-    ui.tip(main, "Tiephoid is free for everyone. If it brings you joy, please consider supporting it: opens the support page");
+    ui.tip(main, "Tiephoid is open source. If it brings you joy, please consider supporting it: opens the support page");
     ui.tip(xr, "Hide until Tiephoid starts again");
     if xb.clicked {
         SupportPill::Hide
@@ -3346,7 +3362,15 @@ fn support_pill(ui: &mut Ui, inner: Rect) -> SupportPill {
     }
 }
 
-fn draw_modal(ui: &mut Ui, md: Modal) -> bool {
+/// What a modal dialog was clicked for.
+enum ModalUi {
+    None,
+    Close,
+    /// About > Licence: the licence to read.
+    Licence,
+}
+
+fn draw_modal(ui: &mut Ui, md: Modal) -> ModalUi {
     let th = ui.th;
     let s = ui.s();
     let full = ui.c.bounds();
@@ -3405,9 +3429,10 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> bool {
     }
     let bw = 80 * s;
     let br = Rect::new(b.right() - bw - 16 * s, b.bottom() - 34 * s, bw, 24 * s);
+    let mut licence = false;
     let close = ui.accent_button(id("modal-ok"), br, "OK") | ui.box_close(id("modal-x"), b);
     if md == Modal::About {
-        // Support Tiephoid: the donation page (kept in every copy, see LICENSE).
+        // Support Tiephoid: the donation page.
         let sl = "Support Tiephoid";
         let sw = ui.measure(sl) + 24 * s;
         let sr = Rect::new(br.x - sw - 10 * s, br.y, sw, br.h);
@@ -3415,11 +3440,22 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> bool {
             open_support();
         }
         ui.tip(sr, "Opens the support page: how to support Tiephoid");
+        let ll = "Licence";
+        let lw = ui.measure(ll) + 24 * s;
+        let lr = Rect::new(sr.x - lw - 10 * s, br.y, lw, br.h);
+        licence = ui.button(id("modal-licence"), lr, ll);
+        ui.tip(lr, "The GNU GPL and Tiephoid's notice, to read. Nothing to accept: anyone may run Tiephoid");
     }
     ui.c.pop_clip();
 
     // Click outside the dialog closes it.
-    close || (ui.inp.pressed[0] && !b.contains(ui.inp.mx, ui.inp.my))
+    if licence {
+        ModalUi::Licence
+    } else if close || (ui.inp.pressed[0] && !b.contains(ui.inp.mx, ui.inp.my)) {
+        ModalUi::Close
+    } else {
+        ModalUi::None
+    }
 }
 
 impl App for Tiephoid {
@@ -3596,6 +3632,7 @@ impl App for Tiephoid {
                             captions::CaptionsUi::None => {}
                             captions::CaptionsUi::Close => self.cc_win = None,
                             captions::CaptionsUi::Notify(msg) => self.status = msg,
+                            captions::CaptionsUi::Transcribe => actions.push(Action::Transcribe),
                         }
                     }
                 }
@@ -4273,9 +4310,9 @@ mod tests {
     }
 
     /// The first start: nothing opens (not even a project given at start) until
-    /// the licence is accepted; then the held project opens and it is remembered.
+    /// Run portable is chosen; then the held project opens. No licence to accept.
     #[test]
-    fn nothing_opens_before_the_licence_is_accepted() {
+    fn nothing_opens_before_run_portable_is_chosen() {
         let dir = scratch("first-start");
         let path = dir.join("held.tieproj");
         let mut a = app_with_edit();
@@ -4295,7 +4332,6 @@ mod tests {
         app.finish_first_start();
         assert_eq!(app.project_path.as_deref(), Some(path.as_path()));
         assert!(app.session);
-        assert_eq!(app.prefs.licence_accepted, VERSION);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -5697,8 +5733,13 @@ mod tests {
             if std::env::var("TIEPHOID_SHOT_SAVE").is_ok() {
                 app.browser = Some(FileBrowser::with_mode(app.last_dir.clone(), browser::BrowseMode::Save, "My project"));
             }
-            if std::env::var("TIEPHOID_SHOT_ASK").is_ok() {
-                app.ask = Some(Ask::SaveChanges(Then::Quit));
+            if let Ok(v) = std::env::var("TIEPHOID_SHOT_ASK") {
+                match v.as_str() {
+                    "voice" => app.ask_for_voice_model(),
+                    "about" => app.modal = Some(Modal::About),
+                    "licence" => app.install_dialog = Some(install_dialog::InstallDialog::licence()),
+                    _ => app.ask = Some(Ask::SaveChanges(Then::Quit)),
+                }
             }
             // TIEPHOID_SHOT_FULL=1: the full-screen player with its controls showing.
             if std::env::var("TIEPHOID_SHOT_FULL").is_ok() {

@@ -165,6 +165,7 @@ jobs:
             cp built/windows-unsigned/tiephoid.exe out/
           fi
           cp built/linux/*.tar.gz out/
+          cp LICENSE NOTICE.md out/
           cd out
           sha256sum -- * > ../SHA256SUMS.txt
           mv ../SHA256SUMS.txt .

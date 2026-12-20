@@ -377,7 +377,7 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         match what {
             0 => {
                 let pct = ed.speech.as_ref().map(|j| j.progress.load(std::sync::atomic::Ordering::Relaxed) / 10).unwrap_or(0);
-                let lines = if listening { format!("Listening: {pct}%\nPress again to stop") } else { "Captions from the channels marked CC\n(right-click a channel's name to mark it)".to_string() };
+                let lines = if listening { format!("Listening: {pct}%\nPress again to stop") } else { "Captions from the channels marked CC\n(right-click a channel's name to mark it)\nEarly: needs a voice model, check the lines".to_string() };
                 ui.tip_named(br, if listening { "Stop transcribing" } else { "Transcribe speech" }, &ed.key_hint(Cmd::Transcribe), &lines);
             }
             1 => ui.tip_named(br, if shift { "Ripple delete" } else { "Delete" }, &ed.key_hint(if shift { Cmd::RippleDelete } else { Cmd::Delete }), "Delete the selected clips (leaves a gap)\nShift-click: ripple delete (closes the gap)"),

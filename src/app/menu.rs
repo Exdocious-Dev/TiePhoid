@@ -170,6 +170,8 @@ pub enum Action {
     /// Save / load the captions as SubRip.
     ExportSrt,
     ImportSrt,
+    /// Cut filler words (asks for a voice model first when there are no words and none is there).
+    CutFillers,
     /// Transcribe with this speech model (a file in the models folder; empty: Standard). Saved.
     PickSpeechModel(String),
     /// Choose a .cube colour table for the selected video clips.
