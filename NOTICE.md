@@ -16,17 +16,9 @@ implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 As section 7 of the GNU General Public License version 3 allows, these terms are added to it for Tiephoid
 and for every copy and modified version of it.
 
-1. **Author attribution and the support notice (section 7(b)).** Tiephoid's Appropriate Legal Notices are
-   shown in **Help > About**: the name Tiephoid, its author's attribution, and the **Support Tiephoid**
-   button with the link it opens (the project's support page). The support reminder at the bottom right of
-   the main window ("support Tiephoid", which a user may close for the rest of their session) is part of the
-   same author attribution. Every conveyed copy and modified version must keep them, working and reachable
-   in the same way: the button in Help > About, and the reminder at the bottom right of the main window,
-   closable for the session. You may add your own support links beside them; you may not remove, hide,
-   redirect or change the original ones.
-2. **Origin (section 7(c)).** A modified version must be marked as changed from the original and must not
+1. **Origin (section 7(c)).** A modified version must be marked as changed from the original and must not
    be presented as the original Tiephoid.
-3. **Names and logo (section 7(e)).** This licence grants no right to use the Tiephoid name, logo or
+2. **Names and logo (section 7(e)).** This licence grants no right to use the Tiephoid name, logo or
    wordmark for a modified version or another product, beyond saying truthfully that it is based on
    Tiephoid.
 
@@ -40,5 +32,9 @@ reported are looked into and fixed as and when they can be.
 
 ## Supporting the project
 
-Tiephoid is free, with no purchases required. It is made by its author in their own time: if it helps you,
-please support it through **Help > About > Support Tiephoid** (see [SUPPORT.md](SUPPORT.md)).
+Tiephoid is free and open source under the GNU GPL v3 or later. It is made by its author in their own time.
+Supporting it is voluntary: **Help > About > Support Tiephoid** (see [SUPPORT.md](SUPPORT.md)).
+
+**A request, not a condition of the licence:** if you share a modified version, please keep a link back to the
+original Tiephoid and its support page (https://tiephoid.com/support/), as a courtesy to where the project
+started. You don't have to, and leaving it out takes away none of your rights under the licence.
