@@ -735,6 +735,16 @@ fn word_list(v: &str) -> Vec<String> {
 /// ten minutes old, so a run going on beside this one keeps its own).
 #[cfg(test)]
 pub fn test_dir(kind: &str) -> PathBuf {
+    // (Pictures for the website: plain folder names, see content_kit.rs.)
+    if let Some(h) = std::env::var_os("TIEPHOID_KIT_HOME") {
+        let d = PathBuf::from(h).join(match kind {
+            "offices" => "Offices",
+            "models" => "Tiephoid\\models",
+            _ => "Tiephoid",
+        });
+        let _ = std::fs::create_dir_all(&d);
+        return d;
+    }
     static SWEPT: std::sync::Once = std::sync::Once::new();
     let tmp = std::env::temp_dir();
     let pid = std::process::id().to_string();

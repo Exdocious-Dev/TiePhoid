@@ -224,7 +224,7 @@ impl ChromaKey {
     pub fn blue() -> ChromaKey {
         ChromaKey::toward(0.5, -0.0458)
     }
-    fn toward(cb: f32, cr: f32) -> ChromaKey {
+    pub(super) fn toward(cb: f32, cr: f32) -> ChromaKey {
         let l = (cb * cb + cr * cr).sqrt();
         ChromaKey { dir: [cb / l, cr / l], tol: 0.04, soft: 0.06, spill: 0.6 }
     }

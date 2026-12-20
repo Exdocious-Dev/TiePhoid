@@ -204,6 +204,13 @@ impl InstallDialog {
         InstallDialog { page: Page::Licence, in_app: true, ..InstallDialog::welcome() }
     }
 
+    /// Pictures: as on a computer without Tiephoid.
+    #[cfg(test)]
+    pub fn on_new_pc(mut self) -> InstallDialog {
+        (self.installed, self.others) = (None, Vec::new());
+        self
+    }
+
     /// The installed copy's page (the usability audit looks at it).
     #[cfg(test)]
     pub fn on_existing(mut self) -> InstallDialog {

@@ -440,6 +440,43 @@ impl ExportDialog {
         self.page = Page::Settings;
     }
 
+    /// Screenshots: where the file goes, a preset picked, different exports queued.
+    #[cfg(test)]
+    pub fn shot_path(&mut self, p: PathBuf) {
+        self.path = p;
+    }
+
+    #[cfg(test)]
+    pub fn shot_preset(&mut self, i: usize) {
+        let (_, _, size, wav, loud) = PRESETS[i];
+        (self.loudness, self.size, self.quality, self.codec, self.wav) = (loud, size, Quality::High, self.preset_codec(size), wav);
+        self.fill = SIZES[size].2 > SIZES[size].1;
+        self.path.set_extension(if wav { "wav" } else { "mp4" });
+    }
+
+    #[cfg(test)]
+    pub fn shot_job(&self, ed: &Editor) -> ExportJob {
+        let (ow, oh) = self.out_size(ed);
+        self.job(ed, self.range(ed), ow, oh).unwrap()
+    }
+
+    #[cfg(test)]
+    pub fn shot_queue(&mut self, ed: &Editor) {
+        let base = self.path.clone();
+        for (i, tail) in [(0, ""), (2, " Short"), (3, " Feed"), (4, " Sound")] {
+            let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            self.path = base.with_file_name(format!("{stem}{tail}.mp4"));
+            self.shot_preset(i);
+            let (ow, oh) = self.out_size(ed);
+            let (a, b) = self.range(ed);
+            if let Ok(j) = self.job(ed, (a, b.max(a + 0.001)), ow, oh) {
+                self.queue.push(j);
+            }
+        }
+        self.path = base;
+        self.shot_preset(0);
+    }
+
     /// Usability audit: Media = first shot (vertical + fill + social keys).
     #[cfg(test)]
     pub fn pick_first_shot(&mut self, ed: &Editor) {
