@@ -437,15 +437,26 @@ pub fn f16_to_f32(h: u16) -> f32 {
 }
 
 /// A word list file, set up for decoding (light word scores: they help a little at
-/// this model's accuracy; measured with --eval-speech). Word lists are optional
-/// downloads beside the model, never built in; without one, words come letter by letter.
+/// this model's accuracy; measured with --eval-speech).
 pub fn load_words(path: &Path) -> Result<Lm, String> {
-    let mut l = Lm::load(path)?;
+    Lm::load(path).map(for_decoding)
+}
+
+/// The word list built into the program, set up for decoding: plain words and how
+/// often they follow each other, from Mozilla Common Voice sentences (CC0). Voice
+/// models are never built in.
+pub fn builtin_words() -> Option<Lm> {
+    Lm::from_bytes(BUILTIN_WORDS).ok().map(for_decoding)
+}
+
+static BUILTIN_WORDS: &[u8] = include_bytes!("../../assets/words.tielm");
+
+fn for_decoding(mut l: Lm) -> Lm {
     // Measured on held-out clips: 0.15 beats 0.2 and higher; more weight turns
     // unclear words into wrong ones.
     l.alpha = 0.15;
     l.beta = 1.5;
-    Ok(l)
+    l
 }
 
 /// Per-frame normalisation of [C][T] across channels: (normalised, 1/std per frame).
@@ -2020,9 +2031,12 @@ fn test_model() -> Option<Model> {
 mod half_tests {
     use super::*;
 
-    /// A word list file is read and set up for decoding; a damaged or missing one is refused.
+    /// The built-in word list loads; a word list file is read and set up for decoding;
+    /// a damaged or missing one is refused.
     #[test]
-    fn word_list_files_load_or_are_refused() {
+    fn word_lists_load_or_are_refused() {
+        let b = builtin_words().expect("built-in word list");
+        assert!(b.len() > 1000 && b.alpha == 0.15);
         let dir = std::env::temp_dir().join(format!("tie-words-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("words.tielm");

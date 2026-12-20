@@ -55,7 +55,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
    - **Windows:** [`tiephoid.exe`](https://tiephoid.com/download/windows).
    - **Linux:** [`tiephoid-<version>-linux-x86_64.tar.gz`](https://tiephoid.com/download/linux), then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
 2. **Optional — install:** *Help > About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
-3. **Optional — captions from speech:** an early extra that needs a separately downloaded voice model; none comes with the program. Models and word lists are listed at [tiephoid.com/downloads](https://tiephoid.com/downloads/#voice-models): put them in `%APPDATA%\Tiephoid\models` (Linux: `~/.config/tiephoid/models`) or beside the program. Everything else works without them.
+3. **Optional — captions from speech:** an early extra that needs a separately downloaded voice model; none comes with the program, and none is out yet. Models will be listed at [tiephoid.com/downloads](https://tiephoid.com/downloads/#voice-models): put one in `%APPDATA%\Tiephoid\models` (Linux: `~/.config/tiephoid/models`) or beside the program. Everything else works without it.
 4. **Stuck?** Every **?** in the editor opens a short how-to with examples. Found a problem, or have an idea? See [Problems and ideas](#problems-and-ideas).
 
 **Where things live**
@@ -199,7 +199,7 @@ tiephoid --av1-decode file.mkv NUL
 tiephoid --hw-decode file.mkv NUL
 tiephoid --loudness file.mkv 1
 tiephoid --export-test media out.mp4 10
-tiephoid --transcribe speech.tiem file     # add --words words.tielm for a word list elsewhere
+tiephoid --transcribe speech.tiem file     # add --words words.tielm for a word list of your own
 ```
 
 | Switch | Does |

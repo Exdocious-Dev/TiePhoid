@@ -5,10 +5,11 @@
 /CLAUDE.md
 /RULES.md
 /docs/internal/
-# Speech models and word lists: separate downloads, never in the repository
+# Voice models: separate downloads, never in the repository (the plain word list is built in)
 *.tiem
 *.tiem.bak
 *.tielm
+!/assets/words.tielm
 # Speech transcripts (own recordings' text) and private recordings
 *.tielist
 /samples/

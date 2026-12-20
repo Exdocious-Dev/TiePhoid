@@ -1176,7 +1176,7 @@ fn build_lm(args: &[String]) -> i32 {
 fn eval_speech(args: &[String]) -> i32 {
     use media::speech::*;
     let (Some(m), Some(l)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: tiephoid --eval-speech <model.tiem> <words.tielm> <archive | list>... [--alpha 0.6] [--beta 1.5] [--out <wer-gate.txt>]\nModels (.tiem) and word lists (.tielm) are separate downloads: {}", app::VOICE_MODELS_URL);
+        eprintln!("usage: tiephoid --eval-speech <model.tiem> <words.tielm> <archive | list>... [--alpha 0.6] [--beta 1.5] [--out <wer-gate.txt>]\nVoice models (.tiem) are separate downloads: {}", app::VOICE_MODELS_URL);
         return 2;
     };
     let mut archives = Vec::new();
@@ -1563,7 +1563,7 @@ fn prep_speech_train(args: &[String]) -> i32 {
 }
 
 /// `--transcribe <model.tiem> <file> [audio stream] [--words words.tielm] [--out words.txt]`
-/// (models and word lists are separate downloads; without --words, one beside the model is used):
+/// (models are separate downloads; without --words, a word list beside the model or the built-in one is used):
 /// prints the words with their times (and writes `--out` when given — needed
 /// on Windows GUI builds where redirected stdout may be empty).
 fn transcribe(args: &[String]) -> i32 {
@@ -1582,7 +1582,7 @@ fn transcribe(args: &[String]) -> i32 {
         }
     }
     let (Some(m), Some(a)) = (paths.first(), paths.get(1)) else {
-        eprintln!("usage: tiephoid --transcribe <model.tiem> <audio or video file> [audio stream] [--words words.tielm] [--out words.txt]\nModels (.tiem) and word lists (.tielm) are separate downloads: {}", app::VOICE_MODELS_URL);
+        eprintln!("usage: tiephoid --transcribe <model.tiem> <audio or video file> [audio stream] [--words words.tielm] [--out words.txt]\nVoice models (.tiem) are separate downloads: {}", app::VOICE_MODELS_URL);
         return 2;
     };
     let model = match Model::load(std::path::Path::new(m)) {
@@ -1608,9 +1608,8 @@ fn transcribe(args: &[String]) -> i32 {
                 return 1;
             }
         },
-        None => app::voice_fit::words_for(std::path::Path::new(m), None, None).and_then(|p| load_words(&p).ok()),
+        None => app::voice_fit::words_for(std::path::Path::new(m), None, None).and_then(|p| load_words(&p).ok()).or_else(builtin_words),
     };
-    eprintln!("{}", if lm.is_some() { "with a word list" } else { "no word list: letter by letter" });
     let (words, on_gpu) = media::speech::transcribe_with_device(&model, lm.as_ref(), &pcm, &cancel, &|_| {});
     eprintln!("{}", if on_gpu { "recognising on the GPU" } else { "recognising on the CPU (no compute GPU, or TIEPHOID_STT_CPU=1)" });
     let mut text = String::new();

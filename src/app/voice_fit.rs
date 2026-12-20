@@ -38,7 +38,7 @@ const SEEN: usize = 20;
 
 /// The model used when none is picked (or the one picked is gone).
 pub const STANDARD: &str = "speech.tiem";
-/// The word list's file name (an optional download, like the model).
+/// A word list file's name (optional: one is built in).
 pub const WORDS: &str = "words.tielm";
 const CHECKPOINT: &str = "fit-checkpoint.tiem";
 const STATE: &str = "fit-state.txt";
@@ -150,9 +150,9 @@ pub fn model_in_use() -> Option<PathBuf> {
     resolve(models_dir().as_deref(), super::prefs::config_dir().as_deref(), &pick())
 }
 
-/// The word list for `model`: one of the same name beside it (`speech.tielm`), else
+/// A word list file for `model`, instead of the built-in one: one of the same name beside it (`speech.tielm`), else
 /// `words.tielm` beside it, in the models or settings folder, or beside the program.
-/// None: transcription works without one, a little less exact.
+/// None: the one built into the program is used.
 pub fn words_for(model: &Path, models: Option<&Path>, settings: Option<&Path>) -> Option<PathBuf> {
     let exe = std::env::current_exe().ok();
     let mut c = vec![model.with_extension("tielm")];
@@ -160,7 +160,7 @@ pub fn words_for(model: &Path, models: Option<&Path>, settings: Option<&Path>) -
     c.into_iter().find(|p| p.is_file())
 }
 
-/// The word list transcription uses now with `model`.
+/// The word list file transcription uses now with `model`, when there is one.
 pub fn words_in_use(model: &Path) -> Option<PathBuf> {
     words_for(model, models_dir().as_deref(), super::prefs::config_dir().as_deref())
 }

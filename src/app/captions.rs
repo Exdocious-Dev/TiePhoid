@@ -712,8 +712,8 @@ impl Editor {
                     return;
                 }
             };
-            // The word list, when there is one (a damaged one is left out: letter by letter).
-            let lm = model_path().and_then(|m| super::voice_fit::words_in_use(&m)).and_then(|p| crate::media::speech::load_words(&p).ok());
+            // A word list file put with the model, else (or when it is damaged) the built-in one.
+            let lm = model_path().and_then(|m| super::voice_fit::words_in_use(&m)).and_then(|p| crate::media::speech::load_words(&p).ok()).or_else(crate::media::speech::builtin_words);
             let mut done = 0.0;
             let mut used_gpu = false;
             let mut words: Vec<(usize, crate::media::speech::Word)> = Vec::new();

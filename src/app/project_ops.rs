@@ -898,7 +898,7 @@ fn ask_text(ask: &Ask, title: &str) -> (String, Vec<String>, Vec<&'static str>) 
             vec![
                 "Speech features are an early, optional extra, and need a voice model.".into(),
                 format!("It is a separate download: {}", super::VOICE_MODELS_SHOWN),
-                "Put the model and its word list in this folder, then try again:".into(),
+                "Put the model in this folder, then try again:".into(),
                 super::captions::models_where(),
             ],
             vec!["Get a model", "Close"],

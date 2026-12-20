@@ -3250,7 +3250,7 @@ pub fn support_page_html() -> String {
     format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>Support Tiephoid</title><style>body{{font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.5;background:#101418;color:#e8ece8}}h1{{color:#5cff8a}}b{{color:#ffb050}}</style></head><body>{body}</body></html>")
 }
 
-/// Where voice models and their word lists are downloaded (they never come with the program).
+/// Where voice models are downloaded (they never come with the program).
 pub const VOICE_MODELS_URL: &str = "https://tiephoid.com/downloads/#voice-models";
 /// The same, as written in messages.
 pub const VOICE_MODELS_SHOWN: &str = "tiephoid.com/downloads";
