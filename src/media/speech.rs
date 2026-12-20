@@ -380,6 +380,69 @@ pub struct Model {
     /// Every layer after the first normalises its input per frame (across
     /// channels: zero mean, unit variance) before its convolution.
     pub norm: bool,
+    /// What a one-file model carries besides the network (none in older files).
+    pub pack: Option<std::sync::Arc<Pack>>,
+}
+
+/// A voice model is one file: `TPVOICE`, the format version, what the model is
+/// (`key=value` lines), its own word list, then the network as before. Older files
+/// are the network alone; they load the same and use the built-in word list.
+#[derive(Debug, PartialEq)]
+pub struct Pack {
+    /// name, version, language, words_from (standard list number), sources,
+    /// licence, kind (official / personal).
+    pub info: Vec<(String, String)>,
+    /// A word list file (`Lm`), as it was packed.
+    words: Vec<u8>,
+}
+
+const PACK_MAGIC: &[u8] = b"TPVOICE";
+const PACK_VERSION: u32 = 1;
+
+/// The message for a model made for a later Tiephoid.
+pub const NEEDS_UPDATE: &str = "This voice model needs a newer version of Tiephoid. Please update: https://tiephoid.com/downloads/";
+
+impl Pack {
+    /// `words`: a word list file's bytes (checked).
+    pub fn new(info: Vec<(String, String)>, words: Vec<u8>) -> Result<Pack, String> {
+        Lm::from_bytes(&words)?;
+        // One line each, so a value can't pass for another key.
+        let line = |s: &str| s.replace(['\n', '\r'], " ").trim().to_string();
+        Ok(Pack { info: info.into_iter().map(|(k, v)| (line(&k).replace('=', " "), line(&v))).collect(), words })
+    }
+
+    #[cfg(test)]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.info.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str())
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(PACK_MAGIC);
+        out.extend_from_slice(&PACK_VERSION.to_le_bytes());
+        let info: String = self.info.iter().map(|(k, v)| format!("{k}={v}\n")).collect();
+        for part in [info.as_bytes(), &self.words] {
+            out.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            out.extend_from_slice(part);
+        }
+    }
+
+    /// The pack at the start of `d` (after the magic), and the network after it.
+    fn read(d: &[u8]) -> Result<(Pack, &[u8]), String> {
+        let cut = || "model file cut short".to_string();
+        let (v, mut d) = d.split_first_chunk::<4>().ok_or_else(cut)?;
+        if u32::from_le_bytes(*v) > PACK_VERSION {
+            return Err(NEEDS_UPDATE.into());
+        }
+        let mut part = || -> Result<&[u8], String> {
+            let (n, rest) = d.split_first_chunk::<4>().ok_or_else(cut)?;
+            let (p, rest) = rest.split_at_checked(u32::from_le_bytes(*n) as usize).ok_or_else(cut)?;
+            d = rest;
+            Ok(p)
+        };
+        let info = String::from_utf8_lossy(part()?).lines().filter_map(|l| l.split_once('=')).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let words = part()?.to_vec();
+        Ok((Pack::new(info, words)?, d))
+    }
 }
 
 /// What a forward pass keeps for the backward pass.
@@ -436,6 +499,14 @@ pub fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// How many weights a layer has; sizes no real model has are refused.
+fn weights(cin: usize, cout: usize, k: usize) -> Result<usize, String> {
+    if [cin, cout].iter().any(|c| !(1..=8192).contains(c)) || !(1..=255).contains(&k) {
+        return Err("the voice model is damaged (impossible layer size)".into());
+    }
+    Ok(cin * cout * k)
+}
+
 /// A word list file, set up for decoding (light word scores: they help a little at
 /// this model's accuracy; measured with --eval-speech).
 pub fn load_words(path: &Path) -> Result<Lm, String> {
@@ -447,6 +518,15 @@ pub fn load_words(path: &Path) -> Result<Lm, String> {
 /// models are never built in.
 pub fn builtin_words() -> Option<Lm> {
     Lm::from_bytes(BUILTIN_WORDS).ok().map(for_decoding)
+}
+
+/// The built-in (standard) list's number: raise it when the list changes. A new
+/// model gets a copy of the list and notes this number (`words_from`).
+pub const STANDARD_WORDS: u32 = 1;
+
+/// The standard list as a file's bytes, to pack into a model.
+pub fn standard_words() -> Vec<u8> {
+    BUILTIN_WORDS.to_vec()
 }
 
 static BUILTIN_WORDS: &[u8] = include_bytes!("../../assets/words.tielm");
@@ -518,7 +598,7 @@ impl Model {
             layers.push(Conv::new(channels, channels, kernel, 1, &mut seed));
         }
         layers.push(Conv::new(channels, VOCAB, 1, 1, &mut seed));
-        Model { layers, norm: true }
+        Model { layers, norm: true, pack: None }
     }
 
     pub fn params(&self) -> usize {
@@ -606,7 +686,11 @@ impl Model {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        let mut b = if self.norm { b"TPSPEECH2".to_vec() } else { b"TPSPEECH1".to_vec() };
+        let mut b = Vec::new();
+        if let Some(p) = &self.pack {
+            p.write(&mut b);
+        }
+        b.extend_from_slice(if self.norm { b"TPSPEECH2" } else { b"TPSPEECH1" });
         b.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
         for l in &self.layers {
             for v in [l.cin, l.cout, l.k, l.stride] {
@@ -622,10 +706,14 @@ impl Model {
         std::fs::rename(tmp, path)
     }
 
-    /// The model with its weights as 16-bit floats (half the size; for
-    /// shipping inside tiephoid.exe). Loads like any other model file.
+    /// The model with its weights as 16-bit floats (half the size, for
+    /// downloads). Loads like any other model file.
     pub fn save_half(&self, path: &Path) -> std::io::Result<()> {
-        let mut b = b"TPSPEECH3".to_vec();
+        let mut b = Vec::new();
+        if let Some(p) = &self.pack {
+            p.write(&mut b);
+        }
+        b.extend_from_slice(b"TPSPEECH3");
         b.push(self.norm as u8);
         b.extend_from_slice(&(self.layers.len() as u32).to_le_bytes());
         for l in &self.layers {
@@ -643,13 +731,65 @@ impl Model {
         Model::from_bytes(&std::fs::read(path).map_err(|e| e.to_string())?)
     }
 
+    /// For training on: what comes out is no longer the official model it started from.
+    pub fn load_to_train(path: &Path) -> Result<Model, String> {
+        let mut m = Model::load(path)?;
+        if let Some(p) = &m.pack {
+            let mut info = p.info.clone();
+            info.retain(|(k, _)| k != "kind");
+            info.push(("kind".into(), "personal".into()));
+            m.pack = Some(std::sync::Arc::new(Pack { info, words: p.words.clone() }));
+        }
+        Ok(m)
+    }
+
+    /// The words to recognise with: the model's own list; for an older model without
+    /// one, a word list file put with it (`beside`), else the built-in list.
+    pub fn words(&self, beside: Option<&Path>) -> Option<Lm> {
+        let own = self.pack.as_ref().and_then(|p| Lm::from_bytes(&p.words).ok()).map(for_decoding);
+        own.or_else(|| beside.and_then(|p| load_words(p).ok())).or_else(builtin_words)
+    }
+
     pub fn from_bytes(d: &[u8]) -> Result<Model, String> {
+        let (pack, net) = match d.strip_prefix(PACK_MAGIC) {
+            Some(rest) => {
+                let (p, net) = Pack::read(rest)?;
+                (Some(std::sync::Arc::new(p)), net)
+            }
+            None => (None, d),
+        };
+        let mut m = Model::network(net)?;
+        m.check_shape()?;
+        m.pack = pack;
+        Ok(m)
+    }
+
+    /// The layers fit each other and this program (a damaged or foreign file is
+    /// refused here, not found out while it runs).
+    fn check_shape(&self) -> Result<(), String> {
+        let n = self.layers.len();
+        let mut c = MELS;
+        for (i, l) in self.layers.iter().enumerate() {
+            let hidden = i > 0 && i + 1 < n;
+            if l.cin != c || (hidden && l.cout != l.cin) || l.k % 2 == 0 || l.stride != if i == 0 { 2 } else { 1 } {
+                return Err("the voice model is damaged (its layers don't fit)".into());
+            }
+            c = l.cout;
+        }
+        if n < 2 || c != VOCAB {
+            return Err("the voice model is damaged (its layers don't fit)".into());
+        }
+        Ok(())
+    }
+
+    fn network(d: &[u8]) -> Result<Model, String> {
         if d.get(..9) == Some(b"TPSPEECH3") {
             return Model::from_half(d);
         }
         let norm = match d.get(..9) {
             Some(b"TPSPEECH1") => false,
             Some(b"TPSPEECH2") => true,
+            Some(m) if m.starts_with(b"TPSPEECH") && m[8].is_ascii_digit() && m[8] > b'3' => return Err(NEEDS_UPDATE.into()),
             _ => return Err("not a Tiephoid speech model".into()),
         };
         let mut p = 9;
@@ -665,11 +805,11 @@ impl Model {
             let mut f = |count: usize| -> Result<Vec<f32>, String> {
                 (0..count).map(|_| u().map(|b| f32::from_bits(b as u32))).collect()
             };
-            let w = f(cin * cout * k)?;
+            let w = f(weights(cin, cout, k)?)?;
             let b = f(cout)?;
             layers.push(Conv { cin, cout, k, stride, w, b });
         }
-        Ok(Model { layers, norm })
+        Ok(Model { layers, norm, pack: None })
     }
 
     fn from_half(d: &[u8]) -> Result<Model, String> {
@@ -689,11 +829,11 @@ impl Model {
             }
             let [cin, cout, k, stride] = dims;
             let mut f = |count: usize| -> Result<Vec<f32>, String> { Ok(u(count * 2)?.as_chunks::<2>().0.iter().map(|b| f16_to_f32(u16::from_le_bytes([b[0], b[1]]))).collect()) };
-            let w = f(cin * cout * k)?;
+            let w = f(weights(cin, cout, k)?)?;
             let b = f(cout)?;
             layers.push(Conv { cin, cout, k, stride, w, b });
         }
-        Ok(Model { layers, norm })
+        Ok(Model { layers, norm, pack: None })
     }
 }
 
@@ -1848,6 +1988,10 @@ impl Lm {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        std::fs::write(path, self.bytes())
+    }
+
+    fn bytes(&self) -> Vec<u8> {
         let mut b = b"TPLM1".to_vec();
         b.extend_from_slice(&(self.words.len() as u32).to_le_bytes());
         for (w, c) in self.words.iter().zip(&self.uni) {
@@ -1860,7 +2004,7 @@ impl Lm {
             b.extend_from_slice(&k.to_le_bytes());
             b.extend_from_slice(&c.to_le_bytes());
         }
-        std::fs::write(path, b)
+        b
     }
 
     pub fn load(path: &Path) -> Result<Lm, String> {
@@ -2048,6 +2192,71 @@ mod half_tests {
         assert!(load_words(&p).is_err());
         assert!(load_words(&dir.join("none.tielm")).is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A one-file model keeps its word list and details through both ways of saving,
+    /// and its own words come before a file beside it and the built-in list.
+    #[test]
+    fn a_model_carries_its_own_words() {
+        let dir = std::env::temp_dir().join(format!("tie-pack-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, p) = (dir.join("w.tielm"), dir.join("m.tiem"));
+        Lm::build(&["zorblax hello".to_string()]).save(&w).unwrap();
+        let mut m = Model::new(8, 2);
+        // An older model: the file beside it, else the built-in list.
+        assert_eq!(m.words(Some(&w)).unwrap().len(), 2);
+        assert!(m.words(None).unwrap().len() > 1000);
+        let info = vec![("name".to_string(), "Test\nkind=x".to_string()), ("kind".to_string(), "official".to_string())];
+        m.pack = Some(std::sync::Arc::new(Pack::new(info, std::fs::read(&w).unwrap()).unwrap()));
+        std::fs::remove_file(&w).unwrap();
+        for half in [false, true] {
+            if half { m.save_half(&p) } else { m.save(&p) }.unwrap();
+            let back = Model::load(&p).unwrap();
+            assert_eq!(back.pack, m.pack);
+            assert_eq!(back.params(), m.params());
+            assert_eq!(back.words(None).unwrap().len(), 2);
+            assert_eq!(back.pack.as_ref().unwrap().get("kind"), Some("official"));
+        }
+        // Trained on, it is a personal model with the same words.
+        let t = Model::load_to_train(&p).unwrap();
+        assert_eq!(t.pack.as_ref().unwrap().get("kind"), Some("personal"));
+        assert_eq!(t.words(None).unwrap().len(), 2);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Newer formats ask for an update; damaged files are refused, never a crash.
+    #[test]
+    fn newer_and_damaged_models_are_refused() {
+        let dir = std::env::temp_dir().join(format!("tie-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("m.tiem");
+        let mut m = Model::new(8, 2);
+        m.save_half(&p).unwrap();
+        let mut old = std::fs::read(&p).unwrap();
+        assert!(Model::from_bytes(&old).is_ok());
+        old[8] = b'4';
+        assert_eq!(Model::from_bytes(&old).err().as_deref(), Some(NEEDS_UPDATE));
+        m.pack = Some(std::sync::Arc::new(Pack::new(Vec::new(), Lm::build(&["a b".to_string()]).bytes()).unwrap()));
+        m.save_half(&p).unwrap();
+        let good = std::fs::read(&p).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        let mut newer = good.clone();
+        newer[PACK_MAGIC.len()] = 2;
+        assert_eq!(Model::from_bytes(&newer).err().as_deref(), Some(NEEDS_UPDATE));
+        for n in 0..good.len().min(400) {
+            assert!(Model::from_bytes(&good[..n]).is_err());
+        }
+        // Any byte of the headers broken: an error or a model that still runs.
+        let feats = vec![0.1f32; MELS * 20];
+        for i in 0..160 {
+            for v in [0u8, 1, 0x7f, 0xff] {
+                let mut d = good.clone();
+                d[i] = v;
+                if let Ok(m) = Model::from_bytes(&d) {
+                    m.forward(&feats, 20);
+                }
+            }
+        }
     }
 
     #[test]

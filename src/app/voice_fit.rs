@@ -542,7 +542,7 @@ fn learn(o: &FitOpts, stop: &dyn Fn() -> bool, say: &mut dyn FnMut(Event), train
     drop(current);
     let mut model = match model {
         Some(m) => m,
-        None => Model::load(&o.models.join(&o.file)).map_err(|e| format!("{}: {e}", display_name(&o.file)))?,
+        None => Model::load_to_train(&o.models.join(&o.file)).map_err(|e| format!("{}: {e}", display_name(&o.file)))?,
     };
     let mut adam = Adam::new(&model);
     let mut gpu = if o.cpu {

@@ -9,7 +9,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Added:** SECURITY.md, CONTRIBUTING.md and a code signing policy in the README; downloads, problem reports and ideas go through tiephoid.com.
 - **Added:** releases are built by GitHub Actions from the public source, as drafts published by hand.
 - **Changed:** both Support buttons (the reminder at the bottom right and Help > About > Support Tiephoid) open tiephoid.com/support; Ko-fi and PayPal are listed in SUPPORT.md and the README.
-- **Changed:** voice models are separate downloads (tiephoid.com/downloads) and none is out yet; without one, speech features say so. The built-in word list is made only from Mozilla Common Voice sentences (CC0), and a word list file beside a model is used instead of it.
+- **Changed:** voice models are separate downloads (tiephoid.com/downloads) and none is out yet; without one, speech features say so. A model is one file with its own word list; the built-in list, made only from Mozilla Common Voice sentences (CC0), is for older models without one. A model made for a newer Tiephoid asks for an update, and damaged ones are refused.
 - **Changed:** the Support button and reminder are no longer a licence condition for changed versions, only a request (NOTICE.md).
 - **Changed:** files dragged in from outside Tiephoid only go into the Media Library, wherever they are dropped; drag them from there onto the timeline.
 - **Added:** the Marker tool (G, or Shift+G): click the timeline for a marker, Shift+click for a YouTube chapter (its name box opens). With the tool in hand, G drops a marker at the playhead and Shift+G a chapter, then back to Select. Add Chapter is in the Edit menu too.

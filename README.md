@@ -199,7 +199,7 @@ tiephoid --av1-decode file.mkv NUL
 tiephoid --hw-decode file.mkv NUL
 tiephoid --loudness file.mkv 1
 tiephoid --export-test media out.mp4 10
-tiephoid --transcribe speech.tiem file     # add --words words.tielm for a word list of your own
+tiephoid --transcribe speech.tiem file     # the model brings its own word list
 ```
 
 | Switch | Does |

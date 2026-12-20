@@ -508,6 +508,8 @@ pub fn load_model() -> Result<crate::media::speech::Model, String> {
     let Some(p) = model_path() else { return Err(no_model()) };
     match crate::media::speech::Model::load(&p) {
         Ok(m) => Ok(m),
+        // Said plainly, not hidden behind another model.
+        Err(e) if e == crate::media::speech::NEEDS_UPDATE => Err(e),
         Err(e) => match super::voice_fit::standard_model().filter(|s| *s != p) {
             Some(s) => crate::media::speech::Model::load(&s).map_err(|e2| format!("{}: {e}; speech.tiem: {e2}", p.display())),
             None => Err(format!("{}: {e}", p.display())),
@@ -703,7 +705,7 @@ impl Editor {
             let model = match load_model() {
                 Ok(m) => m,
                 Err(e) => {
-                    let msg = if e == no_model() {
+                    let msg = if e == no_model() || e == crate::media::speech::NEEDS_UPDATE {
                         e
                     } else {
                         format!("Could not load the speech model: {e}")
@@ -712,8 +714,8 @@ impl Editor {
                     return;
                 }
             };
-            // A word list file put with the model, else (or when it is damaged) the built-in one.
-            let lm = model_path().and_then(|m| super::voice_fit::words_in_use(&m)).and_then(|p| crate::media::speech::load_words(&p).ok()).or_else(crate::media::speech::builtin_words);
+            let beside = model_path().and_then(|m| super::voice_fit::words_in_use(&m));
+            let lm = model.words(beside.as_deref());
             let mut done = 0.0;
             let mut used_gpu = false;
             let mut words: Vec<(usize, crate::media::speech::Word)> = Vec::new();

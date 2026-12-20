@@ -983,7 +983,7 @@ fn train_speech(args: &[String]) -> i32 {
         return 1;
     }
     let hours = |v: &[&Utt]| v.iter().map(|u| u.t as f64 / 100.0).sum::<f64>() / 3600.0;
-    let mut model = Model::load(out).unwrap_or_else(|_| Model::with_kernel(opt("channels", 256), opt("blocks", 8), opt("kernel", 5)));
+    let mut model = Model::load_to_train(out).unwrap_or_else(|_| Model::with_kernel(opt("channels", 256), opt("blocks", 8), opt("kernel", 5)));
     log(&format!("training on {} clips ({:.1} h), checking on {} ({:.1} h); model {} parameters", train.len(), hours(&train), held.len(), hours(&held), model.params()));
     if std::env::var_os("TIEPHOID_STT_NOPREP").is_some() {
         log("STT preprocess: off (TIEPHOID_STT_NOPREP) — train/decode wall-clock raw");
@@ -1225,13 +1225,43 @@ fn eval_speech(args: &[String]) -> i32 {
     0
 }
 
-/// `--pack-speech <in.tiem> <out.tiem>`: the model with 16-bit weights (for assets/).
+/// `--pack-speech <in.tiem> <out.tiem> [details]`: the model with 16-bit weights, as one
+/// file with its word list (the standard one unless --words) and what it is.
 fn pack_speech(args: &[String]) -> i32 {
-    let (Some(i), Some(o)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: tiephoid --pack-speech <in.tiem> <out.tiem>");
-        return 2;
+    use media::speech::{standard_words, Model, Pack, STANDARD_WORDS};
+    let usage = || {
+        eprintln!("usage: tiephoid --pack-speech <in.tiem> <out.tiem> --name <name> --version <n> --language <en> --sources <text> --licence <text> [--words words.tielm] [--official]");
+        2
     };
-    match media::speech::Model::load(std::path::Path::new(i)).map_err(std::io::Error::other).and_then(|m| m.save_half(std::path::Path::new(o))) {
+    let (Some(i), Some(o)) = (args.first(), args.get(1)) else { return usage() };
+    let (mut info, mut words, mut kind) = (Vec::new(), None, "personal");
+    let mut rest = args[2..].iter();
+    while let Some(a) = rest.next() {
+        match a.as_str() {
+            "--official" => kind = "official",
+            "--words" => match rest.next().map(std::fs::read) {
+                Some(Ok(b)) => words = Some(b),
+                _ => return usage(),
+            },
+            "--name" | "--version" | "--language" | "--sources" | "--licence" => match rest.next() {
+                Some(v) => info.push((a[2..].to_string(), v.clone())),
+                None => return usage(),
+            },
+            _ => return usage(),
+        }
+    }
+    if info.len() < 5 {
+        return usage();
+    }
+    if words.is_none() {
+        info.push(("words_from".into(), STANDARD_WORDS.to_string()));
+    }
+    info.push(("kind".into(), kind.into()));
+    let packed = Model::load(std::path::Path::new(i)).and_then(|mut m| {
+        m.pack = Some(std::sync::Arc::new(Pack::new(info, words.unwrap_or_else(standard_words))?));
+        m.save_half(std::path::Path::new(o)).map_err(|e| e.to_string())
+    });
+    match packed {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("{e}");
@@ -1359,7 +1389,7 @@ fn ssl_pretrain(args: &[String]) -> i32 {
         return 2;
     }
     let model_path = paths.remove(0);
-    let mut model = match Model::load(&model_path) {
+    let mut model = match Model::load_to_train(&model_path) {
         Ok(m) => m,
         Err(e) => {
             eprintln!("{e}");
@@ -1608,7 +1638,7 @@ fn transcribe(args: &[String]) -> i32 {
                 return 1;
             }
         },
-        None => app::voice_fit::words_for(std::path::Path::new(m), None, None).and_then(|p| load_words(&p).ok()).or_else(builtin_words),
+        None => app::voice_fit::words_for(std::path::Path::new(m), None, None).map_or_else(|| model.words(None), |p| model.words(Some(&p))),
     };
     let (words, on_gpu) = media::speech::transcribe_with_device(&model, lm.as_ref(), &pcm, &cancel, &|_| {});
     eprintln!("{}", if on_gpu { "recognising on the GPU" } else { "recognising on the CPU (no compute GPU, or TIEPHOID_STT_CPU=1)" });
