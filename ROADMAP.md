@@ -10,7 +10,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 4. **Linux**: hardware decoding.
 5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
 
-6. **A signed Windows download**: `tiephoid.exe` with a verified publisher.
+6. **A signed Windows download**: not signed yet; applying to SignPath Foundation again once the project has more public history.
 
 ## Later
 

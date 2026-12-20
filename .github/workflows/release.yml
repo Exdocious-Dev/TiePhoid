@@ -4,7 +4,9 @@
 #   Nothing is ever published by itself: read the draft on GitHub, then press Publish.
 # - "Run workflow" (Actions tab) is a test run: it builds both downloads, no release.
 #
-# Signing (SignPath Foundation) is switched off until the project is approved: see "SIGNPATH" below.
+# The Windows download is NOT signed. SignPath Foundation turned down the first application
+# (December 2026: the project was too new). Signing stays off until a later application is
+# approved: see "SIGNPATH" below.
 name: Release
 
 on:
@@ -61,6 +63,7 @@ jobs:
           if-no-files-found: error
 
       # ---------------------------------------------------------------- SIGNPATH (switched off)
+      # Waiting on a reapplication, once the project has more public history. Leave it off until then.
       # To switch it on, once SignPath Foundation has approved the project:
       #   1. Install the SignPath GitHub app and link the GitHub.com trusted build system
       #      to the SignPath project.

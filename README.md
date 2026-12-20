@@ -268,14 +268,20 @@ A crash log can contain your user name and folder names: look through it before 
 
 ## Code signing policy
 
-Tiephoid is applying to SignPath Foundation for code signing. **Until that is in place, the Windows download is not signed**, and Windows may warn about an unknown publisher. Once it is, this applies to every signed release:
+**The Windows download is not code-signed yet.** Windows SmartScreen may warn about an unknown publisher the first time you open it: choose **More info**, then **Run anyway**.
 
-Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+We applied to [SignPath Foundation](https://signpath.org), which signs open source projects for free. Tiephoid had only just been released, so the application was turned down for now. We will apply again once the project has more public history.
 
-- **Committers and reviewers:** [Exdocious](https://github.com/Exdocious-Dev)
-- **Approvers:** [Exdocious](https://github.com/Exdocious-Dev)
+**Check your download.** Each release lists the SHA-256 checksum of every file in `SHA256SUMS.txt`. Compare it with what your own copy gives:
 
-Signed files are built by GitHub Actions from the source code in this repository ([release.yml](.github/workflows/release.yml)), and an approver approves each release by hand. Changes from anyone else are reviewed before they go in.
+| | Command |
+|---|---|
+| **Windows** | `certutil -hashfile tiephoid.exe SHA256` |
+| **Linux** | `sha256sum tiephoid-<version>-linux-x86_64.tar.gz` |
+
+- **Committers, reviewers and approvers:** [Exdocious](https://github.com/Exdocious-Dev)
+
+The downloads are built by GitHub Actions from the source code in this repository ([release.yml](.github/workflows/release.yml)), and each release is published by hand. Changes from anyone else are reviewed before they go in.
 
 **Privacy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Tiephoid has no accounts, telemetry or update checks; its buttons that open a web page use your own browser, and shared Offices only use the folder or shared drive you choose.
 

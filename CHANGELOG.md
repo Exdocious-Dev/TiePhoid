@@ -6,6 +6,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 
 - **Changed:** there is no licence to accept any more, at the first start or when installing: Run portable starts straight away. Help > About > Licence shows the licence to read, and an install puts LICENSE and NOTICE.md beside the program.
 - **Added:** tiephoid.exe carries its product name, version and copyright (Properties > Details).
+- **Known:** the Windows download is not code-signed yet, because the project is too new for the free signing programme it applied to (SignPath Foundation); Windows may warn about an unknown publisher.
 - **Added:** SECURITY.md, CONTRIBUTING.md and a code signing policy in the README; downloads, problem reports and ideas go through tiephoid.com.
 - **Added:** releases are built by GitHub Actions from the public source, as drafts published by hand.
 - **Changed:** both Support buttons (the reminder at the bottom right and Help > About > Support Tiephoid) open tiephoid.com/support; Ko-fi and PayPal are listed in SUPPORT.md and the README.
