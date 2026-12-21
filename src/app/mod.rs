@@ -39,6 +39,7 @@ pub mod export_dialog;
 pub mod fades;
 pub mod fxregion;
 pub mod highlights;
+pub mod holdmark;
 pub mod shots;
 pub mod import_dialog;
 pub mod library;
@@ -158,6 +159,10 @@ pub struct Tiephoid {
     tip_wait: bool,
     /// The common key (Preferences > Keyboard) is held: it works as Shift.
     common_held: bool,
+    /// The key pressed last and still down.
+    key_down: Option<Key>,
+    /// A held key is being left alone: the characters it types too.
+    mute_text: bool,
     /// Shift itself, as the last event had it (the common key adds to it).
     real_shift: bool,
     /// The window is full screen (follows `editor.fullscreen`), and since when.
@@ -270,6 +275,8 @@ impl Tiephoid {
             export_since: None,
             tip_wait: false,
             common_held: false,
+            key_down: None,
+            mute_text: false,
             real_shift: false,
             fullscreen_window: false,
             fullscreen_since: std::time::Instant::now(),
@@ -1248,9 +1255,35 @@ impl Tiephoid {
                     Cmd::NewProject | Cmd::OpenProject | Cmd::Save | Cmd::SaveAs | Cmd::Preferences | Cmd::Quit | Cmd::ScaleUp | Cmd::ScaleDown | Cmd::About | Cmd::Shortcuts
                 );
                 if self.home.is_none() || (here && self.home.as_ref().is_some_and(|h| h.form.is_none())) {
-                    self.run_command(cmd, actions);
+                    if !self.hold_starts(cmd, k) {
+                        self.run_command(cmd, actions);
+                    }
                 }
             }
+        }
+    }
+
+    /// A marking tool's key went down while playing (Preferences > Timeline >
+    /// Hold a key to mark): notes where. True when the press waits for the
+    /// release (the tool is in hand: a second press would do its job).
+    fn hold_starts(&mut self, cmd: Cmd, key: Key) -> bool {
+        let Some(tool) = holdmark::marking_tool(cmd) else { return false };
+        let ed = &mut self.editor;
+        if !self.prefs.hold_to_mark || !ed.program.playing || self.key_down != Some(key) || ed.hold.is_some() {
+            return false;
+        }
+        let again = ed.tool == tool && tool == Tool::Highlight;
+        let at = ed.program.position;
+        ed.hold = Some(holdmark::HoldMark { tool, key, start: at, since: std::time::Instant::now(), last: at, again });
+        again
+    }
+
+    /// Whether a held key's repeat means anything: typing, moving about in a
+    /// list, or a command that carries on (`typing`: a text box has the caret).
+    fn repeat_counts(&self, key: Key, mods: Mods, typing: bool) -> bool {
+        typing || match self.prefs.keys.lookup(key, mods) {
+            Some(cmd) => holdmark::repeats(cmd),
+            None => holdmark::moves(key),
         }
     }
 
@@ -3516,6 +3549,50 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> ModalUi {
 
 impl App for Tiephoid {
     fn on_event(&mut self, e: Event) -> bool {
+        // A key held down: once a press, but for typing, stepping and the like
+        // (nothing is drawn again for the rest).
+        let e = match e {
+            Event::KeyRepeat { key, .. } if self.common_held && self.prefs.common_key == Some(key) => return false,
+            Event::KeyRepeat { key, mods } => {
+                self.mute_text = !self.repeat_counts(key, mods, self.ui.caret_shown);
+                if self.mute_text {
+                    return false;
+                }
+                Event::KeyDown { key, mods }
+            }
+            Event::Text(_) if self.mute_text => return false,
+            Event::KeyDown { key, .. } => {
+                self.mute_text = false;
+                self.key_down = Some(key);
+                if key == Key::Escape {
+                    self.editor.hold = None;
+                }
+                e
+            }
+            Event::KeyUp { key } => {
+                self.mute_text = false;
+                if self.key_down == Some(key) {
+                    self.key_down = None;
+                }
+                if self.editor.hold.as_ref().is_some_and(|h| h.key == key) {
+                    if let Some(m) = self.editor.end_hold() {
+                        self.status = m;
+                    }
+                }
+                e
+            }
+            Event::FocusLost => {
+                self.key_down = None;
+                self.mute_text = false;
+                // (Another window came in front: a mark under way ends there.)
+                if self.editor.hold.as_ref().is_some_and(|h| h.ready()) {
+                    self.status = self.editor.end_hold().unwrap_or_default();
+                }
+                self.editor.hold = None;
+                e
+            }
+            e => e,
+        };
         let Some(e) = common_key_event(self, e) else { return true };
         match e {
             Event::MouseMove { x, y } => {
@@ -3558,7 +3635,7 @@ impl App for Tiephoid {
                 self.input.mods = mods;
             }
             Event::Text(c) => self.input.text.push(c),
-            Event::KeyUp { .. } => {}
+            Event::KeyUp { .. } | Event::KeyRepeat { .. } => {}
             Event::Resize => {}
             Event::MouseLeave => {
                 if !self.input.down.iter().any(|d| *d) {
@@ -3584,6 +3661,9 @@ impl App for Tiephoid {
         self.enforce_exclusive_playback();
         let audio_clock = self.engine.as_ref().filter(|(e, _)| e.position().is_some()).map(|(_, p)| *p);
         self.editor.tick(audio_clock);
+        if let Some(m) = self.editor.hold_tick() {
+            self.status = m;
+        }
         self.update_audio();
         self.designer_sound_tick();
         // Clicks/keys may change state after parts of the UI were drawn; a
@@ -3645,6 +3725,22 @@ impl App for Tiephoid {
             }
             return true;
         }
+        let e = match e {
+            Event::KeyRepeat { key, mods } => {
+                let typing = self.popup_io.get(&id).is_some_and(|io| io.1.caret_shown);
+                self.mute_text = !self.repeat_counts(key, mods, typing);
+                if self.mute_text {
+                    return false;
+                }
+                Event::KeyDown { key, mods }
+            }
+            Event::Text(_) if self.mute_text => return false,
+            Event::KeyDown { .. } => {
+                self.mute_text = false;
+                e
+            }
+            e => e,
+        };
         let io = self.popup_io.entry(id).or_default();
         feed_input(&mut io.0, &e);
         true
@@ -5132,6 +5228,74 @@ mod tests {
         assert_eq!(app.editor.clips.len(), clips);
         assert!(!app.editor.media.iter().any(|m| m.info.file_name() == "tone.wav"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key held down works once: the tool's job isn't done over and over and
+    /// nothing is drawn again. Stepping and typing carry on.
+    #[test]
+    fn a_held_key_works_once() {
+        let mut app = app_with_edit();
+        app.home = None;
+        let mut c = Canvas::new(1440, 860);
+        let m = Mods::default();
+        app.frame(&mut c);
+        app.editor.program.position = 1.0;
+        app.on_event(Event::KeyDown { key: Key::Char('h'), mods: m });
+        app.frame(&mut c);
+        assert!(app.editor.tool == Tool::Highlight);
+        for _ in 0..30 {
+            assert!(!app.on_event(Event::KeyRepeat { key: Key::Char('h'), mods: m }), "no redraw");
+            assert!(!app.on_event(Event::Text('h')));
+            app.frame(&mut c);
+        }
+        assert!(app.editor.highlights.is_empty(), "held: not a second press");
+        app.on_event(Event::KeyUp { key: Key::Char('h') });
+        app.on_event(Event::KeyDown { key: Key::Char('h'), mods: m });
+        app.frame(&mut c);
+        assert_eq!(app.editor.highlights.len(), 1, "a real second press does its job");
+        // Stepping carries on.
+        let t = app.editor.program.position;
+        assert!(app.on_event(Event::KeyRepeat { key: Key::Right, mods: m }));
+        app.frame(&mut c);
+        assert!(app.editor.program.position > t);
+        // Typing carries on.
+        app.ui.caret_shown = true;
+        assert!(app.on_event(Event::KeyRepeat { key: Key::Char('h'), mods: m }) && app.on_event(Event::Text('h')));
+    }
+
+    /// Hold a key to mark: off unless chosen; on, the key waits for its release.
+    #[test]
+    fn holding_a_key_marks_only_when_chosen() {
+        let mut app = app_with_edit();
+        app.home = None;
+        let mut c = Canvas::new(1440, 860);
+        app.frame(&mut c);
+        let press = |app: &mut Tiephoid, c: &mut Canvas| {
+            app.editor.program.playing = true;
+            app.on_event(Event::KeyDown { key: Key::Char('a'), mods: Mods::default() });
+            let mut acts = Vec::new();
+            app.handle_keys(&mut acts);
+            app.input.end_frame();
+            let _ = c;
+        };
+        assert!(!app.prefs.hold_to_mark, "off at first");
+        press(&mut app, &mut c);
+        assert!(app.editor.hold.is_none());
+        app.on_event(Event::KeyUp { key: Key::Char('a') });
+        app.prefs.hold_to_mark = true;
+        press(&mut app, &mut c);
+        let h = app.editor.hold.as_mut().expect("noted");
+        h.since = h.since.checked_sub(std::time::Duration::from_secs(2)).unwrap();
+        h.last = h.start + 1.5;
+        app.on_event(Event::KeyUp { key: Key::Char('a') });
+        assert!(app.editor.hold.is_none());
+        assert_eq!(app.editor.areas.len(), 1);
+        assert!(!app.editor.areas[0].remove, "only suggested");
+        // Esc gives it up.
+        press(&mut app, &mut c);
+        assert!(app.editor.hold.is_some());
+        app.on_event(Event::KeyDown { key: Key::Escape, mods: Mods::default() });
+        assert!(app.editor.hold.is_none());
     }
 
     #[test]

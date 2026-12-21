@@ -184,6 +184,8 @@ struct XLib {
     XCreateBitmapFromData: unsafe extern "C" fn(*mut Display, Window, *const c_char, c_uint, c_uint) -> c_ulong,
     XCreatePixmapCursor: unsafe extern "C" fn(*mut Display, c_ulong, c_ulong, *mut XColor, *mut XColor, c_uint, c_uint) -> XCursor,
     XDefineCursor: unsafe extern "C" fn(*mut Display, Window, XCursor) -> c_int,
+    /// Held keys come as presses without releases between them.
+    XkbSetDetectableAutoRepeat: unsafe extern "C" fn(*mut Display, c_int, *mut c_int) -> c_int,
     XLookupKeysym: unsafe extern "C" fn(*mut XButtonEvent, c_int) -> c_ulong,
     XLookupString: unsafe extern "C" fn(*mut XButtonEvent, *mut c_char, c_int, *mut c_ulong, *mut c_void) -> c_int,
     XGetDefault: unsafe extern "C" fn(*mut Display, *const c_char, *const c_char) -> *mut c_char,
@@ -198,6 +200,16 @@ struct XLib {
     // A window with the OpenGL visual.
     XCreateWindow: unsafe extern "C" fn(*mut Display, Window, c_int, c_int, c_uint, c_uint, c_uint, c_int, c_uint, *mut Visual, c_ulong, *mut XSetWindowAttributes) -> Window,
     XCreateColormap: unsafe extern "C" fn(*mut Display, Window, *mut Visual, c_int) -> c_ulong,
+}
+
+thread_local! {
+    /// The keys down now (by keycode): pressed again without a release, a key is held.
+    static KEYS_DOWN: std::cell::RefCell<[bool; 256]> = const { std::cell::RefCell::new([false; 256]) };
+}
+
+/// Notes a key as down or up; whether it was down before.
+fn note_key(code: c_uint, down: bool) -> bool {
+    KEYS_DOWN.with_borrow_mut(|k| std::mem::replace(&mut k[(code & 255) as usize], down))
 }
 
 static XLIB: std::sync::OnceLock<Option<XLib>> = std::sync::OnceLock::new();
@@ -245,6 +257,7 @@ fn load_xlib() -> Option<&'static XLib> {
             XCreateBitmapFromData: std::mem::transmute(sym(c"XCreateBitmapFromData")?),
             XCreatePixmapCursor: std::mem::transmute(sym(c"XCreatePixmapCursor")?),
             XDefineCursor: std::mem::transmute(sym(c"XDefineCursor")?),
+            XkbSetDetectableAutoRepeat: std::mem::transmute(sym(c"XkbSetDetectableAutoRepeat")?),
             XLookupKeysym: std::mem::transmute(sym(c"XLookupKeysym")?),
             XLookupString: std::mem::transmute(sym(c"XLookupString")?),
             XGetDefault: std::mem::transmute(sym(c"XGetDefault")?),
@@ -743,6 +756,7 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
             }
         };
         XSelectInput(d, win, EVENT_MASK);
+        (xlib().XkbSetDetectableAutoRepeat)(d, 1, std::ptr::null_mut());
         let ctitle = CString::new(title).unwrap_or_default();
         XStoreName(d, win, ctitle.as_ptr());
 
@@ -932,8 +946,10 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                 }
                 KeyPress => {
                     let mut k = ev.button;
+                    let held = note_key(k.button, true);
                     let ks = XLookupKeysym(&mut k, 0);
                     let mut redraw = match map_keysym(ks) {
+                        Some(key) if held => send(app, Event::KeyRepeat { key, mods: mods(k.state) }),
                         Some(key) => send(app, Event::KeyDown { key, mods: mods(k.state) }),
                         None => false,
                     };
@@ -951,13 +967,17 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                 }
                 KeyRelease => {
                     let mut k = ev.button;
+                    note_key(k.button, false);
                     match map_keysym(XLookupKeysym(&mut k, 0)) {
                         Some(key) => send(app, Event::KeyUp { key }),
                         None => false,
                     }
                 }
                 LeaveNotify => send(app, Event::MouseLeave),
-                FocusOut => send(app, Event::FocusLost),
+                FocusOut => {
+                    KEYS_DOWN.with_borrow_mut(|k| *k = [false; 256]);
+                    send(app, Event::FocusLost)
+                }
                 ClientMessage => {
                     let c = ev.client;
                     // A reply to the drag's source (XdndStatus / XdndFinished).

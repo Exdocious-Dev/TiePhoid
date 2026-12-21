@@ -535,6 +535,8 @@ pub struct Prefs {
     pub ramp_secs: f64,
     pub ramp_slow: f64,
     pub follow_default: bool,
+    /// While playing, holding the Cut area / Highlight / Social key marks what plays.
+    pub hold_to_mark: bool,
     pub filmstrips: bool,
     /// Tools panel layout: flow and wrap (true) or a row per group.
     pub tools_flow: bool,
@@ -665,6 +667,7 @@ impl Default for Prefs {
             ramp_secs: 0.6,
             ramp_slow: 0.3,
             follow_default: true,
+            hold_to_mark: false,
             filmstrips: true,
             tools_flow: false,
             fade_in: 0.5,
@@ -891,6 +894,7 @@ impl Prefs {
                 "timeline.ramp_slow" => p.ramp_slow = v.parse::<f64>().ok().filter(|x| (0.1..=0.9).contains(x)).unwrap_or(p.ramp_slow),
                 "timeline.hold_secs" => p.hold_secs = v.parse::<f64>().ok().filter(|x| (0.1..=60.0).contains(x)).unwrap_or(p.hold_secs),
                 "timeline.follow_default" => p.follow_default = b(v),
+                "timeline.hold_to_mark" => p.hold_to_mark = b(v),
                 "timeline.filmstrips" => p.filmstrips = b(v),
                 // (timeline.tools_flow: the old setting, when Flow was the default: ignored.)
                 "timeline.tools_wrap" => p.tools_flow = b(v),
@@ -1022,6 +1026,7 @@ impl Prefs {
         kv("timeline.ramp_secs", self.ramp_secs.to_string());
         kv("timeline.ramp_slow", self.ramp_slow.to_string());
         kv("timeline.follow_default", self.follow_default.to_string());
+        kv("timeline.hold_to_mark", self.hold_to_mark.to_string());
         kv("timeline.filmstrips", self.filmstrips.to_string());
         kv("timeline.tools_wrap", self.tools_flow.to_string());
         kv("audio.fade_in", self.fade_in.to_string());

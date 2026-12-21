@@ -3391,6 +3391,13 @@ mod tests {
             std::fs::write(std::path::Path::new(&dir).join(name), crate::platform::install::png_rect(&px, w, hh)).unwrap();
         };
         save("timeline.png", &h.canvas, h.r.w as usize, h.r.h as usize);
+        // A key held while playing (Hold a key to mark), from 1 s to 5 s.
+        let since = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(4)).unwrap();
+        h.ed.hold = Some(crate::app::holdmark::HoldMark { tool: Tool::Area, key: crate::platform::Key::Char('a'), start: 1.0, since, last: 5.0, again: false });
+        h.frame();
+        save("timeline-hold.png", &h.canvas, h.r.w as usize, h.r.h as usize);
+        h.ed.hold = None;
+        h.frame();
         if let Some(cid) = h.ed.clips.iter().find(|c| c.kind == TrackKind::Audio && c.start > 1.0).map(|c| c.id) {
             h.ed.open_fade_box(cid, 300, 200);
             h.frame();

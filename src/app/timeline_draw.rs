@@ -2151,6 +2151,25 @@ Put the file back, or use Replace media."));
         ed.name_marker(i, x, ruler.bottom() + 2 * s);
     }
 
+    // ---- a tool's key held while playing: what it marks, growing with the playhead
+    if let Some(h) = ed.hold.as_ref().filter(|h| h.ready()) {
+        let (a, b) = h.span();
+        let col = match h.tool {
+            Tool::Highlight => th.mark_highlight,
+            Tool::Shot => th.keyframe_social,
+            _ => th.mark_suggest,
+        };
+        ui.c.push_clip(lanes);
+        ui.c.fill_rect(Rect::new(t2x(a), lanes.y, (t2x(b) - t2x(a)).max(1), lanes.h), with_alpha(col, 50));
+        ui.c.vline(t2x(a), lanes.y, lanes.bottom(), s.max(1), col);
+        let label = format!("{:.1} s - let go to end it", b - a);
+        let lw = ui.measure(&label) + 10 * s;
+        let lr = Rect::new((t2x(b) + 4 * s).min(lanes.right() - lw), lanes.y + 4 * s, lw, ui.m.text_h() + 6 * s);
+        ui.c.fill_round_rect(lr, 3 * s, with_alpha(0, 180));
+        ui.text_center(lr, &label, CLIP_TEXT);
+        ui.c.pop_clip();
+    }
+
     // ---- where the drag would land, over the clips and their handles
     if let Some((land, target)) = &landing {
         draw_landing(ui, ed, &geo, lanes, &t2x, land, *target);

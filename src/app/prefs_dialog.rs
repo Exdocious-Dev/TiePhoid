@@ -292,6 +292,7 @@ impl PrefsDialog {
                 p.ramp_secs = d.ramp_secs;
                 p.ramp_slow = d.ramp_slow;
                 p.follow_default = d.follow_default;
+                p.hold_to_mark = d.hold_to_mark;
                 p.filmstrips = d.filmstrips;
                 p.waveforms = d.waveforms;
                 p.wave_fx = d.wave_fx;
@@ -473,6 +474,7 @@ impl PrefsDialog {
             p.snap_px = dists[i as usize];
         }
         toggle(ui, r, y, "Follow playhead on at start", "Scroll the timeline to keep the playhead in view while playing.", "p-follow", &mut p.follow_default);
+        toggle(ui, r, y, "Hold a key to mark while playing", "While the timeline plays, hold the Cut area, Highlight or Social key for a second or more: what plays from the press to the release is marked (Cut area only suggests the cut). A short press picks the tool as always.", "p-holdmark", &mut p.hold_to_mark);
         if let Some(v) = slider_row(ui, r, y, "Hold the last frame", "How long Hold the last frame (clip menu, Inspector) shows a clip's last picture.", "p-hold", p.hold_secs as f32, 0.5, 10.0, 0.5, "s") {
             p.hold_secs = v as f64;
         }

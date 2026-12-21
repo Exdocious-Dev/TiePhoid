@@ -810,6 +810,8 @@ pub struct Editor {
     pub area_drag: Option<areas::AreaDrag>,
     /// Area / Duck tool drag: where it started (timeline time).
     pub area_new: Option<f64>,
+    /// A tool's key held while playing (see holdmark.rs).
+    pub hold: Option<super::holdmark::HoldMark>,
     /// Duck tool: the audio track being ducked.
     pub duck_track: Option<usize>,
     /// The Speed tool: the clip a press started on (the drag's start is `area_new`).
@@ -1160,6 +1162,7 @@ impl Default for Editor {
             invalid: Vec::new(),
             area_drag: None,
             area_new: None,
+            hold: None,
             duck_track: None,
             speed_clip: None,
             pgm_frame: None,

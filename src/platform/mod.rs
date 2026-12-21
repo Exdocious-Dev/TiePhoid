@@ -112,6 +112,9 @@ pub enum Event {
     /// Horizontal: positive = scroll right.
     Wheel { delta: f32, horizontal: bool, mods: Mods },
     KeyDown { key: Key, mods: Mods },
+    /// A key still held: the keyboard sends it again and again (text boxes and
+    /// stepping use it; a command happens once a press).
+    KeyRepeat { key: Key, mods: Mods },
     /// A key let go (the "common key" held like Shift needs it).
     KeyUp { key: Key },
     /// A typed character (keyboard layout and Shift applied), for text fields.

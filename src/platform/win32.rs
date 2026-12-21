@@ -376,6 +376,15 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_SETCURSOR: u32 = 0x0020;
 const WM_GETMINMAXINFO: u32 = 0x0024;
+/// A key message as an event: bit 30 says the key was down already (held).
+fn key_down(key: Key, lp: LPARAM) -> Event {
+    if lp & (1 << 30) != 0 {
+        Event::KeyRepeat { key, mods: mods() }
+    } else {
+        Event::KeyDown { key, mods: mods() }
+    }
+}
+
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_CHAR: u32 = 0x0102;
@@ -1107,7 +1116,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 return 0;
             }
             if let Some(key) = map_vk(wp) {
-                send_popup(st, idx, Event::KeyDown { key, mods: mods() });
+                send_popup(st, idx, key_down(key, lp));
             }
             0
         }
@@ -1251,7 +1260,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if let Some(key) = map_vk(wp) {
-                send(st, Event::KeyDown { key, mods: mods() });
+                send(st, key_down(key, lp));
             }
             if msg == WM_SYSKEYDOWN {
                 DefWindowProcW(hwnd, msg, wp, lp) // keep Alt+F4 etc.
@@ -1269,13 +1278,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             0
         }
-        0x0101 /* WM_KEYUP */ => {
+        // (With Alt held it comes as WM_SYSKEYUP.)
+        0x0101 /* WM_KEYUP */ | WM_SYSKEYUP => {
             if let Some(key) = map_vk(wp) {
                 send(st, Event::KeyUp { key });
             }
             0
         }
-        WM_SYSCHAR | WM_SYSKEYUP => 0,
+        WM_SYSCHAR => 0,
         WM_DROPFILES => {
             use std::os::windows::ffi::OsStringExt;
             let hdrop = wp as HANDLE;
