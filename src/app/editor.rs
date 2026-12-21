@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 pub mod areas;
+pub mod landing;
 mod ops;
 pub use ops::fmt_speed;
 pub mod project;
@@ -734,6 +735,13 @@ pub struct Editor {
     /// Library files dropped on the timeline this frame: (media ids, x, y).
     /// (Files dragged in from outside only go into the Media Library.)
     pub dropped: Option<(Vec<u64>, i32, i32)>,
+    /// Where they were let go: time, channel and keys held (reading the files
+    /// can take a while, the pointer has moved on by then).
+    pub drop_spot: Option<landing::LandingKey>,
+    /// Where the thing dragged over the timeline would land (kept between frames).
+    pub landing: Option<(landing::LandingKey, Arc<landing::Landing>)>,
+    /// A scratch copy a landing is worked out on: it reads no files.
+    pub sketch: bool,
     pub history: Vec<String>,
     undo: Vec<Snapshot>,
     redo: Vec<Snapshot>,
@@ -1130,6 +1138,9 @@ impl Default for Editor {
             user_name: String::new(),
             team_notes: Vec::new(),
             add_ask: true,
+            drop_spot: None,
+            landing: None,
+            sketch: false,
             add_all_audio: false,
             pending_add: None,
             add_queue: Default::default(),
@@ -1268,10 +1279,9 @@ impl Default for Editor {
             last_tick: None,
             play_window: None,
         };
-        // Video Main only (titles live on the Titles banner bar, not a V-track); audio Main, Ambiance.
+        // Video Main only (titles live on the Titles banner bar, not a V-track) and one audio Main; importing makes the others.
         e.add_track(TrackKind::Video, "Main");
         e.add_track(TrackKind::Audio, "Main");
-        e.add_track(TrackKind::Audio, "Ambiance");
         e
     }
 }
@@ -1681,6 +1691,9 @@ impl Editor {
 
     /// Queue background decoding for every enabled audio stream of a media item.
     pub fn request_audio(&mut self, id: u64) {
+        if self.sketch {
+            return;
+        }
         let Some(m) = self.media.iter().find(|m| m.id == id) else { return };
         let path = m.info.path.clone();
         let streams: Vec<usize> =
@@ -3782,6 +3795,22 @@ mod default_tracks_tests {
         assert_eq!(ticked, vec![5, 14, 38]);
         assert_eq!(plan.audio.iter().filter(|r| r.voice).count(), 1);
         assert!(plan.audio[4].voice);
+    }
+
+    /// A new project: one video and one audio channel. A file with more sounds
+    /// makes the channels it needs, named after them.
+    #[test]
+    fn a_new_project_has_one_channel_of_each() {
+        let mut ed = Editor::default();
+        let names = |ed: &Editor| ed.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&ed), ["V1", "A1"]);
+        let m = tests_support::add(&mut ed, 1, 3.0);
+        assert!(ed.insert_media(m, 0.0, None));
+        assert_eq!(names(&ed), ["V1", "A1"], "one sound: nothing more");
+        let m = tests_support::add(&mut ed, 3, 3.0);
+        assert!(ed.insert_media(m, 3.0, None));
+        assert_eq!(names(&ed), ["V1", "A1", "A2", "A3"]);
+        assert_eq!(ed.tracks[3].label, "Src 2");
     }
 
     /// 128 tracks can all come in, each on its own channel.

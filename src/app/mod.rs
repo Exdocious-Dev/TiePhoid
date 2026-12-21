@@ -1537,6 +1537,11 @@ impl Tiephoid {
                 self.editor.lib.shelf_ui.drag = None;
             } else {
                 if fd.active {
+                    if fd.read.is_none() {
+                        let got = read_import(&fd.paths, &ImportProgress::default()).infos;
+                        let ticked = |i: &crate::media::MediaInfo| default_enabled_list(i, self.prefs.import_all_audio, &self.prefs.import_tracks);
+                        fd.read = Some(std::sync::Arc::new(got.into_iter().map(|(i, _)| (ticked(&i), i)).map(|(on, i)| (i, on)).collect()));
+                    }
                     ui.st.cursor = Cursor::Move;
                     let w = ui.measure(&fd.name) + 34 * s;
                     let g = Rect::new(mx + 12 * s, my + 10 * s, w, m.tab_h);
@@ -4053,6 +4058,14 @@ mod tests {
             app.input.mx = x;
             app.input.my = y;
             app.input.inside = true;
+        }
+        // TIEPHOID_SHOT_DRAG=ctrl | alt | plain: the last file held over the timeline at SHOT_MOUSE.
+        if let Ok(v) = std::env::var("TIEPHOID_SHOT_DRAG") {
+            app.input.down[0] = true;
+            app.input.mods.ctrl = v == "ctrl";
+            app.input.mods.alt = v == "alt";
+            let m = app.editor.media.last().map_or(0, |m| m.id);
+            app.editor.media_drag = Some(editor::MediaDrag { media: vec![m], stream: None, start: (0, 0), active: true });
         }
         // TIEPHOID_SHOT_KEYS=1: the first video clip with three placement keyframes, selected.
         if std::env::var("TIEPHOID_SHOT_KEYS").is_ok() {

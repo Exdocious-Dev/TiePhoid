@@ -3,6 +3,7 @@
 //! Timeline panel drawing (split out of `panels.rs` for code-health C2).
 
 use super::audio::AudioState;
+use super::editor::landing::{Dropping, Landing, LandingKey, Row};
 use super::editor::{timecode, Clip, DragKind, Edge, Editor, Tool, TrackKind};
 use super::menu::Action;
 use super::prefs::Cmd;
@@ -271,6 +272,163 @@ pub(crate) fn scroll_bar(ui: &mut Ui, wid: u64, track: Rect, vertical: bool, pos
     let thumb = if vertical { Rect::new(track.x + s, track.y + tp, track.w - 2 * s, tl) } else { Rect::new(track.x + tp, track.y + s, tl, track.h - 2 * s) };
     ui.c.fill_round_rect(thumb, 3 * s, col);
     out
+}
+
+/// Makes the drop a landing was shown for (`lands`: where it starts).
+fn drop_now(ed: &mut Editor, what: Dropping, (t, target, place): LandingKey, at_px: (i32, i32), lands: f64, out: &mut Vec<Action>) {
+    let at_tc = ed.timecode(lands);
+    match what {
+        Dropping::Media(media, stream) => {
+            let mut at = t;
+            let mut n = 0;
+            ed.place = place;
+            for mid in media {
+                let d = ed.media_item(mid).map(|m| m.info.duration).unwrap_or(0.0);
+                let ok = match stream {
+                    Some(st) => ed.add_stream(mid, st, at, target),
+                    None => ed.request_add(mid, at, target),
+                };
+                if ok {
+                    at += d;
+                    n += 1;
+                }
+            }
+            ed.place = Default::default();
+            if n > 0 {
+                let what = if n > 1 { format!("{n} files") } else { "Inserted".into() };
+                out.push(Action::Notify(format!("{what} at {at_tc}")));
+            }
+        }
+        // Imported first, then placed there (`dropped`).
+        Dropping::Files(_) => {
+            if let Some(fd) = ed.lib.shelf_ui.drag.take() {
+                ed.drop_spot = Some((t, target, place));
+                out.push(Action::UseFilesAt(fd.paths, at_px.0, at_px.1));
+            }
+        }
+        Dropping::Title(d) => {
+            ed.place_title(*d, t, place);
+            out.push(Action::Notify(format!("Title placed at {at_tc} (double-click it to change it)")));
+        }
+        Dropping::Highlight(h) => {
+            let n = ed.place_highlight(h, t, place.split_insert);
+            out.push(Action::Notify(format!("Highlight placed at {at_tc} ({n} clip(s)){}", if place.split_insert { ", everything after moved to make room" } else { "" })));
+        }
+    }
+}
+
+/// Where a drag would land: every piece solid on its channel (new channels as
+/// a row of their own), the clips that make room outlined where they would go,
+/// a line at the start, and the same in words by the pointer.
+fn draw_landing(ui: &mut Ui, ed: &Editor, geo: &Geo, lanes: Rect, t2x: &dyn Fn(f64) -> i32, l: &Landing, target: Option<usize>) {
+    let th = ui.th;
+    let s = ui.s();
+    let (mx, my) = ui.mouse();
+    // The row of a piece on screen, and what it is clipped to.
+    let made = |k: TrackKind| {
+        let n = l.ghosts.iter().filter_map(|g| match g.row {
+            Row::New(kk, i) if kk == k => Some(i as i32 + 1),
+            _ => None,
+        });
+        n.max().unwrap_or(0)
+    };
+    let (new_v, new_a) = (made(TrackKind::Video), made(TrackKind::Audio));
+    let place = |row: Row| -> Option<(Rect, Rect)> {
+        match row {
+            Row::Track(t) => geo.row(t).map(|(r, sec)| (r, sec.intersect(&lanes))),
+            Row::Titles => {
+                let r = if geo.titles.h > 0 { geo.titles } else { Rect::new(lanes.x, lanes.y, lanes.w, 20 * s) };
+                Some((r, lanes))
+            }
+            // Beside the last row there is; over the rows' edge when there is no room.
+            Row::New(kind, i) => {
+                let k = usize::from(kind == TrackKind::Audio);
+                let sec = geo.sec[k].intersect(&lanes);
+                let n = if k == 0 { new_v } else { new_a }.max(1);
+                let rows = || geo.rows.iter().filter(|(_, _, kk)| *kk == k).map(|(_, r, _)| *r);
+                let full = rows().next().map_or(30 * s, |r| r.h).max(1);
+                let edge = if k == 0 { rows().map(|r| r.y).min().unwrap_or(sec.bottom()) } else { rows().map(|r| r.bottom()).max().unwrap_or(sec.y) };
+                let room = if k == 0 { edge - sec.y } else { sec.bottom() - edge };
+                let least = (18 * s).min(sec.h / n).clamp(1, full);
+                let h = (room / n).clamp(least, full);
+                let i = i as i32;
+                let y = if k == 0 { (edge - n * h).max(sec.y) + (n - 1 - i) * h } else { edge.min(sec.bottom() - n * h).max(sec.y) + i * h };
+                Some((Rect::new(lanes.x, y, lanes.w, h), sec))
+            }
+        }
+    };
+    if !l.ok {
+        // Refused: red where it was aimed.
+        let (r, clip) = target.and_then(|t| geo.row(t)).unwrap_or((lanes, lanes));
+        let x0 = t2x(l.at);
+        let br = Rect::new(x0, r.y + 2 * s, (t2x(l.at + l.len) - x0).max(3 * s), r.h - 4 * s);
+        ui.c.push_clip(clip.intersect(&lanes));
+        ui.c.fill_rect(br, with_alpha(th.danger, 70));
+        ui.c.stroke_rect(br, 2 * s, th.danger);
+        ui.c.pop_clip();
+    }
+    // Channels it makes.
+    for (kind, n) in [(TrackKind::Video, new_v), (TrackKind::Audio, new_a)] {
+        for i in 0..n as usize {
+            let row = Row::New(kind, i);
+            let Some((r, clip)) = place(row) else { continue };
+            ui.c.push_clip(clip);
+            ui.c.fill_rect(r, th.lane_alt);
+            ui.c.fill_rect(r, with_alpha(th.accent, 40));
+            ui.c.hline(r.x, r.right(), r.y, s, th.accent);
+            ui.c.hline(r.x, r.right(), r.bottom() - s, s, th.accent);
+            let t = "New channel";
+            let on = || l.ghosts.iter().filter(|g| g.row == row);
+            let x0 = on().map(|g| t2x(g.start)).min().unwrap_or(r.x);
+            let x1 = on().map(|g| t2x(g.end)).max().unwrap_or(r.x);
+            // Where the piece doesn't cover it.
+            let tx = if x0 - r.x > ui.measure(t) + 16 * s { r.x + 8 * s } else { x1.max(r.x) + 8 * s };
+            let ty = ui.m.text_y(r);
+            ui.text(tx, ty, t, th.text_dim);
+            ui.c.pop_clip();
+        }
+    }
+    // Clips that make room: where they go.
+    for (row, a, b) in &l.moved {
+        let Some((r, clip)) = place(*row) else { continue };
+        let x0 = t2x(*a);
+        let br = Rect::new(x0, r.y + 2 * s, (t2x(*b) - x0).max(2), r.h - 4 * s);
+        ui.c.push_clip(clip);
+        ui.c.fill_rect(br, with_alpha(th.clip_ink, 22));
+        ui.c.stroke_rect(br, s, with_alpha(th.clip_ink, 170));
+        ui.c.pop_clip();
+    }
+    // The pieces.
+    for g in &l.ghosts {
+        let Some((r, clip)) = place(g.row) else { continue };
+        let x0 = t2x(g.start);
+        let br = Rect::new(x0, r.y + 2 * s, (t2x(g.end) - x0).max(3 * s), r.h - 4 * s);
+        ui.c.push_clip(clip);
+        ui.c.fill_rect(br, with_alpha(if g.row == Row::Titles { th.title_clip } else { g.color }, 225));
+        ui.c.stroke_rect(br, 2 * s, th.accent_hover);
+        ui.c.push_clip(br.shrink(2 * s));
+        let head = Rect::new(br.x.max(lanes.x) + 5 * s, br.y, br.w, ui.m.row_h.min(br.h));
+        let ty = ui.m.text_y(head);
+        ui.text(head.x, ty, &g.name, CLIP_TEXT);
+        ui.c.pop_clip();
+        ui.c.pop_clip();
+    }
+    ui.c.push_clip(lanes);
+    ui.c.vline(t2x(l.at), lanes.y, lanes.bottom(), 2 * s, if l.ok { th.accent_hover } else { th.danger });
+    // In words, above the pointer (below the name tag when there is no room).
+    let (a, b) = l.words(ed);
+    let line = crate::gfx::font::line_height(s) + 4 * s;
+    let w = ui.measure(&a).max(b.as_deref().map_or(0, |b| ui.measure(b))) + 16 * s;
+    let h = line * (1 + b.is_some() as i32) + 6 * s;
+    let y = if my - h - 10 * s >= lanes.y { my - h - 10 * s } else { my + 16 * s + ui.m.tab_h };
+    let bx = Rect::new((mx + 12 * s).min(lanes.right() - w).max(lanes.x), y, w, h);
+    ui.c.fill_round_rect(bx, 4 * s, th.menu_bg);
+    ui.outline(bx, 4 * s, true);
+    ui.text_left(Rect::new(bx.x + 8 * s, bx.y + 3 * s, w - 12 * s, line), &a, if l.ok { th.text } else { th.warn_text });
+    if let Some(b) = b {
+        ui.text_left(Rect::new(bx.x + 8 * s, bx.y + 3 * s + line, w - 12 * s, line), &b, th.text_dim);
+    }
+    ui.c.pop_clip();
 }
 
 pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
@@ -919,102 +1077,53 @@ Put the file back, or use Replace media."));
         ui.c.pop_clip();
     }
 
-    // ---- drop from Media Library
+    // ---- something dragged over the lanes: where it would land, shown all the while
     let (mx, my) = ui.mouse();
     let over_lanes = ui.inp.inside && lanes.contains(mx, my) && !ui.blocked;
-    if let Some(md) = ed.media_drag.clone() {
-        if md.active && over_lanes {
-            let dur: f64 = md.media.iter().filter_map(|id| ed.media_item(*id)).map(|m| m.info.duration).sum();
+    if let Some((_, start, moved)) = &mut ed.highlight_drag {
+        *moved |= (mx - start.0).abs() > 6 * s || (my - start.1).abs() > 6 * s;
+    }
+    let dropping = if let Some(md) = ed.media_drag.as_ref().filter(|d| d.active) {
+        Some(Dropping::Media(md.media.clone(), md.stream))
+    } else if let Some(fd) = ed.lib.shelf_ui.drag.as_ref().filter(|d| d.active) {
+        fd.read.clone().map(Dropping::Files)
+    } else if let Some((d, _, true)) = &ed.title_new_drag {
+        Some(Dropping::Title(d.clone()))
+    } else if let Some((h, _, true)) = ed.highlight_drag {
+        Some(Dropping::Highlight(h))
+    } else {
+        None
+    };
+    let mut landing = None;
+    match dropping {
+        Some(what) if over_lanes => {
             // Shift: free placement (no snapping to edges, playhead, markers).
-            let free_place = ui.inp.mods.shift;
-            let t = if free_place { x2t(mx).max(0.0) } else { snap_time(ed, x2t(mx).max(0.0), pxps, ed.view.snap_px * s as f64) };
-            let x0 = t2x(t);
-            ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, lanes.y, (t2x(t + dur) - x0).max(2), lanes.h), with_alpha(th.accent, 45));
-            ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.accent_hover);
-            ui.c.pop_clip();
-            if ui.inp.released[0] {
-                let target = track_at(my);
-                let mut at = t;
-                let mut n = 0;
-                // Ctrl: free / new tracks; Alt: cut there and make room.
-                ed.place = super::editor::Place { new_track: ui.inp.mods.ctrl, split_insert: ui.inp.mods.alt };
-                for mid in &md.media {
-                    let d = ed.media_item(*mid).map(|m| m.info.duration).unwrap_or(0.0);
-                    let ok = match md.stream {
-                        Some(st) => ed.add_stream(*mid, st, at, target),
-                        None => ed.request_add(*mid, at, target),
-                    };
-                    if ok {
-                        at += d;
-                        n += 1;
-                    }
-                }
-                ed.place = Default::default();
-                if n > 0 {
-                    let what = if n > 1 { format!("{n} files") } else { "Inserted".into() };
-                    out.push(Action::Notify(format!("{what} at {}", ed.timecode(t))));
-                }
-                ed.media_drag = None;
-            }
-        }
-    }
-    // ---- a file dragged from the Global / Local library: imported and placed where it is dropped
-    if let Some(fd) = ed.lib.shelf_ui.drag.clone() {
-        if fd.active && over_lanes {
+            // Ctrl: free / new tracks; Alt: cut there and make room.
             let t = if ui.inp.mods.shift { x2t(mx).max(0.0) } else { snap_time(ed, x2t(mx).max(0.0), pxps, ed.view.snap_px * s as f64) };
-            let x0 = t2x(t);
-            ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, lanes.y, (t2x(t + fd.dur) - x0).max(2), lanes.h), with_alpha(th.accent, 45));
-            ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.accent_hover);
-            ui.c.pop_clip();
-            if ui.inp.released[0] {
-                out.push(Action::UseFilesAt(fd.paths.clone(), mx, my));
-                ed.lib.shelf_ui.drag = None;
-            }
-        }
-    }
-    // ---- a title dragged from the Titles panel (the media rules: Shift free, Ctrl exact, Alt room)
-    if let Some((d, _, true)) = ed.title_new_drag.clone() {
-        if over_lanes {
-            let len = d.len.max(0.5);
-            let t = if ui.inp.mods.shift { x2t(mx).max(0.0) } else { snap_time(ed, x2t(mx).max(0.0), pxps, ed.view.snap_px * s as f64) };
-            let x0 = t2x(t);
-            let row = if geo.titles.h > 0 { geo.titles } else { lanes };
-            ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, row.y, (t2x(t + len) - x0).max(2), row.h.max(14 * s)), with_alpha(th.title_clip, 120));
-            ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.title_clip);
-            ui.c.pop_clip();
-            if ui.inp.released[0] {
-                let place = super::editor::Place { new_track: ui.inp.mods.ctrl, split_insert: ui.inp.mods.alt };
-                ed.place_title(*d, t, place);
-                out.push(Action::Notify(format!("Title placed at {} (double-click it to change it)", ed.timecode(t))));
-                ed.title_new_drag = None;
-            }
-        }
-    }
-    // ---- a highlight dragged from the library (Alt when dropping: make room for it)
-    if let Some((hid, start, moved)) = ed.highlight_drag {
-        let moved = moved || (mx - start.0).abs() > 6 * s || (my - start.1).abs() > 6 * s;
-        ed.highlight_drag = Some((hid, start, moved));
-        if moved && over_lanes {
-            let len = ed.highlights.iter().find(|h| h.id == hid).map_or(0.0, |h| h.len);
-            let t = if ui.inp.mods.shift { x2t(mx).max(0.0) } else { snap_time(ed, x2t(mx).max(0.0), pxps, ed.view.snap_px * s as f64) };
-            let x0 = t2x(t);
-            ui.c.push_clip(lanes);
-            ui.c.fill_rect(Rect::new(x0, lanes.y, (t2x(t + len) - x0).max(2), lanes.h), with_alpha(th.mark_highlight, 50));
-            ui.c.vline(x0, lanes.y, lanes.bottom(), 2 * s, th.mark_highlight);
-            ui.c.pop_clip();
+            let place = super::editor::Place { new_track: ui.inp.mods.ctrl, split_insert: ui.inp.mods.alt };
+            let target = track_at(my);
+            let land = ed.landing_for(&what, t, target, place);
             ui.st.cursor = Cursor::Move;
             if ui.inp.released[0] {
-                let n = ed.place_highlight(hid, t, ui.inp.mods.alt);
-                out.push(Action::Notify(format!("Highlight placed at {} ({n} clip(s)){}", ed.timecode(t), if ui.inp.mods.alt { ", everything after moved to make room" } else { "" })));
+                if land.ok {
+                    drop_now(ed, what, (t, target, place), (mx, my), land.at, out);
+                } else {
+                    out.push(Action::Notify("It can't go there: a locked channel is in the way".into()));
+                }
+                ed.media_drag = None;
+                ed.lib.shelf_ui.drag = None;
+                ed.title_new_drag = None;
                 ed.highlight_drag = None;
+                ed.landing = None;
+            } else {
+                landing = Some((land, target));
             }
         }
-        if !ui.inp.down[0] {
-            ed.highlight_drag = None;
-        }
+        Some(_) => {}
+        None => ed.landing = None,
+    }
+    if !ui.inp.down[0] {
+        ed.highlight_drag = None;
     }
     // ---- an effect / transition dragged from the Effects panel
     if let Some((fid, _, true)) = ed.fx_drag.clone() {
@@ -1091,15 +1200,18 @@ Put the file back, or use Replace media."));
     // ---- files dropped from the OS onto the timeline
     if let Some((ids, dx, dy)) = ed.dropped.clone() {
         if lanes.contains(dx, dy) {
-            let mut t = if ui.inp.mods.shift { x2t(dx).max(0.0) } else { snap_time(ed, x2t(dx).max(0.0), pxps, ed.view.snap_px * s as f64) };
-            let target = track_at(dy);
-            ed.place = super::editor::Place { new_track: ui.inp.mods.ctrl, split_insert: ui.inp.mods.alt };
+            let (mut t, target, place) = match ed.drop_spot.take() {
+                Some(spot) => spot,
+                None => (snap_time(ed, x2t(dx).max(0.0), pxps, ed.view.snap_px * s as f64), track_at(dy), Default::default()),
+            };
+            ed.place = place;
             for mid in ids {
                 let d = ed.media_item(mid).map(|m| m.info.duration).unwrap_or(0.0);
                 if ed.request_add(mid, t, target) {
                     t += d;
                 }
             }
+            ed.place = Default::default();
             ed.dropped = None;
         }
     }
@@ -2037,6 +2149,11 @@ Put the file back, or use Replace media."));
     if let Some(i) = ed.name_at_playhead.take() {
         let x = px.clamp(lanes.x, (lanes.right() - 220 * s).max(lanes.x));
         ed.name_marker(i, x, ruler.bottom() + 2 * s);
+    }
+
+    // ---- where the drag would land, over the clips and their handles
+    if let Some((land, target)) = &landing {
+        draw_landing(ui, ed, &geo, lanes, &t2x, land, *target);
     }
 
     // ---- the chosen tool on the pointer, over the lanes and the bars above

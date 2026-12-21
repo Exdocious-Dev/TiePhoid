@@ -1305,6 +1305,7 @@ mod duck_tests {
     #[test]
     fn music_goes_down_where_people_talk() {
         let mut ed = Editor::default();
+        ed.add_track(TrackKind::Audio, "");
         let audio: Vec<usize> = ed.tracks.iter().enumerate().filter(|(_, t)| t.kind == TrackKind::Audio).map(|(i, _)| i).collect();
         let (voice, music) = (audio[0], audio[1]);
         assert!(ed.duck_under_voices().contains("Voice"), "asks for Voice tracks first");

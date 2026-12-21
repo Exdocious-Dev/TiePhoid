@@ -2115,6 +2115,39 @@ mod tests {
         notes: Vec<String>,
     }
 
+    /// Media held over the timeline shows where it lands the whole time; let
+    /// go, it lands there. On a locked channel it is refused and nothing changes.
+    #[test]
+    fn a_drag_shows_where_it_lands() {
+        let mut h = Harness::new();
+        h.ed.add_ask = false;
+        h.ed.snapping = false;
+        let m = add(&mut h.ed, 2, 3.0);
+        h.hold_media(m, 3.0, 0);
+        let l = h.ed.landing.clone().expect("shown").1;
+        assert!(l.ok && (l.at - 4.0).abs() < 1e-9, "the clip's nearer edge, not the pointer: {}", l.at);
+        assert_eq!(l.ghosts.len(), 3, "picture and both sounds");
+        assert_eq!(h.ed.clips.len(), 4, "only shown");
+        h.hold_media(m, 14.0, 0);
+        assert!((h.ed.landing.clone().unwrap().1.at - 14.0).abs() < 0.05, "follows the pointer");
+        h.inp.down[0] = false;
+        h.inp.released[0] = true;
+        h.frame();
+        assert_eq!(h.ed.clips.len(), 7);
+        assert!(h.ed.landing.is_none() && h.ed.media_drag.is_none());
+        let text = h.ed.project_text(None, false);
+        h.ed.tracks[0].locked = true;
+        let locked = h.ed.project_text(None, false);
+        h.hold_media(m, 25.0, 0);
+        assert!(!h.ed.landing.clone().unwrap().1.ok);
+        h.inp.down[0] = false;
+        h.inp.released[0] = true;
+        h.frame();
+        assert_eq!(h.ed.project_text(None, false), locked);
+        assert_ne!(text, locked);
+        assert!(h.notes.last().unwrap().contains("locked"), "{:?}", h.notes);
+    }
+
     /// Every panel draws without panicking at any size (tiny, narrow, wide,
     /// tall, high-DPI scale), with areas, highlights and captions present.
     #[test]
@@ -2217,6 +2250,14 @@ mod tests {
             }
             self.inp.end_frame();
             out
+        }
+        /// The library's drag of `m` held over (t, track) for a frame.
+        fn hold_media(&mut self, m: u64, t: f64, track: usize) {
+            let p = (self.x(t), self.y(track));
+            self.at(p.0, p.1);
+            self.inp.down[0] = true;
+            self.ed.media_drag = Some(crate::app::editor::MediaDrag { media: vec![m], stream: None, start: (0, 0), active: true });
+            self.frame();
         }
         /// Full click (press→release) returning actions from the release frame.
         fn frame_actions_at_click(&mut self, p: (i32, i32)) -> Vec<Action> {

@@ -1793,6 +1793,7 @@ mod tests {
     fn speech_tracks_prefer_flags_then_mic_names() {
         use crate::app::editor::{Editor, TrackKind};
         let mut ed = Editor::default();
+        ed.add_track(TrackKind::Audio, "");
         let a: Vec<usize> = (0..ed.tracks.len()).filter(|&i| ed.tracks[i].kind == TrackKind::Audio).collect();
         ed.tracks[a[0]].label = "2-0 Game".into();
         ed.tracks[a[1]].label = "1-0 Microphone".into();
@@ -2128,6 +2129,7 @@ mod tests {
     fn a_line_is_given_to_a_speaker_and_saved() {
         use crate::app::editor::TrackKind;
         let mut e = Editor::default();
+        e.add_track(TrackKind::Audio, "");
         let audio: Vec<usize> = (0..e.tracks.len()).filter(|&t| e.tracks[t].kind == TrackKind::Audio).collect();
         for (&t, n) in audio.iter().zip(["Ann", "Ben"]) {
             e.tracks[t].label = n.into();

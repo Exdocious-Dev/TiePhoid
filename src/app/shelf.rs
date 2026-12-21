@@ -209,10 +209,10 @@ fn shrink(w: usize, h: usize, px: &[u32], max_h: usize) -> Image {
 pub struct FileDrag {
     pub paths: Vec<PathBuf>,
     pub name: String,
-    /// Seconds (for the drop's shadow on the timeline; 0 when not known).
-    pub dur: f64,
     pub start: (i32, i32),
     pub active: bool,
+    /// What is in the files (read once the drag is under way), to show where they land.
+    pub read: Option<super::editor::landing::ReadFiles>,
 }
 
 /// The Library view's own state.
@@ -426,7 +426,7 @@ pub fn view(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
                 use_now = Some(i);
                 st.drag = None;
             } else {
-                st.drag = Some(FileDrag { paths: vec![path.clone()], name: name.clone(), dur, start: (mx, my), active: false });
+                st.drag = Some(FileDrag { paths: vec![path.clone()], name: name.clone(), start: (mx, my), active: false, read: None });
             }
         }
         if hovered && ui.inp.pressed[1] {
