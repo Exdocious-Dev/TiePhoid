@@ -737,7 +737,18 @@ impl ExportDialog {
             super::timeline_popups::pin_top_chip(ui, id("exp-pin"), title, x_left, &mut self.on_top);
         }
         let rh = 24 * s;
-        let (footer, body) = rest.take_bottom(rh + 10 * s);
+        // How far it is: beside the buttons, or on a line of its own just over
+        // them when its words don't fit there.
+        let bar = self.bottom_bar();
+        let (bar_x, bar_w) = self.beside_buttons(ui, rest.w);
+        let own_line = bar.as_ref().is_some_and(|(_, what)| ui.measure(what) + 24 * s > bar_w);
+        let (footer, body) = rest.take_bottom(rh + 10 * s + if own_line { rh + 2 * s } else { 0 });
+        if let Some((f, what)) = &bar {
+            let y = footer.bottom() - rh + 2 * s;
+            let r = if own_line { Rect::new(footer.x, y - rh - 4 * s, footer.w, 20 * s) } else { Rect::new(footer.x + bar_x, y, bar_w, 20 * s) };
+            ui.progress_bar(r, *f as f32, false);
+            ui.text_center(r, what, th.text);
+        }
         let mut result = if x_closed && !self.is_running() { ExportUi::Close } else { ExportUi::None };
 
         // The two halves, split in the middle.
@@ -881,6 +892,32 @@ impl ExportDialog {
         }
     }
 
+    /// The bar by the buttons: how far the upload or export shown is (0..1, words).
+    fn bottom_bar(&self) -> Option<(f64, String)> {
+        self.upload_progress().or_else(|| {
+            let b = self.running.as_ref().filter(|_| self.tab == Tab::Exporting && self.done.is_none())?;
+            let f = b.fraction();
+            let which = if b.total > 1 { format!("Export {} of {}: ", b.index, b.total) } else { "Making the file, ".into() };
+            Some((f, format!("{which}{:.0}%", f * 100.0)))
+        })
+    }
+
+    /// The room between what stands at the left of the buttons and Hide and
+    /// Cancel at their right, in a row `w` wide: (x in it, width).
+    fn beside_buttons(&self, ui: &Ui, w: i32) -> (i32, i32) {
+        let s = ui.s();
+        let gap = 12 * s;
+        let (left, right) = match self.tab {
+            Tab::Social => {
+                let button = |t: &str| (ui.measure(t) + 24 * s).max(84 * s) + 8 * s;
+                (self.finished_w(ui), button("Cancel") + button("Hide") - 8 * s)
+            }
+            Tab::Exporting => (0, 2 * 110 * s + 8 * s),
+        };
+        let x = if left > 0 { left + gap } else { 0 };
+        (x, (w - right - gap - x).max(0))
+    }
+
     /// The export running, or how it went.
     fn progress(&mut self, ui: &mut Ui, x: i32, mut y: i32, w: i32) -> i32 {
         let (th, s) = (ui.th, ui.s());
@@ -901,10 +938,6 @@ impl ExportDialog {
         if let Some(d) = bt.path.parent() {
             y += ui.text_wrap(room(y), &d.display().to_string(), th.text_faint) + 8 * s;
         }
-        let bar = Rect::new(x, y, w, 20 * s);
-        ui.progress_bar(bar, frac as f32, false);
-        ui.text_center(bar, &format!("{:.0}%", frac * 100.0), th.text);
-        y = bar.bottom() + 8 * s;
         y += ui.text_wrap(room(y), &format!("{:.0} s elapsed, about {:.0} s left", el, eta.max(0.0)), th.text_faint) + 8 * s;
         let next = bt.waiting_names();
         if !next.is_empty() {

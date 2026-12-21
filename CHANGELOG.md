@@ -17,6 +17,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Changed:** Effects has three fields: Video, Audio and Colour.
 - **Fixed:** a key held down no longer repeats its command (tools, split, highlight, play...): it works once a press. Stepping, zooming, undo / redo and typing still carry on while held.
 - **Added:** Preferences > Timeline > Hold a key to mark while playing (off at first): hold the Cut area, Highlight or Social key for a second or more and what plays from the press to the release is marked; Cut area suggests the cut.
+- **Changed:** the Export window's progress bar is at the bottom beside Hide and Cancel, always in view.
 - **Changed:** a hidden export keeps its whole window: Ctrl+E or the bar at the bottom brings it back. Closing Tiephoid while one runs asks first.
 - **Fixed:** with the playhead before the first picture of a video that starts late, the window kept redrawing for nothing.
 - **Fixed:** the preview quality button could be clicked through a dialog over it.

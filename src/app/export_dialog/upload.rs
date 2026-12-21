@@ -175,7 +175,13 @@ impl ExportDialog {
                 });
             }
             Some(Stage::Making) => {
-                let Some(b) = self.running.as_mut() else { return };
+                let Some(b) = self.running.as_mut() else {
+                    // (Screenshots: shown as if a video were being made.)
+                    if cfg!(test) {
+                        self.up.stage = Some(Stage::Making);
+                    }
+                    return;
+                };
                 let Some(r) = b.poll() else {
                     self.up.stage = Some(Stage::Making);
                     return;
@@ -220,6 +226,15 @@ impl ExportDialog {
                 Some((f, what))
             }
             _ => None,
+        }
+    }
+
+    /// "Details finished" stands at the left of the buttons (width; 0: not there).
+    pub(super) fn finished_w(&self, ui: &Ui) -> i32 {
+        if matches!(self.up.stage, Some(Stage::Sent(..) | Stage::Sending(..))) {
+            0
+        } else {
+            ui.measure("Details finished") + 28 * ui.s()
         }
     }
 
@@ -418,11 +433,7 @@ impl ExportDialog {
         let (th, s) = (ui.th, ui.s());
         let rh = 24 * s;
         let step = rh + 6 * s;
-        if let Some((f, what)) = self.upload_progress() {
-            let bar = Rect::new(x, y, w, 20 * s);
-            ui.progress_bar(bar, f as f32, false);
-            ui.text_center(bar, &what, th.text);
-            y = bar.bottom() + 6 * s;
+        if self.upload_progress().is_some() {
             let more = match &self.up.stage {
                 Some(Stage::Sending(_, _, v)) => format!("\"{}\" is going up as {}. You can hide this window and go on editing. Changes to the details are made in YouTube Studio once it is there.", self.up.title.text.trim(), v.label()),
                 _ => "You can go on filling in the details until the upload starts.".into(),
@@ -718,9 +729,9 @@ impl ExportDialog {
                 }
             }
         }
-        if !matches!(self.up.stage, Some(Stage::Sent(..) | Stage::Sending(..))) {
+        let w = self.finished_w(ui);
+        if w > 0 {
             let label = "Details finished";
-            let w = ui.measure(label) + 28 * s;
             let r = Rect::new(footer.x, footer.bottom() - rh, w.min(right - footer.x), rh);
             ui.checkbox(id("exp-finished"), r, label, &mut self.up.finished);
             ui.tip(r, "Tick it when everything is filled in: the visibility you chose then counts. Until then the video goes up as Private, so nobody sees it half done.");
@@ -753,6 +764,7 @@ impl ExportDialog {
                 p.total.store(240_000_000, Ordering::Relaxed);
                 self.up.stage = Some(Stage::Sending(Arc::new(p), "Beach trip.mp4".into(), Visibility::Private));
             }
+            "making" => self.up.stage = Some(Stage::Making),
             "sent" => self.up.stage = Some(Stage::Sent("abcDEF_-123".into(), Visibility::Private)),
             "failed" => self.up.stage = Some(Stage::Failed("The upload didn't get through. Check the connection and try again.".into(), Some("Beach trip.mp4".into()))),
             _ => {}

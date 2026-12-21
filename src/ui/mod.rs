@@ -1320,7 +1320,7 @@ impl<'a> Ui<'a> {
     pub fn progress_bar(&mut self, r: Rect, frac: f32, hot: bool) {
         let th = self.th;
         let rad = (r.h / 2).max(1);
-        self.c.fill_round_rect(r, rad, if hot { th.button_hover } else { th.panel_alt });
+        self.c.fill_round_rect(r, rad, if hot { th.button_hover } else { th.button });
         let w = (r.w as f32 * frac.clamp(0.0, 1.0)) as i32;
         if w > 0 {
             self.c.fill_round_rect(Rect::new(r.x, r.y, w.min(r.h), r.h), rad, th.accent);
