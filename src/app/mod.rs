@@ -2378,6 +2378,10 @@ impl Tiephoid {
             self.fx_dirty = false;
             self.save_fx_prefs();
         }
+        // A Social clicked once: it plays now that no double-click (rename) came.
+        if let Some(name) = self.editor.shot_play_due() {
+            self.status = format!("Playing Social \"{name}\"");
+        }
         let meters_live = self.editor.meter.iter().any(|m| *m > 0.002);
         FrameOutput {
             window: self.window_cmd.take(),
@@ -2408,10 +2412,8 @@ impl Tiephoid {
             // The caret's blink, and the support reminder's next glow.
             wake_ms: {
                 let support = (!self.support_hidden).then(|| support_wake_ms(crate::ui::anim_time()));
-                match (crate::ui::textfield::caret_wake(&self.ui), support) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (a, b) => a.or(b),
-                }
+                let waits = [crate::ui::textfield::caret_wake(&self.ui), support, self.editor.shot_play_wait()];
+                waits.into_iter().flatten().min()
             },
             popups: self.popup_specs(full, &m),
         }

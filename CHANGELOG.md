@@ -23,6 +23,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Changed:** the Export window's progress bar is at the bottom beside Hide and Cancel, always in view.
 - **Changed:** a hidden export keeps its whole window: Ctrl+E or the bar at the bottom brings it back. Closing Tiephoid while one runs asks first.
 - **Fixed:** with the playhead before the first picture of a video that starts late, the window kept redrawing for nothing.
+- **Fixed:** double-clicking a Social on the timeline to rename it no longer plays it first; one click still plays it.
 - **Fixed:** the preview quality button could be clicked through a dialog over it.
 
 ## [1.0.0]

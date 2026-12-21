@@ -13,6 +13,8 @@ use super::editor::Editor;
 
 /// The shortest a shot may be.
 pub const MIN_LEN: f64 = 0.2;
+/// Two clicks on a Social this close (ms) are a double-click: it is renamed, not played.
+pub const DOUBLE_CLICK_MS: u128 = 400;
 
 #[derive(Clone, Debug)]
 pub struct Shot {
@@ -62,6 +64,29 @@ impl Editor {
         self.naming_field.select_all();
         self.naming_field.focused = true;
         self.shot_naming = Some((x, y, id));
+    }
+
+    /// A Social clicked once plays when no second click (to rename it) came
+    /// in time; its name, when it starts.
+    pub fn shot_play_due(&mut self) -> Option<String> {
+        let (id, at) = self.shot_click?;
+        if at.elapsed().as_millis() < DOUBLE_CLICK_MS {
+            return None;
+        }
+        self.shot_click = None;
+        if self.shot_naming.is_some() {
+            return None;
+        }
+        let sh = self.shots.iter().find(|s| s.id == id)?;
+        let (start, secs, name) = (sh.start, sh.end - sh.start, sh.name.clone());
+        self.listen(start, secs);
+        Some(name)
+    }
+
+    /// Milliseconds until a clicked Social plays (for the next frame).
+    pub fn shot_play_wait(&self) -> Option<u32> {
+        let (_, at) = self.shot_click?;
+        Some((DOUBLE_CLICK_MS.saturating_sub(at.elapsed().as_millis()) as u32).max(1))
     }
 
     /// Renames shot `id`. Undoable.
@@ -166,6 +191,18 @@ mod tests {
         assert_eq!(ed.shot_at(1.5).map(|s| s.id), Some(id));
         assert!(ed.rename_shot(id, "Shorts A".into()));
         assert_eq!(ed.shots[0].name, "Shorts A");
+        // One click plays once the double-click time has passed; a rename doesn't play.
+        let long_ago = std::time::Instant::now() - std::time::Duration::from_millis(super::DOUBLE_CLICK_MS as u64 + 50);
+        ed.shot_click = Some((id, std::time::Instant::now()));
+        assert!(ed.shot_play_due().is_none() && !ed.program.playing && ed.shot_play_wait().is_some());
+        ed.shot_click = Some((id, long_ago));
+        ed.name_shot(id, 0, 0);
+        assert!(ed.shot_play_due().is_none() && !ed.program.playing && ed.shot_click.is_none());
+        ed.shot_naming = None;
+        ed.shot_click = Some((id, long_ago));
+        assert_eq!(ed.shot_play_due().as_deref(), Some("Shorts A"));
+        assert!(ed.program.playing && ed.shot_play_wait().is_none());
+        ed.program.playing = false;
         assert!(ed.delete_shot(id));
         assert!(ed.shots.is_empty());
         ed.duration = 10.0;

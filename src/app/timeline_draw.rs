@@ -3120,15 +3120,15 @@ fn shot_strips(ui: &mut Ui, ed: &mut Editor, band: Rect, lanes: Rect, t2x: &dyn 
         ui.tip(body, &format!("Social: {} ({:.1} s) — click to select / watch; double-click to rename; Export > Range picks this for vertical + tracking. Drag its ends to adjust.", sh.name, sh.end - sh.start));
         if bb.clicked {
             let now = std::time::Instant::now();
-            if ed.shot_click.is_some_and(|(k, at)| k == sid && now.duration_since(at).as_millis() < 400) {
+            // A double-click renames and doesn't play; one click plays once
+            // the time for a second has passed (`shot_play_due`).
+            if ed.shot_click.is_some_and(|(k, at)| k == sid && now.duration_since(at).as_millis() < super::shots::DOUBLE_CLICK_MS) {
                 ed.shot_click = None;
                 ed.shot_sel = Some(sid);
                 ed.name_shot(sid, body.x, body.bottom() + 4 * s);
             } else {
                 ed.shot_click = Some((sid, now));
                 ed.shot_sel = Some(sid);
-                ed.listen(sh.start, sh.end - sh.start);
-                out.push(Action::Notify(format!("Playing Social \"{}\"", sh.name)));
             }
         }
     }
