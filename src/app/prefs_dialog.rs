@@ -9,7 +9,8 @@ use crate::gfx::{font, with_alpha, Rect};
 use crate::platform::Key;
 use crate::ui::{id, id_n, Ui};
 
-pub(super) const PAGES: [&str; 10] = ["General", "Timeline", "Playback", "Import", "Export", "Performance", "Quiet & Effects", "Captions & Words", "Training", "Keyboard"];
+pub(super) const PAGES: [&str; 11] = ["General", "Timeline", "Playback", "Import", "Export", "Performance", "Quiet & Effects", "Captions & Words", "Training", "Socials", "Keyboard"];
+const SOCIALS_PAGE: usize = 9;
 const QUIET_PAGE: usize = 6;
 const WORDS_PAGE: usize = 7;
 const TRAIN_PAGE: usize = 8;
@@ -76,6 +77,8 @@ pub struct PrefsDialog {
     content_h: i32,
     /// "Delete all" proxies was pressed (the editor stops using them).
     pub proxies_cleared: bool,
+    /// The Socials page's typing boxes.
+    socials_page: super::prefs_socials::SocialsPage,
 }
 
 /// The models folder as the Training page last read it.
@@ -151,6 +154,7 @@ impl PrefsDialog {
             detached: false,
             on_top: false,
             proxies_cleared: false,
+            socials_page: Default::default(),
         }
     }
 
@@ -218,6 +222,7 @@ impl PrefsDialog {
             QUIET_PAGE => self.page_quiet(ui, body, &mut y),
             WORDS_PAGE => self.page_words(ui, body, &mut y),
             TRAIN_PAGE => self.page_training(ui, body, &mut y),
+            SOCIALS_PAGE => self.socials_page.draw(ui, body, &mut y, &mut self.draft.socials),
             _ => self.page_keys(ui, body, &mut y),
         }
         let content_h = y - content_top;
@@ -233,7 +238,8 @@ impl PrefsDialog {
         let cancel_r = Rect::new(apply_r.x - bw - 8 * s, ok_r.y, bw, rh);
         let reset_r = Rect::new(footer.x, ok_r.y, 150 * s, rh);
         let mut result = PrefsResult::None;
-        if ui.button(id("pref-reset"), reset_r, "Restore defaults") {
+        // (Socials holds only what the user wrote: nothing to restore.)
+        if self.page != SOCIALS_PAGE && ui.button(id("pref-reset"), reset_r, "Restore defaults") {
             self.restore_page();
         }
         let dirty = &self.draft != saved;
@@ -935,7 +941,7 @@ fn word_table(ui: &mut Ui, r: Rect, y: &mut i32, key: &str, words: &[String]) ->
     gone
 }
 
-fn heading(ui: &mut Ui, r: Rect, y: &mut i32, text: &str) {
+pub(super) fn heading(ui: &mut Ui, r: Rect, y: &mut i32, text: &str) {
     let s = ui.s();
     let th = ui.th;
     ui.text_left(Rect::new(r.x, *y, r.w, 20 * s), text, th.accent_hover);
@@ -1532,6 +1538,12 @@ impl PrefsDialog {
     }
 
     /// Open on Quiet & Effects (from the Quiet times window).
+    /// Screenshots: Socials with entries open.
+    #[cfg(test)]
+    pub fn shot_socials(&mut self) {
+        self.socials_page.shot_open(&self.draft.socials);
+    }
+
     pub fn show_quiet(&mut self) {
         self.set_page(QUIET_PAGE);
     }

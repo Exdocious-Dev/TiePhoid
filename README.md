@@ -101,7 +101,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 - Your own title categories · Quiet times profiles you name and keep  
 - Quiet times · cut areas · highlights · Finish · chapters for YouTube (a paste-ready CHAPTERS: list beside each export)  
 - Export MP4 (H.264 / HEVC / AV1) · own AAC + MP4 writer · platform presets · background queue  
-- The Export window plays the video as it will be written (uploading straight from it is work in progress, being finalised for ease of use and security: here by 1 February 2027)  
+- The Export window plays the video as it will be written, and gets it ready for YouTube, TikTok, Instagram and Facebook: the video in each shape and a post file with each platform's title, description and tags (your own text and links from Preferences > Socials). Uploading straight from it is work in progress, being finalised for ease of use and security: here by 1 February 2027  
 
 ### Look and feel
 - Neon Dark / Neon Light in a flat, quiet style · dockable panels in sections · **Workspaces** · usable at every window size  

@@ -9,6 +9,7 @@
 
 pub mod json;
 pub mod link;
+pub mod posts;
 pub mod youtube;
 
 /// Uploading is work in progress: switched off, with nothing to fill in or

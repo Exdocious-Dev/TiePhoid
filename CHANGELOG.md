@@ -8,6 +8,8 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 ## [1.1.0]
 
 - **Changed:** the Export window plays the video as it will be written (without sound), and has two halves: Social uploading and Exporting. File name and folder come first.
+- **Added:** Social uploading in the Export window has a page for YouTube, TikTok, Instagram and Facebook: pick a platform with its button (the buttons then move to a strip at the side), and fill in its shape, title, description and tags. One button makes the video in each shape the ticked platforms need, and a post file beside it with everything to paste on each platform; buttons then open each platform's upload page.
+- **Added:** Preferences > Socials: your own descriptions (one for each platform), social links and contribution links, in your order, each ticked for the platforms it goes to. {Title}, {Chapters}, {Socials} and {Contributions} in a description are filled in for each video and platform, so a TikTok link never shows on TikTok; YouTube gets the timeline's chapters.
 - **Work in progress:** uploading straight from the Export window. Its place is there, switched off while it is finalised for ease of use and security; it will be here by 1 February 2027.
 - **Changed:** Razor, Cut area, Highlight, Social, Keyframe and Marker stay in hand after use; Esc goes back to Select.
 - **Changed:** working on the timeline brings the Timeline Preview in front of the Media Preview.

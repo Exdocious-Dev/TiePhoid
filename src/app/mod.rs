@@ -50,6 +50,7 @@ mod timeline_draw;
 mod actions_apply;
 pub mod prefs;
 pub mod prefs_dialog;
+mod prefs_socials;
 pub mod proxy;
 mod project_ops;
 pub mod quiet;
@@ -5919,8 +5920,11 @@ mod tests {
                         let _ = std::fs::write(m.join(f), b"x");
                     }
                 }
+                // (Socials with an example filled in.)
+                app.prefs.socials = social::posts::example();
                 let mut d = PrefsDialog::new(&app.prefs);
                 d.set_page(page);
+                d.shot_socials();
                 app.prefs_dialog = Some(d);
             }
             // TIEPHOID_SHOT_SHELF=1: the Global library with a sound, a picture, a

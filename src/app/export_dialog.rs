@@ -6,6 +6,7 @@
 //! view while the export runs in the background. Several exports can be
 //! queued and run one after another (`Batch`).
 
+mod handover;
 mod preview;
 mod upload;
 
@@ -55,6 +56,8 @@ pub struct ExportDialog {
     /// Per half: how far it is scrolled and how tall it was.
     scroll: [(i32, i32); 2],
     up: upload::Upload,
+    /// Posting by hand: a page a platform, and what was made for them.
+    hand: handover::Handover,
     /// Where it goes: (for which path, looked at when, bytes free, a file of
     /// that name is there).
     free: Option<(PathBuf, std::time::Instant, Option<u64>, bool)>,
@@ -386,6 +389,7 @@ impl ExportDialog {
             preview: None,
             scroll: [(0, 0); 2],
             up: upload::Upload::new(ed, &path),
+            hand: handover::Handover::new(ed, p.socials.clone(), &upload::first_title(ed, &path)),
             path,
             size: (p.export_size as usize).min(SIZES.len() - 1),
             quality: Quality::ALL[(p.export_quality as usize).min(2)],
@@ -430,6 +434,9 @@ impl ExportDialog {
     /// A better first title for an upload than the file's name (the project's).
     pub fn suggest_title(&mut self, name: &str) {
         self.up.suggest_title(name);
+        for post in &mut self.hand.posts {
+            post.title.set(&crate::app::social::title_from(name));
+        }
     }
 
     /// Put away while it works: nothing to play meanwhile.
@@ -459,6 +466,7 @@ impl ExportDialog {
         if let Some(b) = self.running.as_mut() {
             // (The next queued one starts by itself.)
             self.done = b.poll();
+            self.after_handover();
         }
     }
 
@@ -755,7 +763,7 @@ impl ExportDialog {
         let (tabs, body) = body.take_top(28 * s);
         let half = (tabs.w - 6 * s) / 2;
         for (i, (tab, name, tip)) in [
-            (Tab::Social, "Social uploading", if self.up.can_upload() { "Make the video and upload it to your channel in one go (you don't have to use this)" } else { "Work in progress" }),
+            (Tab::Social, "Social uploading", "The video and its words ready for each platform: pick one below the video"),
             (Tab::Exporting, "Exporting", "Make a video or sound file on this PC"),
         ].into_iter().enumerate() {
             let r = Rect::new(if i == 0 { tabs.x } else { tabs.right() - half }, tabs.y, half, tabs.h);
@@ -779,7 +787,13 @@ impl ExportDialog {
         let wide = body.w >= 700 * s && body.h >= 380 * s;
         let show_page = matches!(self.page, Page::Tracks | Page::Ask(_)) && !self.is_running() && self.done.is_none();
         self.feed_preview(ed);
-        let right = if wide {
+        let ducked = self.ducked();
+        let right = if wide && ducked {
+            // The platforms put away in a strip at the side: room for the page.
+            let sw = 56 * s;
+            self.strip(ui, ed, Rect::new(body.x, body.y, sw, body.h), true);
+            Rect::new(body.x + sw + 14 * s, body.y, body.w - sw - 14 * s, body.h)
+        } else if wide {
             let lw = body.w * 2 / 5;
             let left = Rect::new(body.x, body.y, lw, body.h);
             // (The platform buttons fill what the video leaves, about 38 px each at least.)
@@ -824,12 +838,20 @@ impl ExportDialog {
         ui.c.push_clip(view);
         let top = view.y - scroll;
         let mut y = top;
-        if !wide {
-            let ph = 170 * s;
+        if !wide || ducked {
+            if !wide && ducked {
+                self.strip(ui, ed, Rect::new(view.x, y, w, 40 * s), false);
+                y += 48 * s;
+            }
+            let ph = if wide { 230 * s } else { 170 * s };
             y = self.draw_preview(ui, ed, Rect::new(view.x, y, w, ph));
-            let h = 186 * s;
-            self.platforms(ui, ed, Rect::new(view.x, y + 8 * s, w, h));
-            y += h + 18 * s;
+            if !ducked {
+                let h = 186 * s;
+                self.platforms(ui, ed, Rect::new(view.x, y + 8 * s, w, h));
+                y += h + 18 * s;
+            } else {
+                y += 10 * s;
+            }
         }
         y = match self.tab {
             Tab::Social => self.social_form(ui, ed, view.x, y, w),
@@ -869,8 +891,8 @@ impl ExportDialog {
             return;
         }
         use std::hash::{Hash, Hasher};
-        let (out, (a, b)) = (self.out_size(ed), self.range(ed));
-        let (fill, burn, social) = (self.fill, self.burn, self.exporting_shot());
+        let ((out, fill), (a, b)) = (self.shown_shape(ed), self.range(ed));
+        let (burn, social) = (self.burn, self.exporting_shot());
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (out, a.to_bits(), b.to_bits(), fill, burn, social).hash(&mut h);
         ed.tracks.iter().for_each(|t| t.enabled.hash(&mut h));
@@ -881,7 +903,7 @@ impl ExportDialog {
 
     /// Returns the y below it.
     fn draw_preview(&mut self, ui: &mut Ui, ed: &Editor, r: Rect) -> i32 {
-        let out = self.out_size(ed);
+        let out = self.shown_shape(ed).0;
         match self.preview.as_mut() {
             Some(p) => p.draw(ui, r, out),
             None => {

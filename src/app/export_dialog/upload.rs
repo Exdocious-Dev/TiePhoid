@@ -9,7 +9,7 @@
 //! is ever shown to anyone.
 
 use super::*;
-use crate::app::social::{self, link, youtube, Facts, Kind, Level};
+use crate::app::social::{self, link, youtube, Facts, Kind, Level, PLATFORMS};
 use crate::platform::secrets::open_browser;
 use crate::ui::{theme, Icon};
 use link::{Account, Channel, Status};
@@ -35,10 +35,12 @@ pub(super) enum Stage {
 pub(super) struct Upload {
     /// Uploading can be used (`social::OPEN`).
     open: bool,
+    /// A platform button was pressed: its page shows and the buttons are put away.
+    pub chosen: bool,
     account: Arc<Account>,
     pub stage: Option<Stage>,
     /// The one picked, of `social::PLATFORMS`.
-    platform: usize,
+    pub platform: usize,
     kind: Kind,
     /// Not opened yet: its settings follow the kind of video when it is.
     fresh: bool,
@@ -54,17 +56,23 @@ pub(super) struct Upload {
     recorded: TextField,
     d: Details,
     /// What to put right, after the button was pressed.
-    told: Vec<String>,
+    pub told: Vec<String>,
     #[cfg(test)]
     status: Option<Status>,
 }
 
+/// The title a video starts with: the episode's, or the file's name.
+pub(super) fn first_title(ed: &Editor, path: &Path) -> String {
+    let name = match &ed.episode {
+        Some(e) if !e.title.trim().is_empty() => e.title.clone(),
+        _ => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+    };
+    social::title_from(&name)
+}
+
 impl Upload {
     pub fn new(ed: &Editor, path: &Path) -> Upload {
-        let name = match &ed.episode {
-            Some(e) if !e.title.trim().is_empty() => e.title.clone(),
-            _ => path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-        };
+        let name = first_title(ed, path);
         let field = |text: &str, max: usize| {
             let mut f = TextField { max, ..Default::default() };
             f.set(text);
@@ -72,13 +80,14 @@ impl Upload {
         };
         Upload {
             open: social::OPEN,
+            chosen: false,
             account: link::youtube(),
             stage: None,
             platform: 0,
             kind: Kind::Video,
             fresh: true,
             finished: false,
-            title: field(&social::title_from(&name), youtube::MAX_TITLE),
+            title: field(&name, youtube::MAX_TITLE),
             description: TextField { wrap: true, ..field("", youtube::MAX_DESCRIPTION) },
             from_chapters: String::new(),
             tags: field("", youtube::MAX_TAGS),
@@ -137,10 +146,6 @@ impl Upload {
     /// Being checked, made or sent.
     pub fn busy(&self) -> bool {
         matches!(self.stage, Some(Stage::Checking(..) | Stage::Making | Stage::Sending(..)))
-    }
-
-    pub fn can_upload(&self) -> bool {
-        self.open
     }
 
     fn send(&mut self, file: PathBuf) {
@@ -255,11 +260,16 @@ impl ExportDialog {
 
     /// "Details finished" stands at the left of the buttons (width; 0: not there).
     pub(super) fn finished_w(&self, ui: &Ui) -> i32 {
-        if !self.up.open || self.exporting_alone() || matches!(self.up.stage, Some(Stage::Sent(..) | Stage::Sending(..))) {
+        if !self.direct() || self.exporting_alone() || matches!(self.up.stage, Some(Stage::Sent(..) | Stage::Sending(..))) {
             0
         } else {
             ui.measure("Details finished") + 28 * ui.s()
         }
+    }
+
+    /// YouTube's page uploads straight away (when uploading is switched on).
+    pub(super) fn direct(&self) -> bool {
+        self.up.open && self.up.platform == 0
     }
 
     /// An export that has nothing to do with an upload is running.
@@ -400,27 +410,31 @@ impl ExportDialog {
             // (Room for the edge around it.)
             let r = Rect::new(area.x, area.y + i as i32 * (h + gap), area.w, h).shrink(2 * s);
             let b = ui.behave(id_n("exp-plat", i), r);
-            let on = open && self.tab == Tab::Social && self.up.platform == i;
+            let on = self.tab == Tab::Social && self.up.chosen && self.up.platform == i;
             // (The picked one has a green edge; the others a faint one, which also
             // keeps the black one apart from a dark window.)
             let e = if on { 2 * s } else { s };
             ui.c.fill_round_rect(Rect::new(r.x - e, r.y - e, r.w + 2 * e, r.h + 2 * e), 9 * s, if on { th.accent } else { th.border });
-            // (Paler while there is nothing to use yet.)
-            let back = if open { theme::PLATFORM_COLORS[i] } else { crate::gfx::mix(theme::PLATFORM_COLORS[i], th.button, 150) };
-            let ink = if open { ink } else { with_alpha(ink, 170) };
-            ui.c.fill_round_rect(r, 8 * s, if b.hovered && open { crate::gfx::mix(back, ink, 40) } else { back });
+            let back = theme::PLATFORM_COLORS[i];
+            ui.c.fill_round_rect(r, 8 * s, if b.hovered { crate::gfx::mix(back, ink, 40) } else { back });
             // Icon and name on the left, the chain on the right.
             let k = (r.h * 3 / 5).clamp(20 * s, 32 * s);
             let ir = Rect::new(r.x + 14 * s, r.cy() - k / 2, k, k);
             ui.icon(ir, ICONS[i], ink);
             let big = if r.h >= 30 * s { 2 * s } else { s };
             ui.c.text(ir.right() + 12 * s, r.cy() - crate::gfx::font::line_height(big) / 2 + big / 2, name, big, ink);
-            if !open {
-                ui.tip(r, &format!("Work in progress: here by {}", social::EXPECTED));
+            let cr = Rect::new(r.right() - 14 * s - k, r.cy() - k / 2, k, k);
+            // (Straight uploading: whether it is linked. Otherwise its page opens.)
+            if !(open && i == 0) {
+                ui.icon(cr.shrink(k / 6), Icon::ChevronRight, ink);
+                ui.tip(r, &format!("{name}: the video and its words, ready to post"));
+                if b.clicked {
+                    (self.up.platform, self.up.chosen) = (i, true);
+                    self.open_social(ed);
+                }
                 continue;
             }
             let linked = *works && matches!(status, Status::Linked(_));
-            let cr = Rect::new(r.right() - 14 * s - k, r.cy() - k / 2, k, k);
             // (Fainter where uploading isn't built yet.)
             ui.icon(cr, if linked { Icon::Chain } else { Icon::ChainBroken }, if *works { ink } else { with_alpha(ink, 120) });
             let tip = match &status {
@@ -431,7 +445,44 @@ impl ExportDialog {
             };
             ui.tip(r, &tip);
             if b.clicked {
+                (self.up.platform, self.up.chosen) = (i, true);
+                self.open_social(ed);
+            }
+        }
+    }
+
+    /// The platforms put away beside (or above, `side` false) a platform's
+    /// page: a small button each, and one to bring the big ones back.
+    pub(super) fn strip(&mut self, ui: &mut Ui, ed: &Editor, area: Rect, side: bool) {
+        const ICONS: [Icon; 4] = [Icon::Play, Icon::Note, Icon::Camera, Icon::LetterF];
+        let (th, s) = (ui.th, ui.s());
+        let k = if side { area.w.min(48 * s) } else { area.h.min(40 * s) };
+        let gap = 8 * s;
+        let at = |n: i32| if side { Rect::new(area.x + (area.w - k) / 2, area.y + n * (k + gap), k, k) } else { Rect::new(area.x + n * (k + gap), area.y, k, k) };
+        let back = at(0);
+        if ui.button(id("exp-plat-all"), back.shrink_xy(0, k / 5), "All") {
+            self.up.chosen = false;
+        }
+        ui.tip(back, "Show the big platform buttons again");
+        for (i, (name, _)) in PLATFORMS.iter().enumerate() {
+            let r = at(i as i32 + 1).shrink(2 * s);
+            let b = ui.behave(id_n("exp-plat-s", i), r);
+            let on = self.up.platform == i;
+            let e = if on { 2 * s } else { s };
+            ui.c.fill_round_rect(Rect::new(r.x - e, r.y - e, r.w + 2 * e, r.h + 2 * e), 8 * s, if on { th.accent } else { th.border });
+            let col = theme::PLATFORM_COLORS[i];
+            ui.c.fill_round_rect(r, 7 * s, if b.hovered { crate::gfx::mix(col, theme::PLATFORM_INK, 40) } else { col });
+            ui.icon(r.shrink(r.w / 4), ICONS[i], theme::PLATFORM_INK);
+            let ticked = self.hand.posts[i].on;
+            ui.tip(r, &format!("{name}{}", if ticked { ": ticked to post" } else { "" }));
+            if ticked {
+                // (A dot: it is in the post.)
+                let d = 7 * s;
+                ui.c.fill_round_rect(Rect::new(r.right() - d - 3 * s, r.y + 3 * s, d, d), d / 2, th.ok_text);
+            }
+            if b.clicked && !on {
                 self.up.platform = i;
+                self.up.told.clear();
                 self.open_social(ed);
             }
         }
@@ -480,12 +531,20 @@ impl ExportDialog {
         let (th, s) = (ui.th, ui.s());
         let rh = 24 * s;
         let step = rh + 6 * s;
-        if !self.up.open {
+        if !self.up.chosen {
             y += 6 * s;
-            ui.c.text(x, y, "Work in progress", 2 * s, th.text);
+            ui.c.text(x, y, "Where does it go?", 2 * s, th.text);
             y += font::line_height(2 * s) + 8 * s;
-            y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), &format!("Uploading straight from Tiephoid is being finalised for ease of use and security. It will be here by {}.", social::EXPECTED), th.text) + 8 * s;
-            return y + ui.text_wrap(Rect::new(x, y, w, 6 * rh), "Until then, make your video in Exporting (it has presets for each platform) and upload the file yourself.", th.text_dim) + 6 * s;
+            let more = "Pick a platform with the buttons below the video. Each has its own page: the shape, the title, the description from your own text (Preferences > Socials) and the tags. Then one button makes the video for every platform you ticked, with a post file holding everything to paste.";
+            return y + ui.text_wrap(Rect::new(x, y, w, 8 * rh), more, th.text) + 6 * s;
+        }
+        if !self.direct() {
+            let y = self.handover_form(ui, ed, x, y, w);
+            let mut y = y;
+            for t in &self.up.told {
+                y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), t, th.warn_text) + 4 * s;
+            }
+            return y;
         }
         if self.upload_progress().is_some() {
             let more = match &self.up.stage {
@@ -724,6 +783,11 @@ impl ExportDialog {
         };
         // An export of its own goes on: this half can only be put away, not closed.
         if self.exporting_alone() {
+            let r = place(ui, "Cancel");
+            if ui.button(id("exp-cancel"), r, "Cancel") {
+                self.cancel_upload();
+            }
+            ui.tip(r, "Stop making it (unfinished files are deleted)");
             let r = place(ui, "Hide");
             if ui.button(id("exp-hide"), r, "Hide") || x_closed {
                 result = ExportUi::Hide;
@@ -731,7 +795,17 @@ impl ExportDialog {
             ui.tip(r, "Go on editing; the status bar shows how far it is");
             return (result, go);
         }
-        if (self.up.platform != 0 || !self.up.open) && !self.up.busy() {
+        if !self.up.chosen || self.done.is_some() && self.hand.made.is_none() {
+            let r = place(ui, "Close");
+            if ui.button(id("exp-close"), r, "Close") {
+                result = ExportUi::Close;
+            }
+            return (result, go);
+        }
+        if !self.direct() {
+            return (self.handover_footer(ui, ed, footer), go);
+        }
+        if self.up.platform != 0 && !self.up.busy() {
             let r = place(ui, "Close");
             if ui.button(id("exp-close"), r, "Close") {
                 result = ExportUi::Close;
@@ -812,7 +886,11 @@ impl ExportDialog {
 impl ExportDialog {
     /// Screenshots and the usability check: the Social half in one of its states.
     pub fn shot_social(&mut self, ed: &Editor, what: &str) {
-        self.up.open = what != "closed";
+        // Straight uploading for the states of YouTube's own page; "pick" and
+        // "post..." are posting by hand.
+        self.up.open = !(what == "pick" || what.starts_with("post"));
+        self.up.chosen = what != "pick";
+        self.hand.defaults = social::posts::example();
         self.open_social(ed);
         let me = Channel { id: "UC1".into(), name: "Weekend Trips".into() };
         self.up.status = Some(match what {
@@ -823,7 +901,19 @@ impl ExportDialog {
         });
         match what {
             "short" => self.set_kind(ed, Kind::Short),
-            "later" => self.up.platform = 1,
+            "later" | "post-tiktok" => self.up.platform = 1,
+            "post-ready" => {
+                self.hand.seen(0);
+                self.hand.seen(1);
+                self.hand.posts[0].title.set("Beach trip");
+                self.hand.made = Some(handover::Made {
+                    videos: vec![("Beach trip - YouTube.mp4".into(), 1, (1920, 1080)), ("Beach trip - TikTok.mp4".into(), 2, (1080, 1920))],
+                    post_file: std::env::temp_dir().join("Beach trip - post.txt"),
+                    text: String::new(),
+                    written: Some(Ok(())),
+                });
+                self.done = Some(Ok("2 of 2 exported.".into()));
+            }
             "scheduled" => self.up.d.visibility = Visibility::Scheduled,
             // (Scrolled down to the last fields.)
             "bottom" => (self.scroll[0], self.up.finished) = ((20_000, 40_000), true),
@@ -877,7 +967,7 @@ mod tests {
         // (Tests are built as the program is given out.)
         assert!(!social::OPEN && !link::available() && !d.up.open);
         let before = (d.size, d.fill, d.loudness, d.wav, d.path.clone());
-        d.shot_social(&ed, "closed");
+        d.shot_social(&ed, "pick");
         assert!(d.tab == Tab::Social);
         assert_eq!(before, (d.size, d.fill, d.loudness, d.wav, d.path.clone()));
         assert!(d.press_upload(&ed).is_none());

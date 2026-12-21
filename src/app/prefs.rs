@@ -636,6 +636,8 @@ pub struct Prefs {
     pub voice_people: Vec<VoicePerson>,
     /// Channel label → person id (e.g. "Microphone" and "Mic 1" → same person).
     pub voice_channels: Vec<(String, String)>,
+    /// Preferences > Socials: descriptions and links for each platform.
+    pub socials: super::social::posts::Defaults,
     /// The speech model transcription uses: a file in the models folder (empty: Standard).
     pub speech_model: String,
     // Keyboard
@@ -722,6 +724,7 @@ impl Default for Prefs {
             voice_people: Vec::new(),
             speech_model: String::new(),
             voice_channels: Vec::new(),
+            socials: Default::default(),
             keys: Keymap::default(),
         }
     }
@@ -952,6 +955,9 @@ impl Prefs {
                 // (Cut fillers no longer cuts pauses: an old setting is ignored.)
                 "words.pause" => {}
                 "voice.model" => p.speech_model = v.to_string(),
+                k if k.starts_with("social.") => {
+                    p.socials.read(k, v);
+                }
                 "voice.person" => {
                     // id|name|language
                     let parts: Vec<&str> = v.splitn(3, '|').collect();
@@ -1080,6 +1086,9 @@ impl Prefs {
         kv("words.filler", self.filler_words.join(", "));
         for p in &self.voice_people {
             kv("voice.person", format!("{}|{}|{}", p.id, p.name, p.language));
+        }
+        for (k, v) in self.socials.to_lines() {
+            kv(k, v);
         }
         for (c, id) in &self.voice_channels {
             kv("voice.channel", format!("{c}|{id}"));
