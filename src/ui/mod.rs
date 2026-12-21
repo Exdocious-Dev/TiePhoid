@@ -416,6 +416,10 @@ pub enum Icon {
     Unlink,
     Trash,
     Marker,
+    /// The platforms' buttons: a note, a camera, a letter f.
+    Note,
+    Camera,
+    LetterF,
 }
 
 /// Seconds since Tiephoid started, for animations (small, so an f32 keeps
@@ -1530,6 +1534,21 @@ impl<'a> Ui<'a> {
                 p.frame(6.5, 8.5, 11.0, 12.5, 1.8);
                 p.line(10.5, 11.5, 10.5, 18.0, 1.4);
                 p.line(13.5, 11.5, 13.5, 18.0, 1.4);
+            }
+            Icon::Note => {
+                p.line(14.0, 4.0, 14.0, 17.0, 2.4);
+                p.line(14.0, 4.5, 19.5, 8.5, 2.4);
+                p.rrect(6.0, 14.0, 9.2, 6.5, 3.2);
+            }
+            Icon::Camera => {
+                p.frame(3.5, 6.5, 17.0, 13.0, 2.0);
+                p.rrect(8.5, 3.5, 7.0, 3.5, 0.8);
+                p.rrect(9.0, 10.0, 6.0, 6.0, 3.0);
+            }
+            Icon::LetterF => {
+                p.line(11.0, 6.5, 11.0, 21.0, 3.2);
+                p.line(10.0, 5.0, 17.0, 5.0, 3.2);
+                p.line(6.5, 11.5, 16.0, 11.5, 3.0);
             }
             Icon::Marker => p.poly(&[(6.5, 4.0), (17.5, 4.0), (17.5, 14.0), (12.0, 20.0), (6.5, 14.0)]),
         }

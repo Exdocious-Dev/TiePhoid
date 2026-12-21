@@ -196,11 +196,14 @@ impl Account {
         let me = self.clone();
         std::thread::spawn(move || {
             secrets::delete(KEPT_AS);
+            let gone = secrets::load(KEPT_AS).is_none();
             let body = Secret::new(form(&[("token", keys.refresh.reveal())]));
             let told = post(&https::send, "/revoke", &body).is_ok_and(|r| r.status == 200);
             let mut i = me.lock();
             i.busy = None;
-            i.note = Some(if told {
+            i.note = Some(if !gone {
+                "The key couldn't be removed from this PC's key store. Remove Tiephoid at myaccount.google.com/permissions, so the key no longer works.".into()
+            } else if told {
                 "Unlinked. The key is gone from this PC and no longer works.".into()
             } else {
                 "Unlinked: the key is gone from this PC, but Google couldn't be told. Remove Tiephoid at myaccount.google.com/permissions too.".into()

@@ -124,6 +124,12 @@ pub struct Theme {
     pub marker_chapter: u32,
 }
 
+/// The social platforms' buttons (as in `social::PLATFORMS`): each platform's
+/// own colour, the same in both themes, dark enough for white words on it.
+pub const PLATFORM_COLORS: [u32; 4] = [rgb(0xd9, 0x00, 0x00), rgb(0x10, 0x10, 0x12), rgb(0xc1, 0x35, 0x84), rgb(0x16, 0x68, 0xd6)];
+/// The words and icon on them.
+pub const PLATFORM_INK: u32 = rgb(0xff, 0xff, 0xff);
+
 pub static NEON_DARK: Theme = Theme {
     name: "Neon Dark",
     id: "neon_dark",

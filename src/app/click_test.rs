@@ -199,7 +199,7 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
             app.export_dialog = Some(d);
         })),
         "export-social" => {
-            for what in ["none", "unlinked", "signing", "linked", "short", "step2", "step3", "sending", "sent", "failed"] {
+            for what in ["none", "unlinked", "signing", "linked", "short", "step2", "step3", "sending", "sent", "failed", "later"] {
                 variants.push(Box::new(move |app: &mut Tiephoid| {
                     let mut d = ExportDialog::new(&app.editor, &app.prefs);
                     d.shot_social(&app.editor, what);

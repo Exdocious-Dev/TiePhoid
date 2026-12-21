@@ -771,7 +771,7 @@ impl ExportDialog {
         let right = if wide {
             let lw = body.w * 2 / 5;
             let left = Rect::new(body.x, body.y, lw, body.h);
-            let ph = body.h - 132 * s;
+            let ph = body.h - 142 * s;
             let y = self.draw_preview(ui, ed, Rect::new(left.x, left.y, left.w, ph));
             ui.c.push_clip(left);
             self.platforms(ui, ed, left.x, y + 10 * s, left.w);

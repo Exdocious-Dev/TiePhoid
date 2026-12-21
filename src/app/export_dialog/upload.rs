@@ -11,7 +11,7 @@
 use super::*;
 use crate::app::social::{self, link, youtube, Facts, Kind, Level};
 use crate::platform::secrets::open_browser;
-use crate::ui::Icon;
+use crate::ui::{theme, Icon};
 use link::{Account, Channel, Status};
 use std::sync::Mutex;
 use youtube::{Details, Visibility, CATEGORIES, LANGUAGES};
@@ -38,6 +38,8 @@ pub(super) enum Stage {
 pub(super) struct Upload {
     account: Arc<Account>,
     pub stage: Option<Stage>,
+    /// The one picked, of `social::PLATFORMS`.
+    platform: usize,
     kind: Kind,
     /// Not opened yet: its settings follow the kind of video when it is.
     fresh: bool,
@@ -73,6 +75,7 @@ impl Upload {
         Upload {
             account: link::youtube(),
             stage: None,
+            platform: 0,
             kind: Kind::Video,
             fresh: true,
             finished: false,
@@ -294,8 +297,8 @@ impl ExportDialog {
         }
         match self.up.status() {
             Status::Linked(_) => {}
-            Status::NotAvailable => self.up.told.push("This copy of Tiephoid can't link to YouTube (see below the video).".into()),
-            _ => self.up.told.push("Link your YouTube channel first: the YouTube button below the video.".into()),
+            Status::NotAvailable => self.up.told.push("This copy of Tiephoid can't link to YouTube (see above).".into()),
+            _ => self.up.told.push("Link your YouTube channel first, with the button above.".into()),
         }
         self.wav = false;
         self.up.told.extend(self.up.problems());
@@ -331,68 +334,81 @@ impl ExportDialog {
         self.up.stage = Some(Stage::Checking(answer, job));
     }
 
-    /// Below the video: the platforms and the link. Returns the y below it.
+    /// Below the video: a button per platform, one under the other, each in
+    /// its own colour. Returns the y below them.
     pub(super) fn platforms(&mut self, ui: &mut Ui, ed: &Editor, x: i32, mut y: i32, w: i32) -> i32 {
+        const ICONS: [Icon; 4] = [Icon::Play, Icon::Note, Icon::Camera, Icon::LetterF];
         let (th, s) = (ui.th, ui.s());
-        let rh = 24 * s;
         self.up.account.look();
         let status = self.up.status();
-        // The buttons, on as many rows as they need.
-        let mut bx = x;
+        let ink = theme::PLATFORM_INK;
         for (i, (name, works)) in social::PLATFORMS.iter().enumerate() {
-            let label = if *works { name.to_string() } else { format!("{name}: later") };
-            let bw = ui.measure(&label) + 20 * s;
-            if bx > x && bx + bw > x + w {
-                bx = x;
-                y += rh + 4 * s;
-            }
-            let r = Rect::new(bx, y, bw, rh);
-            bx += bw + 6 * s;
-            if !works {
-                ui.c.fill_round_rect(r, ui.radius(), with_alpha(th.button, 90));
-                ui.text_center(r, &label, th.text_faint);
-                continue;
-            }
-            let on = self.tab == Tab::Social && matches!(status, Status::Linked(_));
-            if chip(ui, id_n("exp-plat", i), r, &label, on) {
+            let r = Rect::new(x + 2 * s, y + 2 * s, w - 4 * s, 26 * s);
+            let b = ui.behave(id_n("exp-plat", i), r);
+            let on = self.tab == Tab::Social && self.up.platform == i;
+            // (The picked one has a green edge; the others a faint one, which also
+            // keeps the black one apart from a dark window.)
+            let e = if on { 2 * s } else { s };
+            ui.c.fill_round_rect(Rect::new(r.x - e, r.y - e, r.w + 2 * e, r.h + 2 * e), 7 * s, if on { th.accent } else { th.border });
+            let back = theme::PLATFORM_COLORS[i];
+            ui.c.fill_round_rect(r, 6 * s, if b.hovered { crate::gfx::mix(back, ink, 40) } else { back });
+            ui.icon(Rect::new(r.x + 8 * s, r.y + 4 * s, 18 * s, 18 * s), ICONS[i], ink);
+            ui.text_left(Rect::new(r.x + 34 * s, r.y, 90 * s, r.h), name, ink);
+            let state = match &status {
+                _ if !works => "Later".to_string(),
+                Status::Linked(c) => c.name.clone(),
+                Status::SigningIn | Status::Working => "Linking...".into(),
+                _ => "Not linked".into(),
+            };
+            let room = r.w - 134 * s;
+            let sw = ui.measure(&state).min(room);
+            ui.text_left(Rect::new(r.right() - sw - 10 * s, r.y, sw + 2 * s, r.h), &state, ink);
+            ui.tip(r, if *works { "Link your own channel and upload to it" } else { "Uploading here isn't built yet" });
+            if b.clicked {
+                self.up.platform = i;
                 self.open_social(ed);
-                if status == Status::NotLinked {
-                    self.up.account.link();
-                }
             }
-            ui.tip(r, match status {
-                Status::Linked(_) => "Fill in the details and upload to your channel",
-                Status::NotAvailable => "See what an upload needs (this copy of Tiephoid can't link yet)",
-                _ => "Link your channel: Google's own sign-in page opens in your browser. Tiephoid never sees your password.",
-            });
-        }
-        y += rh + 6 * s;
-        let (text, col, button) = match &status {
-            Status::NotAvailable => ("Optional. This copy of Tiephoid has no id at Google yet, so channels can't be linked. Exporting works as always.".to_string(), th.text_faint, None),
-            Status::NotLinked => ("Optional: press YouTube to link your channel. Exporting works without it.".into(), th.text_faint, None),
-            Status::SigningIn => ("Sign in on the page that opened in your browser, then come back here.".into(), th.text, Some("Stop waiting")),
-            Status::Working => ("One moment...".into(), th.text_dim, None),
-            Status::Linked(c) => (format!("Linked: {}", c.name), th.ok_text, Some("Unlink")),
-        };
-        let bw = button.map_or(0, |b| ui.measure(b) + 20 * s);
-        let tw = if bw > 0 { w - bw - 8 * s } else { w };
-        if let Some(b) = button {
-            let r = Rect::new(x + w - bw, y, bw, rh);
-            if ui.button(id("exp-link"), r, b) {
-                if status == Status::SigningIn {
-                    self.up.account.cancel_link();
-                } else if !self.up.busy() {
-                    self.up.account.unlink();
-                }
-            }
-            ui.tip(r, if status == Status::SigningIn { "Close the page too if you don't want to link now" } else { "Remove the key from this PC and end the permission at Google (not during an upload)" });
-        }
-        let used = ui.text_wrap(Rect::new(x, y + 4 * s, tw, 4 * rh), &text, col);
-        y += (used + 6 * s).max(if bw > 0 { rh + 4 * s } else { 0 });
-        if let Some(n) = self.up.account.note() {
-            y += ui.text_wrap(Rect::new(x, y, w, 5 * rh), &n, th.caution_text) + 4 * s;
+            y += 32 * s;
         }
         y
+    }
+
+    /// Whose channel it goes to: link it, or unlink it.
+    fn account_box(&mut self, ui: &mut Ui, x: i32, y: i32, w: i32) -> i32 {
+        let (th, s) = (ui.th, ui.s());
+        let rh = 24 * s;
+        let status = self.up.status();
+        let (text, col, button) = match &status {
+            Status::NotAvailable => ("Not possible in this copy yet: Tiephoid itself first has to be registered with Google. Its maker does that once; after that anyone can link their own channel here.".to_string(), th.caution_text, "Link my YouTube account"),
+            Status::NotLinked => ("Google's sign-in page opens in your browser. Pick your own account there; Tiephoid never sees your password.".into(), th.text_dim, "Link my YouTube account"),
+            Status::SigningIn => ("Sign in on the page that opened in your browser, then come back here.".into(), th.text, "Stop waiting"),
+            Status::Working => ("One moment...".into(), th.text_dim, ""),
+            Status::Linked(c) => (format!("Uploads go to: {}", c.name), th.ok_text, "Unlink"),
+        };
+        let bw = if button.is_empty() { 0 } else { ui.measure(button) + 24 * s };
+        let r = Rect::new(x, y, bw.min(w), rh);
+        // The words beside the button, or below it where there is little room.
+        let beside = w - bw - 10 * s >= 150 * s;
+        let tr = if beside { Rect::new(x + bw + 10 * s, y + 4 * s, w - bw - 10 * s, 6 * rh) } else { Rect::new(x, y + rh + 4 * s, w, 6 * rh) };
+        if status == Status::NotAvailable {
+            ui.c.fill_round_rect(r, ui.radius(), with_alpha(th.button, 90));
+            ui.text_center(r, button, th.text_faint);
+        } else if !button.is_empty() && ui.button(id("exp-link"), r, button) {
+            match status {
+                Status::NotLinked => self.up.account.link(),
+                Status::SigningIn => self.up.account.cancel_link(),
+                _ if self.up.busy() => {}
+                _ => self.up.account.unlink(),
+            }
+        }
+        if matches!(status, Status::Linked(_)) {
+            ui.tip(r, "Remove the key from this PC and end the permission at Google (not during an upload)");
+        }
+        let mut y = (tr.y + ui.text_wrap(tr, &text, col)).max(r.bottom()) + 6 * s;
+        if let Some(n) = self.up.account.note() {
+            y += ui.text_wrap(Rect::new(x, y, w, 6 * rh), &n, th.caution_text) + 4 * s;
+        }
+        y + 4 * s
     }
 
     /// The Social half's fields from `y`; returns the y below them.
@@ -415,6 +431,7 @@ impl ExportDialog {
             }
         }
         match &self.up.stage {
+            _ if self.up.platform != 0 => {}
             Some(Stage::Sent(_, v)) => {
                 y += ui.text_wrap(Rect::new(x, y, w, 3 * rh), &format!("Uploaded as {}.", v.label()), th.ok_text) + 4 * s;
                 let more = "YouTube is still preparing it: the best quality can take a while to show. A thumbnail, playlists and later changes are made in YouTube Studio.";
@@ -429,6 +446,12 @@ impl ExportDialog {
             }
             _ => {}
         }
+        if !social::PLATFORMS[self.up.platform].1 {
+            let name = social::PLATFORMS[self.up.platform].0;
+            let more = format!("Uploading to {name} isn't built yet; YouTube comes first. Until then: make the file in Exporting (there are presets for vertical and portrait videos) and post it on {name} yourself.");
+            return y + ui.text_wrap(Rect::new(x, y, w, 8 * rh), &more, th.text) + 6 * s;
+        }
+        y = self.account_box(ui, x, y, w);
         for t in &self.up.told {
             y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), t, th.warn_text) + 4 * s;
         }
@@ -647,6 +670,13 @@ impl ExportDialog {
             right -= w + 8 * s;
             Rect::new(right + 8 * s, footer.bottom() - rh, w, rh)
         };
+        if self.up.platform != 0 && !self.up.busy() {
+            let r = place(ui, "Close");
+            if ui.button(id("exp-close"), r, "Close") {
+                result = ExportUi::Close;
+            }
+            return (result, go);
+        }
         if self.up.busy() {
             let r = place(ui, "Cancel");
             if ui.button(id("exp-cancel"), r, "Cancel") {
@@ -726,6 +756,7 @@ impl ExportDialog {
         });
         match what {
             "short" => self.set_kind(ed, Kind::Short),
+            "later" => self.up.platform = 1,
             "step2" => (self.up.step, self.up.d.visibility) = (1, Visibility::Scheduled),
             "step3" => (self.up.step, self.up.finished) = (2, true),
             "sending" => {
