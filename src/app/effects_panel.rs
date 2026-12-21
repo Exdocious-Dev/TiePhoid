@@ -374,7 +374,11 @@ fn draw_thumb(ui: &mut Ui, r: Rect, t: &Tile, hovered: bool, t_anim: f32) {
     ui.c.stroke_rect(r, 1, with_alpha(0, 160));
 }
 
-/// The Effects panel: video and sound effects, and the Colour tab.
+/// The Effects panel's fields as shown: (name, its `fx_tab`: layouts are saved with it).
+const FX_TABS: [(&str, u8); 3] = [("Video", 0), ("Audio", FX_AUDIO), ("Colour", 1)];
+pub const FX_AUDIO: u8 = 2;
+
+/// The Effects panel: video effects, audio effects, and colour grading.
 pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     panel_mode(ui, ed, r, out, false)
 }
@@ -389,26 +393,26 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
     let s = ui.s();
     let rh = ui.m.row_h;
     let pad = ui.m.pad;
-    // Tabs (Effects panel only): the effects, and colour grading.
+    // Tabs (Effects panel only): video effects, audio effects, colour grading.
     let (tabs, rest) = if trans { (Rect::default(), r) } else { r.take_top(rh + 2 * pad) };
-    let names: &[&str] = if trans { &[] } else { &["Effects", "Colour"] };
+    let names: &[(&str, u8)] = if trans { &[] } else { &FX_TABS };
     // (The Transitions panel has no tabs: guard the division.)
     let q = if trans { 0 } else { rh };
     let tw = (tabs.w - q - (names.len() as i32 + 1) * pad) / (names.len() as i32).max(1);
     if !trans {
         ui.help(id("fx-help"), Rect::new(tabs.right() - q - pad / 2, tabs.y + pad, q, rh), "Effects", "Click a tile: it goes on the selected clips. Drag it onto a clip. Fine-tune in the Inspector.");
     }
-    if !trans && ed.fx_tab as usize >= names.len() {
+    if !trans && !names.iter().any(|n| n.1 == ed.fx_tab) {
         ed.fx_tab = 0;
     }
-    for (i, &name) in names.iter().enumerate() {
+    for (i, &(name, tab)) in names.iter().enumerate() {
         let tr = Rect::new(tabs.x + pad + i as i32 * (tw + pad), tabs.y + pad, tw, rh);
         let b = ui.press(id_n("fx-tab", i), tr);
-        let on = ed.fx_tab as usize == i;
+        let on = ed.fx_tab == tab;
         let col = ui.choice_face(tr, ui.radius(), on, &b);
         ui.text_center(tr, name, col);
         if b.clicked && !on {
-            ed.fx_tab = i as u8;
+            ed.fx_tab = tab;
             ed.fx_scroll = 0;
         }
     }
@@ -436,18 +440,21 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
         let fav: Vec<Tile> = ed.fav_fx.iter().filter_map(|f| f.strip_prefix("snd:")).map(|n| tile(&format!("snd:{n}"), n, TileKind::Sound)).collect();
         sections.push(("Favourites".into(), fav));
         sections.push(("Sound transitions".into(), sounds.iter().map(|n| tile(&format!("snd:{n}"), n, TileKind::Sound)).collect()));
+    } else if ed.fx_tab == FX_AUDIO {
+        let mut fav: Vec<Tile> = audiofx::SPACE.iter().filter(|e| ed.fav_fx.iter().any(|f| f == e.0)).map(|e| tile(e.0, e.1, TileKind::Space)).collect();
+        fav.extend(AUDIO_EFFECTS.iter().filter(|e| CLEANUP.contains(&e.0) && ed.fav_fx.iter().any(|f| f == e.0)).map(|e| tile(e.0, e.1, TileKind::CleanUp)));
+        sections.push(("Favourites".into(), fav));
+        sections.push(("Space and fun".into(), audiofx::SPACE.iter().map(|e| tile(e.0, e.1, TileKind::Space)).collect()));
+        sections.push(("Clean-up".into(), AUDIO_EFFECTS.iter().filter(|e| CLEANUP.contains(&e.0)).map(|e| tile(e.0, e.1, TileKind::CleanUp)).collect()));
     } else {
         let mut fav: Vec<Tile> = VIDEO_EFFECTS.iter().filter(|e| ed.fav_fx.iter().any(|f| f == e.0)).map(|e| tile(e.0, e.1, TileKind::Picture)).collect();
         fav.extend(POSITION_EFFECTS.iter().filter(|e| ed.fav_fx.iter().any(|f| f == e.0)).map(|e| tile(e.0, e.1, TileKind::Position)));
-        fav.extend(audiofx::SPACE.iter().filter(|e| ed.fav_fx.iter().any(|f| f == e.0)).map(|e| tile(e.0, e.1, TileKind::Space)));
-        fav.extend(AUDIO_EFFECTS.iter().filter(|e| CLEANUP.contains(&e.0) && ed.fav_fx.iter().any(|f| f == e.0)).map(|e| tile(e.0, e.1, TileKind::CleanUp)));
         sections.push(("Favourites".into(), fav));
         for g in VIDEO_GROUPS {
-            sections.push((format!("Picture: {g}"), VIDEO_EFFECTS.iter().filter(|e| e.2 == g).map(|e| tile(e.0, e.1, TileKind::Picture)).collect()));
+            let name = if g == "Colour" { "Quick colour" } else { g };
+            sections.push((name.into(), VIDEO_EFFECTS.iter().filter(|e| e.2 == g).map(|e| tile(e.0, e.1, TileKind::Picture)).collect()));
         }
-        sections.push(("Picture: Position".into(), POSITION_EFFECTS.iter().map(|e| tile(e.0, e.1, TileKind::Position)).collect()));
-        sections.push(("Sound: space and fun".into(), audiofx::SPACE.iter().map(|e| tile(e.0, e.1, TileKind::Space)).collect()));
-        sections.push(("Sound: clean-up".into(), AUDIO_EFFECTS.iter().filter(|e| CLEANUP.contains(&e.0)).map(|e| tile(e.0, e.1, TileKind::CleanUp)).collect()));
+        sections.push(("Position".into(), POSITION_EFFECTS.iter().map(|e| tile(e.0, e.1, TileKind::Position)).collect()));
     }
 
     // The scroll bar (content height from the last frame), then the grid in the rest.
@@ -463,7 +470,7 @@ fn panel_mode(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>, tran
     let t_anim = crate::ui::anim_time();
     let x0 = list.x + pad;
     let mut y = list.y - scroll;
-    let tab_key = if trans { if ed.tr_tab == 0 { "t" } else { "ts" } } else { "e" };
+    let tab_key = if trans { if ed.tr_tab == 0 { "t" } else { "ts" } } else if ed.fx_tab == FX_AUDIO { "ea" } else { "e" };
     for (si, (name, tiles)) in sections.iter().enumerate() {
         // At the top of the Transitions panel: Auto transitions, then Video /
         // Sound, then the length new ones get.

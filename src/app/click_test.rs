@@ -7,7 +7,7 @@ use super::*;
 type Setup = Box<dyn Fn(&mut Tiephoid)>;
 
 /// Every state of the window the UI tests look at.
-pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "export-social", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "finish", "about", "voice-model", "help", "recent-list", "workspace-name"];
+pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "audio-effects", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "export-social", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "finish", "about", "voice-model", "help", "recent-list", "workspace-name"];
 
 /// Closes whatever an earlier state opened.
 pub(super) fn clear(app: &mut Tiephoid) {
@@ -144,6 +144,10 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
             let a = app.editor.tracks.iter().position(|t| t.kind == crate::app::editor::TrackKind::Audio).unwrap_or(0);
             app.editor.add_duck(a, 1.0, 3.0, -12.0);
             app.editor.zone_menu = Some((300, 300, a, 0));
+        })),
+        "audio-effects" => variants.push(Box::new(|app: &mut Tiephoid| {
+            app.dock.show(crate::app::panels::PanelId::Effects);
+            app.editor.fx_tab = crate::app::effects_panel::FX_AUDIO;
         })),
         "colour-tab" => variants.push(Box::new(|app: &mut Tiephoid| {
             app.dock.show(crate::app::panels::PanelId::Effects);

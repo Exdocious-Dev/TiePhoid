@@ -14,6 +14,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Fixed:** while sound plays, Loop goes back to the start and +10 / -10 s jump as they should.
 - **Added:** anything dragged onto the timeline (media, library files, highlights, titles) shows where it will land the whole time: each piece on its channel, new channels, what moves to make room, and when a locked channel is in the way.
 - **Changed:** a new project starts with one video and one audio channel; importing files with more sounds makes the others.
+- **Changed:** Effects has three fields: Video, Audio and Colour.
 - **Changed:** a hidden export keeps its whole window: Ctrl+E or the bar at the bottom brings it back. Closing Tiephoid while one runs asks first.
 - **Fixed:** with the playhead before the first picture of a video that starts late, the window kept redrawing for nothing.
 - **Fixed:** the preview quality button could be clicked through a dialog over it.

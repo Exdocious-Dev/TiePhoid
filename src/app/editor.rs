@@ -994,7 +994,7 @@ pub struct Editor {
     pub stab_job: Option<super::stabilize::StabJob>,
     /// A running audio sync.
     pub sync: Option<super::sync::SyncJob>,
-    /// Effects panel: tab (0 video, 1 audio), closed sub-categories, scroll.
+    /// Effects panel: tab (0 video, 1 colour, 2 audio), closed sub-categories, scroll.
     pub fx_tab: u8,
     pub fx_closed: HashSet<String>,
     pub fx_scroll: i32,

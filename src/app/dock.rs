@@ -238,7 +238,7 @@ pub struct Dock {
     /// The timeline lanes this layout turns on when it is chosen
     /// (`editor::LANES` order; None: left as they are).
     pub lanes: Option<[bool; 4]>,
-    /// The Effects panel's tab it opens on (0 Effects, 1 Colour; None: as it is).
+    /// The Effects panel's tab it opens on (0 Video, 1 Colour, 2 Audio; None: as it is).
     pub fx_tab: Option<u8>,
 }
 
@@ -971,7 +971,7 @@ impl Dock {
                         d.weights.copy_from_slice(&w);
                     }
                 }
-                "fx_tab" => d.fx_tab = v.trim().parse::<u8>().ok().filter(|f| *f < 2),
+                "fx_tab" => d.fx_tab = v.trim().parse::<u8>().ok().filter(|f| *f < 3),
                 "lanes" => {
                     let l: Vec<bool> = v.split(',').map(|x| x.trim() == "1").collect();
                     if l.len() == 4 {

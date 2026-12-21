@@ -2115,6 +2115,29 @@ mod tests {
         notes: Vec<String>,
     }
 
+    /// Effects has three fields, Video, Audio and Colour, left to right.
+    #[test]
+    fn effects_has_video_audio_and_colour() {
+        let mut h = Harness::new();
+        let mut seen = Vec::new();
+        for k in 0..3 {
+            for down in [true, false] {
+                h.at(50 + 100 * k, 14);
+                h.inp.down[0] = down;
+                h.inp.pressed[0] = down;
+                h.inp.released[0] = !down;
+                let mut ui = Ui { c: &mut h.canvas, inp: &h.inp, st: &mut h.st, th: &DARK, m: Metrics::new(1), blocked: false };
+                crate::app::effects_panel::panel(&mut ui, &mut h.ed, Rect::new(0, 0, 320, 400), &mut Vec::new());
+                if !down {
+                    h.st.active = 0;
+                }
+                h.inp.end_frame();
+            }
+            seen.push(h.ed.fx_tab);
+        }
+        assert_eq!(seen, [0, crate::app::effects_panel::FX_AUDIO, 1]);
+    }
+
     /// Media held over the timeline shows where it lands the whole time; let
     /// go, it lands there. On a locked channel it is refused and nothing changes.
     #[test]
@@ -3383,7 +3406,7 @@ mod tests {
         h.ed.fav_fx = vec!["dissolve".into(), "wipe_left".into(), "s_spin".into(), "v_look_teal".into()];
         let vid = h.video(0.0).id;
         h.ed.selected = vec![vid].into_iter().collect();
-        for tab in 0..2 {
+        for tab in 0..3 {
             let mut c = Canvas::new(320, 560);
             h.ed.fx_tab = tab;
             let mut out = Vec::new();

@@ -1956,7 +1956,7 @@ impl Tiephoid {
                         }
                         Err(e) => *err = e,
                     }
-                } else { self.dock.lanes = Some(self.editor.lanes()); self.dock.fx_tab = Some(self.editor.fx_tab.min(1)); match dock::save_workstation(&name, &self.dock) {
+                } else { self.dock.lanes = Some(self.editor.lanes()); self.dock.fx_tab = Some(self.editor.fx_tab.min(2)); match dock::save_workstation(&name, &self.dock) {
                     Ok(()) => {
                         self.status = format!("Saved the workspace \"{name}\" (Workspace menu)");
                         self.ws_prompt = None;
@@ -3952,6 +3952,8 @@ mod tests {
         if let Some(sc) = std::env::var("TIEPHOID_SHOT_FX").ok().and_then(|v| v.parse::<i32>().ok()) {
             app.dock.show(crate::app::panels::PanelId::Effects);
             app.editor.fx_scroll = sc;
+            // TIEPHOID_SHOT_FXTAB=0 | 1 | 2: Video, Colour, Audio.
+            app.editor.fx_tab = std::env::var("TIEPHOID_SHOT_FXTAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         }
         // TIEPHOID_SHOT_HLMENU=1: a highlight with its right-click menu open.
         if std::env::var("TIEPHOID_SHOT_HLMENU").is_ok() {
