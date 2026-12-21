@@ -416,7 +416,7 @@ impl ExportDialog {
             let big = if r.h >= 30 * s { 2 * s } else { s };
             ui.c.text(ir.right() + 12 * s, r.cy() - crate::gfx::font::line_height(big) / 2 + big / 2, name, big, ink);
             if !open {
-                ui.tip(r, &format!("Uploading is work in progress: expected {}", social::EXPECTED));
+                ui.tip(r, &format!("Work in progress: here by {}", social::EXPECTED));
                 continue;
             }
             let linked = *works && matches!(status, Status::Linked(_));
@@ -484,7 +484,7 @@ impl ExportDialog {
             y += 6 * s;
             ui.c.text(x, y, "Work in progress", 2 * s, th.text);
             y += font::line_height(2 * s) + 8 * s;
-            y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), &format!("Uploading straight from Tiephoid is still being worked on. Expected: {}.", social::EXPECTED), th.text) + 8 * s;
+            y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), &format!("Uploading straight from Tiephoid is being finalised for ease of use and security. It will be here by {}.", social::EXPECTED), th.text) + 8 * s;
             return y + ui.text_wrap(Rect::new(x, y, w, 6 * rh), "Until then, make your video in Exporting (it has presets for each platform) and upload the file yourself.", th.text_dim) + 6 * s;
         }
         if self.upload_progress().is_some() {

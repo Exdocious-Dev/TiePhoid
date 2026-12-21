@@ -8,7 +8,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 ## [1.1.0]
 
 - **Changed:** the Export window plays the video as it will be written (without sound), and has two halves: Social uploading and Exporting. File name and folder come first.
-- **Work in progress:** uploading straight from the Export window. Its place is there but switched off; expected 1 February 2027.
+- **Work in progress:** uploading straight from the Export window. Its place is there, switched off while it is finalised for ease of use and security; it will be here by 1 February 2027.
 - **Changed:** Razor, Cut area, Highlight, Social, Keyframe and Marker stay in hand after use; Esc goes back to Select.
 - **Changed:** working on the timeline brings the Timeline Preview in front of the Media Preview.
 - **Added:** Subject / tracking plays the timeline (Space, or its own play button) and keeps to its Range: a Social, an area, between two markers, or the clip.

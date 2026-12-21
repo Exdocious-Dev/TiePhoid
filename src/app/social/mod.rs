@@ -14,7 +14,7 @@ pub mod youtube;
 /// Uploading is work in progress: switched off, with nothing to fill in or
 /// press, unless the program is built with TIEPHOID_UPLOADS=1 (build.rs).
 pub const OPEN: bool = option_env!("TIEPHOID_UPLOADS_ON").is_some();
-/// When it is expected.
+/// By when it will be there.
 pub const EXPECTED: &str = "1 February 2027";
 
 /// The platforms' buttons: (name, works yet).
