@@ -7,7 +7,7 @@ use super::*;
 type Setup = Box<dyn Fn(&mut Tiephoid)>;
 
 /// Every state of the window the UI tests look at.
-pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "finish", "about", "voice-model", "help", "recent-list", "workspace-name"];
+pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "export-social", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "finish", "about", "voice-model", "help", "recent-list", "workspace-name"];
 
 /// Closes whatever an earlier state opened.
 pub(super) fn clear(app: &mut Tiephoid) {
@@ -15,6 +15,7 @@ pub(super) fn clear(app: &mut Tiephoid) {
     app.quiet_win = None;
     app.cc_win = None;
     app.export_dialog = None;
+    app.export_bg = None;
     app.prefs_dialog = None;
     app.designer = None;
     app.browser = None;
@@ -197,6 +198,15 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
             d.queue_twice(&app.editor);
             app.export_dialog = Some(d);
         })),
+        "export-social" => {
+            for what in ["none", "unlinked", "signing", "linked", "short", "step2", "step3", "sending", "sent", "failed"] {
+                variants.push(Box::new(move |app: &mut Tiephoid| {
+                    let mut d = ExportDialog::new(&app.editor, &app.prefs);
+                    d.shot_social(&app.editor, what);
+                    app.export_dialog = Some(d);
+                }));
+            }
+        }
         "prefs" => {
             for page in 0..super::prefs_dialog::PAGES.len() {
                 variants.push(Box::new(move |app: &mut Tiephoid| {

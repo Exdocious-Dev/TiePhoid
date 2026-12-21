@@ -35,6 +35,62 @@ pub struct TextField {
     pub line_align: Vec<u8>,
     /// Words lined up on their own (as the title shows them).
     pub word_align: Vec<WordAlign>,
+    /// The most characters it takes (0: 200, an `area` 2000).
+    pub max: usize,
+    /// An `area` whose long lines go on below instead of off the edge.
+    pub wrap: bool,
+    /// Where those go on (characters), and for which text, width and scale.
+    pub broken: (Vec<usize>, String, i32, i32),
+}
+
+/// The places (in characters) where lines of `chars` go on below, for `w` pixels.
+fn wrap_at(chars: &[char], w: i32, s: i32) -> Vec<usize> {
+    let mut out = Vec::new();
+    // The line's start, the place after its last space, its text so far.
+    let (mut from, mut space, mut line) = (0, 0, String::new());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\n' {
+            (from, space) = (i + 1, i + 1);
+            line.clear();
+            i += 1;
+            continue;
+        }
+        line.push(c);
+        // (A space at the edge may hang over it.)
+        if c != ' ' && i > from && font::measure(&line, s) > w {
+            let at = if space > from { space } else { i };
+            out.push(at);
+            (from, space) = (at, at);
+            line.clear();
+            i = at;
+            continue;
+        }
+        if c == ' ' {
+            space = i + 1;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Every line shown, as (start, end) in characters.
+fn lines_of(chars: &[char], broken: &[usize]) -> Vec<(usize, usize)> {
+    let mut v = Vec::new();
+    let mut from = 0;
+    let mut b = broken.iter().peekable();
+    for i in 0..=chars.len() {
+        while b.next_if(|x| **x == i).is_some() {
+            v.push((from, i));
+            from = i;
+        }
+        if chars.get(i).is_none_or(|c| *c == '\n') {
+            v.push((from, i));
+            from = i + 1;
+        }
+    }
+    v
 }
 
 /// Words lined up on their own in a text box: characters `a..b`, at the
@@ -128,11 +184,15 @@ impl TextField {
     }
 }
 
-/// (start, end) in chars of the line holding char position `pos`.
-fn line_of(chars: &[char], pos: usize) -> (usize, usize) {
+/// (start, end) in chars of the line holding char position `pos`; `broken`:
+/// where long lines go on below (the end is then before the last character,
+/// as the place after it is the next line's start).
+fn line_of(chars: &[char], broken: &[usize], pos: usize) -> (usize, usize) {
     let pos = pos.min(chars.len());
     let start = chars[..pos].iter().rposition(|c| *c == '\n').map_or(0, |i| i + 1);
     let end = chars[pos..].iter().position(|c| *c == '\n').map_or(chars.len(), |i| pos + i);
+    let start = broken.iter().copied().filter(|b| *b <= pos).max().map_or(start, |b| b.max(start));
+    let end = broken.iter().copied().filter(|b| *b > pos).min().map_or(end, |b| (b - 1).min(end));
     (start, end)
 }
 
@@ -222,6 +282,7 @@ impl TextField {
     /// Apply this frame's typing (only call while focused).
     pub fn edit(&mut self, inp: &Input, max_chars: usize) -> FieldEvent {
         let mut ev = FieldEvent::default();
+        let broken = if self.wrap { self.broken.0.clone() } else { Vec::new() };
         let mut chars: Vec<char> = self.text.chars().collect();
         self.caret = self.caret.min(chars.len());
         if let Some(a) = self.anchor {
@@ -279,29 +340,29 @@ impl TextField {
                     move_to(to, &mut self.caret, &mut self.anchor);
                 }
                 Key::Home if self.multiline && !m.ctrl => {
-                    let (ls, _) = line_of(&chars, self.caret);
+                    let (ls, _) = line_of(&chars, &broken, self.caret);
                     move_to(ls, &mut self.caret, &mut self.anchor);
                 }
                 Key::End if self.multiline && !m.ctrl => {
-                    let (_, le) = line_of(&chars, self.caret);
+                    let (_, le) = line_of(&chars, &broken, self.caret);
                     move_to(le, &mut self.caret, &mut self.anchor);
                 }
                 Key::Home => move_to(0, &mut self.caret, &mut self.anchor),
                 Key::End => move_to(n, &mut self.caret, &mut self.anchor),
                 Key::Up | Key::Down if self.multiline => {
-                    let (ls, le) = line_of(&chars, self.caret);
+                    let (ls, le) = line_of(&chars, &broken, self.caret);
                     let col = self.caret - ls;
                     let to = if *k == Key::Up {
                         if ls == 0 {
                             0
                         } else {
-                            let (ps, pe) = line_of(&chars, ls - 1);
+                            let (ps, pe) = line_of(&chars, &broken, ls - 1);
                             ps + col.min(pe - ps)
                         }
                     } else if le >= n {
                         n
                     } else {
-                        let (ns, ne) = line_of(&chars, le + 1);
+                        let (ns, ne) = line_of(&chars, &broken, le + 1);
                         ns + col.min(ne - ns)
                     };
                     move_to(to, &mut self.caret, &mut self.anchor);
@@ -448,6 +509,17 @@ impl TextField {
         }
     }
 
+    /// Every line shown (start, end), with long ones broken when `wrap` is on.
+    fn lay_lines(&mut self, chars: &[char], w: i32, s: i32) -> Vec<(usize, usize)> {
+        if !self.wrap {
+            return lines_of(chars, &[]);
+        }
+        if self.broken.1 != self.text || (self.broken.2, self.broken.3) != (w, s) {
+            self.broken = (wrap_at(chars, w - 4 * s, s), self.text.clone(), w, s);
+        }
+        lines_of(chars, &self.broken.0)
+    }
+
     /// A box of several lines in `r` (Enter: a new line). Focus, typing and
     /// mouse selection as `ui`.
     pub fn area(&mut self, ui: &mut Ui, r: Rect, hint: &str) -> FieldEvent {
@@ -468,18 +540,11 @@ impl TextField {
         let lh = font::line_height(s) + 2 * s;
         let rows = (inner.h / lh).max(1) as usize;
         let chars: Vec<char> = self.text.chars().collect();
-        // Line starts.
-        let mut starts = vec![0usize];
-        for (i, c) in chars.iter().enumerate() {
-            if *c == '\n' {
-                starts.push(i + 1);
-            }
-        }
+        let starts = self.lay_lines(&chars, inner.w, s);
         let aligns = self.line_align.clone();
         let lifts = self.word_align.clone();
-        let xs_of = |chars: &[char], starts: &[usize], li: usize| -> (Vec<i32>, Vec<i32>) {
-            let ls = starts[li];
-            let le = starts.get(li + 1).map_or(chars.len(), |n| n - 1);
+        let xs_of = |chars: &[char], starts: &[(usize, usize)], li: usize| -> (Vec<i32>, Vec<i32>) {
+            let (ls, le) = starts[li];
             line_xs(chars, ls, le, aligns.get(li).copied().unwrap_or(0), li + 1 == starts.len(), inner.w, s, &lifts)
         };
         // Mouse: the line under the pointer, then the nearest caret place on it.
@@ -493,7 +558,7 @@ impl TextField {
                 let x = mx - inner.x;
                 let n = ws.len();
                 let k = (0..n).min_by_key(|&k| (xs[k] + ws[k] / 2 - x).abs()).map_or(0, |k| if x < xs[k] + ws[k] / 2 { k } else { k + 1 });
-                starts[li] + k.min(n)
+                starts[li].0 + k.min(n)
             };
             if ui.inp.pressed[0] && hovered {
                 let i = pos_at(ui, self.top);
@@ -527,19 +592,14 @@ impl TextField {
         } else {
             self.dragging = false;
         }
-        let ev = if self.focused { self.edit(ui.inp, 2000) } else { FieldEvent::default() };
+        let ev = if self.focused { self.edit(ui.inp, if self.max > 0 { self.max } else { 2000 }) } else { FieldEvent::default() };
         if let Some(back) = ev.tab {
             ui.st.ring.tabbed(ring_k, back);
         }
         // (Typing may have changed the text: lay it out again.)
         let chars: Vec<char> = self.text.chars().collect();
-        let mut starts = vec![0usize];
-        for (i, c) in chars.iter().enumerate() {
-            if *c == '\n' {
-                starts.push(i + 1);
-            }
-        }
-        let line_at = |pos: usize| starts.iter().rposition(|st| *st <= pos).unwrap_or(0);
+        let starts = self.lay_lines(&chars, inner.w, s);
+        let line_at = |pos: usize| starts.iter().rposition(|st| st.0 <= pos).unwrap_or(0);
         let cl = line_at(self.caret.min(chars.len()));
         if cl < self.top {
             self.top = cl;
@@ -563,8 +623,7 @@ impl TextField {
         }
         let sel = self.selection();
         for li in self.top..(self.top + rows).min(starts.len()) {
-            let ls = starts[li];
-            let le = starts.get(li + 1).map_or(chars.len(), |n| n - 1);
+            let (ls, le) = starts[li];
             let y = inner.y + (li - self.top) as i32 * lh;
             let (xs, ws) = xs_of(&chars, &starts, li);
             let wd = |p: usize| xs[(p - ls).min(xs.len() - 1)];
@@ -593,7 +652,7 @@ impl TextField {
                 }
                 k = e;
             }
-            if self.focused && self.caret >= ls && self.caret <= le && caret_on(ui) {
+            if self.focused && li == cl && caret_on(ui) {
                 let cx = wd(self.caret);
                 ui.c.fill_rect(Rect::new(inner.x + cx, y, s + s / 2, lh), th.text);
             }
@@ -633,7 +692,7 @@ impl TextField {
             }
         }
         self.mouse(ui, r.shrink_xy(6 * s, 0));
-        let ev = if self.focused { self.edit(ui.inp, 200) } else { FieldEvent::default() };
+        let ev = if self.focused { self.edit(ui.inp, if self.max > 0 { self.max } else { 200 }) } else { FieldEvent::default() };
         if let Some(back) = ev.tab {
             ui.st.ring.tabbed(ring_k, back);
         }
@@ -765,6 +824,32 @@ mod tests {
         step(&mut f, &mut st, x_of(10), false, false);
         step(&mut f, &mut st, x_of(10), true, true);
         assert_eq!(f.selection(), Some((8, 13)));
+    }
+
+    /// Long lines go on below at a space (or inside a word too long for the
+    /// box); Up, Down, Home and End follow the lines as shown.
+    #[test]
+    fn long_lines_go_on_below() {
+        let text: Vec<char> = "one two three four\n\nxxxxxxxxxxxxxxxxxxxxxxxx end".chars().collect();
+        let w = crate::gfx::font::measure("one two th", 1);
+        let b = wrap_at(&text, w, 1);
+        let lines = lines_of(&text, &b);
+        let shown: Vec<String> = lines.iter().map(|&(a, e)| text[a..e].iter().collect()).collect();
+        assert_eq!(shown[0], "one two ", "{shown:?}");
+        assert!(shown.iter().all(|l| crate::gfx::font::measure(l.trim_end(), 1) <= w), "{shown:?}");
+        assert_eq!(shown.concat().len() + 2, text.len(), "nothing lost but the two line ends");
+        assert_eq!(lines_of(&[], &[]), vec![(0, 0)]);
+        let mut f = TextField { focused: true, multiline: true, wrap: true, ..Default::default() };
+        f.set("one two three four");
+        f.broken.0 = vec![8];
+        keys(&mut f, &[(Key::Home, N)], "");
+        assert_eq!(f.caret, 8);
+        keys(&mut f, &[(Key::Up, N)], "");
+        assert_eq!(f.caret, 0);
+        keys(&mut f, &[(Key::End, N)], "");
+        assert_eq!(f.caret, 7);
+        keys(&mut f, &[(Key::Down, N)], "");
+        assert_eq!(f.caret, 15);
     }
 
     #[test]

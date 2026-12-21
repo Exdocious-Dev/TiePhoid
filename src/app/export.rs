@@ -278,6 +278,35 @@ impl ExportJob {
             gpu: false,
         })
     }
+
+    /// What an export of `range` at size `out` will look like, small (the
+    /// Export window's player). Works while the sound is still loading.
+    pub fn preview(ed: &Editor, range: (f64, f64), out: (usize, usize), fill: bool, burn: bool, social: bool) -> Result<ExportJob, String> {
+        const SIDE: f64 = 480.0;
+        let mut j = Self::from_editor_still(ed, PathBuf::new(), range.0)?;
+        j.range = (ed.to_play(range.0), ed.to_play(range.1));
+        if j.range.1 <= j.range.0 {
+            return Err("nothing to export".into());
+        }
+        let small = |w: f64, h: f64, k: f64| (((w * k / 2.0).round() as usize * 2).max(2), ((h * k / 2.0).round() as usize * 2).max(2));
+        let (w, h) = (out.0 as f64, out.1 as f64);
+        (j.settings.width, j.settings.height) = small(w, h, (SIDE / w.max(h)).min(1.0));
+        (j.fill, j.burn, j.social) = (fill || social, burn, social);
+        let (sw, sh) = (ed.width.max(2) as usize & !1, ed.height.max(2) as usize & !1);
+        if social && (sw, sh) != out {
+            let (ow, oh) = (j.settings.width as f64, j.settings.height as f64);
+            j.compose = Some(small(sw as f64, sh as f64, (ow / sw as f64).max(oh / sh as f64)));
+        }
+        Ok(j)
+    }
+
+    /// The picture at timeline time `t`, for the screen.
+    pub fn small_picture(&self, readers: &mut Readers, t: f64) -> Result<crate::media::video::Image, String> {
+        let b = self.compose_i420_with(readers, t)?;
+        let f = i420_as_frame(&b, self.settings.width & !1, self.settings.height & !1);
+        Ok(crate::media::video::to_rgb(&f, &crate::media::video::ColorParams::from_parts(1, false, 8)))
+    }
+
     /// The export would write over one of the project's own media files.
     pub fn overwrites_source(&self) -> bool {
         let same = |a: &std::path::Path, b: &std::path::Path| match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -292,11 +321,17 @@ impl ExportJob {
     /// layering / titles / burned captions as a video export). Size is the
     /// job's output size (`settings`, after an optional compose→fill step).
     pub fn compose_i420_at(&self, t: f64) -> Result<Vec<u8>, String> {
+        self.compose_i420_with(&mut Readers::default(), t)
+    }
+
+    /// `compose_i420_at`, keeping the files open in `readers` (for many
+    /// pictures in a row).
+    fn compose_i420_with(&self, readers: &mut Readers, t: f64) -> Result<Vec<u8>, String> {
+        let readers = &mut readers.0;
         let (w, h) = (self.settings.width & !1, self.settings.height & !1);
         let (cw, ch) = self.compose.map(|(a, b)| (a & !1, b & !1)).unwrap_or((w, h));
         let scale_out = (cw, ch) != (w, h);
         let layer_fill = self.fill && !scale_out;
-        let mut readers: HashMap<(u64, usize), Reader> = HashMap::new();
         let mut incoming = vec![0u8; cw * ch * 3 / 2];
         let mut layer = vec![0u8; cw * ch * 3 / 2];
         let mut composed = vec![0u8; cw * ch * 3 / 2];
@@ -319,7 +354,7 @@ impl ExportJob {
         let mut err = None;
         {
             let mut draw = |c: &Clip, st: f64, buf: &mut [u8]| -> bool {
-                match self.frame_of(&mut readers, c, st) {
+                match self.frame_of(readers, c, st) {
                     Ok(Some(f)) => {
                         draw_fit(f, buf, cw, ch, layer_fill);
                         if f.planes.len() > 3 {
@@ -1317,6 +1352,10 @@ fn draw_fit_alpha(f: &Frame, out: &mut [u8], w: usize, h: usize, fill: bool) {
 pub fn draw_fit_pub(f: &Frame, out: &mut [u8], w: usize, h: usize) {
     draw_fit(f, out, w, h, false);
 }
+
+/// Media files kept open from one picture to the next.
+#[derive(Default)]
+pub struct Readers(HashMap<(u64, usize), Reader>);
 
 /// Reads one file's video forwards, seeking only when the time jumps.
 /// Going backwards (reversed clips) it decodes half a second at a time and

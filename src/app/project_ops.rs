@@ -57,6 +57,8 @@ pub enum Ask {
     Delete { what: String, then: Box<super::menu::Action> },
     /// A speech feature was used with no voice model on this PC: where to get one.
     VoiceModel,
+    /// Tiephoid is being closed while an export or upload runs.
+    StillWorking,
 }
 
 /// A list window: every recent project, or every autosave.
@@ -667,6 +669,14 @@ impl Tiephoid {
                     super::open_page(super::VOICE_MODELS_URL);
                 }
             }
+            Ask::StillWorking => {
+                if choice == 0 {
+                    for d in self.export_dialog.iter_mut().chain(self.export_bg.as_deref_mut()) {
+                        d.stop_all();
+                    }
+                    self.guard(Then::Quit);
+                }
+            }
             Ask::Delete { then, .. } => {
                 if choice == 0 {
                     self.apply(*then);
@@ -903,6 +913,11 @@ fn ask_text(ask: &Ask, title: &str) -> (String, Vec<String>, Vec<&'static str>) 
             ],
             vec!["Get a model", "Close"],
         ),
+        Ask::StillWorking => (
+            "Still working".into(),
+            vec!["An export or upload isn't finished yet.".into(), "Closing now stops it: the unfinished file is deleted, and nothing half sent appears online.".into()],
+            vec!["Close anyway", "Keep going"],
+        ),
         Ask::Delete { what, .. } => {
             let mut head = format!("Delete {what}?");
             if let Some(c) = head.get(..1) {
@@ -918,8 +933,8 @@ pub fn draw_ask(ui: &mut Ui, ask: &Ask, title: &str) -> Option<usize> {
     let th = ui.th;
     let s = ui.s();
     let (head, lines, buttons) = ask_text(ask, title);
-    // A deletion: Cancel is the highlighted (Enter) button, never Delete.
-    let safe = if matches!(ask, Ask::Delete { .. }) { buttons.len() - 1 } else { 0 };
+    // A deletion (or stopping work): the last button is the highlighted (Enter) one, never the first.
+    let safe = if matches!(ask, Ask::Delete { .. } | Ask::StillWorking) { buttons.len() - 1 } else { 0 };
     let full = ui.c.bounds();
     ui.c.fill_rect(full, with_alpha(0, 140));
     let rh = ui.m.row_h;

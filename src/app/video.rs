@@ -186,6 +186,13 @@ impl PlayerState {
         }
     }
 
+    /// Whether the picture for `t` has been decoded. `first_run`: `t` belongs
+    /// to this run's key frame (a time before its first picture shows that one).
+    fn covers(&self, t: f64, first_run: bool) -> bool {
+        let t = if first_run { t.max(self.seg_start) } else { t };
+        t >= self.seg_start && t < self.complete_until
+    }
+
     /// Whether a picture at `pts` is worth keeping for target `t`.
     fn wanted(&self, pts: f64, t: f64, keep: usize, step: f64) -> bool {
         if self.back {
@@ -1077,9 +1084,12 @@ impl VideoCache {
         if self.waiting || !self.pending.is_empty() || !self.indexing.is_empty() || !self.thumb_pending.is_empty() {
             return true;
         }
-        self.players.values().chain(self.src_players.values()).any(|p| {
+        self.players.iter().chain(self.src_players.iter()).any(|(k, p)| {
             let s = p.lock();
-            s.error.is_none() && !(s.target >= s.seg_start && s.target < s.complete_until)
+            // (Before the first picture of a video that starts late, that
+            // picture is what shows: nothing left to wait for.)
+            let first = self.index.get(k).and_then(|i| i.as_ref().ok()).is_some_and(|i| i.key_at(s.target) == Some(s.seg_key));
+            s.error.is_none() && !s.covers(s.target, first)
         })
     }
 
@@ -1366,6 +1376,34 @@ impl VideoCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A video whose first picture starts late (0.04 s): standing before it,
+    /// that picture is the answer and nothing is waited for (it used to keep
+    /// the window redrawing for ever).
+    #[test]
+    fn before_a_late_first_picture_nothing_is_waited_for() {
+        let mut s = PlayerState {
+            target: 0.0,
+            frames: VecDeque::new(),
+            seg_key: 0,
+            seg_start: 0.04,
+            complete_until: 0.5,
+            error: None,
+            pic_error: None,
+            stop: false,
+            back: false,
+            back_aim: f64::INFINITY,
+            last_aim: f64::INFINITY,
+            sought: false,
+            dec_time: 0.0,
+        };
+        assert!(s.covers(0.0, true));
+        assert!(!s.covers(0.0, false), "a time in another run still has to be decoded");
+        assert!(s.covers(0.3, true) && !s.covers(0.5, true));
+        // Nothing decoded yet: wait.
+        (s.seg_start, s.complete_until) = (f64::INFINITY, f64::NEG_INFINITY);
+        assert!(!s.covers(0.0, true));
+    }
 
     /// Headless check of the H.264 player on the sample (skipped if absent):
     /// first frame, a far seek forward, then a seek backward.

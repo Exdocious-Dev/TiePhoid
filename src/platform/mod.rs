@@ -16,7 +16,9 @@ pub mod glcompute;
 pub mod hwaudio;
 pub mod hwdec;
 pub mod hwenc;
+pub mod https;
 pub mod install;
+pub mod secrets;
 #[cfg(windows)]
 pub mod dxgl;
 #[cfg(windows)]

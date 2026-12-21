@@ -230,7 +230,7 @@ impl Tiephoid {
             Action::Export => {
                 self.menu.close();
                 if self.export_bg.is_some() {
-                    self.status = "An export is already running".into();
+                    self.show_export();
                 } else if self.export_dialog.is_some() {
                     self.raise_popup(POP_EXPORT);
                 } else if self.editor.clips.is_empty() {
@@ -242,6 +242,8 @@ impl Tiephoid {
                         if let Some(p) = office::load(&ep.office).and_then(|o| office::export_path(&o, ep, pp, "mp4")) {
                             d.path = p;
                         }
+                    } else if let Some(n) = self.project_path.as_ref().and_then(|p| p.file_stem()) {
+                        d.suggest_title(&n.to_string_lossy());
                     }
                     self.export_dialog = Some(d);
                 }

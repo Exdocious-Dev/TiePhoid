@@ -740,7 +740,8 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
         let qr = Rect::new(fs_r.x - qw - 6 * s, row.y, qw, bs);
         if qr.x > loop_r.right() + 4 * s {
             let was = ui.blocked;
-            ui.blocked = false;
+            // (Only under its own open list: under a dialog it stays out of reach.)
+            ui.blocked &= !ed.preview_menu;
             ui.tip(qr, "Preview quality: Source plays the files; a size re-proxies every video on the timeline to that height so scrubbing stays smooth (exports always use the source)");
             if ui.button(id("pgm-quality"), qr, &format!("{label} v")) {
                 ed.preview_menu = !ed.preview_menu;

@@ -65,6 +65,7 @@ pub mod safe_write;
 pub mod gpu_fx;
 pub mod scenes;
 pub mod stabilize;
+pub mod social;
 pub mod sounds;
 pub mod sync;
 mod timeline_popups;
@@ -150,7 +151,7 @@ pub struct Tiephoid {
     prefs: Prefs,
     prefs_dialog: Option<PrefsDialog>,
     /// An export running with its dialog hidden.
-    export_bg: Option<export_dialog::Batch>,
+    export_bg: Option<Box<ExportDialog>>,
     /// When the exports now running started (for the done notice).
     export_since: Option<std::time::Instant>,
     /// A tooltip is waiting to show (keep drawing frames).
@@ -1305,7 +1306,11 @@ impl Tiephoid {
 
         let mut actions = Vec::new();
         if std::mem::take(&mut self.close_requested) && self.ask.is_none() {
-            self.guard(Then::Quit);
+            if self.export_dialog.as_ref().or(self.export_bg.as_deref()).is_some_and(|d| d.is_running()) {
+                self.ask = Some(project_ops::Ask::StillWorking);
+            } else {
+                self.guard(Then::Quit);
+            }
         }
         self.autosave_tick();
         self.training_tick();
@@ -1791,7 +1796,7 @@ impl Tiephoid {
                 self.scale
             );
             // A background export's bar sits at the right: the text moves left of it.
-            let inner = if self.export_bg.is_some() { Rect::new(inner.x, inner.y, (inner.w - 190 * s).max(0), inner.h) } else { inner };
+            let inner = if self.export_bg.is_some() { Rect::new(inner.x, inner.y, (inner.w - 264 * s).max(0), inner.h) } else { inner };
             // "Bring the joy home": the support reminder at the right, always shown
             // (its x hides it for the rest of the session).
             let inner = if !self.support_hidden && inner.w > 520 * s {
@@ -2138,6 +2143,7 @@ impl Tiephoid {
             // file is picked for them: the file window is drawn here already, with its own dimming.)
             ui.c.fill_rect(full, with_alpha(0, 110));
         }
+        let (mut hide_export, mut show_export) = (false, false);
         if let Some(d) = self.export_dialog.as_mut().filter(|_| self.browser.is_none() && !self.pop_windows) {
             // Open compact select lists sit in front of the dialog.
             ui.blocked = ui.st.select.is_some();
@@ -2146,11 +2152,7 @@ impl Tiephoid {
                 ExportUi::Browse => self.browser = Some(FileBrowser::export_target(&d.path)),
                 ExportUi::Close => self.export_dialog = None,
                 ExportUi::UnmuteAll => self.editor.unmute_all(),
-                ExportUi::Hide(b) => {
-                    self.export_bg = Some(b);
-                    self.export_dialog = None;
-                    self.status = "Exporting in the background".into();
-                }
+                ExportUi::Hide => hide_export = true,
             }
         }
         let lines = Self::project_lines(&self.editor, self.project_path.as_deref());
@@ -2205,35 +2207,30 @@ impl Tiephoid {
             }
             _ => {}
         }
-        // Hidden exports: progress in the status bar, message when done.
-        let finished = self.export_bg.as_mut().and_then(|b| b.poll());
-        if let Some(r) = finished {
-            // Several files: the first line sums them up.
-            self.status = match r {
-                Ok(m) => m.lines().next().unwrap_or_default().to_string(),
-                Err(e) => format!("Export failed: {}", e.lines().next().unwrap_or_default()),
-            };
+        // A hidden export or upload: progress in the status bar, message when done.
+        let hidden = self.export_bg.as_mut().map(|d| d.step_hidden());
+        if let Some(export_dialog::Hidden::Done(msg)) = &hidden {
+            self.status = msg.clone();
             self.export_bg = None;
             ui.st.animating = true; // (once more: the message and the chime)
         }
-        if let Some((frac, index, total)) = self.export_bg.as_ref().map(|b| (b.fraction(), b.index, b.total)) {
-            {
-                let pct = frac * 100.0;
-                let bw = 176 * s;
-                let bar = Rect::new(status_r.right() - bw - 8 * s, status_r.y + 3 * s, bw, (status_r.h - 6 * s).max(4));
-                // Click it to bring the export window back.
-                let was = ui.blocked;
-                ui.blocked = self.export_dialog.is_some() || self.prefs_dialog.is_some() || self.browser.is_some();
-                let b = ui.behave(id("export-bar"), bar);
-                ui.blocked = was;
-                ui.progress_bar(bar, (pct / 100.0) as f32, b.hovered);
-                let label = if total > 1 { format!("Export {index}/{total} {pct:.0}%  -  show") } else { format!("Export {pct:.0}%  -  show") };
-                ui.text_center(bar, &label, th.text);
-                if b.clicked {
-                    if let Some(bt) = self.export_bg.take() {
-                        self.export_dialog = Some(ExportDialog::reopen(&self.editor, &self.prefs, bt));
-                    }
-                }
+        let shown = match hidden {
+            Some(export_dialog::Hidden::Busy(frac, what)) => Some((frac as f32, what)),
+            Some(export_dialog::Hidden::Stuck(what)) => Some((1.0, what.to_string())),
+            _ => None,
+        };
+        if let Some((frac, what)) = shown {
+            let bw = 250 * s;
+            let bar = Rect::new(status_r.right() - bw - 8 * s, status_r.y + 3 * s, bw, (status_r.h - 6 * s).max(4));
+            // Click it to bring the export window back.
+            let was = ui.blocked;
+            ui.blocked = self.export_dialog.is_some() || self.prefs_dialog.is_some() || self.browser.is_some();
+            let b = ui.behave(id("export-bar"), bar);
+            ui.blocked = was;
+            ui.progress_bar(bar, frac, b.hovered);
+            ui.text_center(bar, &format!("{what}  -  show"), th.text);
+            if b.clicked {
+                show_export = true;
             }
         }
 
@@ -2251,6 +2248,12 @@ impl Tiephoid {
             }
         }
         let cursor = ui.st.cursor;
+        if hide_export {
+            self.hide_export();
+        }
+        if show_export {
+            self.show_export();
+        }
         // Drops not consumed by the timeline this frame are just imported.
         self.editor.dropped = None;
         if let Some(paths) = to_import {
@@ -2731,7 +2734,7 @@ impl Tiephoid {
         }
         if let Some(d) = self.export_dialog.as_mut().filter(|_| self.browser.is_none()) {
             d.detached = true;
-            let sz = ExportDialog::popup_size(s);
+            let sz = ExportDialog::popup_size(s, full);
             v.push(spec(POP_EXPORT, "Export", full.cx() - sz.0 / 2, full.cy() - sz.1 / 2, sz, d.on_top));
         }
         if self.designer_popped() {
@@ -3257,6 +3260,25 @@ pub const VOICE_MODELS_URL: &str = "https://tiephoid.com/downloads/#voice-models
 /// The same, as written in messages.
 pub const VOICE_MODELS_SHOWN: &str = "tiephoid.com/downloads";
 
+impl Tiephoid {
+    /// The Export window put away while it works.
+    fn hide_export(&mut self) {
+        if let Some(mut d) = self.export_dialog.take() {
+            d.hide();
+            self.export_bg = Some(Box::new(d));
+            self.status = "It goes on in the background".into();
+        }
+    }
+
+    /// The hidden Export window back in front.
+    fn show_export(&mut self) {
+        if let Some(mut d) = self.export_bg.take() {
+            d.show_again(&self.editor);
+            self.export_dialog = Some(*d);
+        }
+    }
+}
+
 /// Opens a page of Tiephoid's website in the browser.
 fn open_page(url: &str) {
     if cfg!(test) {
@@ -3584,7 +3606,8 @@ impl App for Tiephoid {
                 POP_CC => self.cc_win = None,
                 POP_QUIET => self.quiet_win = None,
                 POP_PREFS => self.prefs_dialog = None,
-                POP_EXPORT if !self.export_dialog.as_ref().is_some_and(|d| d.is_running()) => self.export_dialog = None,
+                POP_EXPORT if self.export_dialog.as_ref().is_some_and(|d| d.is_running()) => self.hide_export(),
+                POP_EXPORT => self.export_dialog = None,
                 POP_DESIGNER => self.designer = None,
                 _ => {}
             }
@@ -3703,11 +3726,7 @@ impl App for Tiephoid {
                             ExportUi::Browse => self.browser = Some(FileBrowser::export_target(&d.path)),
                             ExportUi::Close => self.export_dialog = None,
                             ExportUi::UnmuteAll => self.editor.unmute_all(),
-                            ExportUi::Hide(b) => {
-                                self.export_bg = Some(b);
-                                self.export_dialog = None;
-                                self.status = "Exporting in the background".into();
-                            }
+                            ExportUi::Hide => self.hide_export(),
                         }
                         ui.blocked = false;
                     }
@@ -3907,6 +3926,15 @@ mod tests {
             if let Some(h) = app.editor.add_highlight(1.0, 3.0) {
                 app.editor.lib.hl_menu = Some((80, 200, h));
             }
+        }
+        // TIEPHOID_SHOT_SOCIAL=<state>: the Export window's Social half (see `shot_social`).
+        if let Ok(what) = std::env::var("TIEPHOID_SHOT_SOCIAL") {
+            let mut d = ExportDialog::new(&app.editor, &app.prefs);
+            d.shot_social(&app.editor, &what);
+            app.export_dialog = Some(d);
+            let mut c = Canvas::new(1440, 860);
+            app.frame(&mut c);
+            std::thread::sleep(std::time::Duration::from_secs(2)); // (the player's first picture)
         }
         // TIEPHOID_SHOT_HLS=n: n highlights in the library.
         if let Some(n) = std::env::var("TIEPHOID_SHOT_HLS").ok().and_then(|v| v.parse::<usize>().ok()) {
@@ -5358,7 +5386,12 @@ mod tests {
         let sizes = [(800, 500, 1), (1024, 640, 1), (1280, 720, 1), (1366, 768, 1), (1440, 860, 1), (1600, 900, 1), (1920, 1080, 1), (2560, 1440, 2), (3840, 2160, 2)];
         let mut found: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
         use super::click_test::{clear, variants, STATES};
-        for state in STATES {
+        // TIEPHOID_AUDIT_STATE=<start of a state's name>: only those; TIEPHOID_SHOT_THEME as below.
+        let only = std::env::var("TIEPHOID_AUDIT_STATE").unwrap_or_default();
+        if let Ok(t) = std::env::var("TIEPHOID_SHOT_THEME") {
+            crate::ui::theme::set(&t);
+        }
+        for state in STATES.iter().filter(|s| s.starts_with(&only)) {
             clear(&mut app);
             let variants = variants(state);
             for (vi, v) in variants.iter().enumerate() {

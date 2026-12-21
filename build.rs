@@ -12,6 +12,7 @@ include!("src/icon.rs");
 fn main() {
     println!("cargo:rerun-if-changed=src/icon.rs");
     println!("cargo:rerun-if-changed=build.rs");
+    youtube_id();
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_os != "windows" || target_env != "msvc" {
@@ -21,6 +22,31 @@ fn main() {
     let res = out.join("tiephoid_icon.res");
     std::fs::write(&res, icon_res()).expect("write icon resource");
     println!("cargo:rustc-link-arg-bins={}", res.display());
+}
+
+/// Tiephoid's id at Google (for linking a YouTube channel), from the
+/// environment or from the file Google gives for it, kept outside the
+/// repository as local/youtube-client.json. Without one the program builds as
+/// always and says that linking isn't available. (Not a password: every copy
+/// of a desktop program carries its id; it opens nobody's channel.)
+fn youtube_id() {
+    println!("cargo:rerun-if-env-changed=TIEPHOID_YOUTUBE_ID");
+    println!("cargo:rerun-if-env-changed=TIEPHOID_YOUTUBE_KEY");
+    if std::path::Path::new("local").is_dir() {
+        println!("cargo:rerun-if-changed=local");
+    }
+    let file = std::fs::read_to_string("local/youtube-client.json").unwrap_or_default();
+    let field = |k: &str| {
+        let rest = file.split_once(&format!("\"{k}\""))?.1.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?;
+        Some(rest.split_once('"')?.0.to_string())
+    };
+    for (var, k) in [("TIEPHOID_YOUTUBE_ID", "client_id"), ("TIEPHOID_YOUTUBE_KEY", "client_secret")] {
+        let v = std::env::var(var).ok().or_else(|| field(k)).unwrap_or_default();
+        // (Only what such an id is made of: nothing else gets into the build.)
+        if !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) {
+            println!("cargo:rustc-env={var}={v}");
+        }
+    }
 }
 
 /// A .res file: an empty header entry, then for the app's icon (group 1)
