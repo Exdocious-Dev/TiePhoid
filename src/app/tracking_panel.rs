@@ -404,11 +404,14 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let mut y = pv.bottom() + gap;
     // The scrubber over the clip with how sure the track was just under it,
     // then the zoom's curve (all three across the same stretch: the clip).
-    let scrub_r = Rect::new(left.x, y, left.w, scrub_h);
+    // Play / pause stands before them.
+    let play_r = Rect::new(left.x, y, scrub_h, scrub_h);
+    let (bx, bw) = (left.x + rh + gap, left.w - rh - gap);
+    let scrub_r = Rect::new(bx, y, bw, scrub_h);
     y += scrub_h + s;
-    let strip_r = Rect::new(left.x, y, left.w, strip_h);
+    let strip_r = Rect::new(bx, y, bw, strip_h);
     y += strip_h + gap;
-    let curve_r = Rect::new(left.x, y, left.w, curve_h);
+    let curve_r = Rect::new(bx, y, bw, curve_h);
     if curve_h > 0 {
         y += curve_h + gap;
     }
@@ -425,6 +428,11 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
             if let Some((a, z)) = win {
                 ed.program.position = ed.program.position.clamp(a, z - 1e-3);
             }
+        }
+        ui.tip(play_r, if win.is_some() { "Play / pause (Space): the timeline, inside the range (round and round with Loop on)" } else { "Play / pause (Space): the timeline over this clip. Pick a Range to play only that" });
+        if ui.icon_button(id("trk-play"), play_r, if ed.program.playing { Icon::Pause } else { Icon::Play }, false) {
+            let d = ed.program_duration();
+            Editor::toggle_play(&mut ed.program, d);
         }
         scrubber(ui, ed, scrub_r, b, win, active.as_ref(), &snaps);
         sure_strip(ui, ed, strip_r, b, active.as_ref(), &live, win, &snaps);
@@ -850,6 +858,7 @@ fn seek(ui: &Ui, ed: &mut Editor, b: &Clip, t: f64, win: Option<(f64, f64)>, sna
             t = t.clamp(a, z - 1e-3);
         }
     }
+    ed.program.playing = false;
     ed.program.position = t.clamp(b.start, b.end() - 1e-3);
 }
 

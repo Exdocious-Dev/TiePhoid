@@ -1150,6 +1150,15 @@ impl Editor {
         }
     }
 
+    /// What Subject / tracking plays: its range on its clip, the whole clip
+    /// without one, and with no clip selected the range picked. None: all of it.
+    pub fn track_play_window(&self) -> Option<(f64, f64)> {
+        match self.subject_base(self.program.position) {
+            Some(b) => Some(self.range_on(&b, self.panel_range(Some(b.id))).unwrap_or((b.start, b.end()))),
+            None => self.range_times(self.track_range?),
+        }
+    }
+
     /// The panel's range on clip `c` (timeline start, end, inside the clip),
     /// while what marks it is there and it overlaps the clip.
     pub fn range_on(&self, c: &Clip, r: Option<TrackRange>) -> Option<(f64, f64)> {

@@ -168,7 +168,7 @@ Left hand on the keys, right hand on the mouse. Every shortcut is changeable in 
 | **1** / **2** / **3** / **4** | Quiet times / Transcribe / Switch subject / Finish | |
 | **Esc** | | Back to Select |
 
-The common tools sit on the timeline bar beside the time; less used actions are in **View > Tools**. One-shot tools (Razor, Cut area, Highlight, Social, Keyframe) go back to Select when done. **Options > Preferences > Keyboard > Common key** turns a key (or a pen / macro-pad button) into a second Shift.
+The common tools sit on the timeline bar beside the time; less used actions are in **View > Tools**. A tool stays in hand until **Esc** (or another tool). **Options > Preferences > Keyboard > Common key** turns a key (or a pen / macro-pad button) into a second Shift.
 
 | Do this | To |
 |---|---|

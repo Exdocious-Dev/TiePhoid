@@ -7,7 +7,11 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 - **Added:** upload to YouTube from the Export window (optional): link your channel, fill in the details, and one button makes the video and uploads it. It goes up as Private until you tick Details finished. Lost connections carry on where they stopped, and a failed upload can be sent again without making the video again.
 - **Added:** checks for YouTube before anything is made: a Short's shape and length (vertical or square, up to 3 minutes), long videos, black bars, small pictures.
 - **Changed:** the Export window plays the video as it will be written (without sound), and has two halves: Social uploading and Exporting. File name and folder come first.
-- **Added:** each platform has its own button in its own colour under the video in the Export window (YouTube works; TikTok, Instagram and Facebook are marked Later). "Link my YouTube account" is at the top of Social uploading.
+- **Added:** each platform has its own big button in its own colour under the video in the Export window, with a chain when it is linked and a broken chain when it isn't (YouTube works; TikTok, Instagram and Facebook come later). "Link my YouTube account" is at the top of Social uploading, and every field is in one list below it.
+- **Changed:** Razor, Cut area, Highlight, Social, Keyframe and Marker stay in hand after use; Esc goes back to Select.
+- **Changed:** working on the timeline brings the Timeline Preview in front of the Media Preview.
+- **Added:** Subject / tracking plays the timeline (Space, or its own play button) and keeps to its Range: a Social, an area, between two markers, or the clip.
+- **Fixed:** while sound plays, Loop goes back to the start and +10 / -10 s jump as they should.
 - **Changed:** a hidden export keeps its whole window: Ctrl+E or the bar at the bottom brings it back. Closing Tiephoid while one runs asks first.
 - **Fixed:** with the playhead before the first picture of a video that starts late, the window kept redrawing for nothing.
 - **Fixed:** the preview quality button could be clicked through a dialog over it.

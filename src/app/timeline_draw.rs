@@ -1617,7 +1617,6 @@ Put the file back, or use Replace media."));
                 if !ui.inp.down[0] && ed.tool == Tool::Highlight {
                     ed.area_new = None;
                     let msg = if b - a >= 0.2 && ed.add_highlight(a, b).is_some() {
-                        job_done(ed);
                         format!("Highlighted {:.1} s (in the Media Library under Highlights)", b - a)
                     } else {
                         "Drag across the timeline to highlight a stretch (at least 0.2 s)".to_string()
@@ -1626,7 +1625,6 @@ Put the file back, or use Replace media."));
                 } else if !ui.inp.down[0] && ed.tool == Tool::Shot {
                     ed.area_new = None;
                     let msg = if b - a >= 0.2 && ed.add_shot(a, b).is_some() {
-                        job_done(ed);
                         format!("Social {:.1} s — Vertical / Zoom tracking writes blue keys; export this Social to use them", b - a)
                     } else {
                         "Drag across the timeline to mark a Social (at least 0.2 s)".to_string()
@@ -1645,7 +1643,6 @@ Put the file back, or use Replace media."));
                     } else {
                         let msg = match ed.add_area(a, b, MarkKind::Cut, "", true) {
                             Some(_) => {
-                                job_done(ed);
                                 "Area flagged to cut: left out when playing; click its strip to keep it, Finish cuts it".to_string()
                             }
                             None => "Drag across the timeline to mark an area or select keyframes (at least 0.2 s)".to_string(),
@@ -1660,7 +1657,6 @@ Put the file back, or use Replace media."));
                     let (kind, closed) = if !suggest { (MarkKind::Cut, true) } else { (MarkKind::Review, false) };
                     let added = ed.add_area(a, b, kind, "", closed);
                     if added.is_some() {
-                        job_done(ed);
                     }
                     let msg = match added {
                         Some(_) if closed => "Area flagged to cut: left out when playing; click its strip to keep it, Finish cuts it".to_string(),
@@ -1749,7 +1745,6 @@ Put the file back, or use Replace media."));
                     ui.c.pop_clip();
                     if pressed && ed.razor_at(cid, t) {
                         out.push(Action::Notify(format!("Split at {}", ed.timecode(t))));
-                        job_done(ed);
                     }
                 }
             }
@@ -1838,7 +1833,6 @@ Put the file back, or use Replace media."));
                                 let (nx, nf) = (super::compose::keyed(&c, t), super::compose::keyed_fx(&c, t));
                                 super::compose::set_key(&mut ed.clips[ci], t, &nx, &nf, half);
                                 ed.program.position = t;
-                                job_done(ed);
                                 out.push(Action::Notify("Keyframe added: change the picture here (Crop tool on the preview, or the Inspector); it eases to the next keyframe".into()));
                             }
                         }
@@ -4392,13 +4386,6 @@ pub(crate) fn area_inspector(ui: &mut Ui, ed: &mut Editor, i: usize, r: Rect, kx
 
 /// A square toggle with an icon (the flat look's timeline switches): the
 /// toggles' face, the icon in its text colour.
-/// A one-shot tool (Razor, the marking tools, Keyframe) has done its job: back to Select.
-fn job_done(ed: &mut Editor) {
-    if ed.tool.one_shot() {
-        ed.tool = Tool::Select;
-    }
-}
-
 fn icon_chip(ui: &mut Ui, wid: u64, r: Rect, icon: Icon, on: bool) -> bool {
     let b = ui.press(wid, r);
     let col = ui.chip_face(r, ui.radius(), on, b.hovered);

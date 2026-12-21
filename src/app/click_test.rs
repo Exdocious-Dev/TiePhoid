@@ -199,7 +199,7 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
             app.export_dialog = Some(d);
         })),
         "export-social" => {
-            for what in ["none", "unlinked", "signing", "linked", "short", "step2", "step3", "sending", "sent", "failed", "later"] {
+            for what in ["none", "unlinked", "signing", "linked", "short", "scheduled", "bottom", "sending", "sent", "failed", "later"] {
                 variants.push(Box::new(move |app: &mut Tiephoid| {
                     let mut d = ExportDialog::new(&app.editor, &app.prefs);
                     d.shot_social(&app.editor, what);
@@ -362,7 +362,7 @@ fn every_dialog_closes_with_its_x() {
 }
 
 /// G and Shift+G both pick the Marker tool; the second press says what lands at
-/// the playhead (G a marker, Shift+G a chapter) and goes back to Select.
+/// the playhead (G a marker, Shift+G a chapter) and stays in hand.
 #[test]
 fn g_and_shift_g_markers_and_chapters() {
     use super::editor::{MarkerKind, Tool};
@@ -376,7 +376,7 @@ fn g_and_shift_g_markers_and_chapters() {
         app.run_command(first, &mut acts);
         assert_eq!(app.editor.tool, Tool::Marker, "{first:?} picks the Marker tool");
         app.run_command(second, &mut acts);
-        assert_eq!(app.editor.tool, Tool::Select, "{first:?} then {second:?}: back to Select");
+        assert_eq!(app.editor.tool, Tool::Marker, "{first:?} then {second:?}: it stays in hand");
         for a in acts {
             app.apply(a);
         }
@@ -387,6 +387,130 @@ fn g_and_shift_g_markers_and_chapters() {
             assert_eq!(count(&app, MarkerKind::Editor), m0 + 1, "{first:?} {second:?}: a marker at 6 s");
         }
     }
+}
+
+/// A cutting or marking tool stays in hand after its job, over and over,
+/// until Esc.
+#[test]
+fn tools_stay_in_hand_until_esc() {
+    use super::editor::Tool;
+    use super::prefs::Cmd;
+    for (tool, cmd) in [(Tool::Razor, Cmd::ToolRazor), (Tool::Highlight, Cmd::ToolHighlight), (Tool::Keyframe, Cmd::ToolKeyframe), (Tool::Speed, Cmd::ToolSpeed)] {
+        let mut c = Canvas::new(W, H);
+        let mut app = editor_app();
+        app.editor.selected = app.editor.clips.iter().map(|c| c.id).collect();
+        app.editor.program.position = 6.0;
+        let mut acts = Vec::new();
+        for _ in 0..3 {
+            app.run_command(cmd, &mut acts);
+            assert_eq!(app.editor.tool, tool);
+        }
+        assert_eq!(acts.len(), 2, "{tool:?}: its job at the playhead each time it is pressed again");
+        app.input.keys = vec![(Key::Escape, Mods::default())];
+        app.frame(&mut c);
+        assert_eq!(app.editor.tool, Tool::Select);
+    }
+    // With the mouse: two cuts, one after the other.
+    let mut c = Canvas::new(W, H);
+    let mut app = editor_app();
+    app.editor.tool = Tool::Razor;
+    app.frame(&mut c);
+    let n = app.editor.clips.len();
+    let lane = widgets(&mut app, &mut c).into_iter().find(|w| w.0 == crate::ui::id("tl-ruler")).expect("the time bar").1;
+    let y = (lane.bottom()..H).step_by(4).find(|&y| {
+        press(&mut app, &mut c, (lane.x + 60, y), 0);
+        app.editor.clips.len() > n
+    });
+    let y = y.expect("a clip to cut");
+    let n = app.editor.clips.len();
+    press(&mut app, &mut c, (lane.x + 120, y), 0);
+    assert!(app.editor.clips.len() > n, "the second cut needs no second pick");
+    assert_eq!(app.editor.tool, Tool::Razor);
+}
+
+/// Work on the timeline brings its own preview in front of the Media
+/// Preview; Subject / tracking stays, and plays the timeline inside its range.
+#[test]
+fn the_preview_follows_work_on_the_timeline() {
+    use super::panels::PanelId;
+    use super::prefs::Cmd;
+    let front = |app: &Tiephoid, p: PanelId| app.dock.find(p).is_some_and(|q| app.dock.field(q).active_panel() == Some(p));
+    let mut c = Canvas::new(W, H);
+    let mut app = editor_app();
+    app.frame(&mut c);
+    let ruler = widgets(&mut app, &mut c).into_iter().find(|w| w.0 == crate::ui::id("tl-ruler")).expect("the time bar").1;
+    let at = (ruler.x + 100, ruler.y + ruler.h / 2);
+    // A click on the timeline, a key that works at its playhead, playing it.
+    app.dock.show(PanelId::MediaPreview);
+    app.editor.source.playing = true;
+    press(&mut app, &mut c, at, 0);
+    assert!(front(&app, PanelId::TimelinePreview) && !app.editor.source.playing);
+    app.dock.show(PanelId::MediaPreview);
+    app.apply(Action::AddMarker);
+    assert!(front(&app, PanelId::TimelinePreview));
+    app.dock.show(PanelId::MediaPreview);
+    app.run_command(Cmd::NextEdge, &mut Vec::new());
+    assert!(front(&app, PanelId::TimelinePreview));
+    app.dock.show(PanelId::MediaPreview);
+    app.frame(&mut c);
+    app.editor.program.position = 0.0;
+    app.editor.program.playing = true;
+    app.frame(&mut c);
+    assert!(front(&app, PanelId::TimelinePreview) && app.editor.program.playing);
+    app.editor.program.playing = false;
+    app.frame(&mut c);
+
+    // Subject / tracking stays in front through all of it.
+    app.dock.show(PanelId::Tracking);
+    press(&mut app, &mut c, at, 0);
+    app.apply(Action::AddMarker);
+    assert!(front(&app, PanelId::Tracking));
+    let clip = app.editor.clips.iter().find(|c| c.kind == super::editor::TrackKind::Video).cloned().unwrap();
+    app.editor.areas.clear();
+    app.editor.selected = vec![clip.id];
+    app.editor.add_shot(2.0, 2.3).unwrap();
+    let (from, to) = (app.editor.shots[0].start, app.editor.shots[0].end);
+    app.editor.track_range = Some(super::track::TrackRange::Social(app.editor.shots[0].id));
+    let run = |app: &mut Tiephoid, c: &mut Canvas| {
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        let t0 = std::time::Instant::now();
+        while app.editor.program.playing && t0.elapsed().as_millis() < 900 {
+            app.frame(c);
+            (lo, hi) = (lo.min(app.editor.program.position), hi.max(app.editor.program.position));
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        (lo, hi)
+    };
+    // From outside the range: from its start to its end, and again from there.
+    app.editor.program.position = 6.0;
+    for _ in 0..2 {
+        app.run_command(Cmd::PlayPause, &mut Vec::new());
+        let (lo, hi) = run(&mut app, &mut c);
+        assert!(!app.editor.program.playing, "it stops at the range's end");
+        assert!(lo >= from - 1e-6 && lo < from + 0.15 && hi < to, "{lo} {hi}");
+    }
+    // With Loop on it goes round.
+    app.editor.program.looping = true;
+    app.run_command(Cmd::PlayPause, &mut Vec::new());
+    let (lo, hi) = run(&mut app, &mut c);
+    assert!(app.editor.program.playing && lo >= from - 1e-6 && hi < to, "{lo} {hi}");
+    // The Timeline Preview in front again: the whole edit plays.
+    app.dock.show(PanelId::TimelinePreview);
+    app.frame(&mut c);
+    assert!(app.editor.program.playing && app.editor.play_window.is_none());
+    app.editor.program.playing = false;
+    // No range: its clip. A range that is cut out: nothing, and it says so.
+    app.dock.show(PanelId::Tracking);
+    app.editor.track_range = None;
+    assert_eq!(app.editor.track_play_window(), Some((clip.start, clip.end())));
+    app.frame(&mut c);
+    let cut = app.editor.add_area(4.0, 5.0, super::editor::areas::MarkKind::Cut, "", true);
+    assert!(cut.is_some());
+    app.editor.ensure_mark_ids();
+    app.editor.track_range = Some(super::track::TrackRange::Area(app.editor.areas[0].id));
+    app.editor.program.playing = true;
+    app.frame(&mut c);
+    assert!(!app.editor.program.playing && app.status.contains("cut out"), "{}", app.status);
 }
 
 fn editor_app() -> Tiephoid {

@@ -420,6 +420,9 @@ pub enum Icon {
     Note,
     Camera,
     LetterF,
+    /// Two chain links, joined / pulled apart (an account linked or not).
+    Chain,
+    ChainBroken,
 }
 
 /// Seconds since Tiephoid started, for animations (small, so an f32 keeps
@@ -1545,6 +1548,17 @@ impl<'a> Ui<'a> {
                 p.rrect(8.5, 3.5, 7.0, 3.5, 0.8);
                 p.rrect(9.0, 10.0, 6.0, 6.0, 3.0);
             }
+            Icon::Chain => {
+                p.chain_link(8.6, 15.4);
+                p.chain_link(15.4, 8.6);
+            }
+            Icon::ChainBroken => {
+                p.chain_link(6.6, 17.4);
+                p.chain_link(17.4, 6.6);
+                for (a, b, c, d) in [(8.0, 8.0, 4.8, 4.8), (16.0, 16.0, 19.2, 19.2)] {
+                    p.line(a, b, c, d, 1.8);
+                }
+            }
             Icon::LetterF => {
                 p.line(11.0, 6.5, 11.0, 21.0, 3.2);
                 p.line(10.0, 5.0, 17.0, 5.0, 3.2);
@@ -1570,6 +1584,22 @@ struct Shape {
 impl Shape {
     fn blank(&self) -> Shape {
         Shape { v: Vec::new(), ox: self.ox, oy: self.oy, k: self.k }
+    }
+    /// One long link of a chain around (`cx`, `cy`), leaning up to the right.
+    fn chain_link(&mut self, cx: f32, cy: f32) {
+        let (half, r) = (2.6f32, 3.1f32);
+        let at = |k: usize| {
+            // Round the outline: two half circles with straight sides between.
+            let a = std::f32::consts::PI * (k % 16) as f32 / 7.0;
+            let (a, along) = if k % 16 < 8 { (a - std::f32::consts::FRAC_PI_2, half) } else { (a - std::f32::consts::PI / 7.0 - std::f32::consts::FRAC_PI_2, -half) };
+            let (u, v) = (along + r * a.cos(), r * a.sin());
+            let q = std::f32::consts::FRAC_1_SQRT_2;
+            (cx + (u + v) * q, cy + (v - u) * q)
+        };
+        for k in 0..16 {
+            let ((x0, y0), (x1, y1)) = (at(k), at(k + 1));
+            self.line(x0, y0, x1, y1, 2.0);
+        }
     }
     /// Add a polygon (grid units); all fills share one direction, holes the other.
     fn push(&mut self, pts: Vec<(f32, f32)>, hole: bool) {

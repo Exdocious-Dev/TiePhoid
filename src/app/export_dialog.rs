@@ -771,11 +771,10 @@ impl ExportDialog {
         let right = if wide {
             let lw = body.w * 2 / 5;
             let left = Rect::new(body.x, body.y, lw, body.h);
-            let ph = body.h - 142 * s;
-            let y = self.draw_preview(ui, ed, Rect::new(left.x, left.y, left.w, ph));
-            ui.c.push_clip(left);
-            self.platforms(ui, ed, left.x, y + 10 * s, left.w);
-            ui.c.pop_clip();
+            // (The platform buttons fill what the video leaves, about 38 px each at least.)
+            let ph = body.h - 186 * s;
+            let y = self.draw_preview(ui, ed, Rect::new(left.x, left.y, left.w, ph)) + 10 * s;
+            self.platforms(ui, ed, Rect::new(left.x, y, left.w, left.bottom() - y));
             Rect::new(left.right() + 18 * s, body.y, body.w - lw - 18 * s, body.h)
         } else {
             body
@@ -817,7 +816,9 @@ impl ExportDialog {
         if !wide {
             let ph = 170 * s;
             y = self.draw_preview(ui, ed, Rect::new(view.x, y, w, ph));
-            y = self.platforms(ui, ed, view.x, y + 8 * s, w) + 10 * s;
+            let h = 186 * s;
+            self.platforms(ui, ed, Rect::new(view.x, y + 8 * s, w, h));
+            y += h + 18 * s;
         }
         y = match self.tab {
             Tab::Social => self.social_form(ui, ed, view.x, y, w),

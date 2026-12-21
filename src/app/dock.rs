@@ -418,6 +418,20 @@ impl Dock {
         true
     }
 
+    /// Something is done on the timeline: a Media Preview in front of the
+    /// Timeline Preview makes way for it. (Subject / tracking stays: it plays
+    /// the timeline itself. The focus stays where it is.)
+    pub fn preview_the_timeline(&mut self) -> bool {
+        let Some(q) = self.find(PanelId::TimelinePreview) else { return false };
+        if self.field(q).active_panel() != Some(PanelId::MediaPreview) {
+            return false;
+        }
+        if let Some(f) = self.field_mut(q) {
+            f.active = f.tabs.iter().position(|t| *t == PanelId::TimelinePreview).unwrap_or(f.active);
+        }
+        true
+    }
+
     pub fn activate(&mut self, q: Place, p: PanelId) {
         if let Some(f) = self.field_mut(q) {
             if let Some(i) = f.tabs.iter().position(|t| *t == p) {

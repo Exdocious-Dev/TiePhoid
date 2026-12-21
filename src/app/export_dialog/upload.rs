@@ -20,9 +20,6 @@ const TERMS: &str = "https://www.youtube.com/t/terms";
 const PRIVACY: &str = "https://policies.google.com/privacy";
 const PERMISSIONS: &str = "https://myaccount.google.com/permissions";
 
-/// The further fields, step by step.
-const STEPS: [&str; 3] = ["1  Finding it", "2  What's in it", "3  Options"];
-
 /// Where an upload is.
 pub(super) enum Stage {
     /// Asking YouTube whose channel it is; then the video is made.
@@ -45,7 +42,6 @@ pub(super) struct Upload {
     fresh: bool,
     /// The user has gone through the details: the visibility counts.
     finished: bool,
-    step: usize,
     title: TextField,
     description: TextField,
     /// The description made from the chapters, to renew while it is untouched.
@@ -79,7 +75,6 @@ impl Upload {
             kind: Kind::Video,
             fresh: true,
             finished: false,
-            step: 0,
             title: field(&social::title_from(&name), youtube::MAX_TITLE),
             description: TextField { wrap: true, ..field("", youtube::MAX_DESCRIPTION) },
             from_chapters: String::new(),
@@ -334,43 +329,50 @@ impl ExportDialog {
         self.up.stage = Some(Stage::Checking(answer, job));
     }
 
-    /// Below the video: a button per platform, one under the other, each in
-    /// its own colour. Returns the y below them.
-    pub(super) fn platforms(&mut self, ui: &mut Ui, ed: &Editor, x: i32, mut y: i32, w: i32) -> i32 {
+    /// Below the video, filling `area`: a button per platform, one under the
+    /// other, each in its own colour; a whole chain on it when it is linked,
+    /// a broken one when it isn't.
+    pub(super) fn platforms(&mut self, ui: &mut Ui, ed: &Editor, area: Rect) {
         const ICONS: [Icon; 4] = [Icon::Play, Icon::Note, Icon::Camera, Icon::LetterF];
         let (th, s) = (ui.th, ui.s());
         self.up.account.look();
         let status = self.up.status();
         let ink = theme::PLATFORM_INK;
+        let (n, gap) = (ICONS.len() as i32, 8 * s);
+        let h = ((area.h - gap * (n - 1)) / n).clamp(26 * s, 72 * s);
         for (i, (name, works)) in social::PLATFORMS.iter().enumerate() {
-            let r = Rect::new(x + 2 * s, y + 2 * s, w - 4 * s, 26 * s);
+            // (Room for the edge around it.)
+            let r = Rect::new(area.x, area.y + i as i32 * (h + gap), area.w, h).shrink(2 * s);
             let b = ui.behave(id_n("exp-plat", i), r);
             let on = self.tab == Tab::Social && self.up.platform == i;
             // (The picked one has a green edge; the others a faint one, which also
             // keeps the black one apart from a dark window.)
             let e = if on { 2 * s } else { s };
-            ui.c.fill_round_rect(Rect::new(r.x - e, r.y - e, r.w + 2 * e, r.h + 2 * e), 7 * s, if on { th.accent } else { th.border });
+            ui.c.fill_round_rect(Rect::new(r.x - e, r.y - e, r.w + 2 * e, r.h + 2 * e), 9 * s, if on { th.accent } else { th.border });
             let back = theme::PLATFORM_COLORS[i];
-            ui.c.fill_round_rect(r, 6 * s, if b.hovered { crate::gfx::mix(back, ink, 40) } else { back });
-            ui.icon(Rect::new(r.x + 8 * s, r.y + 4 * s, 18 * s, 18 * s), ICONS[i], ink);
-            ui.text_left(Rect::new(r.x + 34 * s, r.y, 90 * s, r.h), name, ink);
-            let state = match &status {
-                _ if !works => "Later".to_string(),
-                Status::Linked(c) => c.name.clone(),
+            ui.c.fill_round_rect(r, 8 * s, if b.hovered { crate::gfx::mix(back, ink, 40) } else { back });
+            // Icon and name on the left, the chain on the right.
+            let k = (r.h * 3 / 5).clamp(20 * s, 32 * s);
+            let ir = Rect::new(r.x + 14 * s, r.cy() - k / 2, k, k);
+            ui.icon(ir, ICONS[i], ink);
+            let big = if r.h >= 30 * s { 2 * s } else { s };
+            ui.c.text(ir.right() + 12 * s, r.cy() - crate::gfx::font::line_height(big) / 2 + big / 2, name, big, ink);
+            let linked = *works && matches!(status, Status::Linked(_));
+            let cr = Rect::new(r.right() - 14 * s - k, r.cy() - k / 2, k, k);
+            // (Fainter where uploading isn't built yet.)
+            ui.icon(cr, if linked { Icon::Chain } else { Icon::ChainBroken }, if *works { ink } else { with_alpha(ink, 120) });
+            let tip = match &status {
+                _ if !works => "Not linked: uploading here isn't built yet".to_string(),
+                Status::Linked(c) => format!("Linked: {}", c.name),
                 Status::SigningIn | Status::Working => "Linking...".into(),
-                _ => "Not linked".into(),
+                _ => "Not linked: click, then \"Link my YouTube account\"".into(),
             };
-            let room = r.w - 134 * s;
-            let sw = ui.measure(&state).min(room);
-            ui.text_left(Rect::new(r.right() - sw - 10 * s, r.y, sw + 2 * s, r.h), &state, ink);
-            ui.tip(r, if *works { "Link your own channel and upload to it" } else { "Uploading here isn't built yet" });
+            ui.tip(r, &tip);
             if b.clicked {
                 self.up.platform = i;
                 self.open_social(ed);
             }
-            y += 32 * s;
         }
-        y
     }
 
     /// Whose channel it goes to: link it, or unlink it.
@@ -546,97 +548,82 @@ impl ExportDialog {
         ui.tip(r, "Whether children are who the video is for. YouTube needs your answer by law; Tiephoid doesn't answer it for you.");
         y = br.bottom() + 12 * s;
 
-        // Then the rest, a step at a time.
-        ui.text_left(Rect::new(x, y, w, 18 * s), "More fields (optional)", th.text_dim);
-        y += 22 * s;
-        let gap = 4 * s;
-        let bw = (w - gap * 2) / 3;
-        for (i, name) in STEPS.iter().enumerate() {
-            let r = Rect::new(x + i as i32 * (bw + gap), y, bw, rh);
-            let b = ui.behave(id_n("exp-step", i), r);
-            let radius = ui.radius();
-            let col = ui.choice_face(r, radius, self.up.step == i, &b);
-            ui.text_center(r, name, col);
-            if b.clicked {
-                self.up.step = i;
-            }
-        }
-        y += step + 2 * s;
-        self.step_fields(ui, x, y, w)
+        self.more_fields(ui, x, y, w)
     }
 
-    fn step_fields(&mut self, ui: &mut Ui, x: i32, mut y: i32, w: i32) -> i32 {
-        let s = ui.s();
+    /// What may stay empty, below what every video needs, group after group.
+    fn more_fields(&mut self, ui: &mut Ui, x: i32, mut y: i32, w: i32) -> i32 {
+        let (th, s) = (ui.th, ui.s());
         let rh = 24 * s;
         let step = rh + 6 * s;
+        let head = |ui: &mut Ui, y: i32, text: &str| {
+            let tw = ui.measure(text);
+            ui.text_left(Rect::new(x, y, w, 18 * s), text, th.text_dim);
+            ui.c.hline(x + tw + 10 * s, x + w, y + 9 * s, s, th.border);
+            y + 26 * s
+        };
         let form = FormCol::new(ui, x, w, &["Tags", "Category", "Language", "Spoken", "Recorded", "Licence"]);
         let up = &mut self.up;
-        match up.step {
-            0 => {
-                let r = form.label(ui, y, rh, "Tags");
-                field_edge(ui, r);
-                up.tags.ui(ui, r, "dogs, beach, road trip");
-                ui.tip(r, "Words people search for, a comma between them (500 characters in all)");
-                y += step;
-                let r = form.label(ui, y, rh, "Category");
-                let names = CATEGORIES.map(|c| c.1);
-                let cur = CATEGORIES.iter().position(|c| c.0 == up.d.category).unwrap_or(0);
-                let sw = form::select_w(ui, names[cur], r.w);
-                if let Some(i) = form::select(ui, id("exp-cat"), Rect::new(r.x, r.y, sw, rh), &names, cur) {
-                    up.d.category = CATEGORIES[i].0;
-                }
-                y += step;
-                let names = LANGUAGES.map(|c| c.1);
-                for (label, wid, tip, v) in [("Language", "exp-lang", "The language of the title and description", &mut up.d.language), ("Spoken", "exp-lang2", "The language spoken in the video", &mut up.d.audio_language)] {
-                    let r = form.label(ui, y, rh, label);
-                    let cur = LANGUAGES.iter().position(|c| c.0 == *v).unwrap_or(0);
-                    let sr = Rect::new(r.x, r.y, form::select_w(ui, names[cur], r.w), rh);
-                    if let Some(i) = form::select(ui, id(wid), sr, &names, cur) {
-                        *v = LANGUAGES[i].0;
-                    }
-                    ui.tip(sr, tip);
-                    y += step;
-                }
+        y = head(ui, y, "Finding it (optional)");
+        let r = form.label(ui, y, rh, "Tags");
+        field_edge(ui, r);
+        up.tags.ui(ui, r, "dogs, beach, road trip");
+        ui.tip(r, "Words people search for, a comma between them (500 characters in all)");
+        y += step;
+        let r = form.label(ui, y, rh, "Category");
+        let names = CATEGORIES.map(|c| c.1);
+        let cur = CATEGORIES.iter().position(|c| c.0 == up.d.category).unwrap_or(0);
+        let sw = form::select_w(ui, names[cur], r.w);
+        if let Some(i) = form::select(ui, id("exp-cat"), Rect::new(r.x, r.y, sw, rh), &names, cur) {
+            up.d.category = CATEGORIES[i].0;
+        }
+        y += step;
+        let names = LANGUAGES.map(|c| c.1);
+        for (label, wid, tip, v) in [("Language", "exp-lang", "The language of the title and description", &mut up.d.language), ("Spoken", "exp-lang2", "The language spoken in the video", &mut up.d.audio_language)] {
+            let r = form.label(ui, y, rh, label);
+            let cur = LANGUAGES.iter().position(|c| c.0 == *v).unwrap_or(0);
+            let sr = Rect::new(r.x, r.y, form::select_w(ui, names[cur], r.w), rh);
+            if let Some(i) = form::select(ui, id(wid), sr, &names, cur) {
+                *v = LANGUAGES[i].0;
             }
-            1 => {
-                for (wid, label, tip, v) in [
-                    ("exp-synth", "Realistic altered or AI-made content", "YouTube asks for this when something looks real but isn't: a person made to say or do something, a changed event or place, a realistic scene that never happened", &mut up.d.synthetic),
-                    ("exp-paid", "Paid promotion", "Someone paid for, or gave something for, what is shown (sponsorship, product placement)", &mut up.d.paid_promotion),
-                ] {
-                    let r = Rect::new(x, y, w, rh);
-                    ui.checkbox(id(wid), r, label, v);
-                    ui.tip(r, tip);
-                    y += step;
-                }
-                let r = form.label(ui, y, rh, "Recorded");
-                let r = Rect::new(r.x, r.y, r.w.min(110 * s), rh);
-                field_edge(ui, r);
-                up.recorded.ui(ui, r, "2026-12-31");
-                ui.tip(r, "The day it was filmed, as year-month-day (may stay empty)");
-                y += step;
-            }
-            _ => {
-                let r = form.label(ui, y, rh, "Licence");
-                if let Some(left) = form::pair(ui, id("exp-lic"), r, "Standard", "Creative Commons", !up.d.creative_commons) {
-                    up.d.creative_commons = !left;
-                }
-                ui.tip(r, "Creative Commons lets others reuse the video if they name you; Standard doesn't");
-                y += step;
-                for (wid, label, tip, v) in [
-                    ("exp-embed", "May be shown on other websites", "Others can embed the video in their pages", &mut up.d.embeddable),
-                    ("exp-likes", "Show how many people like it", "The number of likes is shown to everyone", &mut up.d.show_likes),
-                    ("exp-notify", "Tell subscribers", "Your subscribers hear about it when it becomes public (never for Private or Unlisted)", &mut up.d.notify),
-                ] {
-                    let r = Rect::new(x, y, w, rh);
-                    ui.checkbox(id(wid), r, label, v);
-                    ui.tip(r, tip);
-                    y += step;
-                }
-            }
+            ui.tip(sr, tip);
+            y += step;
+        }
+        y = head(ui, y + 8 * s, "What's in it");
+        for (wid, label, tip, v) in [
+            ("exp-synth", "Realistic altered or AI-made content", "YouTube asks for this when something looks real but isn't: a person made to say or do something, a changed event or place, a realistic scene that never happened", &mut up.d.synthetic),
+            ("exp-paid", "Paid promotion", "Someone paid for, or gave something for, what is shown (sponsorship, product placement)", &mut up.d.paid_promotion),
+        ] {
+            let r = Rect::new(x, y, w, rh);
+            ui.checkbox(id(wid), r, label, v);
+            ui.tip(r, tip);
+            y += step;
+        }
+        let r = form.label(ui, y, rh, "Recorded");
+        let r = Rect::new(r.x, r.y, r.w.min(110 * s), rh);
+        field_edge(ui, r);
+        up.recorded.ui(ui, r, "2026-12-31");
+        ui.tip(r, "The day it was filmed, as year-month-day (may stay empty)");
+        y += step;
+        y = head(ui, y + 8 * s, "Options");
+        let r = form.label(ui, y, rh, "Licence");
+        if let Some(left) = form::pair(ui, id("exp-lic"), r, "Standard", "Creative Commons", !up.d.creative_commons) {
+            up.d.creative_commons = !left;
+        }
+        ui.tip(r, "Creative Commons lets others reuse the video if they name you; Standard doesn't");
+        y += step;
+        for (wid, label, tip, v) in [
+            ("exp-embed", "May be shown on other websites", "Others can embed the video in their pages", &mut up.d.embeddable),
+            ("exp-likes", "Show how many people like it", "The number of likes is shown to everyone", &mut up.d.show_likes),
+            ("exp-notify", "Tell subscribers", "Your subscribers hear about it when it becomes public (never for Private or Unlisted)", &mut up.d.notify),
+        ] {
+            let r = Rect::new(x, y, w, rh);
+            ui.checkbox(id(wid), r, label, v);
+            ui.tip(r, tip);
+            y += step;
         }
         // What YouTube asks every uploading program to show.
         y += 6 * s;
-        let th = ui.th;
         y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), "By uploading you agree to YouTube's Terms of Service and confirm the video is yours to share. Tiephoid sends the video and these details to YouTube, and nothing else.", th.text_faint) + 4 * s;
         let mut bx = x;
         for (wid, label, url) in [("exp-terms", "YouTube terms", TERMS), ("exp-privacy", "Google privacy", PRIVACY), ("exp-perms", "Permissions", PERMISSIONS)] {
@@ -757,8 +744,9 @@ impl ExportDialog {
         match what {
             "short" => self.set_kind(ed, Kind::Short),
             "later" => self.up.platform = 1,
-            "step2" => (self.up.step, self.up.d.visibility) = (1, Visibility::Scheduled),
-            "step3" => (self.up.step, self.up.finished) = (2, true),
+            "scheduled" => self.up.d.visibility = Visibility::Scheduled,
+            // (Scrolled down to the last fields.)
+            "bottom" => (self.scroll[0], self.up.finished) = ((20_000, 40_000), true),
             "sending" => {
                 let p = youtube::Progress::default();
                 p.sent.store(98_000_000, Ordering::Relaxed);

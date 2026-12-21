@@ -178,6 +178,9 @@ pub struct Tiephoid {
     /// The sound clock between its steps: (last reported position, when it
     /// changed, last position given out), all in played time.
     audio_smooth: Option<(f64, std::time::Instant, f64)>,
+    /// The position the sound last gave its transport (played time): when the
+    /// transport is somewhere else, it jumped (a loop, +10 s) and the sound follows.
+    audio_gave: Option<f64>,
     /// Name of the GPU renderer in use, if any.
     gpu_name: Option<String>,
     /// (program, source) playing state at the end of the previous frame.
@@ -278,6 +281,7 @@ impl Tiephoid {
             scrub_engine: None,
             audio_error_shown: false,
             audio_smooth: None,
+            audio_gave: None,
             gpu_name: None,
             was_playing: (false, false),
             last_dir: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
@@ -596,7 +600,7 @@ impl Tiephoid {
             Editor::step(tr, frames, fps, d);
         };
         let tool = |me: &mut Self, actions: &mut Vec<Action>, t: Tool| {
-            // (Pressed again: the tool's job at the playhead, back to Select.)
+            // (Pressed again: the tool's job at the playhead; it stays in hand.)
             let mut more = Vec::new();
             panels::pick_tool(&mut me.editor, t, &mut more);
             for a in more {
@@ -634,6 +638,7 @@ impl Tiephoid {
                 tr.position = if cmd == Cmd::GoStart { 0.0 } else { d };
             }
             Cmd::PrevEdge | Cmd::NextEdge | Cmd::PrevMarker | Cmd::NextMarker => {
+                self.timeline_worked();
                 let t = self.editor.program.position;
                 let to = match cmd {
                     Cmd::PrevEdge => self.editor.edge_near(t, false),
@@ -685,10 +690,7 @@ impl Tiephoid {
             Cmd::ToolCrop => tool(self, actions, Tool::Crop),
             Cmd::ToolMarker => tool(self, actions, Tool::Marker),
             // Shift+G picks the Marker tool too; with it in hand, a chapter at the playhead.
-            Cmd::ToolChapter if self.editor.tool == Tool::Marker => {
-                self.editor.tool = Tool::Select;
-                actions.push(Action::AddChapter);
-            }
+            Cmd::ToolChapter if self.editor.tool == Tool::Marker => actions.push(Action::AddChapter),
             Cmd::ToolChapter => tool(self, actions, Tool::Marker),
             Cmd::QuietTimes => actions.push(Action::OpenQuiet),
             Cmd::Transcribe => actions.push(Action::Transcribe),
@@ -884,7 +886,13 @@ impl Tiephoid {
     fn enforce_exclusive_playback(&mut self) {
         let dock = &self.dock;
         let visible = |p: PanelId| dock.find(p).map(|s| dock.field(s).active_panel() == Some(p)).unwrap_or(false);
-        let (pgm_vis, src_vis) = (visible(PanelId::TimelinePreview), visible(PanelId::MediaPreview));
+        let (mut pgm_vis, trk_vis) = (visible(PanelId::TimelinePreview), visible(PanelId::Tracking));
+        let on_trk = dock.field(dock.focus).active_panel() == Some(PanelId::Tracking);
+        // The timeline starts to play behind the Media Preview: its own preview comes in front.
+        if self.editor.program.playing && !self.was_playing.0 && !trk_vis && !pgm_vis {
+            pgm_vis = self.dock.preview_the_timeline();
+        }
+        let src_vis = self.dock.find(PanelId::MediaPreview).is_some_and(|s| self.dock.field(s).active_panel() == Some(PanelId::MediaPreview));
         let ed = &mut self.editor;
         // The transport that just started wins.
         if ed.program.playing && !self.was_playing.0 {
@@ -892,9 +900,18 @@ impl Tiephoid {
         } else if ed.source.playing && !self.was_playing.1 {
             ed.program.playing = false;
         }
-        if ed.program.playing && !pgm_vis {
+        if ed.program.playing && !pgm_vis && !trk_vis {
             ed.program.playing = false;
             self.status = "Playback stopped - Timeline Preview is not visible".into();
+        }
+        // Watched in Subject / tracking, it plays that panel's range. (With both
+        // in view: when the panel was the last one used.)
+        ed.play_window = if ed.program.playing && trk_vis && (on_trk || !pgm_vis) && ed.listen_stop.is_none() { ed.track_play_window() } else { None };
+        if let Some((a, z)) = ed.play_window {
+            if ed.cut_ranges().iter().any(|c| c.0 <= a + 1e-6 && c.1 >= z - 1e-6) {
+                ed.program.playing = false;
+                self.status = "Nothing to play: this range is flagged to be cut out. Open its flag on the timeline to play it".into();
+            }
         }
         if ed.source.playing && !src_vis {
             ed.source.playing = false;
@@ -1029,8 +1046,11 @@ impl Tiephoid {
             None => 0,
         };
         let keep = matches!((&self.engine, want), (Some((e, p)), Some(w)) if *p == w && e.signature == sig);
-        if !keep {
+        let at = if want == Some(true) { ed.to_play(ed.program.position) } else { ed.source.position };
+        let jumped = jumped(self.audio_gave.take(), at);
+        if !keep || jumped {
             self.engine = None; // stops and joins the previous engine
+            self.audio_smooth = None;
             if let Some(program) = want {
                 let (sources, pos) = if program {
                     // The engine plays the played version (closed flags left out).
@@ -1049,10 +1069,12 @@ impl Tiephoid {
             match e.position() {
                 Some(pos) => {
                     let pos = smooth_clock(&mut self.audio_smooth, pos);
+                    self.audio_gave = Some(pos);
                     let pos = if *program { ed.to_edit(pos) } else { pos };
                     let tr = if *program { &mut ed.program } else { &mut ed.source };
                     if tr.playing {
-                        tr.position = pos;
+                        // (Never shown past the stretch it is kept to: the next tick ends it there.)
+                        tr.position = ed.play_window.filter(|_| *program).map_or(pos, |w| pos.min(w.1 - 1e-3));
                     }
                 }
                 None => {
@@ -3071,6 +3093,11 @@ fn draw_field(ui: &mut Ui, dock: &mut Dock, ed: &mut Editor, slot: Place, fr: Re
     let content = Rect::new(fr.x, bar.bottom(), fr.w, fr.h - bar.h);
     if ui.hover(fr) && ui.inp.pressed.iter().any(|p| *p) {
         dock.focus = slot;
+    }
+    // Work on the timeline (a press on it, a file dropped on it).
+    let dropped = ui.inp.released[0] && ed.media_drag.as_ref().is_some_and(|d| d.active);
+    if field.active_panel() == Some(PanelId::Timeline) && ui.hover(content) && (dropped || ui.inp.pressed.iter().any(|p| *p)) && dock.preview_the_timeline() {
+        ed.source.playing = false;
     }
     if let Some(p) = field.active_panel() {
         ui.c.push_clip(content);
@@ -5819,6 +5846,11 @@ No credit needed".into(), credit: "Bells: Sam".into(), uses: "Anywhere, no end d
     }
 }
 
+/// Whether a transport at `at` was moved since the sound put it at `gave`.
+fn jumped(gave: Option<f64>, at: f64) -> bool {
+    gave.is_some_and(|g| (g - at).abs() > 2e-3)
+}
+
 /// The sound device's position moves in steps of a block (about 21 ms), and
 /// several at once after a hitch. Between steps the picture follows the wall
 /// clock (up to 40 ms past the last step), and it never goes back by less
@@ -5851,5 +5883,8 @@ mod clock_tests {
         assert!(c >= b, "{b} {c}");
         let d = super::smooth_clock(&mut st, 0.2);
         assert!((d - 0.2).abs() < 0.01, "{d}");
+        // A transport moved since the sound placed it (a loop, +10 s) takes the sound along.
+        assert!(super::jumped(Some(5.0), 2.0) && super::jumped(Some(5.0), 15.0));
+        assert!(!super::jumped(Some(5.0), 5.0) && !super::jumped(None, 2.0));
     }
 }

@@ -35,7 +35,17 @@ impl Tiephoid {
         }
     }
 
+    /// Something was done at the timeline's playhead: its preview is shown.
+    pub(super) fn timeline_worked(&mut self) {
+        if self.dock.preview_the_timeline() {
+            self.editor.source.playing = false;
+        }
+    }
+
     pub(super) fn apply(&mut self, a: Action) {
+        if matches!(a, Action::Split | Action::GoIn | Action::GoOut | Action::MarkIn | Action::MarkOut | Action::AddMarker | Action::AddChapter | Action::KeyframeHere | Action::HighlightAround) {
+            self.timeline_worked();
+        }
         match a {
             Action::NewProject => self.guard(Then::New),
             Action::CloseProject => self.guard(Then::CloseProject),

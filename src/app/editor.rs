@@ -78,11 +78,6 @@ impl Tool {
             Tool::Marker => "Click the timeline for a marker there\nShift+click for a YouTube chapter (type its name)\nThen G: a marker at the playhead · Shift+G: a chapter there",
         }
     }
-    /// Whether the tool goes back to Select once it has done its job (a cut,
-    /// a mark, a keyframe); the others stay picked for more of the same.
-    pub fn one_shot(self) -> bool {
-        matches!(self, Tool::Razor | Tool::Area | Tool::Suggest | Tool::Highlight | Tool::Shot | Tool::Keyframe)
-    }
     /// The default key (before Preferences are read; tests).
     pub fn key(self) -> char {
         match self {
@@ -1032,6 +1027,9 @@ pub struct Editor {
     next_id: u64,
     adopted_format: bool,
     last_tick: Option<Instant>,
+    /// The timeline plays only inside this stretch (Subject / tracking's
+    /// range, while that panel is what is watched).
+    pub play_window: Option<(f64, f64)>,
 }
 
 impl Default for Editor {
@@ -1268,6 +1266,7 @@ impl Default for Editor {
             next_id: 1,
             adopted_format: false,
             last_tick: None,
+            play_window: None,
         };
         // Video Main only (titles live on the Titles banner bar, not a V-track); audio Main, Ambiance.
         e.add_track(TrackKind::Video, "Main");
@@ -1366,7 +1365,9 @@ impl Editor {
         let now = Instant::now();
         let dt = self.last_tick.map(|t| (now - t).as_secs_f64()).unwrap_or(0.0).min(0.25);
         let any = self.program.playing || self.source.playing;
+        let first = self.last_tick.is_none();
         self.last_tick = if any { Some(now) } else { None };
+        let (window, frame) = (self.play_window, 1.0 / self.fps.max(1.0));
         let (dur, sdur) = (self.program_duration(), self.source_duration);
         // The program loops between In and Out (the whole edit without marks).
         let (lo, hi) = self.in_out();
@@ -1375,8 +1376,24 @@ impl Editor {
             if !tr.playing {
                 continue;
             }
+            // Kept to a stretch: started outside it (or at its end), it plays from the start.
+            let window = window.filter(|_| is_prog);
+            if let Some((a, z)) = window {
+                let far = z + tr.rate.abs().max(1.0) * 0.5;
+                if tr.rate > 0.0 && (tr.position < a - 1e-6 || tr.position > far || first && tr.position > z - 1.5 * frame) {
+                    tr.position = a;
+                } else if tr.rate < 0.0 && first && (tr.position <= a + 1e-6 || tr.position > z) {
+                    tr.position = z - 1e-3;
+                }
+            }
             if audio_clock != Some(is_prog) || tr.rate != 1.0 {
                 tr.position += dt * tr.rate;
+            }
+            if let Some((a, _)) = window.filter(|w| tr.rate < 0.0 && tr.position <= w.0) {
+                tr.position = a;
+                tr.playing = false;
+                tr.rate = 1.0;
+                continue;
             }
             if tr.rate < 0.0 {
                 // Backwards: closed flags are skipped the other way; it stops at the start.
@@ -1398,6 +1415,19 @@ impl Editor {
                     tr.position = b;
                 }
             }
+            if let Some((a, z)) = window {
+                if tr.position >= z - 1e-3 {
+                    if tr.looping {
+                        tr.position = a;
+                    } else {
+                        // (On its last frame, not on what comes after it.)
+                        tr.position = (z - frame).max(a);
+                        tr.playing = false;
+                        tr.rate = 1.0;
+                    }
+                }
+                continue;
+            }
             if is_prog && tr.looping && hi > lo && tr.position >= hi {
                 tr.position = lo;
                 continue;
@@ -1411,6 +1441,9 @@ impl Editor {
                     tr.rate = 1.0;
                 }
             }
+        }
+        if !self.program.playing && !self.source.playing {
+            self.last_tick = None; // (played again at once: that is a new start)
         }
         any
     }

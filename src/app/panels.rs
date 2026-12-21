@@ -1552,7 +1552,7 @@ pub(crate) fn tool_icon(t: Tool) -> Icon {
 }
 
 /// Picks a tool (its key, its tile, its button on the timeline bar). Picking the
-/// tool already in hand does its job at the playhead and goes back to Select:
+/// tool already in hand does its job at the playhead (Esc goes back to Select):
 /// Razor splits there, Highlight keeps 1 s each side, Speed adds a speed zone,
 /// Keyframe keys the clip there, Marker drops a marker there.
 pub(crate) fn pick_tool(ed: &mut Editor, t: Tool, out: &mut Vec<Action>) {
@@ -1566,14 +1566,12 @@ pub(crate) fn pick_tool(ed: &mut Editor, t: Tool, out: &mut Vec<Action>) {
             Tool::Marker => Some(Action::AddMarker),
             _ => None,
         };
-        if let Some(a) = again {
-            ed.tool = Tool::Select;
-            out.push(a);
-        }
+        out.extend(again);
         return;
     }
     ed.tool = t;
-    out.push(Action::Notify(format!("Tool: {}", t.name())));
+    let back = if t == Tool::Select { "" } else { " (Esc: back to Select)" };
+    out.push(Action::Notify(format!("Tool: {}{back}", t.name())));
 }
 
 /// The cursor for a tool (the arrow with its badge); none for Select.
