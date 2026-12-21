@@ -2,12 +2,13 @@
 
 What's in each version of Tiephoid, newest first. Each version's release notes are in [`changelogs/`](changelogs/).
 
-## Unreleased
+Version numbers read **major.feature.fix**: the first steps for a major change, the second for new features and
+content, the third for fixes to what is already out (1.1.0 is a feature version, 1.1.1 would fix it).
 
-- **Added:** upload to YouTube from the Export window (optional): link your channel, fill in the details, and one button makes the video and uploads it. It goes up as Private until you tick Details finished. Lost connections carry on where they stopped, and a failed upload can be sent again without making the video again.
-- **Added:** checks for YouTube before anything is made: a Short's shape and length (vertical or square, up to 3 minutes), long videos, black bars, small pictures.
+## [1.1.0]
+
 - **Changed:** the Export window plays the video as it will be written (without sound), and has two halves: Social uploading and Exporting. File name and folder come first.
-- **Added:** each platform has its own big button in its own colour under the video in the Export window, with a chain when it is linked and a broken chain when it isn't (YouTube works; TikTok, Instagram and Facebook come later). "Link my YouTube account" is at the top of Social uploading, and every field is in one list below it.
+- **Work in progress:** uploading straight from the Export window. Its place is there but switched off; expected 1 February 2027.
 - **Changed:** Razor, Cut area, Highlight, Social, Keyframe and Marker stay in hand after use; Esc goes back to Select.
 - **Changed:** working on the timeline brings the Timeline Preview in front of the Media Preview.
 - **Added:** Subject / tracking plays the timeline (Space, or its own play button) and keeps to its Range: a Social, an area, between two markers, or the clip.

@@ -33,6 +33,8 @@ pub(super) enum Stage {
 }
 
 pub(super) struct Upload {
+    /// Uploading can be used (`social::OPEN`).
+    open: bool,
     account: Arc<Account>,
     pub stage: Option<Stage>,
     /// The one picked, of `social::PLATFORMS`.
@@ -69,6 +71,7 @@ impl Upload {
             f
         };
         Upload {
+            open: social::OPEN,
             account: link::youtube(),
             stage: None,
             platform: 0,
@@ -136,6 +139,10 @@ impl Upload {
         matches!(self.stage, Some(Stage::Checking(..) | Stage::Making | Stage::Sending(..)))
     }
 
+    pub fn can_upload(&self) -> bool {
+        self.open
+    }
+
     fn send(&mut self, file: PathBuf) {
         let d = self.going();
         if let Some(p) = self.problems().into_iter().next() {
@@ -144,6 +151,21 @@ impl Upload {
         }
         let v = d.visibility;
         self.stage = Some(Stage::Sending(youtube::start(self.account.clone(), file.clone(), d), file, v));
+    }
+}
+
+/// ", about 3 min left" at `f` (0..1) after `secs`; empty while it is too soon to say.
+fn time_left(f: f64, secs: f64) -> String {
+    if f < 0.02 || f >= 1.0 || secs < 3.0 {
+        return String::new();
+    }
+    let left = secs / f - secs;
+    if left < 60.0 {
+        ", under a minute left".into()
+    } else if left < 90.0 * 60.0 {
+        format!(", about {:.0} min left", left / 60.0)
+    } else {
+        format!(", about {:.0} h left", left / 3600.0)
     }
 }
 
@@ -194,7 +216,8 @@ impl ExportDialog {
                     Err(_) if cancelled => {}
                     Err(e) => self.up.stage = Some(Stage::Failed(format!("The video couldn't be made: {e}"), None)),
                     Ok(_) => match facts_of(&file).and_then(|f| stop(&f, self.up.kind).map_or(Ok(()), Err)) {
-                        Err(why) => self.up.stage = Some(Stage::Failed(why, None)),
+                        // (Not sent, and sending it again wouldn't help; it isn't lost.)
+                        Err(why) => self.up.stage = Some(Stage::Failed(format!("{why} Nothing was uploaded; the video is kept on this PC: {}", file_name(&file)), None)),
                         Ok(()) => self.up.send(file),
                     },
                 }
@@ -217,12 +240,13 @@ impl ExportDialog {
             Stage::Checking(..) => Some((0.0, "Checking the link to YouTube...".into())),
             Stage::Making => {
                 let f = self.running.as_ref().map_or(0.0, |b| b.fraction());
-                Some((f, format!("Step 1 of 2: making the video, {:.0}%", f * 100.0)))
+                let left = self.running.as_ref().map_or(String::new(), |b| time_left(f, b.started.elapsed().as_secs_f64()));
+                Some((f, format!("Step 1 of 2: making the video, {:.0}%{left}", f * 100.0)))
             }
             Stage::Sending(p, ..) => {
                 let f = p.fraction() as f64;
                 let note = p.note.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                let what = if note.is_empty() { format!("Step 2 of 2: uploading, {:.0}% ({} of {})", f * 100.0, mb(p.sent.load(Ordering::Relaxed)), mb(p.total.load(Ordering::Relaxed))) } else { note };
+                let what = if note.is_empty() { format!("Step 2 of 2: uploading, {:.0}% ({} of {}){}", f * 100.0, mb(p.sent.load(Ordering::Relaxed)), mb(p.total.load(Ordering::Relaxed)), time_left(f, p.secs())) } else { note };
                 Some((f, what))
             }
             _ => None,
@@ -231,11 +255,16 @@ impl ExportDialog {
 
     /// "Details finished" stands at the left of the buttons (width; 0: not there).
     pub(super) fn finished_w(&self, ui: &Ui) -> i32 {
-        if matches!(self.up.stage, Some(Stage::Sent(..) | Stage::Sending(..))) {
+        if !self.up.open || self.exporting_alone() || matches!(self.up.stage, Some(Stage::Sent(..) | Stage::Sending(..))) {
             0
         } else {
             ui.measure("Details finished") + 28 * ui.s()
         }
+    }
+
+    /// An export that has nothing to do with an upload is running.
+    fn exporting_alone(&self) -> bool {
+        self.is_running() && !self.up.busy()
     }
 
     pub(super) fn cancel_upload(&mut self) {
@@ -284,6 +313,9 @@ impl ExportDialog {
     /// The Social half was opened: settings from before are kept if they suit it.
     pub(super) fn open_social(&mut self, ed: &Editor) {
         self.tab = Tab::Social;
+        if !self.up.open {
+            return;
+        }
         self.up.account.look();
         if !std::mem::take(&mut self.up.fresh) {
             return;
@@ -301,6 +333,9 @@ impl ExportDialog {
     /// The button: says what is missing, or gives the go to start it all.
     pub(super) fn press_upload(&mut self, ed: &Editor) -> Option<Go> {
         self.up.told.clear();
+        if !self.up.open {
+            return None;
+        }
         if self.running.is_some() {
             self.up.told.push("Wait for the export that is running.".into());
             return None;
@@ -321,6 +356,9 @@ impl ExportDialog {
     }
 
     pub(super) fn start_upload(&mut self, ed: &Editor) {
+        if !self.up.open {
+            return;
+        }
         self.wav = false;
         self.path.set_extension("mp4");
         self.path = free_variant(&self.path, &[]);
@@ -350,7 +388,10 @@ impl ExportDialog {
     pub(super) fn platforms(&mut self, ui: &mut Ui, ed: &Editor, area: Rect) {
         const ICONS: [Icon; 4] = [Icon::Play, Icon::Note, Icon::Camera, Icon::LetterF];
         let (th, s) = (ui.th, ui.s());
-        self.up.account.look();
+        let open = self.up.open;
+        if open {
+            self.up.account.look();
+        }
         let status = self.up.status();
         let ink = theme::PLATFORM_INK;
         let (n, gap) = (ICONS.len() as i32, 8 * s);
@@ -359,19 +400,25 @@ impl ExportDialog {
             // (Room for the edge around it.)
             let r = Rect::new(area.x, area.y + i as i32 * (h + gap), area.w, h).shrink(2 * s);
             let b = ui.behave(id_n("exp-plat", i), r);
-            let on = self.tab == Tab::Social && self.up.platform == i;
+            let on = open && self.tab == Tab::Social && self.up.platform == i;
             // (The picked one has a green edge; the others a faint one, which also
             // keeps the black one apart from a dark window.)
             let e = if on { 2 * s } else { s };
             ui.c.fill_round_rect(Rect::new(r.x - e, r.y - e, r.w + 2 * e, r.h + 2 * e), 9 * s, if on { th.accent } else { th.border });
-            let back = theme::PLATFORM_COLORS[i];
-            ui.c.fill_round_rect(r, 8 * s, if b.hovered { crate::gfx::mix(back, ink, 40) } else { back });
+            // (Paler while there is nothing to use yet.)
+            let back = if open { theme::PLATFORM_COLORS[i] } else { crate::gfx::mix(theme::PLATFORM_COLORS[i], th.button, 150) };
+            let ink = if open { ink } else { with_alpha(ink, 170) };
+            ui.c.fill_round_rect(r, 8 * s, if b.hovered && open { crate::gfx::mix(back, ink, 40) } else { back });
             // Icon and name on the left, the chain on the right.
             let k = (r.h * 3 / 5).clamp(20 * s, 32 * s);
             let ir = Rect::new(r.x + 14 * s, r.cy() - k / 2, k, k);
             ui.icon(ir, ICONS[i], ink);
             let big = if r.h >= 30 * s { 2 * s } else { s };
             ui.c.text(ir.right() + 12 * s, r.cy() - crate::gfx::font::line_height(big) / 2 + big / 2, name, big, ink);
+            if !open {
+                ui.tip(r, &format!("Uploading is work in progress: expected {}", social::EXPECTED));
+                continue;
+            }
             let linked = *works && matches!(status, Status::Linked(_));
             let cr = Rect::new(r.right() - 14 * s - k, r.cy() - k / 2, k, k);
             // (Fainter where uploading isn't built yet.)
@@ -396,7 +443,7 @@ impl ExportDialog {
         let rh = 24 * s;
         let status = self.up.status();
         let (text, col, button) = match &status {
-            Status::NotAvailable => ("Not possible in this copy yet: Tiephoid itself first has to be registered with Google. Its maker does that once; after that anyone can link their own channel here.".to_string(), th.caution_text, "Link my YouTube account"),
+            Status::NotAvailable => ("Linking isn't available in this copy of Tiephoid.".to_string(), th.caution_text, "Link my YouTube account"),
             Status::NotLinked => ("Google's sign-in page opens in your browser. Pick your own account there; Tiephoid never sees your password.".into(), th.text_dim, "Link my YouTube account"),
             Status::SigningIn => ("Sign in on the page that opened in your browser, then come back here.".into(), th.text, "Stop waiting"),
             Status::Working => ("One moment...".into(), th.text_dim, ""),
@@ -433,6 +480,13 @@ impl ExportDialog {
         let (th, s) = (ui.th, ui.s());
         let rh = 24 * s;
         let step = rh + 6 * s;
+        if !self.up.open {
+            y += 6 * s;
+            ui.c.text(x, y, "Work in progress", 2 * s, th.text);
+            y += font::line_height(2 * s) + 8 * s;
+            y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), &format!("Uploading straight from Tiephoid is still being worked on. Expected: {}.", social::EXPECTED), th.text) + 8 * s;
+            return y + ui.text_wrap(Rect::new(x, y, w, 6 * rh), "Until then, make your video in Exporting (it has presets for each platform) and upload the file yourself.", th.text_dim) + 6 * s;
+        }
         if self.upload_progress().is_some() {
             let more = match &self.up.stage {
                 Some(Stage::Sending(_, _, v)) => format!("\"{}\" is going up as {}. You can hide this window and go on editing. Changes to the details are made in YouTube Studio once it is there.", self.up.title.text.trim(), v.label()),
@@ -668,7 +722,16 @@ impl ExportDialog {
             right -= w + 8 * s;
             Rect::new(right + 8 * s, footer.bottom() - rh, w, rh)
         };
-        if self.up.platform != 0 && !self.up.busy() {
+        // An export of its own goes on: this half can only be put away, not closed.
+        if self.exporting_alone() {
+            let r = place(ui, "Hide");
+            if ui.button(id("exp-hide"), r, "Hide") || x_closed {
+                result = ExportUi::Hide;
+            }
+            ui.tip(r, "Go on editing; the status bar shows how far it is");
+            return (result, go);
+        }
+        if (self.up.platform != 0 || !self.up.open) && !self.up.busy() {
             let r = place(ui, "Close");
             if ui.button(id("exp-close"), r, "Close") {
                 result = ExportUi::Close;
@@ -709,7 +772,12 @@ impl ExportDialog {
                 match kept {
                     Some(f) if f.is_file() => {
                         self.up.told.clear();
-                        self.up.send(f);
+                        // (Unlinked, or the link ended, since: the finished video waits.)
+                        if matches!(self.up.status(), Status::Linked(_)) {
+                            self.up.send(f);
+                        } else {
+                            self.up.told.push("Link your YouTube channel again first, with the button above. The finished video is kept.".into());
+                        }
                     }
                     _ => {
                         self.up.stage = None;
@@ -744,6 +812,7 @@ impl ExportDialog {
 impl ExportDialog {
     /// Screenshots and the usability check: the Social half in one of its states.
     pub fn shot_social(&mut self, ed: &Editor, what: &str) {
+        self.up.open = what != "closed";
         self.open_social(ed);
         let me = Channel { id: "UC1".into(), name: "Weekend Trips".into() };
         self.up.status = Some(match what {
@@ -798,6 +867,32 @@ mod tests {
         // Finished details have to say whether it is for kids.
         d.up.finished = true;
         assert!(d.press_upload(&ed).is_none() && d.up.told[0].contains("kids"));
+    }
+
+    /// Work in progress: nothing of it can be started, and looking at it
+    /// leaves the export's settings as they were.
+    #[test]
+    fn switched_off_it_does_nothing() {
+        let (ed, mut d) = dialog(30.0);
+        // (Tests are built as the program is given out.)
+        assert!(!social::OPEN && !link::available() && !d.up.open);
+        let before = (d.size, d.fill, d.loudness, d.wav, d.path.clone());
+        d.shot_social(&ed, "closed");
+        assert!(d.tab == Tab::Social);
+        assert_eq!(before, (d.size, d.fill, d.loudness, d.wav, d.path.clone()));
+        assert!(d.press_upload(&ed).is_none());
+        d.start_upload(&ed);
+        assert!(!d.is_running() && d.up.stage.is_none() && d.up.told.is_empty());
+    }
+
+    #[test]
+    fn time_left_in_words() {
+        assert_eq!(time_left(0.01, 60.0), "");
+        assert_eq!(time_left(0.5, 2.0), "");
+        assert_eq!(time_left(0.5, 30.0), ", under a minute left");
+        assert_eq!(time_left(0.25, 60.0), ", about 3 min left");
+        assert_eq!(time_left(0.1, 3600.0), ", about 9 h left");
+        assert_eq!(time_left(1.0, 60.0), "");
     }
 
     #[test]

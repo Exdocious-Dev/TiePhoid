@@ -22,4 +22,9 @@ licence. You keep the copyright to your work.
 - **Before a pull request:** `cargo build --release` without warnings, and `cargo test --release` passing.
   Add a test for what you changed and one line to [CHANGELOG.md](CHANGELOG.md).
 
+## Version numbers
+
+**major.feature.fix**, one step at a time: the first number for a major change, the second for new features and content,
+the third for fixes to a version that is already out. The maintainer picks the level.
+
 Every pull request is reviewed by the maintainer before it goes in.

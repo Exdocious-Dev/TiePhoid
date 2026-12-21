@@ -755,7 +755,7 @@ impl ExportDialog {
         let (tabs, body) = body.take_top(28 * s);
         let half = (tabs.w - 6 * s) / 2;
         for (i, (tab, name, tip)) in [
-            (Tab::Social, "Social uploading", "Make the video and upload it to your channel in one go (you don't have to use this)"),
+            (Tab::Social, "Social uploading", if self.up.can_upload() { "Make the video and upload it to your channel in one go (you don't have to use this)" } else { "Work in progress" }),
             (Tab::Exporting, "Exporting", "Make a video or sound file on this PC"),
         ].into_iter().enumerate() {
             let r = Rect::new(if i == 0 { tabs.x } else { tabs.right() - half }, tabs.y, half, tabs.h);
@@ -895,7 +895,7 @@ impl ExportDialog {
     /// The bar by the buttons: how far the upload or export shown is (0..1, words).
     fn bottom_bar(&self) -> Option<(f64, String)> {
         self.upload_progress().or_else(|| {
-            let b = self.running.as_ref().filter(|_| self.tab == Tab::Exporting && self.done.is_none())?;
+            let b = self.running.as_ref().filter(|_| self.done.is_none())?;
             let f = b.fraction();
             let which = if b.total > 1 { format!("Export {} of {}: ", b.index, b.total) } else { "Making the file, ".into() };
             Some((f, format!("{which}{:.0}%", f * 100.0)))

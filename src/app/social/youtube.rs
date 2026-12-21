@@ -322,6 +322,8 @@ pub struct Progress {
     /// "Waiting for the connection..." and the like; empty while sending.
     pub note: Mutex<String>,
     pub result: Mutex<Option<Result<String, String>>>,
+    /// When the first piece went.
+    began: std::sync::OnceLock<std::time::Instant>,
 }
 
 impl Progress {
@@ -330,6 +332,10 @@ impl Progress {
     }
     fn stopped(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+    /// Seconds since the first piece went.
+    pub fn secs(&self) -> f64 {
+        self.began.get().map_or(0.0, |t| t.elapsed().as_secs_f64())
     }
     pub fn fraction(&self) -> f32 {
         (self.sent.load(Ordering::Relaxed) as f64 / self.total.load(Ordering::Relaxed).max(1) as f64) as f32
@@ -454,6 +460,7 @@ fn upload(net: Net, key: &dyn Fn(bool) -> Result<Secret, String>, file: &Path, d
         }
     };
     p.say("");
+    let _ = p.began.set(std::time::Instant::now());
     let give_up = |k: &Secret| {
         // (Best effort: an unfinished upload never becomes a video anyway.)
         let _ = net(&Request { method: "DELETE", host: HOST, path: &session, headers: vec![bearer(k)], body: &[] }, &mut |_| true);

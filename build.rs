@@ -32,6 +32,12 @@ fn main() {
 fn youtube_id() {
     println!("cargo:rerun-if-env-changed=TIEPHOID_YOUTUBE_ID");
     println!("cargo:rerun-if-env-changed=TIEPHOID_YOUTUBE_KEY");
+    println!("cargo:rerun-if-env-changed=TIEPHOID_UPLOADS");
+    // (Work in progress: without this no build has uploading, nor any id in it.)
+    if !std::env::var("TIEPHOID_UPLOADS").is_ok_and(|v| v == "1") {
+        return;
+    }
+    println!("cargo:rustc-env=TIEPHOID_UPLOADS_ON=1");
     if std::path::Path::new("local").is_dir() {
         println!("cargo:rerun-if-changed=local");
     }

@@ -101,7 +101,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 - Your own title categories · Quiet times profiles you name and keep  
 - Quiet times · cut areas · highlights · Finish · chapters for YouTube (a paste-ready CHAPTERS: list beside each export)  
 - Export MP4 (H.264 / HEVC / AV1) · own AAC + MP4 writer · platform presets · background queue  
-- The Export window plays the video as it will be written; optional upload straight to YouTube (Private until you say the details are finished), checked against YouTube's rules for videos and Shorts first  
+- The Export window plays the video as it will be written (uploading straight from it is work in progress, expected 1 February 2027)  
 
 ### Look and feel
 - Neon Dark / Neon Light in a flat, quiet style · dockable panels in sections · **Workspaces** · usable at every window size  
@@ -284,7 +284,7 @@ We applied to [SignPath Foundation](https://signpath.org), which signs open sour
 
 The downloads are built by GitHub Actions from the source code in this repository ([release.yml](.github/workflows/release.yml)), and each release is published by hand. Changes from anyone else are reviewed before they go in.
 
-**Privacy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Tiephoid has no accounts of its own, no telemetry and no update checks; its buttons that open a web page use your own browser, and shared Offices only use the folder or shared drive you choose. Uploading to YouTube is optional: only if you link a channel does Tiephoid talk to Google, to link it, read its name, and send the video and details you chose to upload. Google's [privacy policy](https://policies.google.com/privacy) and the [YouTube terms](https://www.youtube.com/t/terms) apply to that. Unlink in the Export window, or at [myaccount.google.com/permissions](https://myaccount.google.com/permissions).
+**Privacy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Tiephoid has no accounts of its own, no telemetry and no update checks; its buttons that open a web page use your own browser, and shared Offices only use the folder or shared drive you choose.
 
 ---
 
