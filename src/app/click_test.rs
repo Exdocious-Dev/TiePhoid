@@ -205,6 +205,7 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
         "export-social" => {
             for what in ["pick", "post", "post-tiktok", "post-ready", "none", "unlinked", "signing", "linked", "short", "scheduled", "bottom", "making", "sending", "sent", "failed", "later"] {
                 variants.push(Box::new(move |app: &mut Tiephoid| {
+                    app.prefs.socials = super::social::posts::example();
                     let mut d = ExportDialog::new(&app.editor, &app.prefs);
                     d.shot_social(&app.editor, what);
                     app.export_dialog = Some(d);
@@ -394,12 +395,13 @@ fn g_and_shift_g_markers_and_chapters() {
 }
 
 /// A marking tool stays in hand after its job, over and over, until Esc; the
-/// Razor cuts once and puts Select back in hand.
+/// Razor and Keyframe stay for clicks, and pressed twice do their job at the
+/// playhead and put Select back.
 #[test]
 fn tools_stay_in_hand_until_esc() {
     use super::editor::Tool;
     use super::prefs::Cmd;
-    for (tool, cmd) in [(Tool::Highlight, Cmd::ToolHighlight), (Tool::Keyframe, Cmd::ToolKeyframe), (Tool::Speed, Cmd::ToolSpeed)] {
+    for (tool, cmd) in [(Tool::Highlight, Cmd::ToolHighlight), (Tool::Speed, Cmd::ToolSpeed)] {
         let mut c = Canvas::new(W, H);
         let mut app = editor_app();
         app.editor.selected = app.editor.clips.iter().map(|c| c.id).collect();
@@ -425,14 +427,20 @@ fn tools_stay_in_hand_until_esc() {
         press(&mut app, &mut c, (lane.x + 60, y), 0);
         app.editor.clips.len() > n
     });
-    assert!(y.is_some(), "a clip to cut");
-    assert_eq!(app.editor.tool, Tool::Select, "one cut, then Select");
-    // S twice: a cut at the playhead, then Select too.
-    let mut acts = Vec::new();
-    app.run_command(Cmd::ToolRazor, &mut acts);
-    assert_eq!(app.editor.tool, Tool::Razor);
-    app.run_command(Cmd::ToolRazor, &mut acts);
-    assert_eq!((app.editor.tool, acts.len()), (Tool::Select, 1));
+    let y = y.expect("a clip to cut");
+    let n = app.editor.clips.len();
+    press(&mut app, &mut c, (lane.x + 120, y), 0);
+    assert!(app.editor.clips.len() > n, "the second cut needs no second pick");
+    assert_eq!(app.editor.tool, Tool::Razor, "clicks keep it in hand");
+    // S twice / D twice: the job at the playhead, then Select.
+    for (tool, cmd) in [(Tool::Razor, Cmd::ToolRazor), (Tool::Keyframe, Cmd::ToolKeyframe)] {
+        let mut acts = Vec::new();
+        app.editor.tool = Tool::Select;
+        app.run_command(cmd, &mut acts);
+        assert_eq!(app.editor.tool, tool);
+        app.run_command(cmd, &mut acts);
+        assert_eq!((app.editor.tool, acts.len()), (Tool::Select, 1), "{tool:?}");
+    }
 }
 
 /// The Crop tool: a corner dragged far past the preview keeps resizing; a move
@@ -960,4 +968,64 @@ fn preferences_cancel_goes_back_even_after_apply() {
             assert!(bw <= w && bh <= h && bw >= (w / 2).min(w - 20 * s) && bh >= (h / 2).min(h - 20 * s), "{s}x in {w}x{h}: {bw}x{bh}");
         }
     }
+}
+
+/// Preferences asks before Apply and OK, with what changes: Apply then stays
+/// open, OK (Save and close) closes; Back changes nothing.
+#[test]
+fn preferences_ask_before_apply_and_ok() {
+    use super::prefs_dialog::PrefsDialog;
+    let mut c = Canvas::new(W, H);
+    let mut app = editor_app();
+    let before = app.prefs.clone();
+    let mut d = PrefsDialog::new(&app.prefs);
+    d.draft.undo_steps += 5;
+    app.prefs_dialog = Some(d);
+    app.frame(&mut c);
+    let at = |app: &mut Tiephoid, c: &mut Canvas, name: &str| {
+        let r = widgets(app, c).into_iter().find(|w| w.0 == crate::ui::id(name)).unwrap_or_else(|| panic!("{name}")).1;
+        (r.cx(), r.cy())
+    };
+    let p = at(&mut app, &mut c, "pref-apply");
+    press(&mut app, &mut c, p, 0);
+    assert!(app.prefs_dialog.as_ref().is_some_and(|d| d.asking()), "Apply asks first");
+    assert!(app.prefs == before, "nothing applied yet");
+    let p = at(&mut app, &mut c, "pref-confirm-back");
+    press(&mut app, &mut c, p, 0);
+    assert!(app.prefs_dialog.as_ref().is_some_and(|d| !d.asking()) && app.prefs == before, "Back changes nothing");
+    let p = at(&mut app, &mut c, "pref-apply");
+    press(&mut app, &mut c, p, 0);
+    let p = at(&mut app, &mut c, "pref-confirm-yes");
+    press(&mut app, &mut c, p, 0);
+    assert!(app.prefs_dialog.as_ref().is_some_and(|d| !d.asking()), "Apply stays open");
+    assert_eq!(app.prefs.undo_steps, before.undo_steps + 5);
+    app.prefs_dialog.as_mut().unwrap().draft.undo_steps += 1;
+    app.frame(&mut c);
+    let p = at(&mut app, &mut c, "pref-ok");
+    press(&mut app, &mut c, p, 0);
+    assert!(app.prefs_dialog.as_ref().is_some_and(|d| d.asking()), "OK asks first");
+    let p = at(&mut app, &mut c, "pref-confirm-yes");
+    press(&mut app, &mut c, p, 0);
+    assert!(app.prefs_dialog.is_none(), "Save and close closes");
+    assert_eq!(app.prefs.undo_steps, before.undo_steps + 6);
+    let lines = super::prefs_dialog::change_lines(&before, &app.prefs);
+    assert!(lines.iter().any(|l| l.contains("undo") && l.contains(&(before.undo_steps + 6).to_string())), "{lines:?}");
+}
+
+/// Snapping reaches 16 px at first (saved settings at the old 8 px follow);
+/// the distance picked beside the magnet is kept.
+#[test]
+fn snap_distance_default_and_choice() {
+    use super::prefs::{Prefs, SNAP_DEFAULT};
+    assert_eq!((Prefs::default().snap_px, SNAP_DEFAULT), (16, 16));
+    assert_eq!(Prefs::from_text("keys.layout = 6\ntimeline.snap_px = 8\n").snap_px, 16);
+    assert_eq!(Prefs::from_text("keys.layout = 7\ntimeline.snap_px = 8\n").snap_px, 8);
+    assert_eq!(Prefs::from_text("keys.layout = 6\ntimeline.snap_px = 24\n").snap_px, 24);
+    let mut c = Canvas::new(W, H);
+    let mut app = editor_app();
+    app.frame(&mut c);
+    assert!(widgets(&mut app, &mut c).iter().any(|w| w.0 == crate::ui::id("tl-snap-px")), "the distance beside the magnet");
+    app.editor.view.snap_px = 32.0;
+    app.frame(&mut c);
+    assert_eq!(app.prefs.snap_px, 32);
 }

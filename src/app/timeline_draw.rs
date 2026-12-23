@@ -485,6 +485,21 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
             ed.snapping = !ed.snapping;
         }
         rx -= gap;
+        // How far snapping reaches, beside the magnet.
+        let dists = super::prefs::SNAP_CHOICES;
+        let labels: Vec<String> = dists.iter().map(|d| format!("{d} px")).collect();
+        let cur = dists.iter().position(|d| *d as f64 == ed.view.snap_px).unwrap_or(3);
+        let dw = crate::ui::form::select_w(ui, "64 px", 90 * s);
+        if rx - dw >= left_keep + bs {
+            rx -= dw;
+            let dr = Rect::new(rx, row.y, dw, bs);
+            let names: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
+            if let Some(k) = crate::ui::form::select(ui, id("tl-snap-px"), dr, &names, cur) {
+                ed.view.snap_px = dists[k] as f64;
+            }
+            ui.tip_named(dr, "Snap distance", "", "How close an edge comes before it snaps\n(kept for next time; also in Preferences > Timeline)");
+            rx -= gap;
+        }
     }
     let seq = format!("{}x{} @ {} fps", ed.width, ed.height, crate::media::fmt_fps(ed.fps));
     let sw = ui.measure(&seq);
@@ -1868,10 +1883,8 @@ Put the file back, or use Replace media."));
                     }
                     ui.c.pop_clip();
                     if pressed && ed.razor_at(cid, t) {
-                        // One cut, then the Select tool is back in hand.
-                        ed.tool = Tool::Select;
-                        ed.tool_alt = false;
-                        out.push(Action::Notify(format!("Split at {} (Select tool)", ed.timecode(t))));
+                        // (It stays in hand for the next cut; S twice cuts at the playhead and puts Select back.)
+                        out.push(Action::Notify(format!("Split at {}", ed.timecode(t))));
                     }
                 }
             }

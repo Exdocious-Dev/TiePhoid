@@ -1582,7 +1582,8 @@ pub(crate) fn tool_icon(t: Tool) -> Icon {
 /// Keyframe keys the clip there, Marker drops a marker there.
 /// With `alt` (Shift), the tool's Shift variant: Cut area's Suggest
 /// cut, Marker's Chapter (shown orange, kept until another tool or Select).
-/// The Razor cuts once and goes back to Select.
+/// Pressed again, the Razor and Keyframe tools do their job at the playhead
+/// and put Select back in hand (clicks keep them in hand).
 pub(crate) fn pick_tool_as(ed: &mut Editor, t: Tool, alt: bool, out: &mut Vec<Action>) {
     let (t, alt) = if t == Tool::Suggest { (Tool::Area, true) } else { (t, alt && t.has_alt()) };
     ed.area_new = None;
@@ -1595,7 +1596,11 @@ pub(crate) fn pick_tool_as(ed: &mut Editor, t: Tool, alt: bool, out: &mut Vec<Ac
             }
             Tool::Highlight => Some(Action::HighlightAround),
             Tool::Speed => Some(Action::Command(super::prefs::Cmd::SpeedZone)),
-            Tool::Keyframe => Some(Action::KeyframeHere),
+            Tool::Keyframe => {
+                ed.tool = Tool::Select;
+                ed.tool_alt = false;
+                Some(Action::KeyframeHere)
+            }
             Tool::Marker if alt => Some(Action::AddChapter),
             Tool::Marker => Some(Action::AddMarker),
             _ => None,
@@ -1612,7 +1617,8 @@ pub(crate) fn pick_tool_as(ed: &mut Editor, t: Tool, alt: bool, out: &mut Vec<Ac
     ed.tool_alt = alt;
     let back = match t {
         Tool::Select => "",
-        Tool::Razor => " (one cut, then back to Select)",
+        Tool::Razor => " (click to cut; S again: a cut at the playhead, then Select)",
+        Tool::Keyframe => " (click to key; D again: a key at the playhead, then Select)",
         _ => " (Esc: back to Select)",
     };
     out.push(Action::Notify(format!("Tool: {}{back}", ed.tool_name())));

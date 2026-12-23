@@ -84,6 +84,8 @@ pub struct PrefsDialog {
     pub proxies_cleared: bool,
     /// The Socials page's typing boxes.
     socials_page: super::prefs_socials::SocialsPage,
+    /// Apply (false) or OK (true) was pressed: asking first, with what changes.
+    confirm: Option<bool>,
 }
 
 /// The models folder as the Training page last read it.
@@ -101,6 +103,34 @@ pub fn changes(a: &Prefs, b: &Prefs) -> usize {
     let had: std::collections::HashSet<&str> = x.lines().collect();
     let now: std::collections::HashSet<&str> = y.lines().collect();
     y.lines().filter(|l| !had.contains(l)).count().max(x.lines().filter(|l| !now.contains(l)).count())
+}
+
+/// What changes between two settings, a line each ("Timeline › snap px: 16").
+pub fn change_lines(a: &Prefs, b: &Prefs) -> Vec<String> {
+    let (x, y) = (a.to_text(), b.to_text());
+    let had: std::collections::HashSet<&str> = x.lines().collect();
+    let now: std::collections::HashSet<&str> = y.lines().collect();
+    let nice = |l: &str| {
+        let (k, v) = l.split_once('=').map_or((l, ""), |(k, v)| (k.trim(), v.trim()));
+        let k: String = k.split('.').map(|p| p.replace('_', " ")).collect::<Vec<_>>().join(" › ");
+        let mut k = k;
+        if let Some(c) = k.get(..1) {
+            k = c.to_uppercase() + &k[1..];
+        }
+        (k, v.to_string())
+    };
+    let mut out: Vec<String> = y.lines().filter(|l| !had.contains(l)).map(|l| {
+        let (k, v) = nice(l);
+        format!("{k}: {}", if v.is_empty() { "(empty)".into() } else { v })
+    }).collect();
+    // Settings that went with nothing in their place (a removed link or description).
+    for l in x.lines().filter(|l| !now.contains(l)) {
+        let (k, v) = nice(l);
+        if !out.iter().any(|o| o.starts_with(&format!("{k}:"))) {
+            out.push(format!("{k}: {v} (taken away)"));
+        }
+    }
+    out
 }
 
 pub enum PrefsResult {
@@ -127,6 +157,11 @@ impl PrefsDialog {
         let w = (full.w / 2).max(need.0).min(full.w - 20 * s).max(1);
         let h = (full.h / 2).max(need.1).min(full.h - 20 * s).max(1);
         (w, h)
+    }
+
+    /// It is asking about Apply / OK (Esc answers Back, not Cancel).
+    pub fn asking(&self) -> bool {
+        self.confirm.is_some()
     }
 
     /// Cancel: the settings as they were when it opened, if Apply changed them since.
@@ -184,6 +219,7 @@ impl PrefsDialog {
             on_top: false,
             proxies_cleared: false,
             socials_page: Default::default(),
+            confirm: None,
         }
     }
 
@@ -200,6 +236,11 @@ impl PrefsDialog {
         };
         ui.popup_box_r(b, if self.detached { 0 } else { 8 * s }, !self.detached);
         ui.c.push_clip(b);
+        // While it asks about Apply / OK, the rest waits.
+        let blocked_was = ui.blocked;
+        if self.confirm.is_some() {
+            ui.blocked = true;
+        }
         let pad = 14 * s;
         let inner = b.shrink_xy(pad, pad);
         let (title, rest) = inner.take_top(font::line_height(2 * s) + 10 * s);
@@ -234,6 +275,13 @@ impl PrefsDialog {
 
         // Page body (scrolls).
         let body = Rect::new(body.x + 8 * s, body.y, body.w - 8 * s, body.h - 6 * s);
+        // Quiet & Effects: saving the settings as a profile stays in view at the bottom.
+        let (body, qbar) = if self.page == QUIET_PAGE {
+            let bh = 2 * rh + 14 * s;
+            (Rect::new(body.x, body.y, body.w, body.h - bh), Some(Rect::new(body.x, body.bottom() - bh, body.w, bh)))
+        } else {
+            (body, None)
+        };
         // Limited before drawing, so an over-scroll is never shown.
         let body = ui.vscroll(id("prefs-bar"), body, &mut self.scroll, self.content_h, 60 * s);
         ui.c.push_clip(body);
@@ -257,6 +305,9 @@ impl PrefsDialog {
         ui.c.pop_clip();
         // One scroll bar: the draggable one from vscroll above.
         self.scroll = self.scroll.clamp(0, (content_h - body.h).max(0));
+        if let Some(q) = qbar {
+            self.quiet_profile_bar(ui, q);
+        }
 
         // Footer.
         let bw = 96 * s;
@@ -284,11 +335,57 @@ impl PrefsDialog {
             self.page = 0;
             self.note = Some("Type your name (General): the offices folder is shared".into());
         } else if apply {
-            let n = changes(saved, &self.draft);
-            self.note = Some(format!("Applied and saved: {n} setting{} changed", if n == 1 { "" } else { "s" }));
-            result = PrefsResult::Apply(self.draft.clone());
+            self.confirm = Some(false);
+        } else if ok && dirty {
+            self.confirm = Some(true);
         } else if ok {
+            // Nothing changed: OK just closes.
             result = PrefsResult::Ok(self.draft.clone());
+        }
+        ui.blocked = blocked_was;
+        // Asking first: what changes, then Apply (stays open) / Save and close, or Back.
+        if let Some(close) = self.confirm {
+            let lines = change_lines(saved, &self.draft);
+            if lines.is_empty() && !close {
+                self.confirm = None;
+            } else {
+                let rh2 = ui.m.text_h() + 2 * s;
+                let shown = lines.len().min(10);
+                let more = lines.len() - shown;
+                let cw = (b.w - 80 * s).clamp(200 * s, 560 * s);
+                let ch = 44 * s + 2 * rh2 + (shown as i32 + i32::from(more > 0)) * rh2 + rh + 24 * s;
+                let cbox = b.center_sized(cw, ch.min(b.h - 20 * s));
+                ui.popup_box(cbox);
+                let inner = cbox.shrink_xy(14 * s, 12 * s);
+                let mut cy = inner.y;
+                let n = lines.len();
+                let head = if close { format!("Save {n} change{} and close?", if n == 1 { "" } else { "s" }) } else { format!("Apply {n} change{}?", if n == 1 { "" } else { "s" }) };
+                ui.text_left(Rect::new(inner.x, cy, inner.w, rh2), &head, th.text);
+                cy += rh2 + 6 * s;
+                for l in lines.iter().take(shown) {
+                    ui.text_left(Rect::new(inner.x + 8 * s, cy, inner.w - 8 * s, rh2), l, th.text_dim);
+                    cy += rh2;
+                }
+                if more > 0 {
+                    ui.text_left(Rect::new(inner.x + 8 * s, cy, inner.w - 8 * s, rh2), &format!("and {more} more"), th.text_faint);
+                }
+                let yes = if close { "Save and close" } else { "Apply" };
+                let yw = ui.measure(yes) + 30 * s;
+                let yr = Rect::new(inner.right() - yw, inner.bottom() - rh, yw, rh);
+                let nr = Rect::new(yr.x - 90 * s - 8 * s, yr.y, 90 * s, rh);
+                if ui.button(id("pref-confirm-back"), nr, "Back") || ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape) {
+                    self.confirm = None;
+                } else if ui.accent_button(id("pref-confirm-yes"), yr, yes) || ui.inp.keys.iter().any(|(k, _)| *k == Key::Enter) {
+                    self.confirm = None;
+                    if close {
+                        result = PrefsResult::Ok(self.draft.clone());
+                    } else {
+                        let n = changes(saved, &self.draft);
+                        self.note = Some(format!("Applied and saved: {n} setting{} changed", if n == 1 { "" } else { "s" }));
+                        result = PrefsResult::Apply(self.draft.clone());
+                    }
+                }
+            }
         }
         if dirty {
             if let Some(n) = &self.note {
@@ -444,7 +541,15 @@ impl PrefsDialog {
             "Where offices are kept. Empty: Documents\\Tiephoid\\Offices on this PC. A folder on a shared drive (e.g. \\\\server\\Videos\\Offices) lets a team work in the same offices from their own PCs; renaming and deleting episodes there still needs the office supervisor's pass phrase.",
             300 * s,
         );
-        self.offices_field.ui(ui, cr, "Documents\\Tiephoid\\Offices");
+        // The folder typed, or picked in a file window (Browse).
+        let bw = ui.measure("Browse...") + 20 * s;
+        let fr = Rect::new(cr.x, cr.y, cr.w - bw - 6 * s, cr.h);
+        self.offices_field.ui(ui, fr, "Documents\\Tiephoid\\Offices");
+        let br = Rect::new(fr.right() + 6 * s, cr.y, bw, cr.h);
+        if ui.button(id("p-offices-browse"), br, "Browse...") {
+            self.browse = Some(2);
+        }
+        ui.tip(br, "Pick the folder in a file window");
         self.draft.offices_dir = self.offices_field.text.trim().to_string();
         // Your name: needed when the folder is on another computer.
         let dir = self.draft.offices_dir.clone();
@@ -502,9 +607,11 @@ impl PrefsDialog {
             *y += 3 * ui.m.row_h + 4 * s;
         }
         toggle(ui, r, y, "Snapping on at start", "Moved, trimmed and dropped clips pull to clip edges, the playhead and markers.", "p-snap", &mut p.snap_default);
-        let dists = [4u8, 8, 12, 16, 24];
-        let mut i = dists.iter().position(|v| *v == p.snap_px).unwrap_or(1) as u8;
-        if choice(ui, r, y, "Snap distance", "How close (in pixels) an edge must come before it snaps.", "p-snappx", &["4 px", "8 px", "12 px", "16 px", "24 px"], &mut i) {
+        let dists = super::prefs::SNAP_CHOICES;
+        let labels: Vec<String> = dists.iter().map(|d| format!("{d} px")).collect();
+        let labels: Vec<&str> = labels.iter().map(|l| l.as_str()).collect();
+        let mut i = dists.iter().position(|v| *v == p.snap_px).unwrap_or(3) as u8;
+        if choice(ui, r, y, "Snap distance", "How close (in pixels) an edge must come before it snaps (also beside the magnet above the timeline).", "p-snappx", &labels, &mut i) {
             p.snap_px = dists[i as usize];
         }
         toggle(ui, r, y, "Follow playhead on at start", "Scroll the timeline to keep the playhead in view while playing.", "p-follow", &mut p.follow_default);
@@ -1058,7 +1165,14 @@ impl PrefsDialog {
     }
 
     /// A file picked in the editor's file window for the Training page.
+    /// A file or folder picked for it: 0 a recording, 1 its transcription
+    /// (Training), 2 the offices folder (General).
     pub fn picked_for_training(&mut self, which: u8, p: &std::path::Path) {
+        if which == 2 {
+            self.offices_field.set(&p.display().to_string());
+            self.draft.offices_dir = self.offices_field.text.trim().to_string();
+            return;
+        }
         let field = if which == 0 { &mut self.train_media } else { &mut self.train_srt };
         field.set(&p.display().to_string());
         // The transcription usually sits beside the recording with the same name.
@@ -1577,6 +1691,52 @@ impl PrefsDialog {
         self.set_page(QUIET_PAGE);
     }
 
+    /// Quiet & Effects: save the Quiet times settings as a profile of your own
+    /// (named; the same name replaces it), or delete yours; always in view.
+    fn quiet_profile_bar(&mut self, ui: &mut Ui, r: Rect) {
+        use super::quiet::QuietSettings;
+        let (th, s) = (ui.th, ui.s());
+        let rh = 24 * s;
+        ui.c.hline(r.x, r.right() - 10 * s, r.y + 2 * s, s.max(1), th.border);
+        let p = &self.draft;
+        let cur = QuietSettings { threshold_db: p.quiet_threshold, keep_around: p.quiet_keep, min_speech: p.quiet_min_speech, min_quiet: p.quiet_min_quiet };
+        let mine = super::quiet::user_profiles();
+        let y = r.y + 8 * s;
+        let label = "Save as profile";
+        let lw = ui.measure(label) + 12 * s;
+        ui.text_left(Rect::new(r.x, y, lw, rh), label, th.text);
+        let bw = 70 * s;
+        let del = mine.iter().find(|(_, q)| *q == cur).map(|(n, _)| n.clone());
+        let dw = if del.is_some() { 80 * s } else { 0 };
+        let fw = (r.w - 10 * s - lw - bw - dw - 12 * s).clamp(80 * s, 300 * s);
+        let fr = Rect::new(r.x + lw, y, fw, rh);
+        let ev = self.qprof_name.ui(ui, fr, "Its name");
+        ui.tip(fr, "Name these Quiet times settings to pick them again here and in Quiet times (the same name replaces it)");
+        let br = Rect::new(fr.right() + 6 * s, y, bw, rh);
+        if ui.button(id("p-qprof-save"), br, "Save") || ev.enter {
+            let name = self.qprof_name.text.trim().to_string();
+            self.qprof_note = Some(match super::quiet::save_profile(&name, cur) {
+                Ok(()) => {
+                    self.qprof_name.set("");
+                    format!("Saved \"{name}\": it's in the Profile list")
+                }
+                Err(e) => e,
+            });
+        }
+        if let Some(name) = del {
+            let dr = Rect::new(br.right() + 6 * s, y, dw, rh);
+            if ui.button(id("p-qprof-del"), dr, "Delete") {
+                self.qprof_note = Some(match super::quiet::delete_profile(&name) {
+                    Ok(()) => format!("Deleted \"{name}\""),
+                    Err(e) => e,
+                });
+            }
+            ui.tip(dr, &format!("Delete your profile \"{name}\" from the list (the settings stay as they are)"));
+        }
+        let note = self.qprof_note.clone().unwrap_or_else(|| "Your profile is offered in the Profile list at the top and in the Quiet times window.".into());
+        ui.text_left(Rect::new(r.x, y + rh + 2 * s, r.w - 10 * s, 18 * s), &note, if self.qprof_note.is_some() { th.text_dim } else { th.text_faint });
+    }
+
     fn page_quiet(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {
         use super::quiet::{profile_of, QuietSettings, PROFILES};
         heading(ui, r, y, "Quiet times");
@@ -1593,38 +1753,7 @@ impl PrefsDialog {
                 (p.quiet_threshold, p.quiet_keep, p.quiet_min_speech, p.quiet_min_quiet) = (q.threshold_db, q.keep_around, q.min_speech, q.min_quiet);
             }
         }
-        // Save these settings as a profile of your own (named; the same name replaces it).
-        {
-            let s = ui.s();
-            let cr = row_rects(ui, r, y, "Save as profile", "Name these settings to pick them again here and in Quiet times (the same name replaces it).", 280 * s);
-            let bw = 70 * s;
-            let fr = Rect::new(cr.x, cr.y, cr.w - bw - 6 * s, cr.h);
-            let ev = self.qprof_name.ui(ui, fr, "Its name");
-            let br = Rect::new(fr.right() + 6 * s, cr.y, bw, cr.h);
-            if ui.button(id("p-qprof-save"), br, "Save") || ev.enter {
-                let name = self.qprof_name.text.trim().to_string();
-                self.qprof_note = Some(match super::quiet::save_profile(&name, cur) {
-                    Ok(()) => {
-                        self.qprof_name.set("");
-                        format!("Saved \"{name}\": it's in the Profile list")
-                    }
-                    Err(e) => e,
-                });
-            }
-            if let Some((name, _)) = mine_at.and_then(|k| mine.get(k)) {
-                let dr = row_rects(ui, r, y, &format!("Your profile \"{name}\""), "Delete it from the list (the settings stay as they are).", 90 * s);
-                if ui.button(id("p-qprof-del"), dr, "Delete") {
-                    self.qprof_note = Some(match super::quiet::delete_profile(name) {
-                        Ok(()) => format!("Deleted \"{name}\""),
-                        Err(e) => e,
-                    });
-                }
-            }
-            if let Some(n) = &self.qprof_note {
-                ui.text_left(Rect::new(r.x + 4 * s, *y - 4 * s, r.w, 18 * s), n, ui.th.text_dim);
-                *y += 18 * s;
-            }
-        }
+        // (Saving them as a profile: the bar at the bottom, `quiet_profile_bar`.)
         let p = &mut self.draft;
         if let Some(v) = slider_row(ui, r, y, "Talking above", "Louder than this counts as talking (and 8 dB over the clip's own background).", "p-qthr", p.quiet_threshold, -60.0, -20.0, 1.0, "dB") {
             p.quiet_threshold = v;

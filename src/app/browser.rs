@@ -89,7 +89,7 @@ pub struct FileBrowser {
     pub for_library: Option<super::libstore::Scope>,
     /// Finding moved media files (the folder of the file picked is searched).
     pub for_relink: bool,
-    /// Picking a file for Preferences > Training (0 the recording, 1 its transcription).
+    /// Picking for Preferences (0 the recording, 1 its transcription, 2 the offices folder).
     pub for_training: Option<u8>,
 }
 
@@ -434,6 +434,7 @@ impl FileBrowser {
         let (title, rest) = inner.take_top(font::line_height(2 * s) + 8 * s);
         let title_txt = match self.mode {
             BrowseMode::Import => "Import Media",
+            BrowseMode::Open if self.save_ext == "folder" => "Pick a Folder",
             BrowseMode::Open if self.save_ext == "media" => "Pick a Recording",
             BrowseMode::Open if self.save_ext == "srt" && self.for_training.is_some() => "Pick its Transcription",
             BrowseMode::Open if self.save_ext == "srt" => "Import Captions",
@@ -512,6 +513,22 @@ impl FileBrowser {
                     result = BrowserResult::Import(files.clone());
                 }
                 ui.text_left(hint_r, "Files or whole folders  -  Ctrl+click for several  -  type to find", th.text_faint);
+            }
+            BrowseMode::Open if self.save_ext == "folder" => {
+                // The folder picked in the list, else the one open.
+                let picked = self.selected.iter().filter_map(|i| self.entries.get(*i)).find(|e| e.is_dir).map(|e| e.path.clone()).or_else(|| self.dir.clone());
+                let label = if picked.is_some() { "Use this folder" } else { "Pick a folder" };
+                let r = Rect::new(imp_r.right() - (ui.measure(label) + 24 * s).max(imp_r.w), imp_r.y, (ui.measure(label) + 24 * s).max(imp_r.w), imp_r.h);
+                if ui.accent_button(id("fb-import"), r, label) {
+                    if let Some(p) = picked.clone() {
+                        result = BrowserResult::Open(p);
+                    }
+                }
+                let hint = match &picked {
+                    Some(p) => format!("Uses {}  -  double-click a folder to go into it", p.display()),
+                    None => "Open a drive, then pick a folder".into(),
+                };
+                ui.text_left(Rect::new(hint_r.x, hint_r.y, (r.x - hint_r.x - 8 * s).max(0), hint_r.h), &hint, th.text_faint);
             }
             BrowseMode::Open => {
                 if ui.accent_button(id("fb-import"), imp_r, "Open") && files.len() == 1 {

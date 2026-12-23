@@ -7,7 +7,7 @@
 //! upload page, which a button then opens. Nothing goes online by itself.
 
 use super::*;
-use crate::app::social::{self, posts::Defaults, Facts, Kind, Level, PLATFORMS};
+use crate::app::social::{self, posts::{Defaults, Flipped}, Facts, Kind, Level, PLATFORMS};
 use crate::platform::secrets::open_browser;
 
 /// A platform's own upload page and what is chosen there.
@@ -50,6 +50,10 @@ pub(super) struct Post {
     pub text: TextField,
     /// The description as last filled in from the defaults (renewed while untouched).
     filled: String,
+    /// The description picked from Preferences > Socials (None: the platform's default).
+    pub desc: Option<usize>,
+    /// Links ticked in or out for this video against their default.
+    pub flipped: Flipped,
     pub tags: TextField,
     /// Vertical 9:16 (Short, Reel) instead of 16:9.
     pub tall: bool,
@@ -68,6 +72,8 @@ impl Post {
             title: field(title, 100),
             text: TextField { wrap: true, ..field("", 5000) },
             filled: String::new(),
+            desc: None,
+            flipped: Flipped::new(),
             tags: field("", 500),
             // (TikTok and Instagram are vertical.)
             tall: tall || p == 1 || p == 2,
@@ -101,6 +107,8 @@ pub(super) struct Handover {
     pub defaults: Defaults,
     /// Being made or made: each video file with the platforms it is for, and the post file.
     pub made: Option<Made>,
+    /// The project's office and episode (for {S#E#} and the other office codes).
+    office: Option<(crate::app::office::Office, crate::app::office::EpisodeInfo)>,
 }
 
 pub(super) struct Made {
@@ -115,17 +123,48 @@ pub(super) struct Made {
 impl Handover {
     pub fn new(ed: &Editor, defaults: Defaults, title: &str) -> Handover {
         let tall = ed.height > ed.width;
-        Handover { posts: (0..PLATFORMS.len()).map(|p| Post::new(p, title, tall)).collect(), defaults, made: None }
+        let office = ed.episode.as_ref().and_then(|ep| crate::app::office::load(&ep.office).map(|o| (o, ep.clone())));
+        Handover { posts: (0..PLATFORMS.len()).map(|p| Post::new(p, title, tall)).collect(), defaults, made: None, office }
+    }
+
+    /// Platform `p`'s description as its picks fill it in now.
+    fn wanted(&self, p: usize, chapters: &str) -> String {
+        let post = &self.posts[p];
+        let office = |code: &str| self.office.as_ref().and_then(|(o, ep)| crate::app::office::code(code, o, ep));
+        self.defaults.fill_from(post.desc, p, &post.title.text, chapters, &post.flipped, &office)
     }
 
     /// Each description from the defaults, codes filled in, unless the user
     /// changed it (or is typing in it).
     pub fn refresh(&mut self, chapters: &str) {
-        for (p, post) in self.posts.iter_mut().enumerate() {
-            let want = self.defaults.fill(p, &post.title.text, chapters);
+        for p in 0..self.posts.len() {
+            let want = self.wanted(p, chapters);
+            let post = &mut self.posts[p];
             if !post.text.focused && post.text.text == post.filled && want != post.filled {
                 post.text.set(&want);
                 post.filled = want;
+            }
+        }
+    }
+
+    /// Platform `p`'s description filled in again from the defaults, even if it was changed.
+    pub fn renew(&mut self, p: usize, chapters: &str) {
+        let want = self.wanted(p, chapters);
+        let post = &mut self.posts[p];
+        post.text.set(&want);
+        post.filled = want;
+    }
+
+    /// Preferences > Socials changed while the window is open: the new
+    /// defaults (descriptions nobody typed in follow them).
+    pub fn set_defaults(&mut self, d: &Defaults) {
+        if self.defaults != *d {
+            self.defaults = d.clone();
+            for post in &mut self.posts {
+                if post.desc.is_some_and(|i| i >= d.descriptions.len()) {
+                    post.desc = None;
+                }
+                post.flipped.clear();
             }
         }
     }
@@ -179,6 +218,11 @@ pub(super) fn post_text(h: &Handover, videos: &[(PathBuf, u8, (usize, usize))], 
 }
 
 impl ExportDialog {
+    /// Preferences > Socials as they are now (they may change while the window is open).
+    pub fn socials_defaults(&mut self, d: &Defaults) {
+        self.hand.set_defaults(d);
+    }
+
     /// The big platform buttons were put away: a page for one platform shows.
     pub(super) fn ducked(&self) -> bool {
         self.tab == Tab::Social && self.up.chosen
@@ -251,11 +295,73 @@ impl ExportDialog {
         ui.tip(r, if p == 1 || p == 2 { "Used for {Title} in the description and the file names" } else { "Up to 100 characters" });
         y += step;
         // The description from Preferences > Socials, codes filled in, renewed while nobody typed in it.
-        self.hand.refresh(&self.chapters(ed));
-        let post = &mut self.hand.posts[p];
+        let chapters = self.chapters(ed);
+        self.hand.refresh(&chapters);
         let label = if p == 0 || p == 3 { "Description" } else { "Caption" };
+        // Which of your descriptions, and filling it in again.
+        let choices = self.hand.defaults.description_choices(p);
         let r = form.label(ui, y, rh, label);
-        let r = Rect::new(r.x, r.y, r.w, 130 * s);
+        if choices.is_empty() {
+            ui.text_left(r, "Make your own in Options > Preferences > Socials", th.text_faint);
+        } else {
+            let names: Vec<&str> = choices.iter().map(|c| c.1.as_str()).collect();
+            let cur = self.hand.posts[p].desc.or_else(|| self.hand.defaults.default_description(p)).and_then(|i| choices.iter().position(|c| c.0 == i)).unwrap_or(0);
+            let rb = ui.measure("Refresh") + 24 * s;
+            let sr = Rect::new(r.x, r.y, (r.w - rb - 8 * s).min(260 * s), rh);
+            if let Some(k) = form::select(ui, id("exp-ho-desc"), sr, &names, cur) {
+                if k != cur {
+                    self.hand.posts[p].desc = Some(choices[k].0);
+                    self.hand.posts[p].flipped.clear();
+                    self.hand.renew(p, &chapters);
+                }
+            }
+            ui.tip(sr, "Which of your descriptions (Preferences > Socials) this video starts with");
+            let br = Rect::new(sr.right() + 8 * s, r.y, rb, rh);
+            if ui.button(id("exp-ho-renew"), br, "Refresh") {
+                self.hand.renew(p, &chapters);
+            }
+            ui.tip(br, "Fill it in again from Preferences > Socials as they are now (what you typed in it here goes)");
+        }
+        y += step;
+        // The links of the lists it uses: in or out for this video.
+        let template = self.hand.posts[p].desc.or_else(|| self.hand.defaults.default_description(p)).and_then(|i| self.hand.defaults.descriptions.get(i)).map(|d| d.text.clone()).unwrap_or_default();
+        let lists = self.hand.defaults.lists_in(&template);
+        if !lists.is_empty() {
+            let cx = form.x + form.label_w + form.gap;
+            let cw = x + w - cx;
+            let mut changed = false;
+            for (l, g) in lists {
+                let gr = self.hand.defaults.groups(l)[g].clone();
+                ui.text_left(Rect::new(cx, y, cw, 18 * s), &format!("{{{}}}", gr.code()), th.text_dim);
+                y += 20 * s;
+                let mut px = cx;
+                for (k, link) in gr.links.iter().enumerate().filter(|(_, k)| !k.url.trim().is_empty()) {
+                    let shown = link.url.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
+                    let bw = (ui.measure(shown) + 30 * s).min(cw);
+                    if px > cx && px + bw > cx + cw {
+                        px = cx;
+                        y += rh + 2 * s;
+                    }
+                    let mut v = self.hand.defaults.link_in(l, g, k, &self.hand.posts[p].flipped);
+                    let cr = Rect::new(px, y, bw, rh);
+                    if ui.checkbox(id_n("exp-ho-link", (l as usize) * 100_000 + g * 100 + k), cr, shown, &mut v) {
+                        let f = &mut self.hand.posts[p].flipped;
+                        if !f.remove(&(l, g, k)) {
+                            f.insert((l, g, k));
+                        }
+                        changed = true;
+                    }
+                    ui.tip(cr, if link.on { "In by default: untick to leave it out of this video" } else { "Optional: tick to add it to this video" });
+                    px += bw + 8 * s;
+                }
+                y += rh + 6 * s;
+            }
+            if changed {
+                self.hand.renew(p, &chapters);
+            }
+        }
+        let post = &mut self.hand.posts[p];
+        let r = Rect::new(form.x + form.label_w + form.gap, y, x + w - (form.x + form.label_w + form.gap), 130 * s);
         field_edge(ui, r);
         post.text.area(ui, r, "Set your own starting descriptions in Options > Preferences > Socials");
         ui.tip(r, if p == 0 { "Chapters on the timeline are added for YouTube. Your own starting text: Preferences > Socials." } else { "Your own starting text: Preferences > Socials" });
@@ -526,9 +632,12 @@ mod tests {
         assert!(t.contains("==== YouTube ====") && t.contains("==== TikTok ====") && !t.contains("==== Facebook"), "{t}");
         assert!(t.contains("Tags ---\nbeach, road trip") && t.contains("#beach #roadtrip"), "{t}");
         assert!(t.contains("https://www.tiktok.com/upload"), "{t}");
-        // Each gets only its own links.
-        let tiktok = &t[t.find("==== TikTok").unwrap()..t.find("==== Instagram").unwrap()];
-        assert!(!tiktok.contains("tiktok.com/@") && tiktok.contains("youtube.com/@"), "{tiktok}");
+        // The list's links that are in; an optional one only when ticked.
+        let yt = &t[t.find("==== YouTube").unwrap()..t.find("==== TikTok").unwrap()];
+        assert!(yt.contains("https://tiktok.com/@weekendtrips\nhttps://facebook.com/weekendtrips") && !yt.contains("kick.com"), "{yt}");
+        d.hand.posts[0].flipped.insert((social::posts::List::Socials, 0, 3));
+        d.hand.renew(0, "");
+        assert!(d.hand.posts[0].text.text.contains("https://kick.com/weekendtrips"));
     }
 
     /// The whole way: both videos made, then the post file beside them.

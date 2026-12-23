@@ -463,6 +463,12 @@ fn token(name: &str, o: &Office, ep: &EpisodeInfo, padded: bool, date: (i32, u32
     })
 }
 
+/// A code's value for this office and episode today (for descriptions:
+/// {S#E#}, {Season}, {Episode}, {Office}, {Date}, ...); None = not a code.
+pub fn code(name: &str, o: &Office, ep: &EpisodeInfo) -> Option<String> {
+    token(name, o, ep, false, today())
+}
+
 /// Local time of day now as (hour, minute).
 pub fn now_hm() -> (u32, u32) {
     let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);

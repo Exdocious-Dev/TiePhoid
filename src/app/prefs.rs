@@ -247,8 +247,13 @@ pub fn key_label(k: Key) -> String {
     key_name(k)
 }
 
+/// How close (pixels) an edge comes before it snaps, at first; the choices.
+pub const SNAP_DEFAULT: u8 = 16;
+pub const SNAP_CHOICES: [u8; 8] = [4, 8, 12, 16, 24, 32, 48, 64];
+
 /// The key layout these defaults are (saved as keys.layout).
-const KEY_LAYOUT: u32 = 6;
+/// (Layout 7, 2026-12-23: no key moved; the snap distance's old default 8 px became 16.)
+const KEY_LAYOUT: u32 = 7;
 /// Commands whose keys changed in layout 3 (besides every tool): saved keys
 /// from before go back to the new defaults once.
 const CHANGED_IN_LAYOUT_3: &[&str] = &["split", "add_marker", "quiet_times", "switch_subject", "transcribe", "finish"];
@@ -667,7 +672,7 @@ impl Default for Prefs {
             invert_scroll_v: false,
             scroll_speed: 1,
             snap_default: true,
-            snap_px: 8,
+            snap_px: SNAP_DEFAULT,
             hold_secs: 2.0,
             ramp_secs: 0.6,
             ramp_slow: 0.3,
@@ -853,7 +858,7 @@ impl Prefs {
         // layout 2 (2026-12-04, left-hand tools), layout 3 (2026-12-18, QWERT / ASDFG / 1234).
         let layout: u32 = text.lines().filter_map(|l| l.split_once('=')).find(|(k, _)| k.trim() == "keys.layout").and_then(|(_, v)| v.trim().parse().ok()).unwrap_or(1);
         let kept = |id: &str| {
-            layout >= KEY_LAYOUT
+            layout >= 6
                 || (layout == 5 && !CHANGED_IN_LAYOUT_6.contains(&id))
                 || (layout == 4 && !CHANGED_IN_LAYOUT_5.contains(&id) && !CHANGED_IN_LAYOUT_6.contains(&id))
                 || (layout == 3 && !CHANGED_IN_LAYOUT_4.contains(&id) && !CHANGED_IN_LAYOUT_5.contains(&id) && !CHANGED_IN_LAYOUT_6.contains(&id))
@@ -999,6 +1004,10 @@ impl Prefs {
                     }
                 }
             }
+        }
+        // The snap distance's default doubled (layout 7): a saved old default follows.
+        if layout < 7 && p.snap_px == 8 {
+            p.snap_px = SNAP_DEFAULT;
         }
         p
     }

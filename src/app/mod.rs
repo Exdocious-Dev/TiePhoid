@@ -1024,9 +1024,18 @@ impl Tiephoid {
         if let Some(m) = self.editor.poll_proxies() {
             self.status = m;
         }
-        // Preferences > Training asked for a file (the recording or its transcription).
+        // Preferences asked for a file (Training: the recording or its
+        // transcription) or a folder (General: the offices folder).
         if let Some(k) = self.prefs_dialog.as_mut().and_then(|d| d.browse.take()) {
-            let mut b = FileBrowser::open_with_ext(self.last_dir.clone(), if k == 0 { "media" } else { "srt" });
+            let start = match k {
+                2 => Some(std::path::PathBuf::from(&self.prefs_dialog.as_ref().map_or(String::new(), |d| d.draft.offices_dir.clone()))).filter(|p| p.is_dir()).or_else(office::root).unwrap_or_else(|| self.last_dir.clone()),
+                _ => self.last_dir.clone(),
+            };
+            let mut b = FileBrowser::open_with_ext(start, match k {
+                0 => "media",
+                1 => "srt",
+                _ => "folder",
+            });
             b.for_training = Some(k);
             self.browser = Some(b);
         }
@@ -1198,7 +1207,7 @@ impl Tiephoid {
             // window's keys work the editor.)
             if let Some(d) = self.prefs_dialog.as_ref().filter(|_| !self.pop_windows && self.browser.is_none()) {
                 // Keys belong to the window (it captures new shortcuts itself).
-                if k == Key::Escape && d.capture.is_none() {
+                if k == Key::Escape && d.capture.is_none() && !d.asking() {
                     self.cancel_prefs();
                 }
                 continue;
@@ -2240,13 +2249,17 @@ impl Tiephoid {
             }
             d.path = p;
         }
+        if let Some(d) = self.export_dialog.as_mut() {
+            d.socials_defaults(&self.prefs.socials);
+        }
         if let Some(d) = self.export_dialog.as_ref() {
             self.editor.cap_burn = d.burn;
             d.apply_sound(&mut self.editor);
         }
-        if self.pop_windows && (self.export_dialog.is_some() || self.prefs_dialog.is_some()) && self.browser.is_none() {
-            // In their own windows: the editor stays dimmed and waits for them. (Not while a
-            // file is picked for them: the file window is drawn here already, with its own dimming.)
+        if self.pop_windows && self.export_dialog.is_some() && self.browser.is_none() {
+            // Export in its own window: the editor stays dimmed and waits for it. (Not while a
+            // file is picked for it: the file window is drawn here already, with its own dimming.)
+            // Preferences dims nothing: the player stays in view behind it.
             ui.c.fill_rect(full, with_alpha(0, 110));
         }
         let (mut hide_export, mut show_export) = (false, false);
@@ -3730,6 +3743,11 @@ impl App for Tiephoid {
         if passes == 1 {
             self.input.end_frame();
         }
+        // The snap distance picked above the timeline is kept for next time.
+        if self.editor.view.snap_px.round() as u8 != self.prefs.snap_px {
+            self.prefs.snap_px = self.editor.view.snap_px.round() as u8;
+            self.save_prefs();
+        }
         out
     }
 
@@ -3815,7 +3833,7 @@ impl App for Tiephoid {
         if esc && id == POP_EXPORT && self.browser.is_none() && self.export_dialog.as_ref().is_some_and(|d| d.esc_closes()) {
             self.export_dialog = None;
         }
-        if esc && id == POP_PREFS && self.prefs_dialog.as_ref().is_some_and(|d| d.capture.is_none()) {
+        if esc && id == POP_PREFS && self.prefs_dialog.as_ref().is_some_and(|d| d.capture.is_none() && !d.asking()) {
             self.cancel_prefs();
         }
         st.cursor = Cursor::Arrow;
@@ -4107,6 +4125,8 @@ mod tests {
         }
         // TIEPHOID_SHOT_SOCIAL=<state>: the Export window's Social half (see `shot_social`).
         if let Ok(what) = std::env::var("TIEPHOID_SHOT_SOCIAL") {
+            // (The window follows Preferences > Socials: the example goes there.)
+            app.prefs.socials = social::posts::example();
             let mut d = ExportDialog::new(&app.editor, &app.prefs);
             d.shot_social(&app.editor, &what);
             app.export_dialog = Some(d);
