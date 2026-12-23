@@ -102,11 +102,17 @@ pub(super) enum Modal {
     About,
 }
 
+/// The least room (in 1x pixels) the whole interface needs: a bigger scale is
+/// only used while the window has this much room at it.
+pub(crate) const MIN_UI: (i32, i32) = (1100, 640);
+
 pub struct Tiephoid {
     input: Input,
     ui: UiState,
     dpi_scale: f32,
     scale: i32,
+    /// The largest scale the window holds the whole interface at (see `MIN_UI`).
+    fit_scale: i32,
     auto_scale: bool,
     dock: Dock,
     menu: MenuState,
@@ -247,6 +253,7 @@ impl Tiephoid {
             ui: UiState::default(),
             dpi_scale: 1.0,
             scale: 1,
+            fit_scale: 4,
             auto_scale: true,
             // The layout last used (not in tests: they start from the default).
             dock: if cfg!(test) { Dock::default() } else { dock::last_layout().unwrap_or_default() },
@@ -574,6 +581,31 @@ impl Tiephoid {
         save_prefs_into(&self.prefs, &mut self.status);
     }
 
+    /// The scale drawn at: the one chosen, or smaller while the window is too
+    /// small to hold the interface at it.
+    fn ui_scale(&self) -> i32 {
+        self.scale.min(self.fit_scale).max(1)
+    }
+
+    /// The largest scale at which a `w` x `h` window still holds `MIN_UI`.
+    fn scale_that_fits(w: i32, h: i32) -> i32 {
+        (1..=4).rev().find(|k| w >= MIN_UI.0 * k && h >= MIN_UI.1 * k).unwrap_or(1)
+    }
+
+    /// Preferences closed without OK (Cancel, Esc, its X): the settings as
+    /// they were when it opened, even if Apply changed them since.
+    fn cancel_prefs(&mut self) {
+        let Some(d) = self.prefs_dialog.take() else { return };
+        if let Some(p) = d.reverted(&self.prefs) {
+            self.prefs = p;
+            self.apply_prefs(false);
+            self.status = match self.prefs.save() {
+                Ok(_) => "Preferences back as they were when opened".into(),
+                Err(e) => format!("Preferences back as they were, but could not be saved: {e}"),
+            };
+        }
+    }
+
     fn remember_scale(&mut self) {
         self.prefs.ui_scale = if self.auto_scale { 0 } else { self.scale.clamp(1, 4) as u8 };
         self.save_prefs();
@@ -592,8 +624,8 @@ impl Tiephoid {
 
     /// Timeline zoom by `f` keeping the middle of the view in place.
     fn zoom_by(&mut self, f: f64) {
+        let s = self.ui_scale() as f64;
         let ed = &mut self.editor;
-        let s = self.scale.max(1) as f64;
         let w = ed.lanes_w.max(1) as f64;
         let mid = ed.scroll + w / 2.0 / (ed.zoom * s);
         ed.zoom = (ed.zoom * f).clamp(0.5, 4000.0);
@@ -601,23 +633,27 @@ impl Tiephoid {
     }
 
     /// Run a keyboard command (from the key map).
+    /// A tool's key (with `alt`, its Shift variant's); pressed again, the
+    /// tool's job at the playhead.
+    fn pick_tool_key(&mut self, actions: &mut Vec<Action>, t: Tool, alt: bool) {
+        let mut more = Vec::new();
+        panels::pick_tool_as(&mut self.editor, t, alt, &mut more);
+        for a in more {
+            match a {
+                Action::Notify(m) => self.status = m,
+                a => actions.push(a),
+            }
+        }
+    }
+
     fn run_command(&mut self, cmd: Cmd, actions: &mut Vec<Action>) {
         let fps = self.editor.fps;
         let step = |me: &mut Self, frames: f64| {
             let (tr, d) = me.transport();
             Editor::step(tr, frames, fps, d);
         };
-        let tool = |me: &mut Self, actions: &mut Vec<Action>, t: Tool| {
-            // (Pressed again: the tool's job at the playhead; it stays in hand.)
-            let mut more = Vec::new();
-            panels::pick_tool(&mut me.editor, t, &mut more);
-            for a in more {
-                match a {
-                    Action::Notify(m) => me.status = m,
-                    a => actions.push(a),
-                }
-            }
-        };
+        let tool = |me: &mut Self, actions: &mut Vec<Action>, t: Tool| me.pick_tool_key(actions, t, false);
+        let tool_alt = |me: &mut Self, actions: &mut Vec<Action>, t: Tool| me.pick_tool_key(actions, t, true);
         match cmd {
             Cmd::PlayPause => {
                 let (tr, d) = self.transport();
@@ -680,7 +716,7 @@ impl Tiephoid {
             Cmd::AddChapter => actions.push(Action::AddChapter),
             Cmd::ToolSelect => tool(self, actions, Tool::Select),
             Cmd::ToolRazor => tool(self, actions, Tool::Razor),
-            // (The Ripple trim and Suggest tools are gone: Alt+drag ripples, Ctrl+Cut area suggests.)
+            // (The Ripple trim tool is gone: Alt+drag ripples. Suggest cut is Cut area's Shift variant.)
             Cmd::ToolRipple => tool(self, actions, Tool::Select),
             Cmd::ToolSlip => tool(self, actions, Tool::Slip),
             Cmd::ToolDuck => tool(self, actions, Tool::Duck),
@@ -692,14 +728,13 @@ impl Tiephoid {
                 self.editor.fullscreen = if self.editor.fullscreen.is_some() { None } else { Some(!src) };
             }
             Cmd::ToolArea => tool(self, actions, Tool::Area),
-            Cmd::ToolSuggest => tool(self, actions, Tool::Area),
+            Cmd::ToolSuggest => tool_alt(self, actions, Tool::Area),
             Cmd::ToolSpeed => tool(self, actions, Tool::Speed),
             Cmd::ToolKeyframe => tool(self, actions, Tool::Keyframe),
             Cmd::ToolCrop => tool(self, actions, Tool::Crop),
             Cmd::ToolMarker => tool(self, actions, Tool::Marker),
-            // Shift+G picks the Marker tool too; with it in hand, a chapter at the playhead.
-            Cmd::ToolChapter if self.editor.tool == Tool::Marker => actions.push(Action::AddChapter),
-            Cmd::ToolChapter => tool(self, actions, Tool::Marker),
+            // Shift+G: the Marker tool's Chapter variant; pressed again, a chapter at the playhead.
+            Cmd::ToolChapter => tool_alt(self, actions, Tool::Marker),
             Cmd::QuietTimes => actions.push(Action::OpenQuiet),
             Cmd::Transcribe => actions.push(Action::Transcribe),
             Cmd::Finish => actions.push(Action::Finish),
@@ -772,10 +807,11 @@ impl Tiephoid {
             Cmd::ZoomIn => self.zoom_by(1.5),
             Cmd::ZoomOut => self.zoom_by(1.0 / 1.5),
             Cmd::ZoomFit => {
+                let ui_s = self.ui_scale();
                 let ed = &mut self.editor;
                 // (In view time: the timeline is stretched where speed zones play.)
                 let end = ed.time_warp().d(ed.content_end()).max(1.0);
-                ed.zoom = (ed.lanes_w.max(1) as f64 / (end * 1.03) / self.scale.max(1) as f64).clamp(0.5, 4000.0);
+                ed.zoom = (ed.lanes_w.max(1) as f64 / (end * 1.03) / ui_s as f64).clamp(0.5, 4000.0);
                 ed.scroll = 0.0;
             }
             Cmd::ToggleSnapping => actions.push(Action::ToggleSnapping),
@@ -788,8 +824,8 @@ impl Tiephoid {
             Cmd::Export => actions.push(Action::Export),
             Cmd::Preferences => actions.push(Action::Preferences),
             Cmd::Quit => actions.push(Action::Exit),
-            Cmd::ScaleUp => actions.push(Action::SetScale(self.scale + 1)),
-            Cmd::ScaleDown => actions.push(Action::SetScale(self.scale - 1)),
+            Cmd::ScaleUp => actions.push(Action::SetScale(self.ui_scale() + 1)),
+            Cmd::ScaleDown => actions.push(Action::SetScale(self.ui_scale() - 1)),
             Cmd::About => actions.push(Action::About),
             Cmd::Shortcuts => actions.push(Action::Shortcuts),
         }
@@ -1163,7 +1199,7 @@ impl Tiephoid {
             if let Some(d) = self.prefs_dialog.as_ref().filter(|_| !self.pop_windows && self.browser.is_none()) {
                 // Keys belong to the window (it captures new shortcuts itself).
                 if k == Key::Escape && d.capture.is_none() {
-                    self.prefs_dialog = None;
+                    self.cancel_prefs();
                 }
                 continue;
             }
@@ -1218,6 +1254,7 @@ impl Tiephoid {
             // Esc always puts the Select tool back in hand (besides closing what it closes).
             if k == Key::Escape && self.editor.tool != Tool::Select {
                 self.editor.tool = Tool::Select;
+                self.editor.tool_alt = false;
                 self.editor.area_new = None;
                 self.status = "Select tool".into();
             }
@@ -1303,7 +1340,8 @@ impl Tiephoid {
     fn run_fullscreen(&mut self, canvas: &mut Canvas, program: bool, actions: Vec<Action>) -> FrameOutput {
         self.sync_fullscreen();
         let th = crate::ui::theme::current();
-        let m = Metrics::new(self.scale);
+        self.fit_scale = Self::scale_that_fits(canvas.width(), canvas.height());
+        let m = Metrics::new(self.ui_scale());
         let s = m.s;
         canvas.clear(0);
         let full = canvas.bounds();
@@ -1347,7 +1385,8 @@ impl Tiephoid {
 
     fn run(&mut self, canvas: &mut Canvas) -> FrameOutput {
         let th = crate::ui::theme::current();
-        let m = Metrics::new(self.scale);
+        self.fit_scale = Self::scale_that_fits(canvas.width(), canvas.height());
+        let m = Metrics::new(self.ui_scale());
         let s = m.s;
         canvas.clear(th.app_bg);
         self.ui.cursor = Cursor::Arrow;
@@ -1487,9 +1526,15 @@ impl Tiephoid {
             self.home = None;
         }
         // --- fields ------------------------------------------------------------
+        // (The Crop tool's handles first: they may be over another panel.)
+        panels::crop_claim(&mut ui, &mut self.editor);
+        self.editor.crop_hit = None;
         for &(place, fr) in lay.fields.iter().filter(|_| self.home.is_none()) {
             any = true;
             draw_field(&mut ui, &mut self.dock, &mut self.editor, place, fr, &mut actions);
+        }
+        if self.home.is_none() {
+            panels::crop_draw(&mut ui, &self.editor);
         }
         if !any {
             let r = ws;
@@ -1849,12 +1894,12 @@ impl Tiephoid {
             let inner = strip.shrink_xy(10 * s, 0);
             let info = format!(
                 "{}   |   {}x{} @ {} fps   |   {}   |   UI {}x",
-                self.editor.tool.name(),
+                self.editor.tool_name(),
                 self.editor.width,
                 self.editor.height,
                 crate::media::fmt_fps(self.editor.fps),
                 if self.gpu_name.is_some() { "GPU" } else { "CPU render" },
-                self.scale
+                self.scale.min(self.fit_scale).max(1)
             );
             // A background export's bar sits at the right: the text moves left of it.
             let inner = if self.export_bg.is_some() { Rect::new(inner.x, inner.y, (inner.w - 264 * s).max(0), inner.h) } else { inner };
@@ -2224,7 +2269,7 @@ impl Tiephoid {
                 PrefsResult::None => {}
                 PrefsResult::Apply(p) => actions.push(Action::ApplyPrefs(Box::new(p), false)),
                 PrefsResult::Ok(p) => actions.push(Action::ApplyPrefs(Box::new(p), true)),
-                PrefsResult::Cancel => self.prefs_dialog = None,
+                PrefsResult::Cancel => actions.push(Action::CancelPrefs),
             }
         }
         let mut list_res = ListResult::None;
@@ -2792,7 +2837,7 @@ impl Tiephoid {
         // (Away while a file is picked for it.)
         if let Some(d) = self.prefs_dialog.as_mut().filter(|_| self.browser.is_none()) {
             d.detached = true;
-            let sz = PrefsDialog::popup_size(s);
+            let sz = PrefsDialog::popup_size(s, full);
             v.push(spec(POP_PREFS, "Preferences", full.cx() - sz.0 / 2, full.cy() - sz.1 / 2, sz, d.on_top));
         }
         if let Some(d) = self.export_dialog.as_mut().filter(|_| self.browser.is_none()) {
@@ -3720,7 +3765,7 @@ impl App for Tiephoid {
             match id {
                 POP_CC => self.cc_win = None,
                 POP_QUIET => self.quiet_win = None,
-                POP_PREFS => self.prefs_dialog = None,
+                POP_PREFS => self.cancel_prefs(),
                 POP_EXPORT if self.export_dialog.as_ref().is_some_and(|d| d.is_running()) => self.hide_export(),
                 POP_EXPORT => self.export_dialog = None,
                 POP_DESIGNER => self.designer = None,
@@ -3762,7 +3807,7 @@ impl App for Tiephoid {
 
     fn popup_frame(&mut self, id: u64, canvas: &mut Canvas) -> Cursor {
         let th = crate::ui::theme::current();
-        let m = Metrics::new(self.scale);
+        let m = Metrics::new(self.ui_scale());
         canvas.clear(th.menu_bg);
         let (mut inp, mut st) = self.popup_io.remove(&id).unwrap_or_default();
         // Esc closes the window (or first its open list / the box being typed in).
@@ -3771,7 +3816,7 @@ impl App for Tiephoid {
             self.export_dialog = None;
         }
         if esc && id == POP_PREFS && self.prefs_dialog.as_ref().is_some_and(|d| d.capture.is_none()) {
-            self.prefs_dialog = None;
+            self.cancel_prefs();
         }
         st.cursor = Cursor::Arrow;
         st.caret_shown = false;
@@ -3824,7 +3869,7 @@ impl App for Tiephoid {
                             PrefsResult::None => {}
                             PrefsResult::Apply(p) => actions.push(Action::ApplyPrefs(Box::new(p), false)),
                             PrefsResult::Ok(p) => actions.push(Action::ApplyPrefs(Box::new(p), true)),
-                            PrefsResult::Cancel => self.prefs_dialog = None,
+                            PrefsResult::Cancel => actions.push(Action::CancelPrefs),
                         }
                         ui.blocked = false;
                     }
@@ -5751,6 +5796,20 @@ mod tests {
                         d.category = c.into();
                         let _ = crate::app::design::save_preset(&d, n);
                     }
+                }
+            }
+            // TIEPHOID_SHOT_TOOL=suggest|chapter|crop: that tool in hand (the Shift
+            // variants orange on the bar; Crop with a clip selected).
+            if let Ok(t) = std::env::var("TIEPHOID_SHOT_TOOL") {
+                let (tool, alt) = match t.as_str() {
+                    "suggest" => (Tool::Area, true),
+                    "chapter" => (Tool::Marker, true),
+                    _ => (Tool::Crop, false),
+                };
+                app.editor.tool = tool;
+                app.editor.tool_alt = alt;
+                if tool == Tool::Crop {
+                    app.editor.selected = app.editor.clips.iter().filter(|c| c.kind == editor::TrackKind::Video).map(|c| c.id).take(1).collect();
                 }
             }
             // TIEPHOID_SHOT_AUTOTR=1: the Transitions panel with Auto transitions open and on.

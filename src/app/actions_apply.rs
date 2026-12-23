@@ -441,22 +441,31 @@ impl Tiephoid {
             }
             Action::Notify(s) => self.status = s,
             Action::SetScale(n) => {
-                self.auto_scale = false;
-                self.scale = n.clamp(1, 4);
-                self.remember_scale();
-                self.status = format!("Interface scale {}x", self.scale);
+                let n = n.clamp(1, 4);
+                if n > self.fit_scale {
+                    // Bigger than the window holds: everything would not fit.
+                    let (w, h) = (super::MIN_UI.0 * n, super::MIN_UI.1 * n);
+                    self.status = format!("Interface scale {n}x needs a window of at least {w} x {h}; staying at {}x", self.ui_scale());
+                } else {
+                    self.auto_scale = false;
+                    self.scale = n;
+                    self.remember_scale();
+                    self.status = format!("Interface scale {}x", self.scale);
+                }
             }
             Action::AutoScale => {
                 self.auto_scale = true;
                 self.scale = self.auto_scale_value();
                 self.remember_scale();
-                self.status = format!("Interface scale automatic ({}x)", self.scale);
+                self.status = format!("Interface scale automatic ({}x)", self.ui_scale());
             }
+            Action::CancelPrefs => self.cancel_prefs(),
             Action::ApplyPrefs(p, close) => {
+                let n = super::prefs_dialog::changes(&self.prefs, &p);
                 self.prefs = *p;
                 self.apply_prefs(false);
                 self.status = match self.prefs.save() {
-                    Ok(path) => format!("Preferences saved ({})", path.display()),
+                    Ok(path) => format!("Preferences applied and saved: {n} setting{} changed ({})", if n == 1 { "" } else { "s" }, path.display()),
                     Err(e) => format!("Preferences applied, but could not be saved: {e}"),
                 };
                 if close {

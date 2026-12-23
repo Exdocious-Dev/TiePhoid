@@ -1017,6 +1017,17 @@ impl<'a> Ui<'a> {
     /// Flat look's toggle / choice: the buttons' grey and rounding; on (picked)
     /// with a touch of green and a mark under it like the active tab's (the
     /// fade in the field last used, grey in others), off with a touch of orange.
+    /// A toggle on in its second way (a tool's Shift variant): orange.
+    pub fn chip_face_alt(&mut self, r: Rect, radius: i32, hovered: bool) -> u32 {
+        let th = self.th;
+        let s = self.m.s;
+        let rad = radius.min(self.radius());
+        self.c.fill_round_rect(r, rad, crate::gfx::mix(th.button, th.orange, if hovered { 120 } else { 90 }));
+        let ul = Rect::new(r.x + rad.max(3 * s), r.bottom() - 3 * s, r.w - 2 * rad.max(3 * s), 2 * s);
+        self.c.fill_round_rect(ul, s, th.orange);
+        th.text
+    }
+
     fn flat_toggle(&mut self, r: Rect, radius: i32, on: bool, hovered: bool) -> u32 {
         let th = self.th;
         let s = self.m.s;

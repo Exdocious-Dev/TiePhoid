@@ -101,6 +101,8 @@ pub enum Action {
     Preferences,
     /// Store new preferences (and close the window when true).
     ApplyPrefs(Box<super::prefs::Prefs>, bool),
+    /// Preferences closed without OK: back to the settings from when it opened.
+    CancelPrefs,
     /// Show or hide a dock panel (View menu, double-click area banner, etc.).
     TogglePanel(PanelId),
     /// Shows a panel (and brings it to the front of its group).

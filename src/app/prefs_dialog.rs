@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Options > Preferences: a category list on the left, settings on the right
 //! (each with a short description), and the key map editor. Edits a draft;
-//! Apply / OK store it, Cancel throws it away.
+//! Apply stores it and stays open, OK stores it and closes (both say how many
+//! settings changed), Cancel puts back the settings as they were when it
+//! opened (even after Apply). Half the window each way, whatever the
+//! interface scale (more only if its pages need it), and nothing behind it dimmed.
 
 use super::prefs::{info, Cmd, Combo, Keymap, Prefs, CMDS};
-use crate::gfx::{font, with_alpha, Rect};
+use crate::gfx::{font, Rect};
 use crate::platform::Key;
 use crate::ui::{id, id_n, Ui};
 
@@ -17,6 +20,8 @@ const TRAIN_PAGE: usize = 8;
 
 pub struct PrefsDialog {
     pub draft: Prefs,
+    /// The settings when it opened (Cancel goes back to them).
+    opened: Prefs,
     page: usize,
     scroll: i32,
     /// Waiting for a key press to add to this command.
@@ -90,6 +95,14 @@ struct ModelsSeen {
     stopped: Option<(usize, usize, String)>,
 }
 
+/// How many settings differ between two (lines of the settings file).
+pub fn changes(a: &Prefs, b: &Prefs) -> usize {
+    let (x, y) = (a.to_text(), b.to_text());
+    let had: std::collections::HashSet<&str> = x.lines().collect();
+    let now: std::collections::HashSet<&str> = y.lines().collect();
+    y.lines().filter(|l| !had.contains(l)).count().max(x.lines().filter(|l| !now.contains(l)).count())
+}
+
 pub enum PrefsResult {
     None,
     /// Store and keep the window open.
@@ -100,15 +113,31 @@ pub enum PrefsResult {
 }
 
 impl PrefsDialog {
-    /// Its size as a popup window at UI scale `s`, and the strip that drags it (the title).
-    pub fn popup_size(s: i32) -> (i32, i32, (i32, i32, i32, i32)) {
-        let (w, h) = (800 * s, 580 * s);
+    /// Its size as a popup window over the main window `full` at UI scale `s`,
+    /// and the strip that drags it (the title).
+    pub fn popup_size(s: i32, full: Rect) -> (i32, i32, (i32, i32, i32, i32)) {
+        let (w, h) = Self::size(s, full);
         (w, h, (0, 0, w - 160 * s, 14 * s + crate::gfx::font::line_height(2 * s) + 10 * s))
+    }
+
+    /// Half the window each way, the same at any interface scale; more only
+    /// where its pages would not fit (a big scale), never more than the window.
+    pub fn size(s: i32, full: Rect) -> (i32, i32) {
+        let need = (720 * s, 16 * s + crate::gfx::font::line_height(2 * s) + 10 * s + PAGES.len() as i32 * 28 * s + 40 * s);
+        let w = (full.w / 2).max(need.0).min(full.w - 20 * s).max(1);
+        let h = (full.h / 2).max(need.1).min(full.h - 20 * s).max(1);
+        (w, h)
+    }
+
+    /// Cancel: the settings as they were when it opened, if Apply changed them since.
+    pub fn reverted(&self, now: &Prefs) -> Option<Prefs> {
+        (self.opened != *now).then(|| self.opened.clone())
     }
 
     pub fn new(p: &Prefs) -> Self {
         PrefsDialog {
             draft: p.clone(),
+            opened: p.clone(),
             page: 0,
             scroll: 0,
             capture: None,
@@ -162,13 +191,11 @@ impl PrefsDialog {
         let th = ui.th;
         let s = ui.s();
         let full = ui.c.bounds();
+        // (Nothing behind it is dimmed: the player stays in view.)
         let b = if self.detached {
             full
         } else {
-            ui.c.fill_rect(full, with_alpha(0, 140));
-            let w = (800 * s).min(full.w - 40 * s);
-            let h = (580 * s).min(full.h - 40 * s);
-            
+            let (w, h) = Self::size(s, full);
             full.center_sized(w, h)
         };
         ui.popup_box_r(b, if self.detached { 0 } else { 8 * s }, !self.detached);
@@ -257,14 +284,15 @@ impl PrefsDialog {
             self.page = 0;
             self.note = Some("Type your name (General): the offices folder is shared".into());
         } else if apply {
-            self.note = Some("Saved".into());
+            let n = changes(saved, &self.draft);
+            self.note = Some(format!("Applied and saved: {n} setting{} changed", if n == 1 { "" } else { "s" }));
             result = PrefsResult::Apply(self.draft.clone());
         } else if ok {
             result = PrefsResult::Ok(self.draft.clone());
         }
         if dirty {
             if let Some(n) = &self.note {
-                if n == "Saved" && !matches!(result, PrefsResult::Apply(_)) {
+                if n.starts_with("Applied and saved") && !matches!(result, PrefsResult::Apply(_)) {
                     self.note = None;
                 }
             }
@@ -800,7 +828,8 @@ impl PrefsDialog {
         let rowh = 26 * s;
         let mut shown = 0;
         for ci in CMDS {
-            if !crate::app::prefs::key_search(&q, ci, self.draft.keys.combos(ci.cmd)) {
+            // (A chapter at the playhead is Shift+G pressed twice; the Edit menu has it too.)
+            if ci.cmd == Cmd::AddChapter || !crate::app::prefs::key_search(&q, ci, self.draft.keys.combos(ci.cmd)) {
                 continue;
             }
             shown += 1;

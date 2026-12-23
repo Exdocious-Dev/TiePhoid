@@ -506,8 +506,18 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
         }
         let tr = Rect::new(x, row.y, bs, bs);
         ui.tip_named(tr, &format!("{} tool", t.name()), &ed.tool_key(t), t.help());
-        if icon_chip(ui, id(&format!("tl-tool-{}", t.name())), tr, super::panels::tool_icon(t), ed.tool == t) {
-            super::panels::pick_tool(ed, t, out);
+        let alt = ed.tool == t && ed.tool_alt;
+        let icon = if alt && t == Tool::Area { Icon::AreaSuggest } else { super::panels::tool_icon(t) };
+        let clicked = if alt {
+            let b = ui.press(id(&format!("tl-tool-{}", t.name())), tr);
+            let col = ui.chip_face_alt(tr, ui.radius(), b.hovered);
+            ui.icon(tr.shrink(s), icon, col);
+            b.clicked
+        } else {
+            icon_chip(ui, id(&format!("tl-tool-{}", t.name())), tr, icon, ed.tool == t)
+        };
+        if clicked {
+            super::panels::pick_tool_as(ed, t, ui.inp.mods.shift, out);
         }
         x += bs + gap;
     }
@@ -1669,7 +1679,7 @@ Put the file back, or use Replace media."));
             // Cut area with Ctrl held suggests a cut instead.
             // Area tool: drag also marquee-selects social + normal keyframes in the span
             // (keys win over creating an area); Alt+click a diamond still removes that key.
-            let suggest = ed.tool == Tool::Suggest || (ed.tool == Tool::Area && mods.ctrl);
+            let suggest = ed.tool == Tool::Suggest || (ed.tool == Tool::Area && (mods.ctrl || ed.tool_alt));
             use super::editor::areas::MarkKind;
             if lane_hover || held {
                 ui.st.cursor = Cursor::ResizeH;
@@ -1821,15 +1831,17 @@ Put the file back, or use Replace media."));
             }
         }
         Tool::Marker => {
-            // Click the timeline: a marker there; Shift+click: a chapter, named as it lands.
+            // Click the timeline: a marker there; Shift+click (or the Chapter
+            // variant in hand): a chapter, named as it lands.
+            let chapter = mods.shift || ed.tool_alt;
             if lane_hover {
                 let t = snap_time(ed, ed.snap_frame(x2t(mx).max(0.0)), pxps, 6.0 * s as f64);
                 let xx = t2x(t);
                 ui.c.push_clip(lanes);
-                ui.c.vline(xx, lanes.y, lanes.bottom(), s.max(1), if mods.shift { th.mark_area } else { th.accent });
+                ui.c.vline(xx, lanes.y, lanes.bottom(), s.max(1), if chapter { th.mark_area } else { th.accent });
                 ui.c.pop_clip();
                 if pressed {
-                    if !mods.shift {
+                    if !chapter {
                         let added = ed.toggle_marker(t);
                         out.push(Action::Notify(format!("Marker {} at {}", if added { "added" } else { "removed" }, ed.timecode(t))));
                     } else if let Some(i) = ed.add_chapter(t) {
@@ -1856,7 +1868,10 @@ Put the file back, or use Replace media."));
                     }
                     ui.c.pop_clip();
                     if pressed && ed.razor_at(cid, t) {
-                        out.push(Action::Notify(format!("Split at {}", ed.timecode(t))));
+                        // One cut, then the Select tool is back in hand.
+                        ed.tool = Tool::Select;
+                        ed.tool_alt = false;
+                        out.push(Action::Notify(format!("Split at {} (Select tool)", ed.timecode(t))));
                     }
                 }
             }
@@ -2178,7 +2193,7 @@ Put the file back, or use Replace media."));
     // ---- the chosen tool on the pointer, over the lanes and the bars above
     // them (last, so every tool shows; Select keeps the usual cursors, and the
     // channel-height edge its own).
-    if let Some(c) = super::panels::tool_cursor(ed.tool) {
+    if let Some(c) = super::panels::tool_cursor(if ed.tool == Tool::Area && ed.tool_alt { Tool::Suggest } else { ed.tool }) {
         if ui.hover(lanes_all) && !ui.blocked && ui.st.cursor != Cursor::ResizeV {
             ui.st.cursor = c;
         }

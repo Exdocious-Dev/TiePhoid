@@ -393,13 +393,13 @@ fn g_and_shift_g_markers_and_chapters() {
     }
 }
 
-/// A cutting or marking tool stays in hand after its job, over and over,
-/// until Esc.
+/// A marking tool stays in hand after its job, over and over, until Esc; the
+/// Razor cuts once and puts Select back in hand.
 #[test]
 fn tools_stay_in_hand_until_esc() {
     use super::editor::Tool;
     use super::prefs::Cmd;
-    for (tool, cmd) in [(Tool::Razor, Cmd::ToolRazor), (Tool::Highlight, Cmd::ToolHighlight), (Tool::Keyframe, Cmd::ToolKeyframe), (Tool::Speed, Cmd::ToolSpeed)] {
+    for (tool, cmd) in [(Tool::Highlight, Cmd::ToolHighlight), (Tool::Keyframe, Cmd::ToolKeyframe), (Tool::Speed, Cmd::ToolSpeed)] {
         let mut c = Canvas::new(W, H);
         let mut app = editor_app();
         app.editor.selected = app.editor.clips.iter().map(|c| c.id).collect();
@@ -425,11 +425,106 @@ fn tools_stay_in_hand_until_esc() {
         press(&mut app, &mut c, (lane.x + 60, y), 0);
         app.editor.clips.len() > n
     });
-    let y = y.expect("a clip to cut");
-    let n = app.editor.clips.len();
-    press(&mut app, &mut c, (lane.x + 120, y), 0);
-    assert!(app.editor.clips.len() > n, "the second cut needs no second pick");
+    assert!(y.is_some(), "a clip to cut");
+    assert_eq!(app.editor.tool, Tool::Select, "one cut, then Select");
+    // S twice: a cut at the playhead, then Select too.
+    let mut acts = Vec::new();
+    app.run_command(Cmd::ToolRazor, &mut acts);
     assert_eq!(app.editor.tool, Tool::Razor);
+    app.run_command(Cmd::ToolRazor, &mut acts);
+    assert_eq!((app.editor.tool, acts.len()), (Tool::Select, 1));
+}
+
+/// The Crop tool: a corner dragged far past the preview keeps resizing; a move
+/// far off stops with part of the box still over the picture.
+#[test]
+fn crop_handles_work_past_the_preview() {
+    use super::editor::Tool;
+    let mut c = Canvas::new(W, H);
+    let mut app = editor_app();
+    app.editor.tool = Tool::Crop;
+    app.editor.program.position = 2.0;
+    app.editor.selected = app.editor.clips.iter().filter(|c| c.kind == super::editor::TrackKind::Video).map(|c| c.id).collect();
+    app.frame(&mut c);
+    app.frame(&mut c);
+    let h = app.editor.crop_hit.expect("the crop box is drawn");
+    let drag = |app: &mut Tiephoid, c: &mut Canvas, from: (i32, i32), to: (i32, i32)| {
+        (app.input.mx, app.input.my, app.input.inside) = (from.0, from.1, true);
+        app.input.press_pos = from;
+        app.input.pressed[0] = true;
+        app.input.down[0] = true;
+        app.frame(c);
+        app.input.pressed[0] = false;
+        // Out past the preview and the window.
+        (app.input.mx, app.input.my, app.input.inside) = (to.0, to.1, false);
+        app.frame(c);
+        app.input.down[0] = false;
+        app.input.released[0] = true;
+        app.frame(c);
+        app.input.released[0] = false;
+        app.frame(c);
+    };
+    let corner = (h.spots[2].0 as i32, h.spots[2].1 as i32);
+    let s0 = h.xf.scale;
+    drag(&mut app, &mut c, corner, (corner.0 + 900, corner.1 + 700));
+    let v = app.editor.clips.iter().find(|c| c.kind == super::editor::TrackKind::Video).unwrap().xf;
+    assert!(v.scale > s0 * 1.5, "resized past the preview: {} from {s0}", v.scale);
+    assert!(app.editor.crop_drag.is_none());
+    // A move far off: the box stays in reach.
+    let h = app.editor.crop_hit.expect("still drawn");
+    let mid = h.bx.intersect(&h.area);
+    drag(&mut app, &mut c, (mid.cx(), mid.cy()), (mid.cx() - 20000, mid.cy() - 20000));
+    let v = app.editor.clips.iter().find(|c| c.kind == super::editor::TrackKind::Video).unwrap().xf;
+    assert!(v.x < -0.4 && v.x > -10.0 && v.y > -10.0, "moved but kept in reach: {v:?}");
+    let h = app.editor.crop_hit.expect("still drawn");
+    assert!(h.bx.intersect(&h.area).w > 0 && h.bx.intersect(&h.area).h > 0, "part of it over the picture");
+}
+
+/// Shift+A and Shift+G: the Cut area and Marker tools' Shift variants (orange),
+/// kept until another tool or Select; the plain key goes back to the plain tool.
+#[test]
+fn shift_variants_stay_until_select() {
+    use super::editor::{MarkerKind, Tool};
+    use super::prefs::Cmd;
+    let mut c = Canvas::new(W, H);
+    let mut app = editor_app();
+    let mut acts = Vec::new();
+    app.run_command(Cmd::ToolSuggest, &mut acts);
+    assert_eq!((app.editor.tool, app.editor.tool_alt, app.editor.tool_name()), (Tool::Area, true, "Suggest cut"));
+    app.run_command(Cmd::ToolArea, &mut acts);
+    assert_eq!((app.editor.tool, app.editor.tool_alt), (Tool::Area, false));
+    app.run_command(Cmd::ToolSuggest, &mut acts);
+    assert!(acts.is_empty());
+    // A drag with the Suggest cut variant suggests (no Ctrl needed).
+    app.frame(&mut c);
+    let ruler = widgets(&mut app, &mut c).into_iter().find(|w| w.0 == crate::ui::id("tl-ruler")).expect("the time bar").1;
+    let reviews = |app: &Tiephoid| app.editor.areas.iter().filter(|q| q.kind == super::editor::areas::MarkKind::Review).count();
+    let n = reviews(&app);
+    let y = ruler.bottom() + 30;
+    (app.input.mx, app.input.my, app.input.inside) = (ruler.x + 40, y, true);
+    app.input.press_pos = (ruler.x + 40, y);
+    app.input.pressed[0] = true;
+    app.input.down[0] = true;
+    app.frame(&mut c);
+    app.input.pressed[0] = false;
+    app.input.mx = ruler.x + 140;
+    app.frame(&mut c);
+    app.input.down[0] = false;
+    app.input.released[0] = true;
+    app.frame(&mut c);
+    app.input.released[0] = false;
+    app.frame(&mut c);
+    assert_eq!(reviews(&app), n + 1, "a suggested cut");
+    assert_eq!((app.editor.tool, app.editor.tool_alt), (Tool::Area, true), "still in hand");
+    // The Chapter variant: a click on the timeline is a chapter.
+    app.run_command(Cmd::ToolChapter, &mut acts);
+    assert_eq!((app.editor.tool, app.editor.tool_name()), (Tool::Marker, "Chapter"));
+    let c0 = app.editor.markers.iter().filter(|m| m.kind == MarkerKind::Chapter).count();
+    press(&mut app, &mut c, (ruler.x + 200, y), 0);
+    assert!(app.editor.markers.iter().filter(|m| m.kind == MarkerKind::Chapter).count() > c0, "a chapter where clicked");
+    app.editor.name_at_playhead = None;
+    app.run_command(Cmd::ToolSelect, &mut acts);
+    assert_eq!((app.editor.tool, app.editor.tool_alt), (Tool::Select, false));
 }
 
 /// Work on the timeline brings its own preview in front of the Media
@@ -816,5 +911,53 @@ fn random_editing_keeps_the_project_sound() {
             app.editor.redo();
         }
         check_editor(&app.editor).unwrap_or_else(|e| panic!("seed {seed} redone: {e}"));
+    }
+}
+
+/// Ctrl + / Ctrl -: a bigger interface only where the window holds all of it;
+/// a window made too small for the scale chosen draws at the one that fits.
+#[test]
+fn interface_scale_only_where_it_fits() {
+    assert_eq!((Tiephoid::scale_that_fits(1920, 1080), Tiephoid::scale_that_fits(2560, 1440), Tiephoid::scale_that_fits(3840, 2160)), (1, 2, 3));
+    let mut c = Canvas::new(W, H);
+    let mut app = editor_app();
+    app.frame(&mut c);
+    app.apply(Action::SetScale(2));
+    assert_eq!(app.scale, 1, "{}", app.status);
+    assert!(app.status.contains("needs a window"), "{}", app.status);
+    let mut big = Canvas::new(2400, 1400);
+    app.frame(&mut big);
+    app.apply(Action::SetScale(2));
+    assert_eq!(app.scale, 2);
+    app.frame(&mut c);
+    assert_eq!((app.scale, app.ui_scale()), (2, 1), "kept as chosen, drawn at what fits");
+}
+
+/// Preferences: Apply keeps it open and says what changed; Cancel goes back
+/// to the settings from when it opened, even after Apply. Half the window
+/// each way at any scale where its pages fit, never past the window.
+#[test]
+fn preferences_cancel_goes_back_even_after_apply() {
+    use super::prefs_dialog::PrefsDialog;
+    let mut app = editor_app();
+    let before = app.prefs.clone();
+    app.prefs_dialog = Some(PrefsDialog::new(&app.prefs));
+    let mut p = app.prefs.clone();
+    p.undo_steps += 7;
+    app.apply(Action::ApplyPrefs(Box::new(p), false));
+    assert!(app.prefs_dialog.is_some(), "Apply stays open");
+    assert_eq!(app.prefs.undo_steps, before.undo_steps + 7);
+    assert!(app.status.contains("1 setting changed"), "{}", app.status);
+    app.apply(Action::CancelPrefs);
+    assert!(app.prefs_dialog.is_none());
+    assert!(app.prefs == before, "back as it was");
+    // Size: the same at 1x whatever was open before; inside the window always.
+    let full = Rect::new(0, 0, 1920, 1080);
+    assert_eq!(PrefsDialog::size(1, full), (960, 540));
+    for s in 1..=4 {
+        for (w, h) in [(1920, 1080), (1280, 720), (2560, 1440), (800, 500)] {
+            let (bw, bh) = PrefsDialog::size(s, Rect::new(0, 0, w, h));
+            assert!(bw <= w && bh <= h && bw >= (w / 2).min(w - 20 * s) && bh >= (h / 2).min(h - 20 * s), "{s}x in {w}x{h}: {bw}x{bh}");
+        }
     }
 }

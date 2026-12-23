@@ -805,10 +805,13 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
 /// The Crop / position tool on the program preview: the selected video clip's
 /// box with corner and side handles. Drag inside: move; a corner: resize (the
 /// shape kept); a side: crop that side; Alt+drag: turn. A keyframed clip
-/// changes its keyframe at the playhead; one undo step per drag.
+/// changes its keyframe at the playhead; one undo step per drag. The box and
+/// handles may reach past the preview (drawn over the panels round it by
+/// `crop_draw`), and a drag carries on wherever the mouse goes; the box always
+/// keeps a part over the picture, so it can be taken hold of again.
 fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
-    let th = ui.th;
     let s = ui.s();
+    let area = ui.c.clip();
     let Some((fx, fy, fw, fh)) = ed.pgm_frame else { return };
     if !ui.inp.down[0] {
         ed.crop_drag = None;
@@ -826,40 +829,11 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
     let r = cx + bw / 2.0 - xf.crop[2] * bw;
     let b = cy + bh / 2.0 - xf.crop[3] * bh;
     let bx = Rect::new(l as i32, tp as i32, (r - l).max(2.0) as i32, (b - tp).max(2.0) as i32);
-    ui.c.stroke_rect(bx, s.max(1), th.keyframe);
     let hs = 4 * s;
     let (mxs, mys) = ((l + r) / 2.0, (tp + b) / 2.0);
     let spots: [(f32, f32); 8] = [(l, tp), (r, tp), (r, b), (l, b), (mxs, tp), (r, mys), (mxs, b), (l, mys)];
-    for (i, (hx, hy)) in spots.iter().enumerate() {
-        let hr = Rect::new(*hx as i32 - hs, *hy as i32 - hs, 2 * hs, 2 * hs);
-        ui.c.fill_rect(hr, if i < 4 { th.keyframe } else { th.clip_ink });
-        ui.c.stroke_rect(hr, 1, with_alpha(0, 160));
-    }
+    ed.crop_hit = Some(super::editor::CropHit { spots, hs, bx, area, xf });
     let (mx, my) = (ui.inp.mx, ui.inp.my);
-    let part_at = || -> Option<u8> {
-        for (i, (hx, hy)) in spots.iter().enumerate() {
-            if (mx - *hx as i32).abs() <= hs + s && (my - *hy as i32).abs() <= hs + s {
-                return Some(i as u8 + 1);
-            }
-        }
-        bx.contains(mx, my).then_some(0)
-    };
-    let hover = part_at();
-    if let Some(p) = hover {
-        ui.st.cursor = match p {
-            0 => Cursor::Move,
-            6 | 8 => Cursor::ResizeH,
-            5 | 7 => Cursor::ResizeV,
-            _ => Cursor::Move,
-        };
-        ui.tip(bx, "Crop tool: drag inside to move, a corner to resize, a side to crop; Alt+drag turns it");
-    }
-    if ui.inp.pressed[0] && ed.crop_drag.is_none() {
-        if let Some(p) = hover {
-            ed.record_edit(if p >= 5 { "Crop" } else { "Move / size" });
-            ed.crop_drag = Some((p, (mx, my), xf));
-        }
-    }
     let Some((part, (x0, y0), start)) = ed.crop_drag else { return };
     let (dx, dy) = ((mx - x0) as f32, (my - y0) as f32);
     let mut n = start;
@@ -889,6 +863,12 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
             n.crop[ci_] = (start.crop[ci_] + delta).clamp(0.0, 0.45);
         }
     }
+    // Never out of reach: a tenth of the box (or of the picture, if smaller)
+    // stays over the picture.
+    let (wf, hf) = (sw * k * n.scale / fw.max(1) as f32, sh * k * n.scale / fh.max(1) as f32);
+    let (lx, ly) = (0.5 + wf / 2.0 - 0.1 * wf.min(1.0), 0.5 + hf / 2.0 - 0.1 * hf.min(1.0));
+    n.x = n.x.clamp(-lx, lx);
+    n.y = n.y.clamp(-ly, ly);
     if n != xf {
         let half = 0.5 / ed.fps.max(1.0);
         let cl = &mut ed.clips[ci];
@@ -897,6 +877,51 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
         } else {
             let f = super::compose::keyed_fx(cl, t);
             super::compose::set_key(cl, t, &n, &f, half);
+        }
+    }
+}
+
+/// A press on the Crop tool's box or a handle (as drawn last frame; a handle may
+/// be past the preview) starts its drag before any panel sees the press.
+pub(crate) fn crop_claim(ui: &mut Ui, ed: &mut Editor) {
+    if ed.tool != Tool::Crop || !ui.inp.pressed[0] || ui.st.active != 0 || ui.blocked || ui.under_cover() || ed.crop_drag.is_some() {
+        return;
+    }
+    let Some(h) = ed.crop_hit else { return };
+    if let Some(p) = h.part_at(ui.inp.mx, ui.inp.my, ui.s()) {
+        ui.st.active = id("crop-drag");
+        ed.record_edit(if p >= 5 { "Crop" } else { "Move / size" });
+        ed.crop_drag = Some((p, (ui.inp.mx, ui.inp.my), h.xf));
+    }
+}
+
+/// The Crop tool's box and handles, over every panel (they may reach past the
+/// preview), with the cursor and tip for the part under the mouse.
+pub(crate) fn crop_draw(ui: &mut Ui, ed: &Editor) {
+    let Some(h) = ed.crop_hit else { return };
+    let th = ui.th;
+    let s = ui.s();
+    let (cur, stack) = ui.c.take_clips();
+    ui.c.stroke_rect(h.bx, s.max(1), th.keyframe);
+    for (i, (hx, hy)) in h.spots.iter().enumerate() {
+        let hr = Rect::new(*hx as i32 - h.hs, *hy as i32 - h.hs, 2 * h.hs, 2 * h.hs);
+        ui.c.fill_rect(hr, if i < 4 { th.keyframe } else { th.clip_ink });
+        ui.c.stroke_rect(hr, 1, with_alpha(0, 160));
+    }
+    ui.c.restore_clips(cur, stack);
+    let part = match ed.crop_drag {
+        Some((p, _, _)) => Some(p),
+        None if !ui.blocked && !ui.under_cover() && (ui.st.active == 0) => h.part_at(ui.inp.mx, ui.inp.my, s),
+        None => None,
+    };
+    if let Some(p) = part {
+        ui.st.cursor = match p {
+            6 | 8 => Cursor::ResizeH,
+            5 | 7 => Cursor::ResizeV,
+            _ => Cursor::Move,
+        };
+        if ed.crop_drag.is_none() {
+            ui.tip(h.bx.intersect(&h.area), "Crop tool: drag inside to move, a corner to resize, a side to crop; Alt+drag turns it\nThe handles work past the preview too");
         }
     }
 }
@@ -1555,23 +1580,42 @@ pub(crate) fn tool_icon(t: Tool) -> Icon {
 /// tool already in hand does its job at the playhead (Esc goes back to Select):
 /// Razor splits there, Highlight keeps 1 s each side, Speed adds a speed zone,
 /// Keyframe keys the clip there, Marker drops a marker there.
-pub(crate) fn pick_tool(ed: &mut Editor, t: Tool, out: &mut Vec<Action>) {
+/// With `alt` (Shift), the tool's Shift variant: Cut area's Suggest
+/// cut, Marker's Chapter (shown orange, kept until another tool or Select).
+/// The Razor cuts once and goes back to Select.
+pub(crate) fn pick_tool_as(ed: &mut Editor, t: Tool, alt: bool, out: &mut Vec<Action>) {
+    let (t, alt) = if t == Tool::Suggest { (Tool::Area, true) } else { (t, alt && t.has_alt()) };
     ed.area_new = None;
     if ed.tool == t && t != Tool::Select {
         let again = match t {
-            Tool::Razor => Some(Action::Split),
+            Tool::Razor => {
+                ed.tool = Tool::Select;
+                ed.tool_alt = false;
+                Some(Action::Split)
+            }
             Tool::Highlight => Some(Action::HighlightAround),
             Tool::Speed => Some(Action::Command(super::prefs::Cmd::SpeedZone)),
             Tool::Keyframe => Some(Action::KeyframeHere),
+            Tool::Marker if alt => Some(Action::AddChapter),
             Tool::Marker => Some(Action::AddMarker),
             _ => None,
         };
+        let switched = t.has_alt() && ed.tool_alt != alt;
+        ed.tool_alt = alt;
+        if switched && again.is_none() {
+            out.push(Action::Notify(format!("Tool: {} (Esc: back to Select)", ed.tool_name())));
+        }
         out.extend(again);
         return;
     }
     ed.tool = t;
-    let back = if t == Tool::Select { "" } else { " (Esc: back to Select)" };
-    out.push(Action::Notify(format!("Tool: {}{back}", t.name())));
+    ed.tool_alt = alt;
+    let back = match t {
+        Tool::Select => "",
+        Tool::Razor => " (one cut, then back to Select)",
+        _ => " (Esc: back to Select)",
+    };
+    out.push(Action::Notify(format!("Tool: {}{back}", ed.tool_name())));
 }
 
 /// The cursor for a tool (the arrow with its badge); none for Select.
@@ -1726,9 +1770,11 @@ fn tools(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         let tool = t;
         let key = ed.tool_key(tool);
         // Symbol only (the name and key are in its tip).
-        let (clicked, _hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, tool_icon(tool), "", "", ed.tool == tool, accent);
+        let alt = ed.tool == tool && ed.tool_alt;
+        let icon = if alt && tool == Tool::Area { Icon::AreaSuggest } else { tool_icon(tool) };
+        let (clicked, _hovered) = tool_tile(ui, id(&format!("tool-{}", tool.name())), br, icon, "", "", ed.tool == tool, if alt { th.orange } else { accent });
         if clicked {
-            pick_tool(ed, tool, out);
+            pick_tool_as(ed, tool, ui.inp.mods.shift, out);
         }
         ui.tip_named(br, &format!("{} tool", tool.name()), &key, tool.help());
     }

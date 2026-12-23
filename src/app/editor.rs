@@ -42,7 +42,23 @@ pub enum Tool {
     Marker,
 }
 
+impl Editor {
+    /// The tool in hand as named on screen (its Shift variant's name when that is in hand).
+    pub fn tool_name(&self) -> &'static str {
+        match (self.tool, self.tool_alt) {
+            (Tool::Area, true) => "Suggest cut",
+            (Tool::Marker, true) => "Chapter",
+            (t, _) => t.name(),
+        }
+    }
+}
+
 impl Tool {
+    /// Has a Shift variant (picked with Shift, shown orange).
+    pub fn has_alt(self) -> bool {
+        matches!(self, Tool::Area | Tool::Marker)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Tool::Select => "Select",
@@ -65,10 +81,10 @@ impl Tool {
     pub fn help(self) -> &'static str {
         match self {
             Tool::Select => "Select, move and trim clips\nDrag empty space to box-select\nCtrl adds to the selection · Alt+edge ripples",
-            Tool::Razor => "Split clip at mouse position\nShift to ignore snapping\nDouble press for split at playhead",
+            Tool::Razor => "Split clip at mouse position, then back to Select\nShift to ignore snapping\nDouble press for split at playhead",
             Tool::Ripple => "Drag a clip's end: everything after it follows\nAlt picks the nearer edge",
             Tool::Slip => "Drag inside a clip to change which part plays\nThe clip stays where it is",
-            Tool::Area => "Drag across the timeline to flag an area to cut\nCtrl: suggest a cut instead\nShift to ignore snapping",
+            Tool::Area => "Drag across the timeline to flag an area to cut\nCtrl: suggest a cut instead · Shift to ignore snapping\nShift+A or Shift+click: the Suggest cut variant (orange)",
             Tool::Suggest => "Drag across the timeline to suggest a cut\nNothing changes until its flag is closed",
             Tool::Duck => "Drag across an audio channel for a volume zone\nClick for a level point\nShift to ignore snapping",
             Tool::Highlight => "Drag across the timeline to keep a highlight\nShift to ignore snapping\nDouble press for 1 s each side of the playhead",
@@ -76,7 +92,7 @@ impl Tool {
             Tool::Speed => "Drag across a clip for a speed ramp\nClick a ramp's line to add a point\nDouble press for a speed zone at the playhead",
             Tool::Keyframe => "Click a clip to keyframe its picture there\nClick a diamond to go there · Alt+click removes it\nDouble press to keyframe at the playhead",
             Tool::Crop => "On the preview: drag to move, corner to resize\nSide to crop · Alt+drag to turn\nShift: free shape",
-            Tool::Marker => "Click the timeline for a marker there\nShift+click for a YouTube chapter (type its name)\nThen G: a marker at the playhead · Shift+G: a chapter there",
+            Tool::Marker => "Click the timeline for a marker there\nShift+G or Shift+click: the Chapter variant (orange)\nPressed again: a marker / chapter at the playhead",
         }
     }
     /// The default key (before Preferences are read; tests).
@@ -97,6 +113,29 @@ impl Tool {
             Tool::Ripple => ' ',
             Tool::Suggest => ' ',
         }
+    }
+}
+
+/// Where the Crop tool's box and handles are on screen (see `Editor::crop_hit`).
+#[derive(Clone, Copy, Debug)]
+pub struct CropHit {
+    pub spots: [(f32, f32); 8],
+    pub hs: i32,
+    pub bx: crate::gfx::Rect,
+    pub area: crate::gfx::Rect,
+    pub xf: super::compose::Transform,
+}
+
+impl CropHit {
+    /// The part at a point: 1-4 corners, 5-8 sides (anywhere on screen: they may
+    /// be past the preview), 0 inside the box (within the preview only).
+    pub fn part_at(&self, mx: i32, my: i32, s: i32) -> Option<u8> {
+        for (i, (hx, hy)) in self.spots.iter().enumerate() {
+            if (mx - *hx as i32).abs() <= self.hs + s && (my - *hy as i32).abs() <= self.hs + s {
+                return Some(i as u8 + 1);
+            }
+        }
+        (self.bx.contains(mx, my) && self.area.contains(mx, my)).then_some(0)
     }
 }
 
@@ -613,6 +652,9 @@ pub struct Editor {
     pub source: Transport,
     pub source_duration: f64,
     pub tool: Tool,
+    /// The tool's Shift variant is in hand (shown orange): Cut area suggests a
+    /// cut, Marker drops chapters. Stays until another tool or Select.
+    pub tool_alt: bool,
     /// Each tool's key as bound in Preferences (shown on the tool tiles).
     pub tool_keys: Vec<(Tool, String)>,
     /// Every command's key as bound now ("" for none), for tooltips.
@@ -820,6 +862,10 @@ pub struct Editor {
     pub pgm_frame: Option<(i32, i32, i32, i32)>,
     /// The Crop tool's drag: part (0 move, 1-4 corners, 5-8 sides), where it began, the placement then.
     pub crop_drag: Option<(u8, (i32, i32), super::compose::Transform)>,
+    /// The Crop tool's box as drawn this frame (for the next press and for
+    /// drawing it over the panels round the preview): handles, their half size,
+    /// the box, the preview's own area, the placement.
+    pub crop_hit: Option<CropHit>,
     /// Clip right-click menu: (x, y, clip, timeline time).
     pub clip_menu: Option<(i32, i32, u64, f64)>,
     /// Track right-click menu (empty part of a lane): (x, y, track, timeline time).
@@ -1055,6 +1101,7 @@ impl Default for Editor {
             source: Transport::new(),
             source_duration: 0.0,
             tool: Tool::Select,
+            tool_alt: false,
             tool_keys: Vec::new(),
             cmd_keys: Vec::new(),
             snapping: true,
@@ -1167,6 +1214,7 @@ impl Default for Editor {
             speed_clip: None,
             pgm_frame: None,
             crop_drag: None,
+            crop_hit: None,
             clip_menu: None,
             lane_menu: None,
             level_drag: None,
