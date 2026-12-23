@@ -156,6 +156,12 @@ extern "system" {
     fn GetMonitorInfoW(m: HANDLE, info: *mut MONITORINFO) -> i32;
     fn ClientToScreen(h: HWND, p: *mut POINT) -> i32;
     fn SetCursorPos(x: i32, y: i32) -> i32;
+    // The clipboard (text only: Ctrl+V / Ctrl+C in text boxes).
+    fn OpenClipboard(owner: HWND) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(format: u32) -> HANDLE;
+    fn SetClipboardData(format: u32, mem: HANDLE) -> HANDLE;
     fn SetWindowLongPtrW(h: HWND, index: i32, v: isize) -> isize;
     fn GetWindowLongPtrW(h: HWND, index: i32) -> isize;
 }
@@ -190,6 +196,70 @@ extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HANDLE;
     fn LoadLibraryA(name: *const u8) -> HANDLE;
     fn GetProcAddress(module: HANDLE, name: *const u8) -> *const c_void;
+    fn GlobalAlloc(flags: u32, bytes: usize) -> HANDLE;
+    fn GlobalLock(mem: HANDLE) -> *mut c_void;
+    fn GlobalUnlock(mem: HANDLE) -> i32;
+    fn GlobalFree(mem: HANDLE) -> HANDLE;
+}
+
+/// CF_UNICODETEXT: UTF-16 text ending in a 0.
+const CF_UNICODETEXT: u32 = 13;
+
+/// The text on the clipboard (None: none, or it is in use by another program).
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
+unsafe fn clipboard_text(owner: HWND) -> Option<String> {
+    if OpenClipboard(owner) == 0 {
+        return None;
+    }
+    let mut out = None;
+    let h = GetClipboardData(CF_UNICODETEXT);
+    if !h.is_null() {
+        let p = GlobalLock(h) as *const u16;
+        if !p.is_null() {
+            // (Up to its 0, at most 1M units: a broken one can't run on.)
+            let mut n = 0;
+            while n < 1 << 20 && *p.add(n) != 0 {
+                n += 1;
+            }
+            out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    out
+}
+
+/// Puts `text` on the clipboard.
+// SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
+unsafe fn set_clipboard_text(owner: HWND, text: &str) {
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let mem = GlobalAlloc(0x0002 /* GMEM_MOVEABLE */, units.len() * 2);
+    if mem.is_null() {
+        return;
+    }
+    let p = GlobalLock(mem) as *mut u16;
+    if p.is_null() {
+        GlobalFree(mem);
+        return;
+    }
+    std::ptr::copy_nonoverlapping(units.as_ptr(), p, units.len());
+    GlobalUnlock(mem);
+    if OpenClipboard(owner) == 0 {
+        GlobalFree(mem);
+        return;
+    }
+    EmptyClipboard();
+    // (Once set, the memory is the system's.)
+    if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+        GlobalFree(mem);
+    }
+    CloseClipboard();
+}
+
+/// Ctrl+V (not with Alt): the clipboard's text goes after the key.
+fn is_paste(key: Key, ev: &Event) -> bool {
+    let m = mods();
+    matches!(key, Key::Char('v' | 'V')) && m.ctrl && !m.alt && matches!(ev, Event::KeyDown { .. })
 }
 
 #[repr(C)]
@@ -855,6 +925,9 @@ unsafe fn set_topmost(h: HWND, on: bool) {
 // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn after_present(st: &mut State, hwnd: HWND, out: &super::FrameOutput) {
     sync_popups(st, &out.popups);
+    if let Some(t) = super::take_copy() {
+        set_clipboard_text(hwnd, &t);
+    }
     if let Some((x, y)) = out.warp {
         let mut p = POINT { x, y };
         ClientToScreen(hwnd, &mut p);
@@ -1061,6 +1134,9 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             let cursor = st.app.popup_frame(pid, &mut canvas);
             let resized = st.app.popup_resized(pid);
             st.busy = false;
+            if let Some(t) = super::take_copy() {
+                set_clipboard_text(st.hwnd, &t);
+            }
             if resized {
                 InvalidateRect(st.hwnd, null(), 0);
             }
@@ -1131,7 +1207,14 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 return 0;
             }
             if let Some(key) = map_vk(wp) {
-                send_popup(st, idx, key_down(key, lp));
+                let ev = key_down(key, lp);
+                let paste = is_paste(key, &ev);
+                send_popup(st, idx, ev);
+                if paste {
+                    if let Some(t) = clipboard_text(hwnd) {
+                        send_popup(st, idx, Event::Paste(t));
+                    }
+                }
             }
             0
         }
@@ -1275,7 +1358,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if let Some(key) = map_vk(wp) {
-                send(st, key_down(key, lp));
+                let ev = key_down(key, lp);
+                let paste = is_paste(key, &ev);
+                send(st, ev);
+                if paste {
+                    if let Some(t) = clipboard_text(hwnd) {
+                        send(st, Event::Paste(t));
+                    }
+                }
             }
             if msg == WM_SYSKEYDOWN {
                 DefWindowProcW(hwnd, msg, wp, lp) // keep Alt+F4 etc.

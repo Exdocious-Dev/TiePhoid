@@ -24,6 +24,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Changed:** sizing or cropping with the Crop tool carries on when the mouse reaches the edge of the screen.
 - **Changed:** a box snapped to an edge or corner sizes about it with the Crop tool, so it stays there; past the middle a corner no longer makes it grow again.
 - **Fixed:** the lists in Subject / tracking's settings could not be picked from while the settings were out over the picture.
+- **Added:** Ctrl+V pastes from the system clipboard into the text box with the caret (one line in a one-line box, spaces at the ends taken off), and Ctrl+C / Ctrl+X copy and cut its selection to it (never a hidden pass phrase).
 - **Changed:** the pointer shows Suggest cut and Chapter with an orange ring, like their buttons.
 - **Changed:** Preferences is half the screen it is on, not half the main window.
 - **Added:** Subject / tracking's settings hide at the side so the picture has the room; the mouse at the strip there brings them out and they go when it leaves. Auto-hide at their top keeps them out.

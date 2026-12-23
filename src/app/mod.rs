@@ -2947,6 +2947,7 @@ fn feed_input(inp: &mut Input, e: &Event) {
             inp.mods = mods;
         }
         Event::Text(c) => inp.text.push(c),
+        Event::Paste(ref t) => inp.paste.push_str(t),
         Event::MouseLeave => {
             if !inp.down.iter().any(|d| *d) {
                 inp.inside = false;
@@ -3702,6 +3703,7 @@ impl App for Tiephoid {
                 self.input.mods = mods;
             }
             Event::Text(c) => self.input.text.push(c),
+            Event::Paste(t) => self.input.paste.push_str(&t),
             Event::KeyUp { .. } | Event::KeyRepeat { .. } => {}
             Event::Resize => {}
             Event::MouseLeave => {

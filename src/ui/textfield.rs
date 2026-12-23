@@ -230,6 +230,13 @@ pub struct FieldEvent {
     pub tab: Option<bool>,
 }
 
+/// Spaces off both ends (a pasted link often has some).
+fn trim_chars(v: &[char]) -> &[char] {
+    let s = v.iter().position(|c| !c.is_whitespace()).unwrap_or(v.len());
+    let e = v.iter().rposition(|c| !c.is_whitespace()).map_or(s, |i| i + 1);
+    &v[s..e]
+}
+
 fn is_word(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -336,6 +343,18 @@ impl TextField {
                     self.anchor = Some(0);
                     self.caret = n;
                 }
+                // Copy / cut the selection to the system clipboard (not from a
+                // hidden pass phrase); Ctrl+V's text comes as `inp.paste`.
+                Key::Char('c' | 'C' | 'x' | 'X') if m.ctrl && !m.alt => {
+                    let sel = self.anchor.filter(|a| *a != self.caret).map(|a| (a.min(self.caret).min(n), a.max(self.caret).min(n)));
+                    if let (Some((s, e)), false) = (sel, self.masked) {
+                        crate::platform::copy_text(&chars[s..e].iter().collect::<String>());
+                        if matches!(k, Key::Char('x' | 'X')) {
+                            cut(&mut chars, &mut self.caret, &mut self.anchor);
+                            ev.changed = true;
+                        }
+                    }
+                }
                 Key::Left => {
                     let to = if m.ctrl {
                         word_left(&chars, self.caret)
@@ -423,6 +442,26 @@ impl TextField {
                     chars.insert(self.caret, c);
                     self.caret += 1;
                 }
+            }
+            ev.changed = true;
+        }
+        // Pasted text over the selection: one line in a one-line box (line
+        // breaks and tabs as spaces), as much as fits.
+        if !inp.paste.is_empty() {
+            let pasted: String = inp.paste.replace("\r\n", "\n").replace('\r', "\n");
+            let pasted: Vec<char> = pasted
+                .chars()
+                .map(|c| if c == '\t' || (c == '\n' && !self.multiline) { ' ' } else { c })
+                .filter(|c| *c == '\n' || !c.is_control())
+                .collect();
+            let pasted: &[char] = if self.multiline { &pasted } else { trim_chars(&pasted) };
+            cut(&mut chars, &mut self.caret, &mut self.anchor);
+            for &c in pasted {
+                if chars.len() >= max_chars {
+                    break;
+                }
+                chars.insert(self.caret, c);
+                self.caret += 1;
             }
             ev.changed = true;
         }
@@ -761,6 +800,42 @@ mod tests {
     const C: Mods = Mods { ctrl: true, shift: false, alt: false };
     const S: Mods = Mods { ctrl: false, shift: true, alt: false };
     const CS: Mods = Mods { ctrl: true, shift: true, alt: false };
+
+    #[test]
+    fn paste_copy_and_cut() {
+        let paste = |f: &mut TextField, s: &str| {
+            let inp = Input { keys: vec![(Key::Char('v'), C)], paste: s.into(), ..Default::default() };
+            f.edit(&inp, 100);
+        };
+        // A link pasted into a one-line box: its spaces and line break gone.
+        let mut f = TextField { focused: true, ..Default::default() };
+        paste(&mut f, "  https://kick.com/me\r\n");
+        assert_eq!(f.text, "https://kick.com/me");
+        // Over the selection; tabs and breaks as spaces in one line.
+        f.anchor = Some(8);
+        paste(&mut f, "a\tb\nc");
+        assert_eq!(f.text, "https://a b c");
+        // Several lines keep their breaks; no more than fits.
+        let mut a = TextField { focused: true, multiline: true, ..Default::default() };
+        paste(&mut a, "one\r\ntwo");
+        assert_eq!(a.text, "one\ntwo");
+        let inp = Input { paste: "x".repeat(300), ..Default::default() };
+        a.edit(&inp, 100);
+        assert_eq!(a.text.chars().count(), 100);
+        // Copy leaves the text, cut takes it out; a hidden pass phrase isn't copied.
+        let _ = crate::platform::take_copy();
+        f.anchor = Some(0);
+        f.caret = 5;
+        keys(&mut f, &[(Key::Char('c'), C)], "");
+        assert_eq!((crate::platform::take_copy().as_deref(), f.text.as_str()), (Some("https"), "https://a b c"));
+        keys(&mut f, &[(Key::Char('x'), C)], "");
+        assert_eq!((crate::platform::take_copy().as_deref(), f.text.as_str()), (Some("https"), "://a b c"));
+        let mut p = TextField { focused: true, masked: true, ..Default::default() };
+        keys(&mut p, &[], "secret");
+        p.select_all();
+        keys(&mut p, &[(Key::Char('c'), C)], "");
+        assert_eq!(crate::platform::take_copy(), None);
+    }
 
     #[test]
     fn typing_and_editing() {

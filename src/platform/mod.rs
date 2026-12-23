@@ -131,6 +131,9 @@ pub enum Event {
     Maximized(bool),
     /// Shift / Ctrl / Alt changed (pressed or released).
     Mods(Mods),
+    /// Ctrl+V: the text on the system clipboard (sent after its key), for the
+    /// text box with the caret.
+    Paste(String),
 }
 
 /// A popup window: its own OS window, anywhere on screen. It can go behind the
@@ -243,6 +246,21 @@ pub struct Screen {
 }
 
 static SCREEN: std::sync::Mutex<Option<Screen>> = std::sync::Mutex::new(None);
+
+/// Text copied (Ctrl+C / Ctrl+X in a text box), waiting for the platform to
+/// put it on the system clipboard after the frame.
+static COPIED: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Puts `text` on the system clipboard (after this frame). Tests never reach
+/// the system: the platform's loop, which hands it on, doesn't run there.
+pub fn copy_text(text: &str) {
+    *COPIED.lock().unwrap_or_else(|e| e.into_inner()) = Some(text.to_string());
+}
+
+/// The text copied since the last call (the platform hands it to the system).
+pub(crate) fn take_copy() -> Option<String> {
+    COPIED.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
 
 /// The main window's screen, as the platform saw it before this frame (None:
 /// not known, e.g. in tests).

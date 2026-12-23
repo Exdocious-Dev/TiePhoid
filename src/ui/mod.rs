@@ -130,6 +130,8 @@ pub struct Input {
     pub keys: Vec<(Key, Mods)>,
     /// Characters typed this frame (for text fields).
     pub text: String,
+    /// Text pasted this frame (Ctrl+V: the system clipboard's).
+    pub paste: String,
     /// Modifiers from the most recent key event (wheel uses these for Ctrl+zoom).
     pub mods: Mods,
 }
@@ -158,6 +160,7 @@ impl Input {
         self.hwheel = 0.0;
         self.keys.clear();
         self.text.clear();
+        self.paste.clear();
     }
     pub fn clicked_any(&self) -> bool {
         self.pressed.iter().any(|b| *b) || self.released.iter().any(|b| *b)

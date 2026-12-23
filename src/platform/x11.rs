@@ -114,6 +114,35 @@ struct XSelectionEvent {
     time: c_ulong,
 }
 
+/// Another program asks for what we put on the clipboard.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionRequestEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    owner: Window,
+    requestor: Window,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+    time: c_ulong,
+}
+
+/// Another program took the clipboard over.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionClearEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: Window,
+    selection: Atom,
+    time: c_ulong,
+}
+
 #[repr(C)]
 union XEvent {
     type_: c_int,
@@ -121,6 +150,8 @@ union XEvent {
     configure: XConfigureEvent,
     client: XClientMessageEvent,
     selection: XSelectionEvent,
+    request: XSelectionRequestEvent,
+    clear: XSelectionClearEvent,
     pad: [c_long; 24],
 }
 
@@ -192,6 +223,8 @@ struct XLib {
     // Files dropped in (XDND): the dropped data as a selection.
     XConvertSelection: unsafe extern "C" fn(*mut Display, Atom, Atom, Atom, Window, c_ulong) -> c_int,
     XGetWindowProperty: unsafe extern "C" fn(*mut Display, Window, Atom, c_long, c_long, c_int, Atom, *mut Atom, *mut c_int, *mut c_ulong, *mut c_ulong, *mut *mut u8) -> c_int,
+    // The clipboard (CLIPBOARD selection): ours when text is copied.
+    XSetSelectionOwner: unsafe extern "C" fn(*mut Display, Atom, Window, c_ulong) -> c_int,
     XTranslateCoordinates: unsafe extern "C" fn(*mut Display, Window, Window, c_int, c_int, *mut c_int, *mut c_int, *mut Window) -> c_int,
     XDisplayWidth: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
     XDisplayHeight: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
@@ -266,6 +299,7 @@ fn load_xlib() -> Option<&'static XLib> {
             XGetDefault: std::mem::transmute(sym(c"XGetDefault")?),
             XConvertSelection: std::mem::transmute(sym(c"XConvertSelection")?),
             XGetWindowProperty: std::mem::transmute(sym(c"XGetWindowProperty")?),
+            XSetSelectionOwner: std::mem::transmute(sym(c"XSetSelectionOwner")?),
             XTranslateCoordinates: std::mem::transmute(sym(c"XTranslateCoordinates")?),
             XDisplayWidth: std::mem::transmute(sym(c"XDisplayWidth")?),
             XDisplayHeight: std::mem::transmute(sym(c"XDisplayHeight")?),
@@ -504,6 +538,9 @@ const Expose: c_int = 12;
 const ConfigureNotify: c_int = 22;
 const ClientMessage: c_int = 33;
 const SelectionNotify: c_int = 31;
+const SelectionClear: c_int = 29;
+const SelectionRequest: c_int = 30;
+const XA_STRING_: Atom = 31;
 
 /// Paths from a text/uri-list (file:// lines, %XX escapes); other lines and schemes left out.
 fn uri_list_paths(text: &str) -> Vec<std::path::PathBuf> {
@@ -791,6 +828,10 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
             let version: c_ulong = 5;
             XChangeProperty(d, win, xdnd_aware, XA_ATOM, 32, 0, &version as *const c_ulong as *const u8, 1);
         }
+        // The clipboard: text pasted in (Ctrl+V asks for it into a property
+        // of the window), and text copied (ours to give while we own it).
+        let (clipboard, utf8, targets, clip_prop) = (atom(c"CLIPBOARD"), atom(c"UTF8_STRING"), atom(c"TARGETS"), atom(c"TIEPHOID_CLIP"));
+        let clip_out: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
         // The drag's source window.
         let mut dnd_source: Window = 0;
         let root = XRootWindow(d, screen);
@@ -959,6 +1000,12 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                         Some(key) => send(app, Event::KeyDown { key, mods: mods(k.state) }),
                         None => false,
                     };
+                    // Ctrl+V: the clipboard's text, asked for (it comes as SelectionNotify).
+                    let m = mods(k.state);
+                    if !held && m.ctrl && !m.alt && matches!(map_keysym(ks), Some(Key::Char('v' | 'V'))) {
+                        (xlib().XConvertSelection)(d, clipboard, utf8, clip_prop, target, 0 /* CurrentTime */);
+                        (xlib().XFlush)(d);
+                    }
                     // Typed text (Latin-1 from the keyboard layout).
                     let mut buf = [0 as c_char; 16];
                     let mut sym: c_ulong = 0;
@@ -1011,6 +1058,61 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                     } else {
                         false
                     }
+                }
+                SelectionNotify if ev.selection.selection == clipboard => {
+                    let sel = ev.selection;
+                    if sel.property == 0 {
+                        // No UTF-8 offered: plain Latin-1 text then.
+                        if sel.target == utf8 {
+                            (xlib().XConvertSelection)(d, clipboard, XA_STRING_, clip_prop, sel.requestor, 0);
+                            (xlib().XFlush)(d);
+                        }
+                        return false;
+                    }
+                    let (mut ty, mut fmt, mut n, mut after, mut data) = (0 as Atom, 0 as c_int, 0 as c_ulong, 0 as c_ulong, std::ptr::null_mut::<u8>());
+                    let mut text = None;
+                    if (xlib().XGetWindowProperty)(d, sel.requestor, clip_prop, 0, 1 << 20, 1, 0, &mut ty, &mut fmt, &mut n, &mut after, &mut data) == 0 && !data.is_null() {
+                        if fmt == 8 {
+                            let bytes = std::slice::from_raw_parts(data, n as usize);
+                            text = Some(if ty == XA_STRING_ { bytes.iter().map(|b| *b as char).collect() } else { String::from_utf8_lossy(bytes).into_owned() });
+                        }
+                        (xlib().XFree)(data as *mut c_void);
+                    }
+                    match text {
+                        Some(t) => send(app, Event::Paste(t)),
+                        None => false,
+                    }
+                }
+                SelectionRequest => {
+                    // Another program pastes what we copied.
+                    let rq = ev.request;
+                    let prop = if rq.property == 0 { rq.target } else { rq.property };
+                    let mut ok = false;
+                    if rq.selection == clipboard {
+                        if let Some(t) = clip_out.borrow().as_ref() {
+                            if rq.target == targets {
+                                const XA_ATOM: Atom = 4;
+                                let list = [targets, utf8, XA_STRING_];
+                                XChangeProperty(d, rq.requestor, prop, XA_ATOM, 32, 0, list.as_ptr() as *const u8, list.len() as c_int);
+                                ok = true;
+                            } else if rq.target == utf8 || rq.target == XA_STRING_ {
+                                let bytes: Vec<u8> = if rq.target == utf8 { t.as_bytes().to_vec() } else { t.chars().map(|c| if (c as u32) < 256 { c as u32 as u8 } else { b'?' }).collect() };
+                                XChangeProperty(d, rq.requestor, prop, rq.target, 8, 0, bytes.as_ptr(), bytes.len() as c_int);
+                                ok = true;
+                            }
+                        }
+                    }
+                    let mut r: XEvent = std::mem::zeroed();
+                    r.selection = XSelectionEvent { type_: SelectionNotify, serial: 0, send_event: 1, display: d, requestor: rq.requestor, selection: rq.selection, target: rq.target, property: if ok { prop } else { 0 }, time: rq.time };
+                    XSendEvent(d, rq.requestor, 0, 0, &mut r);
+                    (xlib().XFlush)(d);
+                    false
+                }
+                SelectionClear => {
+                    if ev.clear.selection == clipboard {
+                        *clip_out.borrow_mut() = None;
+                    }
+                    false
                 }
                 SelectionNotify => {
                     let sel = ev.selection;
@@ -1226,6 +1328,11 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                         data: [on as c_long, full as c_long, 0, 1, 0],
                     };
                     XSendEvent(d, XRootWindow(d, screen), 0, 0x0018_0000 /* SubstructureRedirect|Notify */, &mut ev);
+                }
+                // Text copied this frame: the clipboard is ours to give.
+                if let Some(t) = super::take_copy() {
+                    *clip_out.borrow_mut() = Some(t);
+                    (xlib().XSetSelectionOwner)(d, clipboard, win, 0);
                 }
                 XFlush(d);
                 animating = out.animate;
