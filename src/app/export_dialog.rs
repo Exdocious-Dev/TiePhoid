@@ -98,6 +98,8 @@ pub struct ExportDialog {
     /// Final message when done.
     done: Option<Result<String, String>>,
     error: Option<String>,
+    /// The Social half's Change... was pressed (the file browser opens).
+    browse_asked: bool,
 }
 
 /// The export dialog's sound track choices (see Editor::multi_sound).
@@ -417,6 +419,7 @@ impl ExportDialog {
             running: None,
             done: None,
             error: None,
+            browse_asked: false,
         }
     }
 
@@ -854,7 +857,13 @@ impl ExportDialog {
             }
         }
         y = match self.tab {
-            Tab::Social => self.social_form(ui, ed, view.x, y, w),
+            Tab::Social => {
+                let y = self.social_form(ui, ed, view.x, y, w);
+                if std::mem::take(&mut self.browse_asked) {
+                    result = ExportUi::Browse;
+                }
+                y
+            }
             Tab::Exporting if self.up.busy() => {
                 let more = "A video is being made and uploaded: see Social uploading. This half is free again when it is done.";
                 y + ui.text_wrap(Rect::new(view.x, y, w, 4 * rh), more, th.text_dim)
@@ -891,8 +900,9 @@ impl ExportDialog {
             return;
         }
         use std::hash::{Hash, Hasher};
-        let ((out, fill), (a, b)) = (self.shown_shape(ed), self.range(ed));
-        let (burn, social) = (self.burn, self.exporting_shot());
+        let hand = self.handing_over();
+        let ((out, fill), (a, b)) = (self.shown_shape(ed), if hand { self.main_range(ed) } else { self.range(ed) });
+        let (burn, social) = (self.burn, !hand && self.exporting_shot());
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (out, a.to_bits(), b.to_bits(), fill, burn, social).hash(&mut h);
         ed.tracks.iter().for_each(|t| t.enabled.hash(&mut h));

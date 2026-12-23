@@ -43,6 +43,32 @@ impl Tiephoid {
     }
 
     pub(super) fn apply(&mut self, a: Action) {
+        // In / Out on the Media Preview while it is in use (its own file's marks).
+        if matches!(a, Action::MarkIn | Action::MarkOut | Action::ClearInOut) && self.dock.media_preview_in_use() && self.editor.selected_media.is_some() {
+            let t = self.editor.source.position;
+            let e = &mut self.editor;
+            match a {
+                Action::MarkIn => {
+                    e.src_in = Some(t);
+                    if e.src_out.is_some_and(|o| o <= t) {
+                        e.src_out = None;
+                    }
+                    self.status = format!("Media Preview In at {} (comma inserts it at the timeline's playhead, full stop overwrites)", e.timecode(t));
+                }
+                Action::MarkOut => {
+                    e.src_out = Some(t);
+                    if e.src_in.is_some_and(|i| i >= t) {
+                        e.src_in = None;
+                    }
+                    self.status = format!("Media Preview Out at {} (comma inserts it at the timeline's playhead, full stop overwrites)", e.timecode(t));
+                }
+                _ => {
+                    (e.src_in, e.src_out) = (None, None);
+                    self.status = "Media Preview In / Out cleared".into();
+                }
+            }
+            return;
+        }
         if matches!(a, Action::Split | Action::GoIn | Action::GoOut | Action::MarkIn | Action::MarkOut | Action::AddMarker | Action::AddChapter | Action::KeyframeHere | Action::HighlightAround) {
             self.timeline_worked();
         }
@@ -421,6 +447,21 @@ impl Tiephoid {
                 self.editor.set_mark_out(t);
                 self.status = format!("Out at {}", self.editor.timecode(t));
             }
+            Action::PlaceRange(overwrite) => match self.editor.src_range() {
+                None => self.status = "Open a file in the Media Preview first (double-click it in the Media Library); I and O there choose the part".into(),
+                Some((m, a, b)) => {
+                    let at = self.editor.program.position;
+                    if self.editor.place_range(m, a, b, at, overwrite) {
+                        self.timeline_worked();
+                        let len = self.editor.timecode(b - a);
+                        self.status = format!("{} {len} at {}", if overwrite { "Overwrote with" } else { "Inserted" }, self.editor.timecode(at));
+                        // (The playhead goes to its end, ready for the next.)
+                        self.editor.program.position = self.editor.snap_frame(at + (b - a));
+                    } else {
+                        self.status = "It couldn't go there: a locked channel is in the way".into();
+                    }
+                }
+            },
             Action::ClearInOut => {
                 self.editor.mark_in = None;
                 self.editor.mark_out = None;

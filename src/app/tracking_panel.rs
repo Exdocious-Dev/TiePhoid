@@ -324,10 +324,50 @@ pub fn load_sizes() -> (f32, f32) {
     v
 }
 
-fn save_sizes(v: (f32, f32)) {
+/// The column of settings hides at the side (the third number; on when not there).
+pub fn load_hide() -> bool {
+    sizes_file().and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| t.split_whitespace().nth(2).map(|x| x != "0")).unwrap_or(true)
+}
+
+fn save_sizes(v: (f32, f32), hide: bool) {
     if let Some(f) = sizes_file() {
-        let _ = std::fs::write(f, format!("{:.3} {:.3}", v.0, v.1));
+        let _ = std::fs::write(f, format!("{:.3} {:.3} {}", v.0, v.1, u8::from(hide)));
     }
+}
+
+/// The strip at the side where the hidden column of settings is: an arrow
+/// and dots, lit while the column is out.
+fn hide_strip(ui: &mut Ui, r: Rect, out: bool) {
+    let th = ui.th;
+    let s = ui.s();
+    let rad = ui.radius();
+    ui.c.fill_round_rect(r, rad, crate::gfx::mix(th.panel, th.button, if out { 200 } else { 140 }));
+    let col = if out { th.accent } else { th.text_dim };
+    let (cx, cy) = (r.x + r.w / 2, r.y + r.h / 2);
+    let k = (r.w / 4).max(3 * s);
+    ui.c.fill_triangle([(cx + k / 2, cy - k), (cx + k / 2, cy + k), (cx - k / 2, cy)], col);
+    for d in [-3, -2, 2, 3] {
+        ui.c.fill_round_rect(Rect::new(cx - s, cy + d * 8 * s - s, 2 * s, 2 * s), s, col);
+    }
+    ui.tip(r, "The settings: move the mouse here to bring them out. They go again when the mouse leaves them (Auto-hide off at their top keeps them out)");
+}
+
+/// The column's top: Auto-hide on or off. Its height.
+fn hide_head(ui: &mut Ui, ed: &mut Editor, r: Rect) -> i32 {
+    let s = ui.s();
+    let h = 22 * s;
+    let label = "Auto-hide";
+    let cr = Rect::new(r.right() - ui.measure(label) - 20 * s, r.y, ui.measure(label) + 20 * s, h);
+    let b = ui.press(id("trk-hide"), cr);
+    let col = ui.chip_face(cr, ui.radius(), ed.track_hide, b.hovered);
+    ui.text_center(cr, label, col);
+    ui.tip(cr, if ed.track_hide { "On: the settings hide at the side, so the picture has the room; the mouse at the strip brings them out. Click to keep them out" } else { "Off: the settings stay beside the picture. Click to hide them at the side" });
+    if b.clicked {
+        ed.track_hide = !ed.track_hide;
+        ed.track_peek = None;
+        save_sizes(ed.track_sizes, ed.track_hide);
+    }
+    h + 4 * s
 }
 
 /// A gap that drags (between the picture and the side column, or under the
@@ -382,7 +422,16 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     let (min_side, min_pic) = (250 * s, 300 * s);
     let wide = inner.w >= min_side + min_pic + split;
     let side_w = if wide { ((inner.w as f32 * ed.track_sizes.0) as i32).clamp(min_side, inner.w - min_pic - split) } else { 0 };
-    let left = Rect::new(inner.x, inner.y, if wide { inner.w - side_w - split } else { inner.w }, inner.h);
+    // Hidden at the side: the picture takes the room up to a strip (the gap
+    // before it keeps the mouse on the picture from bringing the column out).
+    let hide = wide && ed.track_hide;
+    let strip_w = 16 * s;
+    let left_w = match (wide, hide) {
+        (false, _) => inner.w,
+        (true, true) => inner.w - strip_w - split,
+        (true, false) => inner.w - side_w - split,
+    };
+    let left = Rect::new(inner.x, inner.y, left_w, inner.h);
 
     // ---- what goes under the picture, measured first
     let curve_h = if plan.is_some() && base.is_some() { 34 * s } else { 0 };
@@ -445,8 +494,37 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     track_buttons(ui, ed, Rect::new(left.x, y, left.w, btns_h), &acts, &btns, base.as_ref(), out);
     y += btns_h + gap;
 
-    // ---- the steps and the cards: beside the picture, or under it
-    if wide {
+    // ---- the steps and the cards: hidden at the side, beside the picture, or under it
+    if hide {
+        let strip = Rect::new(inner.right() - strip_w, inner.y, strip_w, inner.h);
+        let side = Rect::new(inner.right() - side_w, inner.y, side_w, inner.h);
+        let now = std::time::Instant::now();
+        let (mx, my) = (ui.inp.mx, ui.inp.my);
+        let mouse_in = |r: Rect| !ui.blocked && ui.inp.inside && r.contains(mx, my);
+        // Out while the mouse is at the strip or over the column (a little past
+        // its edge too), a list of it is open, or something of it is held.
+        let out_now = ed.track_peek.is_some();
+        let keep = out_now && (mouse_in(side.shrink(-12 * s)) || ui.st.select.is_some() || (ui.st.active != 0 && ui.inp.down[0]));
+        if (ui.hover(strip) && ui.st.active == 0) || keep {
+            ed.track_peek = Some(now);
+        } else if ed.track_peek.is_some_and(|t| now.duration_since(t).as_millis() > 350) {
+            ed.track_peek = None;
+        }
+        hide_strip(ui, strip, ed.track_peek.is_some());
+        if ed.track_peek.is_some() {
+            // Over the picture, which leaves the pointer alone under it.
+            ui.cover_begin(side);
+            ui.c.fill_rect(Rect::new(side.x - 2 * s, side.y, side.w + 2 * s, side.h), th.panel);
+            ui.c.fill_rect(Rect::new(side.x - 2 * s, side.y, s.max(1), side.h), th.border);
+            ui.overflow(id("trk-side"), side, |ui, sr| {
+                let h = hide_head(ui, ed, sr);
+                settings(ui, ed, Rect::new(sr.x, sr.y + h, sr.w, sr.h), base.as_ref(), plan.as_ref(), kind, step, &hint, out);
+            });
+            ui.cover_end();
+            // (Frames go on so it can go again when the mouse has left.)
+            ui.st.animating = true;
+        }
+    } else if wide {
         let gr = Rect::new(left.right(), inner.y, split, inner.h);
         if let Some((mx, _)) = grip(ui, id("trk-split"), gr, true) {
             ed.track_sizes.0 = ((inner.right() - mx - split / 2) as f32 / inner.w.max(1) as f32).clamp(0.15, 0.75);
@@ -454,7 +532,8 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         }
         let side = Rect::new(inner.right() - side_w, inner.y, side_w, inner.h);
         ui.overflow(id("trk-side"), side, |ui, sr| {
-            settings(ui, ed, sr, base.as_ref(), plan.as_ref(), kind, step, &hint, out);
+            let h = hide_head(ui, ed, sr);
+            settings(ui, ed, Rect::new(sr.x, sr.y + h, sr.w, sr.h), base.as_ref(), plan.as_ref(), kind, step, &hint, out);
         });
     } else {
         // The gap under the buttons drags the picture's height.
@@ -470,7 +549,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
     // Sizes kept for next time once the drag ends.
     if ed.track_sizes_dirty && !ui.inp.down[0] {
         ed.track_sizes_dirty = false;
-        save_sizes(ed.track_sizes);
+        save_sizes(ed.track_sizes, ed.track_hide);
     }
 }
 

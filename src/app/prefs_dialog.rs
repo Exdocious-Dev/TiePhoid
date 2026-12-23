@@ -146,17 +146,28 @@ impl PrefsDialog {
     /// Its size as a popup window over the main window `full` at UI scale `s`,
     /// and the strip that drags it (the title).
     pub fn popup_size(s: i32, full: Rect) -> (i32, i32, (i32, i32, i32, i32)) {
-        let (w, h) = Self::size(s, full);
+        let sc = crate::platform::screen().map(|x| (x.w, x.h));
+        let (w, h) = Self::size_on(s, full, sc, true);
         (w, h, (0, 0, w - 160 * s, 14 * s + crate::gfx::font::line_height(2 * s) + 10 * s))
     }
 
-    /// Half the window each way, the same at any interface scale; more only
-    /// where its pages would not fit (a big scale), never more than the window.
+    /// Its size inside the main window (see `size_on`).
     pub fn size(s: i32, full: Rect) -> (i32, i32) {
+        Self::size_on(s, full, crate::platform::screen().map(|x| (x.w, x.h)), false)
+    }
+
+    /// Half the screen each way (the window's when the screen isn't known),
+    /// the same at any interface scale; more only where its pages would not
+    /// fit (a big scale). In its own window never more than the screen;
+    /// inside the main window never more than that.
+    pub fn size_on(s: i32, full: Rect, screen: Option<(i32, i32)>, own_window: bool) -> (i32, i32) {
         let need = (720 * s, 16 * s + crate::gfx::font::line_height(2 * s) + 10 * s + PAGES.len() as i32 * 28 * s + 40 * s);
-        let w = (full.w / 2).max(need.0).min(full.w - 20 * s).max(1);
-        let h = (full.h / 2).max(need.1).min(full.h - 20 * s).max(1);
-        (w, h)
+        let half = screen.map_or((full.w / 2, full.h / 2), |(w, h)| (w / 2, h / 2));
+        let room = match (own_window, screen) {
+            (true, Some((w, h))) => (w - 40 * s, h - 80 * s),
+            _ => (full.w - 20 * s, full.h - 20 * s),
+        };
+        (half.0.max(need.0).min(room.0).max(1), half.1.max(need.1).min(room.1).max(1))
     }
 
     /// It is asking about Apply / OK (Esc answers Back, not Cancel).

@@ -227,6 +227,33 @@ pub struct FrameOutput {
     pub video: Vec<VideoOverlay>,
     /// Minimize / maximize / close asked for by the app's title bar.
     pub window: Option<WindowCmd>,
+    /// Put the pointer here (window pixels): a drag that goes on past the
+    /// screen's edge (the app counts the jump into the drag).
+    pub warp: Option<(i32, i32)>,
+}
+
+/// The screen the main window is on: where its top-left corner is from the
+/// window's (pixels) and its size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Screen {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+static SCREEN: std::sync::Mutex<Option<Screen>> = std::sync::Mutex::new(None);
+
+/// The main window's screen, as the platform saw it before this frame (None:
+/// not known, e.g. in tests).
+pub fn screen() -> Option<Screen> {
+    *SCREEN.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Set by the platform before each frame.
+#[allow(dead_code)]
+pub(crate) fn set_screen(s: Option<Screen>) {
+    *SCREEN.lock().unwrap_or_else(|e| e.into_inner()) = s;
 }
 
 pub trait App {

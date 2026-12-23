@@ -299,11 +299,13 @@ pub struct ScrubLook<'a> {
     pub alpha: f32,
     /// Drawn over a picture: a light bar and a white knob.
     pub over_picture: bool,
+    /// A stretch shown as a band behind the bar (In to Out), 0..1 each end.
+    pub span: Option<(f32, f32)>,
 }
 
 impl Default for ScrubLook<'_> {
     fn default() -> Self {
-        ScrubLook { marks: &[], label: None, alpha: 1.0, over_picture: false }
+        ScrubLook { marks: &[], label: None, alpha: 1.0, over_picture: false, span: None }
     }
 }
 
@@ -317,13 +319,23 @@ pub struct Btn {
 /// The tools' icons, in the order of `Cursor::Tool`'s number (`cursor_art`).
 pub const CURSOR_ICONS: [Icon; 12] = [Icon::Razor, Icon::Ripple, Icon::Slip, Icon::AreaCut, Icon::AreaSuggest, Icon::Speaker, Icon::Gauge, Icon::Diamond, Icon::CropCorners, Icon::Star, Icon::Social, Icon::Marker];
 
+/// The Shift variants' cursors (Suggest cut, Chapter): after the tools', ringed orange.
+pub const CURSOR_ALT: [Icon; 2] = [Icon::AreaSuggest, Icon::Marker];
+
+/// How many tool cursors there are (`Cursor::Tool(k)`, k below this).
+pub const fn cursor_count() -> usize {
+    CURSOR_ICONS.len() + CURSOR_ALT.len()
+}
+
 /// A tool cursor's picture: the usual arrow (its tip the hotspot, so clicks
 /// land where they always did) with the tool's icon on a dark disc at its lower
 /// right. (ARGB pixels, size, hotspot.) Drawn on black and on white to get
 /// the see-through edges right.
 pub fn cursor_art(k: u8) -> (Vec<u32>, usize, (u16, u16)) {
     const N: i32 = 32;
-    let icon = CURSOR_ICONS[(k as usize).min(CURSOR_ICONS.len() - 1)];
+    // (Past the tools: their Shift variants, with an orange ring.)
+    let k = (k as usize).min(cursor_count() - 1);
+    let (icon, alt) = if k < CURSOR_ICONS.len() { (CURSOR_ICONS[k], false) } else { (CURSOR_ALT[k - CURSOR_ICONS.len()], true) };
     let draw = |bg: u32| -> Vec<u32> {
         let mut c = Canvas::new(N, N);
         c.fill_rect(Rect::new(0, 0, N, N), bg);
@@ -344,7 +356,7 @@ pub fn cursor_art(k: u8) -> (Vec<u32>, usize, (u16, u16)) {
         // The badge.
         let (cx, cy, r) = (22.0, 22.0, 9.5);
         c.circle(cx, cy, r, 0.0, 0xFF0A_120E);
-        c.circle(cx, cy, r, 1.2, theme::NEON_DARK.accent | 0xFF00_0000);
+        c.circle(cx, cy, r, if alt { 2.0 } else { 1.2 }, if alt { theme::NEON_DARK.orange } else { theme::NEON_DARK.accent } | 0xFF00_0000);
         let st = &mut UiState::default();
         let inp = Input::default();
         let mut ui = Ui { c: &mut c, inp: &inp, st, th: &theme::NEON_DARK, m: Metrics::new(1), blocked: true };
@@ -1268,6 +1280,16 @@ impl<'a> Ui<'a> {
         let b = self.behave(wid, r);
         let hot = b.held || b.hovered;
         let alpha = (look.alpha.clamp(0.0, 1.0) * 255.0) as u32;
+        if let (Some((u0, u1)), true) = (look.span, alpha > 0 && r.w > 0) {
+            let s = self.m.s;
+            let (x0, x1) = (r.x + (r.w as f32 * u0.clamp(0.0, 1.0)) as i32, r.x + (r.w as f32 * u1.clamp(0.0, 1.0)) as i32);
+            let h = 12 * s;
+            let band = Rect::new(x0, r.cy() - h / 2, (x1 - x0).max(2 * s), h);
+            self.c.fill_round_rect(band, 2 * s, crate::gfx::with_alpha(self.th.orange, (110 * alpha / 255) as u8));
+            for x in [band.x, band.right() - s.max(1)] {
+                self.c.fill_rect(Rect::new(x, band.y, s.max(1), band.h), crate::gfx::with_alpha(self.th.orange, alpha as u8));
+            }
+        }
         self.scrub_track(r, pos.clamp(0.0, 1.0), hot, b.held, look.marks, alpha, look.over_picture);
         let at = |x: i32| if r.w > 0 { ((x - r.x) as f32 / r.w as f32).clamp(0.0, 1.0) } else { 0.0 };
         if hot && alpha > 0 {
@@ -1711,7 +1733,7 @@ mod cursor_tests {
     /// them as .rgba (32 x 32) to look at.
     #[test]
     fn tool_cursors_are_see_through_round_a_solid_arrow_and_badge() {
-        for k in 0..super::CURSOR_ICONS.len() as u8 {
+        for k in 0..super::cursor_count() as u8 {
             let (px, n, hot) = super::cursor_art(k);
             assert_eq!((px.len(), n, hot), (32 * 32, 32, (1, 1)));
             let a = |x: usize, y: usize| px[y * n + x] >> 24;

@@ -816,6 +816,55 @@ impl Editor {
         true
     }
 
+    /// The Media Preview's file from its In to its Out (its start / end when
+    /// not set): (file, from, to), when there is a stretch to place.
+    pub fn src_range(&self) -> Option<(u64, f64, f64)> {
+        let m = self.selected_media?;
+        let len = self.media_item(m)?.info.duration;
+        let a = self.src_in.unwrap_or(0.0).clamp(0.0, len);
+        let b = self.src_out.unwrap_or(len).clamp(0.0, len);
+        (b - a > 1.0 / self.fps.max(1.0)).then_some((m, a, b))
+    }
+
+    /// A stretch of a file (`a` to `b`, its own time) onto the timeline at `at`
+    /// (three-point editing). Insert: everything is cut there and what comes
+    /// after moves along to make room. Overwrite: it takes the place of what
+    /// is there on the channels that follow cuts. One undo step; false when
+    /// it couldn't go (a locked channel in the way), changing nothing.
+    pub fn place_range(&mut self, media: u64, a: f64, b: f64, at: f64, overwrite: bool) -> bool {
+        let len = b - a;
+        let name = self.media_item(media).map(|m| m.info.file_name()).unwrap_or_default();
+        if len < 1.0 / self.fps.max(1.0) || name.is_empty() {
+            return false;
+        }
+        let at = self.snap_frame(at.max(0.0));
+        let end = self.snap_frame(at + len);
+        self.begin_edit(&format!("{} {name}", if overwrite { "Overwrite with" } else { "Insert" }));
+        if overwrite {
+            self.split_all_inner(at, None, false);
+            self.split_all_inner(end, None, false);
+            let gone: Vec<u64> = self.clips.iter().filter(|c| !self.is_locked(c) && self.follows_cuts(c.track) && c.start >= at - EPS && c.end() <= end + EPS).map(|c| c.id).collect();
+            let pre = self.clips.clone();
+            self.clips.retain(|c| !gone.contains(&c.id));
+            self.follow_clips(&pre);
+        } else {
+            self.split_all_inner(at, None, false);
+            self.make_room(at, len);
+        }
+        self.insert_range = Some((a, b));
+        let ok = self.insert_media_with(media, at, None, None);
+        self.insert_range = None;
+        if ok {
+            // (The insert's own step is part of this one.)
+            self.fold_last_edit();
+        } else if let Some(s) = self.undo.pop() {
+            self.history.pop();
+            self.restore(s);
+        }
+        self.update_duration();
+        ok
+    }
+
     /// Removes everything between `a` and `b` on the tracks that follow cuts
     /// (cut at both ends first; locked tracks stay). `close`: everything after
     /// moves back to close the gap (captions, titles, markers too); else the

@@ -891,6 +891,10 @@ impl ExportDialog {
         self.up.open = !(what == "pick" || what.starts_with("post"));
         self.up.chosen = what != "pick";
         self.hand.defaults = social::posts::example();
+        self.hand.sync_shorts(ed);
+        if let Some(x) = self.hand.shorts.first_mut() {
+            x.on = true;
+        }
         self.open_social(ed);
         let me = Channel { id: "UC1".into(), name: "Weekend Trips".into() };
         self.up.status = Some(match what {
@@ -906,8 +910,9 @@ impl ExportDialog {
                 self.hand.seen(0);
                 self.hand.seen(1);
                 self.hand.posts[0].title.set("Beach trip");
+                let v = |path: &str, item, mask, size| handover::MadeVideo { path: path.into(), item, mask, size, secs: 62.0 };
                 self.hand.made = Some(handover::Made {
-                    videos: vec![("Beach trip - YouTube.mp4".into(), 1, (1920, 1080)), ("Beach trip - TikTok.mp4".into(), 2, (1080, 1920))],
+                    videos: vec![v("Beach trip.mp4", handover::Item::Main, 1, (1920, 1080)), v("Beach trip Vertical.mp4", handover::Item::Main, 2, (1080, 1920)), v("Beach trip Dunk.mp4", handover::Item::Short(1), 3, (1080, 1920))],
                     post_file: std::env::temp_dir().join("Beach trip - post.txt"),
                     text: String::new(),
                     written: Some(Ok(())),
@@ -916,7 +921,7 @@ impl ExportDialog {
             }
             "scheduled" => self.up.d.visibility = Visibility::Scheduled,
             // (Scrolled down to the last fields.)
-            "bottom" => (self.scroll[0], self.up.finished) = ((20_000, 40_000), true),
+            "bottom" | "post-bottom" => (self.scroll[0], self.up.finished) = ((20_000, 40_000), true),
             "sending" => {
                 let p = youtube::Progress::default();
                 p.sent.store(98_000_000, Ordering::Relaxed);

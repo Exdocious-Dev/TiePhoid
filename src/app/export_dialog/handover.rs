@@ -10,35 +10,106 @@ use super::*;
 use crate::app::social::{self, posts::{Defaults, Flipped}, Facts, Kind, Level, PLATFORMS};
 use crate::platform::secrets::open_browser;
 
-/// A platform's own upload page and what is chosen there.
-struct Site {
-    url: &'static str,
-    choose: &'static [&'static str],
+/// A setting chosen for a platform in Tiephoid (written into the post file).
+pub(super) enum Field {
+    /// One of a few choices; the first is where it starts.
+    Pick(&'static str, &'static [&'static str]),
+    /// On or off, and where it starts.
+    Tick(&'static str, bool),
+    /// Words (may stay empty), with a hint.
+    Text(&'static str, &'static str),
 }
 
-const SITES: [Site; 4] = [
+/// A platform's own upload page, what is set for it in Tiephoid, and what
+/// can only be done there.
+pub(super) struct Site {
+    pub url: &'static str,
+    pub fields: &'static [Field],
+    pub there: &'static [&'static str],
+}
+
+const SCHEDULE: Field = Field::Text("Schedule", "2027-01-05 18:00, or empty: post now");
+const AI: Field = Field::Tick("AI-generated label", false);
+
+pub(super) const SITES: [Site; 4] = [
     Site {
         url: "https://studio.youtube.com",
-        choose: &[
-            "Visibility: Private, Unlisted, Public, or Scheduled for later",
-            "Audience: whether it is made for kids (YouTube has to know)",
-            "Altered or synthetic content: say so if something realistic was changed or made with AI",
-            "Thumbnail, playlists, end screen and cards (optional)",
+        fields: &[
+            Field::Pick("Visibility", &["Private", "Unlisted", "Public", "Scheduled"]),
+            SCHEDULE,
+            Field::Pick("Audience", &["Answer on YouTube", "Made for kids", "Not made for kids"]),
+            Field::Pick("Altered content", &["No", "Yes"]),
+            Field::Pick("Category", &["YouTube's default", "Gaming", "Entertainment", "People & Blogs", "Education", "Howto & Style", "Music", "Comedy", "Film & Animation", "Science & Technology", "Sports", "Travel & Events", "Autos & Vehicles", "Pets & Animals", "News & Politics", "Nonprofits & Activism"]),
+            Field::Text("Playlist", "A playlist's name (optional)"),
+            Field::Pick("Comments", &["On", "Hold all for review", "Off"]),
         ],
+        there: &["The thumbnail", "End screen and cards (optional)"],
     },
     Site {
         url: "https://www.tiktok.com/upload",
-        choose: &["Who can watch it", "Whether comments, Duet and Stitch are allowed", "Content disclosure, if it promotes a brand, product or service", "The AI-generated label, if it applies", "The cover picture"],
+        fields: &[
+            Field::Pick("Who can watch", &["Everyone", "Friends", "Only you"]),
+            SCHEDULE,
+            Field::Tick("Allow comments", true),
+            Field::Tick("Allow Duet", true),
+            Field::Tick("Allow Stitch", true),
+            Field::Pick("Content disclosure", &["None", "Your brand", "Branded content (a paid partnership)"]),
+            AI,
+        ],
+        there: &["The cover picture"],
     },
     Site {
         url: "https://www.instagram.com",
-        choose: &["Post it as a Reel (the + button, then Reel)", "The cover picture", "Whether it is shared to Facebook too", "The AI label, if it applies", "People and a location (optional)"],
+        fields: &[
+            SCHEDULE,
+            Field::Tick("Share to Facebook", false),
+            Field::Text("Location", "A place (optional)"),
+            Field::Text("Tag people", "@names (optional)"),
+            AI,
+        ],
+        there: &["Post it as a Reel (the + button, then Reel)", "The cover picture"],
     },
     Site {
         url: "https://www.facebook.com",
-        choose: &["Post it from your Page or your profile", "Who can see it", "As a Reel or a video", "The AI label, if it applies"],
+        fields: &[
+            Field::Pick("Post from", &["Your Page", "Your profile"]),
+            Field::Pick("Who can see it", &["Public", "Friends", "Only me"]),
+            SCHEDULE,
+            AI,
+        ],
+        there: &["The cover picture (optional)"],
     },
 ];
+
+/// A field's value.
+pub(super) enum Val {
+    Pick(usize),
+    Tick(bool),
+    Text(TextField),
+}
+
+impl Val {
+    fn of(f: &Field) -> Val {
+        match f {
+            Field::Pick(..) => Val::Pick(0),
+            Field::Tick(_, on) => Val::Tick(*on),
+            Field::Text(..) => Val::Text(TextField { max: 200, ..Default::default() }),
+        }
+    }
+
+    /// As the post file says it.
+    fn shown(&self, f: &Field) -> String {
+        match (self, f) {
+            (Val::Pick(i), Field::Pick(_, o)) => o.get(*i).unwrap_or(&o[0]).to_string(),
+            (Val::Tick(on), _) => if *on { "Yes" } else { "No" }.into(),
+            (Val::Text(t), _) => t.text.trim().to_string(),
+            _ => String::new(),
+        }
+    }
+}
+
+/// The description picked is none: an empty one.
+pub(super) const BLANK: usize = usize::MAX;
 
 /// One platform's post.
 pub(super) struct Post {
@@ -50,13 +121,15 @@ pub(super) struct Post {
     pub text: TextField,
     /// The description as last filled in from the defaults (renewed while untouched).
     filled: String,
-    /// The description picked from Preferences > Socials (None: the platform's default).
+    /// The description picked from Preferences > Socials (None: the platform's default; BLANK: none).
     pub desc: Option<usize>,
     /// Links ticked in or out for this video against their default.
     pub flipped: Flipped,
     pub tags: TextField,
-    /// Vertical 9:16 (Short, Reel) instead of 16:9.
+    /// Vertical 9:16 (Short, Reel) instead of 16:9 (the main video).
     pub tall: bool,
+    /// The platform's settings (`SITES[p].fields`).
+    pub vals: Vec<Val>,
 }
 
 impl Post {
@@ -77,6 +150,7 @@ impl Post {
             tags: field("", 500),
             // (TikTok and Instagram are vertical.)
             tall: tall || p == 1 || p == 2,
+            vals: SITES[p].fields.iter().map(Val::of).collect(),
         }
     }
 
@@ -90,29 +164,63 @@ impl Post {
         }
     }
 
-    /// What goes in the description box on the platform.
-    fn caption(&self, p: usize) -> String {
-        let (text, tags) = (self.text.text.trim(), self.tag_line(p));
+    /// What goes in the description box on the platform, for `text`.
+    fn caption_of(&self, p: usize, text: &str) -> String {
+        let (text, tags) = (text.trim(), self.tag_line(p));
         match (p, text.is_empty(), tags.is_empty()) {
             (0, ..) | (_, _, true) => text.to_string(),
             (_, true, false) => tags,
             _ => format!("{text}\n\n{tags}"),
         }
     }
+
+    /// What goes in the description box for the main video.
+    fn caption(&self, p: usize) -> String {
+        self.caption_of(p, &self.text.text)
+    }
+}
+
+/// A Social marked on the timeline, made as a Short of its own when ticked.
+pub(super) struct Short {
+    pub id: u64,
+    pub on: bool,
+    /// Its title on the platforms (starts as the Social's name).
+    pub title: TextField,
 }
 
 /// The posts, their defaults, and what was made.
 pub(super) struct Handover {
     pub posts: Vec<Post>,
     pub defaults: Defaults,
+    /// The main video is made, and over which part of the timeline (all, or In to Out).
+    pub main: bool,
+    pub media: MediaSel,
+    /// The Socials on the timeline, each ticked to be made as a Short.
+    pub shorts: Vec<Short>,
     /// Being made or made: each video file with the platforms it is for, and the post file.
     pub made: Option<Made>,
     /// The project's office and episode (for {S#E#} and the other office codes).
     office: Option<(crate::app::office::Office, crate::app::office::EpisodeInfo)>,
 }
 
+/// Which video: the main one, or the Short made from a Social (by its id).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Item {
+    Main,
+    Short(u64),
+}
+
+pub(super) struct MadeVideo {
+    pub path: PathBuf,
+    pub item: Item,
+    /// The platforms it is for (bit p).
+    pub mask: u8,
+    pub size: (usize, usize),
+    pub secs: f64,
+}
+
 pub(super) struct Made {
-    pub videos: Vec<(PathBuf, u8, (usize, usize))>,
+    pub videos: Vec<MadeVideo>,
     pub post_file: PathBuf,
     /// The post file's words, written once the videos are done.
     pub text: String,
@@ -124,14 +232,50 @@ impl Handover {
     pub fn new(ed: &Editor, defaults: Defaults, title: &str) -> Handover {
         let tall = ed.height > ed.width;
         let office = ed.episode.as_ref().and_then(|ep| crate::app::office::load(&ep.office).map(|o| (o, ep.clone())));
-        Handover { posts: (0..PLATFORMS.len()).map(|p| Post::new(p, title, tall)).collect(), defaults, made: None, office }
+        let media = if ed.mark_in.is_some() || ed.mark_out.is_some() { MediaSel::InOut } else { MediaSel::Whole };
+        let mut h = Handover { posts: (0..PLATFORMS.len()).map(|p| Post::new(p, title, tall)).collect(), defaults, main: true, media, shorts: Vec::new(), made: None, office };
+        h.sync_shorts(ed);
+        h
+    }
+
+    /// The Socials as they are on the timeline (new ones unticked, deleted ones gone).
+    pub fn sync_shorts(&mut self, ed: &Editor) {
+        self.shorts.retain(|x| ed.shots.iter().any(|s| s.id == x.id));
+        for sh in &ed.shots {
+            if !self.shorts.iter().any(|x| x.id == sh.id) {
+                let mut title = TextField { max: 100, ..Default::default() };
+                title.set(&sh.name);
+                self.shorts.push(Short { id: sh.id, on: false, title });
+            }
+        }
+        // (In the timeline's order.)
+        self.shorts.sort_by(|a, b| {
+            let at = |id: u64| ed.shots.iter().find(|s| s.id == id).map_or(0.0, |s| s.start);
+            at(a.id).total_cmp(&at(b.id))
+        });
+    }
+
+    /// Platform `p`'s description as its picks fill it in for `title`.
+    fn wanted_for(&self, p: usize, title: &str, chapters: &str) -> String {
+        let post = &self.posts[p];
+        let office = |code: &str| self.office.as_ref().and_then(|(o, ep)| crate::app::office::code(code, o, ep));
+        self.defaults.fill_from(post.desc, p, title, chapters, &post.flipped, &office)
     }
 
     /// Platform `p`'s description as its picks fill it in now.
     fn wanted(&self, p: usize, chapters: &str) -> String {
+        self.wanted_for(p, &self.posts[p].title.text, chapters)
+    }
+
+    /// A Short's description on platform `p`: filled in for its own title (no
+    /// chapters), unless the user changed the main one, which then goes as it is.
+    fn short_text(&self, p: usize, title: &str) -> String {
         let post = &self.posts[p];
-        let office = |code: &str| self.office.as_ref().and_then(|(o, ep)| crate::app::office::code(code, o, ep));
-        self.defaults.fill_from(post.desc, p, &post.title.text, chapters, &post.flipped, &office)
+        if post.text.text == post.filled {
+            self.wanted_for(p, title, "")
+        } else {
+            post.text.text.clone()
+        }
     }
 
     /// Each description from the defaults, codes filled in, unless the user
@@ -161,7 +305,7 @@ impl Handover {
         if self.defaults != *d {
             self.defaults = d.clone();
             for post in &mut self.posts {
-                if post.desc.is_some_and(|i| i >= d.descriptions.len()) {
+                if post.desc.is_some_and(|i| i != BLANK && i >= d.descriptions.len()) {
                     post.desc = None;
                 }
                 post.flipped.clear();
@@ -175,6 +319,11 @@ impl Handover {
             (post.seen, post.on) = (true, true);
         }
     }
+
+    /// A Short's title (its Social's name when left empty).
+    fn short_title(&self, id: u64, ed_name: &str) -> String {
+        self.shorts.iter().find(|x| x.id == id).map(|x| x.title.text.trim().to_string()).filter(|t| !t.is_empty()).unwrap_or_else(|| ed_name.to_string())
+    }
 }
 
 /// Plain minutes and seconds.
@@ -187,31 +336,68 @@ fn length(secs: f64) -> String {
     }
 }
 
-/// The post file: a part for each platform with its file, upload page, words and choices.
-pub(super) fn post_text(h: &Handover, videos: &[(PathBuf, u8, (usize, usize))], secs: f64, made_on: &str) -> String {
+/// The post file: for each video, a part for each platform with its file,
+/// upload page, words and settings. `names` gives each Short's title.
+pub(super) fn post_text(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> String, made_on: &str) -> String {
     let mut o = String::new();
     let name = h.posts.iter().find(|p| p.on).map_or(String::new(), |p| p.title.text.trim().to_string());
-    o.push_str(&format!("Tiephoid post file: {name}\nMade {made_on}. For each platform: open its upload page, upload the video named, copy the words below into it, and choose the settings listed.\n"));
-    for (p, post) in h.posts.iter().enumerate().filter(|(_, x)| x.on) {
-        let (platform, site) = (PLATFORMS[p].0, &SITES[p]);
-        let video = videos.iter().find(|v| v.1 & (1 << p) != 0);
-        o.push_str(&format!("\n\n==================== {platform} ====================\n\n"));
-        if let Some((path, _, (w, h))) = video {
-            o.push_str(&format!("Video: {} ({w} x {h}, {})\n", file_name(path), length(secs)));
+    o.push_str(&format!("Tiephoid post file: {name}\nMade {made_on}. For each video and platform: open the upload page, upload the video named, copy the words below into it, and set what is listed.\n"));
+    o.push_str("\nVideos:\n");
+    for v in videos {
+        o.push_str(&format!("- {} ({} x {}, {})\n", file_name(&v.path), v.size.0, v.size.1, length(v.secs)));
+    }
+    let mut items: Vec<Item> = Vec::new();
+    for v in videos {
+        if !items.contains(&v.item) {
+            items.push(v.item);
         }
-        o.push_str(&format!("Upload page: {}\n", site.url));
-        // TikTok and Instagram have a caption and no title.
-        if p == 0 || p == 3 {
-            o.push_str(&format!("\n--- Title ---\n{}\n", post.title.text.trim()));
-        }
-        let caption = post.caption(p);
-        o.push_str(&format!("\n--- {} ---\n{}\n", if p == 0 || p == 3 { "Description" } else { "Caption" }, if caption.is_empty() { "(none)" } else { &caption }));
-        if p == 0 && !post.tag_line(0).is_empty() {
-            o.push_str(&format!("\n--- Tags ---\n{}\n", post.tag_line(0)));
-        }
-        o.push_str(&format!("\n--- Choose on {platform} ---\n"));
-        for c in site.choose {
-            o.push_str(&format!("- {c}\n"));
+    }
+    for item in items {
+        let (head, title) = match item {
+            Item::Main => ("Main video".to_string(), None),
+            Item::Short(id) => {
+                let t = names(id);
+                (format!("Short: {t}"), Some(t))
+            }
+        };
+        o.push_str(&format!("\n\n#################### {head} ####################\n"));
+        for (p, post) in h.posts.iter().enumerate().filter(|(_, x)| x.on) {
+            let Some(v) = videos.iter().find(|v| v.item == item && v.mask & (1 << p) != 0) else { continue };
+            let (platform, site) = (PLATFORMS[p].0, &SITES[p]);
+            o.push_str(&format!("\n==================== {platform} ====================\n\n"));
+            o.push_str(&format!("Video: {} ({} x {}, {})\n", file_name(&v.path), v.size.0, v.size.1, length(v.secs)));
+            o.push_str(&format!("Upload page: {}\n", site.url));
+            let tall = v.size.1 > v.size.0;
+            match (p, tall) {
+                (0, true) => o.push_str("Posted as: a Short\n"),
+                (3, t) => o.push_str(&format!("Post as: {}\n", if t { "a Reel" } else { "a video" })),
+                _ => {}
+            }
+            let (t, text) = match &title {
+                None => (post.title.text.trim().to_string(), post.caption(p)),
+                Some(t) => (t.clone(), post.caption_of(p, &h.short_text(p, t))),
+            };
+            // TikTok and Instagram have a caption and no title.
+            if p == 0 || p == 3 {
+                o.push_str(&format!("\n--- Title ---\n{t}\n"));
+            }
+            o.push_str(&format!("\n--- {} ---\n{}\n", if p == 0 || p == 3 { "Description" } else { "Caption" }, if text.is_empty() { "(none)" } else { &text }));
+            if p == 0 && !post.tag_line(0).is_empty() {
+                o.push_str(&format!("\n--- Tags ---\n{}\n", post.tag_line(0)));
+            }
+            o.push_str(&format!("\n--- Set on {platform} ---\n"));
+            for (f, val) in site.fields.iter().zip(&post.vals) {
+                let label = match f {
+                    Field::Pick(l, _) | Field::Tick(l, _) | Field::Text(l, _) => *l,
+                };
+                let shown = val.shown(f);
+                if !shown.is_empty() {
+                    o.push_str(&format!("{label}: {shown}\n"));
+                }
+            }
+            for c in site.there {
+                o.push_str(&format!("{c}: choose it there\n"));
+            }
         }
     }
     o
@@ -228,13 +414,81 @@ impl ExportDialog {
         self.tab == Tab::Social && self.up.chosen
     }
 
+    /// A platform's page for posting by hand shows.
+    pub(super) fn handing_over(&self) -> bool {
+        self.tab == Tab::Social && self.up.chosen && !self.direct()
+    }
+
     /// The shape the window plays and makes now: (size, fill).
     pub(super) fn shown_shape(&self, ed: &Editor) -> ((usize, usize), bool) {
-        if self.tab == Tab::Social && self.up.chosen && !self.direct() {
-            let tall = self.exporting_shot() || self.hand.posts[self.up.platform].tall;
+        if self.handing_over() {
+            let tall = self.hand.posts[self.up.platform].tall;
             return (if tall { (1080, 1920) } else { (1920, 1080) }, tall);
         }
         (self.out_size(ed), self.fill)
+    }
+
+    /// The main video's part of the timeline.
+    pub(super) fn main_range(&self, ed: &Editor) -> (f64, f64) {
+        match self.hand.media {
+            MediaSel::InOut if ed.mark_in.is_some() || ed.mark_out.is_some() => ed.in_out(),
+            _ => (0.0, ed.content_end()),
+        }
+    }
+
+    /// What is made: the main video and the Socials ticked as Shorts (shared by every platform's page).
+    fn videos_rows(&mut self, ui: &mut Ui, ed: &Editor, form: &FormCol, mut y: i32, rh: i32) -> i32 {
+        let (th, s) = (ui.th, ui.s());
+        let step = rh + 6 * s;
+        let (ny, browse) = self.file_rows(ui, form, y, rh);
+        self.browse_asked |= browse;
+        y = ny;
+        let stem = self.path.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let r = form.label(ui, y, rh, "Videos");
+        let cw = (ui.measure("Main video") + 30 * s).min(r.w);
+        ui.checkbox(id("exp-ho-main"), Rect::new(r.x, y, cw, rh), "Main video", &mut self.hand.main);
+        ui.tip(Rect::new(r.x, y, cw, rh), &format!("Make the main video ({stem}) for the platforms ticked"));
+        // Its part of the timeline: all of it, or In to Out.
+        let marks = ed.mark_in.is_some() || ed.mark_out.is_some();
+        let whole = format!("Whole {}", timecode(ed.to_play(ed.content_end()), ed.fps));
+        let rx = r.x + cw + 8 * s;
+        if marks {
+            let (a, b) = ed.in_out();
+            let inout = format!("In–Out {}", timecode(ed.to_play(b) - ed.to_play(a), ed.fps));
+            let labels = [whole.as_str(), inout.as_str()];
+            let cur = usize::from(self.hand.media == MediaSel::InOut);
+            let sr = Rect::new(rx, y, form::select_w(ui, labels[cur], (r.right() - rx).max(0)), rh);
+            if let Some(i) = form::select(ui, id("exp-ho-range"), sr, &labels, cur) {
+                self.hand.media = if i == 1 { MediaSel::InOut } else { MediaSel::Whole };
+            }
+            ui.tip(sr, "The main video: the whole edit, or only between the In and Out marks");
+        } else {
+            ui.text_left(Rect::new(rx, y, (r.right() - rx).max(0), rh), &whole, th.text_dim);
+        }
+        y += step;
+        // The Socials, each a Short of its own when ticked.
+        self.hand.sync_shorts(ed);
+        let cx = r.x;
+        if self.hand.shorts.is_empty() {
+            let more = "Socials marked on the timeline (the Social tool, E) show here, to be made as Shorts too.";
+            y += ui.text_wrap(Rect::new(cx, y, r.w, 3 * rh), more, th.text_faint) + 8 * s;
+            return y;
+        }
+        for (k, short) in self.hand.shorts.iter_mut().enumerate() {
+            let Some(sh) = ed.shots.iter().find(|x| x.id == short.id) else { continue };
+            let label = format!("{} {}", sh.name, timecode(ed.to_play(sh.end) - ed.to_play(sh.start), ed.fps));
+            let lw = (ui.measure(&label) + 30 * s).min(r.w / 2).max(90 * s.min(r.w));
+            let cr = Rect::new(cx, y, lw, rh);
+            ui.checkbox(id_n("exp-ho-short", k), cr, &label, &mut short.on);
+            let file = format!("{stem} {}.mp4", safe_file_name(&sh.name));
+            ui.tip(cr, &format!("Make this Social as a vertical Short of its own: {file}"));
+            let tr = Rect::new(cx + lw + 8 * s, y, (r.right() - cx - lw - 8 * s).max(0), rh);
+            field_edge(ui, tr);
+            short.title.ui(ui, tr, "Its title on the platforms");
+            ui.tip(tr, &format!("The Short's title on every platform; {{Title}} in its description. The file: {file}"));
+            y += step;
+        }
+        y + 2 * s
     }
 
     /// The page for the picked platform, from `y`; the y below it.
@@ -252,33 +506,43 @@ impl ExportDialog {
         ui.c.text(x, y, &head, 2 * s, th.text);
         let cr = Rect::new(x + crate::gfx::font::measure(&head, 2 * s) + 16 * s, y + 4 * s, (ui.measure("Post here") + 30 * s).min(w), rh);
         ui.checkbox(id("exp-ho-on"), cr, "Post here", &mut self.hand.posts[p].on);
-        ui.tip(cr, &format!("Make the video for {name} and put its part in the post file"));
+        ui.tip(cr, &format!("Make the videos for {name} and put its parts in the post file"));
         y += crate::gfx::font::line_height(2 * s) + 8 * s;
         let later = if p == 0 { format!(" Uploading straight to YouTube from Tiephoid is work in progress, being finalised for ease of use and security (by {}).", social::EXPECTED) } else { String::new() };
-        let about = format!("Tiephoid makes the video for {name} and a post file with everything below. Then open {name}'s upload page and copy it in.{later}");
+        let about = format!("Tiephoid makes the videos ticked below and a post file with everything for {name}: the words and the settings. Then open {name}'s upload page and copy it in.{later}");
         y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), &about, th.text_dim) + 10 * s;
 
-        let form = FormCol::new(ui, x, w, &["Shape", "Range", "Title", "Description", "Hashtags"]);
-        // The shape: YouTube and Facebook pick; TikTok and Instagram are vertical.
+        let mut labels = vec!["File name", "Folder", "Videos", "Shape", "Title", "Description", "Hashtags"];
+        labels.extend(SITES[p].fields.iter().map(|f| match f {
+            Field::Pick(l, _) | Field::Tick(l, _) | Field::Text(l, _) => *l,
+        }));
+        let form = FormCol::new(ui, x, w, &labels);
+        y = self.videos_rows(ui, ed, &form, y, rh);
+        // The main video's shape: YouTube and Facebook pick; TikTok and Instagram are vertical.
         let r = form.label(ui, y, rh, "Shape");
-        if self.exporting_shot() {
-            ui.text_left(r, "Vertical 1080 x 1920 (a Social is always vertical)", th.text);
-        } else if p == 0 || p == 3 {
+        if p == 0 || p == 3 {
             let (a, b) = if p == 0 { ("Video 16:9", "Short 9:16") } else { ("Video 16:9", "Reel 9:16") };
             if let Some(left) = form::pair(ui, id("exp-ho-shape"), r, a, b, !self.hand.posts[p].tall) {
                 self.hand.posts[p].tall = !left;
             }
+            ui.tip(r, "The main video's shape here (Shorts from Socials are always vertical)");
         } else {
             ui.text_left(r, "Vertical 1080 x 1920", th.text);
         }
         y += step;
-        self.range_row(ui, ed, &form, y, rh);
-        y += step;
         // YouTube's own rules for the shape and length.
         if p == 0 {
             let cx = form.x + form.label_w + form.gap;
-            let kind = if self.hand.posts[0].tall || self.exporting_shot() { Kind::Short } else { Kind::Video };
-            for (level, text) in social::check(kind, &self.post_facts(ed, kind == Kind::Short)) {
+            let kind = if self.hand.posts[0].tall { Kind::Short } else { Kind::Video };
+            let mut notes = if self.hand.main { social::check(kind, &self.post_facts(ed, self.main_range(ed), kind == Kind::Short)) } else { Vec::new() };
+            for short in self.hand.shorts.iter().filter(|x| x.on) {
+                if let Some(sh) = ed.shots.iter().find(|x| x.id == short.id) {
+                    if ed.to_play(sh.end) - ed.to_play(sh.start) > 180.0 {
+                        notes.push((Level::Note, format!("{} is longer than 3 minutes: YouTube takes it as a normal video, not a Short.", sh.name)));
+                    }
+                }
+            }
+            for (level, text) in notes {
                 let col = match level {
                     Level::Good => th.text_dim,
                     Level::Note => th.caution_text,
@@ -292,39 +556,43 @@ impl ExportDialog {
         let r = form.label(ui, y, rh, "Title");
         field_edge(ui, r);
         self.hand.posts[p].title.ui(ui, r, "What people see first");
-        ui.tip(r, if p == 1 || p == 2 { "Used for {Title} in the description and the file names" } else { "Up to 100 characters" });
+        ui.tip(r, if p == 1 || p == 2 { "The main video's title: {Title} in its description (Shorts have their own, above)" } else { "The main video's title, up to 100 characters (Shorts have their own, above)" });
         y += step;
         // The description from Preferences > Socials, codes filled in, renewed while nobody typed in it.
         let chapters = self.chapters(ed);
         self.hand.refresh(&chapters);
         let label = if p == 0 || p == 3 { "Description" } else { "Caption" };
-        // Which of your descriptions, and filling it in again.
-        let choices = self.hand.defaults.description_choices(p);
+        // Which of your descriptions (or none), and filling it in again.
+        let mut choices = self.hand.defaults.description_choices(p);
+        choices.push((BLANK, "Blank".into()));
         let r = form.label(ui, y, rh, label);
-        if choices.is_empty() {
-            ui.text_left(r, "Make your own in Options > Preferences > Socials", th.text_faint);
-        } else {
-            let names: Vec<&str> = choices.iter().map(|c| c.1.as_str()).collect();
-            let cur = self.hand.posts[p].desc.or_else(|| self.hand.defaults.default_description(p)).and_then(|i| choices.iter().position(|c| c.0 == i)).unwrap_or(0);
-            let rb = ui.measure("Refresh") + 24 * s;
-            let sr = Rect::new(r.x, r.y, (r.w - rb - 8 * s).min(260 * s), rh);
-            if let Some(k) = form::select(ui, id("exp-ho-desc"), sr, &names, cur) {
-                if k != cur {
-                    self.hand.posts[p].desc = Some(choices[k].0);
-                    self.hand.posts[p].flipped.clear();
-                    self.hand.renew(p, &chapters);
-                }
-            }
-            ui.tip(sr, "Which of your descriptions (Preferences > Socials) this video starts with");
-            let br = Rect::new(sr.right() + 8 * s, r.y, rb, rh);
-            if ui.button(id("exp-ho-renew"), br, "Refresh") {
+        let names: Vec<&str> = choices.iter().map(|c| c.1.as_str()).collect();
+        let picked = self.hand.posts[p].desc.or_else(|| self.hand.defaults.default_description(p)).unwrap_or(BLANK);
+        let cur = choices.iter().position(|c| c.0 == picked).unwrap_or(choices.len() - 1);
+        let rb = ui.measure("Refresh") + 24 * s;
+        let sr = Rect::new(r.x, r.y, (r.w - rb - 8 * s).clamp(0, 260 * s), rh);
+        if let Some(k) = form::select(ui, id("exp-ho-desc"), sr, &names, cur) {
+            if k != cur {
+                self.hand.posts[p].desc = Some(choices[k].0);
+                self.hand.posts[p].flipped.clear();
                 self.hand.renew(p, &chapters);
             }
-            ui.tip(br, "Fill it in again from Preferences > Socials as they are now (what you typed in it here goes)");
+        }
+        ui.tip(sr, "Which of your descriptions (Preferences > Socials) this video uses; it is filled in below as you pick");
+        let br = Rect::new(sr.right() + 8 * s, r.y, rb, rh);
+        if ui.button(id("exp-ho-renew"), br, "Refresh") {
+            self.hand.renew(p, &chapters);
+        }
+        ui.tip(br, "Fill it in again from Preferences > Socials as they are now (what you typed in it here goes)");
+        if choices.len() == 1 {
+            let hr = Rect::new(br.right() + 10 * s, r.y, (x + w - br.right() - 10 * s).max(0), rh);
+            ui.c.push_clip(hr);
+            ui.text_left(hr, "Make your own in Options > Preferences > Socials", th.text_faint);
+            ui.c.pop_clip();
         }
         y += step;
         // The links of the lists it uses: in or out for this video.
-        let template = self.hand.posts[p].desc.or_else(|| self.hand.defaults.default_description(p)).and_then(|i| self.hand.defaults.descriptions.get(i)).map(|d| d.text.clone()).unwrap_or_default();
+        let template = Some(picked).filter(|i| *i != BLANK).and_then(|i| self.hand.defaults.descriptions.get(i)).map(|d| d.text.clone()).unwrap_or_default();
         let lists = self.hand.defaults.lists_in(&template);
         if !lists.is_empty() {
             let cx = form.x + form.label_w + form.gap;
@@ -363,8 +631,8 @@ impl ExportDialog {
         let post = &mut self.hand.posts[p];
         let r = Rect::new(form.x + form.label_w + form.gap, y, x + w - (form.x + form.label_w + form.gap), 130 * s);
         field_edge(ui, r);
-        post.text.area(ui, r, "Set your own starting descriptions in Options > Preferences > Socials");
-        ui.tip(r, if p == 0 { "Chapters on the timeline are added for YouTube. Your own starting text: Preferences > Socials." } else { "Your own starting text: Preferences > Socials" });
+        post.text.area(ui, r, "Pick one of your descriptions above, or write it here");
+        ui.tip(r, if p == 0 { "The main video's description (Shorts get the same, filled in for their own title). Chapters on the timeline are added for YouTube." } else { "The main video's caption (Shorts get the same, filled in for their own title)" });
         y += r.h + 2 * s;
         let count = format!("{} characters{}", post.caption(p).chars().count(), if p == 0 { " of 5000" } else { "" });
         ui.text_left(Rect::new(r.x, y, r.w, 16 * s), &count, th.text_faint);
@@ -374,26 +642,55 @@ impl ExportDialog {
         post.tags.ui(ui, r, "dogs, beach, road trip");
         ui.tip(r, if p == 0 { "Words people search for, a comma between them (500 characters in all)" } else { "Words with a comma between them; they become #hashtags at the end of the caption" });
         y += step + 6 * s;
-        // What is chosen on the platform itself.
-        let head = format!("Chosen on {name} when you post");
+        // The platform's own settings, set here and written into the post file.
+        let head = format!("Settings for {name}");
         ui.text_left(Rect::new(x, y, w, 18 * s), &head, th.text_dim);
         ui.c.hline(x + ui.measure(&head) + 10 * s, x + w, y + 9 * s, s, th.border);
         y += 24 * s;
-        for c in SITES[p].choose {
+        for (k, (f, val)) in SITES[p].fields.iter().zip(post.vals.iter_mut()).enumerate() {
+            let wid = (p * 100 + k) as u64;
+            match (f, val) {
+                (Field::Pick(l, opts), Val::Pick(i)) => {
+                    let r = form.label(ui, y, rh, l);
+                    let widest = opts.iter().copied().max_by_key(|o| ui.measure(o)).unwrap_or("");
+                    let sw = form::select_w(ui, widest, r.w);
+                    if let Some(n) = form::select(ui, id_n("exp-ho-pick", wid as usize), Rect::new(r.x, r.y, sw, rh), opts, *i) {
+                        *i = n;
+                    }
+                }
+                (Field::Tick(l, _), Val::Tick(on)) => {
+                    let r = form.label(ui, y, rh, "");
+                    let cr = Rect::new(r.x, r.y, (ui.measure(l) + 30 * s).min(r.w), rh);
+                    ui.checkbox(id_n("exp-ho-tick", wid as usize), cr, l, on);
+                }
+                (Field::Text(l, hint), Val::Text(t)) => {
+                    let r = form.label(ui, y, rh, l);
+                    field_edge(ui, r);
+                    t.ui(ui, r, hint);
+                }
+                _ => continue,
+            }
+            y += step;
+        }
+        y += 4 * s;
+        let head = format!("Done on {name} itself");
+        ui.text_left(Rect::new(x, y, w, 18 * s), &head, th.text_dim);
+        ui.c.hline(x + ui.measure(&head) + 10 * s, x + w, y + 9 * s, s, th.border);
+        y += 24 * s;
+        for c in SITES[p].there {
             y += ui.text_wrap(Rect::new(x + 10 * s, y, w - 10 * s, 3 * rh), &format!("- {c}"), th.text) + 2 * s;
         }
         y + 10 * s
     }
 
-    /// The timeline's chapter list for the range (YouTube's form).
+    /// The timeline's chapter list for the main video (YouTube's form).
     fn chapters(&self, ed: &Editor) -> String {
-        let (a, b) = self.range(ed);
+        let (a, b) = self.main_range(ed);
         crate::app::chapters::youtube_chapters(&ed.played_markers(), (ed.to_play(a), ed.to_play(b))).unwrap_or_default()
     }
 
-    /// The planned video for one platform.
-    fn post_facts(&self, ed: &Editor, tall: bool) -> Facts {
-        let (a, b) = self.range(ed);
+    /// A planned video for one platform.
+    fn post_facts(&self, ed: &Editor, (a, b): (f64, f64), tall: bool) -> Facts {
         let secs = (ed.to_play(b) - ed.to_play(a)).max(0.0);
         let (w, h) = if tall { (1080, 1920) } else { (1920, 1080) };
         Facts { width: w, height: h, secs, bytes: 12e6 * secs / 8.0, fps: ed.fps, bars: false }
@@ -410,7 +707,7 @@ impl ExportDialog {
         };
         let failed = matches!(&self.done, Some(Err(_))) || matches!(m.written, Some(Err(_)));
         let (head, col) = match (&self.done, &m.written) {
-            (None, _) => ("Making the video...".to_string(), th.text),
+            (None, _) => (if m.videos.len() > 1 { "Making the videos..." } else { "Making the video..." }.to_string(), th.text),
             (Some(Err(e)), _) => (format!("It couldn't be made: {e}"), th.warn_text),
             (_, Some(Err(e))) => (format!("The videos are made, but the post file couldn't be written: {e}"), th.warn_text),
             _ => ("Ready to post.".to_string(), th.ok_text),
@@ -418,8 +715,8 @@ impl ExportDialog {
         y += ui.text_wrap(Rect::new(x, y, w, 6 * rh), &head, col) + 8 * s;
         let dir = m.post_file.parent().map(|d| d.to_path_buf()).unwrap_or_default();
         let mut files = vec![format!("In {}:", dir.display())];
-        files.extend(m.videos.iter().map(|v| format!("  {}", file_name(&v.0))));
-        files.push(format!("  {} (everything to paste, for each platform)", file_name(&m.post_file)));
+        files.extend(m.videos.iter().map(|v| format!("  {}", file_name(&v.path))));
+        files.push(format!("  {} (everything to paste, for each video and platform)", file_name(&m.post_file)));
         for f in &files {
             y += ui.text_wrap(Rect::new(x, y, w, 3 * rh), f, th.text_dim) + 2 * s;
         }
@@ -461,9 +758,12 @@ impl ExportDialog {
         if !self.hand.posts.iter().any(|p| p.on) {
             v.push("Tick \"Post here\" on at least one platform's page.".to_string());
         }
+        if !self.hand.main && !self.hand.shorts.iter().any(|x| x.on) {
+            v.push("Tick the main video or a Social under Videos.".to_string());
+        }
         for (p, post) in self.hand.posts.iter().enumerate().filter(|(_, x)| x.on) {
             let name = PLATFORMS[p].0;
-            if (p == 0 || p == 3) && post.title.text.trim().is_empty() {
+            if self.hand.main && (p == 0 || p == 3) && post.title.text.trim().is_empty() {
                 v.push(format!("Give the {name} video a title."));
             }
             if p == 0 && post.title.text.trim().chars().count() > 100 {
@@ -479,46 +779,63 @@ impl ExportDialog {
         v
     }
 
-    /// The videos to make (one a shape) and the post file's place; the export settings stay as they were.
+    /// The videos to make (the main one in each shape the platforms need, and
+    /// each Short ticked) and the post file's place; the export settings stay as they were.
     pub(super) fn handover_jobs(&mut self, ed: &Editor) -> Result<(Vec<ExportJob>, Made), String> {
+        self.hand.sync_shorts(ed);
         self.hand.refresh(&self.chapters(ed));
-        let shot = self.exporting_shot();
-        let keep = (self.size, self.fill, self.codec, self.quality, self.loudness, self.wav, self.path.clone());
+        let keep = (self.size, self.fill, self.codec, self.quality, self.loudness, self.wav, self.path.clone(), self.media);
         let dir = self.path.parent().map(|d| d.to_path_buf()).unwrap_or_default();
         let stem = self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "Tiephoid".into());
+        let platforms = (0..PLATFORMS.len()).filter(|&p| self.hand.posts[p].on).fold(0u8, |a, p| a | 1 << p);
+        // (What to make: the item, its range, the platforms, vertical, the file's name.)
+        let mut plan: Vec<(Item, MediaSel, (f64, f64), u8, bool, String)> = Vec::new();
+        if self.hand.main {
+            let shapes: Vec<bool> = [false, true].into_iter().filter(|&t| (0..PLATFORMS.len()).any(|p| platforms & (1 << p) != 0 && self.hand.posts[p].tall == t)).collect();
+            for &tall in &shapes {
+                let mask = (0..PLATFORMS.len()).filter(|&p| platforms & (1 << p) != 0 && self.hand.posts[p].tall == tall).fold(0u8, |a, p| a | 1 << p);
+                // (The main video keeps its name; a second, vertical one says so.)
+                let name = if tall && shapes.len() > 1 { format!("{stem} Vertical") } else { stem.clone() };
+                plan.push((Item::Main, MediaSel::Whole, self.main_range(ed), mask, tall, name));
+            }
+        }
+        for short in self.hand.shorts.iter().filter(|x| x.on) {
+            if let Some(sh) = ed.shots.iter().find(|x| x.id == short.id) {
+                plan.push((Item::Short(sh.id), MediaSel::Shot(sh.id), (sh.start, sh.end), platforms, true, format!("{stem} {}", safe_file_name(&sh.name))));
+            }
+        }
         let mut jobs = Vec::new();
         let mut videos = Vec::new();
         let mut taken: Vec<PathBuf> = Vec::new();
-        for tall in [false, true] {
-            let on: Vec<usize> = (0..PLATFORMS.len()).filter(|&p| self.hand.posts[p].on && (self.hand.posts[p].tall || shot) == tall).collect();
-            if on.is_empty() {
-                continue;
-            }
-            let names: Vec<&str> = on.iter().map(|&p| PLATFORMS[p].0).collect();
+        let mut failed = None;
+        for (item, media, range, mask, tall, name) in plan {
+            self.media = media;
             (self.size, self.fill) = if tall { (5, true) } else { (1, false) };
             (self.codec, self.quality, self.loudness, self.wav) = (VideoCodec::H264, Quality::High, Some(-14.0), false);
             let refs: Vec<&Path> = taken.iter().map(|p| p.as_path()).collect();
-            self.path = free_variant(&dir.join(format!("{stem} - {}.mp4", names.join(" + "))), &refs);
+            self.path = free_variant(&dir.join(format!("{name}.mp4")), &refs);
             let (ow, oh) = self.out_size(ed);
-            let job = self.job(ed, self.range(ed), ow, oh);
-            taken.push(self.path.clone());
-            videos.push((self.path.clone(), on.iter().fold(0u8, |a, p| a | 1 << p), (ow, oh)));
-            match job {
+            match self.job(ed, range, ow, oh) {
                 Ok(j) => jobs.push(j),
                 Err(e) => {
-                    (self.size, self.fill, self.codec, self.quality, self.loudness, self.wav, self.path) = keep;
-                    return Err(e);
+                    failed = Some(e);
+                    break;
                 }
             }
+            taken.push(self.path.clone());
+            let secs = (ed.to_play(range.1) - ed.to_play(range.0)).max(0.0);
+            videos.push(MadeVideo { path: self.path.clone(), item, mask, size: (ow, oh), secs });
         }
-        (self.size, self.fill, self.codec, self.quality, self.loudness, self.wav, self.path) = keep;
+        (self.size, self.fill, self.codec, self.quality, self.loudness, self.wav, self.path, self.media) = keep;
+        if let Some(e) = failed {
+            return Err(e);
+        }
         let refs: Vec<&Path> = taken.iter().map(|p| p.as_path()).collect();
         let post_file = free_variant(&dir.join(format!("{stem} - post.txt")), &refs);
-        let (a, b) = self.range(ed);
-        let secs = (ed.to_play(b) - ed.to_play(a)).max(0.0);
         let (yr, mo, d) = crate::app::office::today();
         let (h, mi) = crate::app::office::now_hm();
-        let text = post_text(&self.hand, &videos, secs, &format!("{yr:04}-{mo:02}-{d:02} {h:02}:{mi:02}"));
+        let names = |id: u64| self.hand.short_title(id, &ed.shots.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_default());
+        let text = post_text(&self.hand, &videos, &names, &format!("{yr:04}-{mo:02}-{d:02} {h:02}:{mi:02}"));
         Ok((jobs, Made { videos, post_file, text, written: None }))
     }
 
@@ -554,6 +871,13 @@ impl ExportDialog {
         self.error = None;
     }
 
+    /// How many video files the button makes now.
+    fn videos_planned(&self) -> usize {
+        let on: Vec<&Post> = self.hand.posts.iter().filter(|p| p.on).collect();
+        let shapes = [false, true].iter().filter(|&&t| on.iter().any(|p| p.tall == t)).count();
+        (if self.hand.main { shapes } else { 0 }) + if on.is_empty() { 0 } else { self.hand.shorts.iter().filter(|x| x.on).count() }
+    }
+
     /// The buttons under a platform's page.
     pub(super) fn handover_footer(&mut self, ui: &mut Ui, ed: &Editor, footer: Rect) -> ExportUi {
         let s = ui.s();
@@ -577,15 +901,17 @@ impl ExportDialog {
             ui.tip(r, "Back to the pages, to change something and make it again");
             return result;
         }
-        let n = self.hand.posts.iter().filter(|p| p.on).count();
-        let shapes = [false, true].iter().filter(|&&t| self.hand.posts.iter().any(|p| p.on && (p.tall || self.exporting_shot()) == t)).count();
-        let label = if shapes > 1 { "Make the videos and post file" } else { "Make the video and post file" };
-        let r = place(ui, label);
-        if ui.accent_button(id("exp-ho-make"), r, label) {
+        let n = self.videos_planned();
+        let label = match n {
+            0 | 1 => "Make the video and post file".to_string(),
+            n => format!("Make {n} videos and the post file"),
+        };
+        let r = place(ui, &label);
+        if ui.accent_button(id("exp-ho-make"), r, &label) {
             self.start_handover(ed);
         }
         let names: Vec<&str> = self.hand.posts.iter().enumerate().filter(|(_, p)| p.on).map(|(i, _)| PLATFORMS[i].0).collect();
-        ui.tip(r, &if n == 0 { "Tick \"Post here\" on a platform's page first".to_string() } else { format!("For {}: one video for each shape, and one post file with everything to paste", names.join(", ")) });
+        ui.tip(r, &if names.is_empty() { "Tick \"Post here\" on a platform's page first".to_string() } else { format!("For {}: the videos ticked, and one post file with everything to paste", names.join(", ")) });
         let r = place(ui, "Cancel");
         if ui.button(id("exp-cancel0"), r, "Cancel") {
             result = ExportUi::Close;
@@ -623,15 +949,19 @@ mod tests {
         d.hand.posts[1].tags.set("beach, road trip");
         let (jobs, m) = d.handover_jobs(&ed).unwrap();
         assert_eq!(jobs.len(), 2);
-        assert_eq!((m.videos[0].1, m.videos[0].2), (1, (1920, 1080)));
-        assert_eq!((m.videos[1].1, m.videos[1].2), (0b110, (1080, 1920)));
-        assert!(file_name(&m.videos[1].0).ends_with(" - TikTok + Instagram.mp4"), "{:?}", m.videos);
+        assert_eq!((m.videos[0].mask, m.videos[0].size), (1, (1920, 1080)));
+        assert_eq!((m.videos[1].mask, m.videos[1].size), (0b110, (1080, 1920)));
+        let stem = d.path.file_stem().unwrap().to_string_lossy().into_owned();
+        assert_eq!(file_name(&m.videos[0].path), format!("{stem}.mp4"));
+        assert_eq!(file_name(&m.videos[1].path), format!("{stem} Vertical.mp4"));
         assert!(jobs[1].fill && jobs[1].settings.codec == VideoCodec::H264);
         assert_eq!(before, (d.size, d.fill, d.path.clone()), "the Exporting half's settings stay");
         let t = &m.text;
         assert!(t.contains("==== YouTube ====") && t.contains("==== TikTok ====") && !t.contains("==== Facebook"), "{t}");
         assert!(t.contains("Tags ---\nbeach, road trip") && t.contains("#beach #roadtrip"), "{t}");
         assert!(t.contains("https://www.tiktok.com/upload"), "{t}");
+        // The settings chosen in Tiephoid.
+        assert!(t.contains("Visibility: Private") && t.contains("Allow Duet: Yes") && t.contains("Share to Facebook: No"), "{t}");
         // The list's links that are in; an optional one only when ticked.
         let yt = &t[t.find("==== YouTube").unwrap()..t.find("==== TikTok").unwrap()];
         assert!(yt.contains("https://tiktok.com/@weekendtrips\nhttps://facebook.com/weekendtrips") && !yt.contains("kick.com"), "{yt}");
@@ -645,7 +975,7 @@ mod tests {
     fn making_writes_the_videos_then_the_post_file() {
         let (mut ed, mut d) = dialog();
         ed.mark_out = Some(0.5);
-        d.media = MediaSel::InOut;
+        d.hand.media = MediaSel::InOut;
         d.hand.seen(0);
         d.hand.seen(1);
         let dir = std::env::temp_dir().join(format!("tie-make-{}", std::process::id()));
@@ -656,7 +986,7 @@ mod tests {
             // (Tiephoid's own encoder: the same on every PC, no graphics card.)
             j.settings.own_encoder = true;
         }
-        let (videos, post) = (made.videos.iter().map(|v| v.0.clone()).collect::<Vec<_>>(), made.post_file.clone());
+        let (videos, post) = (made.videos.iter().map(|v| v.path.clone()).collect::<Vec<_>>(), made.post_file.clone());
         d.hand.made = Some(made);
         d.run(jobs.into());
         let t0 = Instant::now();
@@ -669,6 +999,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(ok, "{done} {videos:?}");
         assert!(matches!(d.hand.made.as_ref().and_then(|m| m.written.as_ref()), Some(Ok(()))));
+    }
+
+    /// "All Cobble Finite E3" with the Socials Bonk and Dunk ticked: a Short
+    /// each, named after the main video, in the post file with their own titles.
+    #[test]
+    fn socials_ticked_become_shorts_named_after_the_main_video() {
+        let (mut ed, mut d) = dialog();
+        for (id, name, a) in [(7, "Bonk", 1.0), (8, "Dunk", 2.0), (9, "Skip", 3.0)] {
+            ed.shots.push(crate::app::shots::Shot { id, name: name.into(), start: a, end: a + 0.5 });
+        }
+        d.path = std::env::temp_dir().join("no-such-dir-tie").join("All Cobble Finite E3.mp4");
+        d.hand.seen(0);
+        d.hand.seen(1);
+        d.hand.sync_shorts(&ed);
+        for x in d.hand.shorts.iter_mut().filter(|x| x.id != 9) {
+            x.on = true;
+        }
+        d.hand.shorts[1].title.set("The dunk");
+        let (jobs, m) = d.handover_jobs(&ed).unwrap();
+        let names: Vec<String> = m.videos.iter().map(|v| file_name(&v.path)).collect();
+        assert_eq!(names, ["All Cobble Finite E3.mp4", "All Cobble Finite E3 Vertical.mp4", "All Cobble Finite E3 Bonk.mp4", "All Cobble Finite E3 Dunk.mp4"]);
+        assert_eq!(jobs.len(), 4);
+        assert!(jobs[2].social && jobs[2].fill, "a Short uses the Social's framing");
+        assert_eq!((m.videos[2].mask, m.videos[2].size), (0b11, (1080, 1920)));
+        let t = &m.text;
+        assert!(t.contains("#### Short: Bonk ####") && t.contains("#### Short: The dunk ####"), "{t}");
+        let dunk = &t[t.find("Short: The dunk").unwrap()..];
+        assert!(dunk.contains("--- Title ---\nThe dunk") && dunk.contains("Posted as: a Short"), "{dunk}");
+        // Only the Shorts: no main video.
+        d.hand.main = false;
+        let (jobs, _) = d.handover_jobs(&ed).unwrap();
+        assert_eq!(jobs.len(), 2);
+        d.hand.shorts.iter_mut().for_each(|x| x.on = false);
+        d.start_handover(&ed);
+        assert!(d.up.told.iter().any(|t| t.contains("main video or a Social")), "{:?}", d.up.told);
     }
 
     #[test]

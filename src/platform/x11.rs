@@ -193,6 +193,9 @@ struct XLib {
     XConvertSelection: unsafe extern "C" fn(*mut Display, Atom, Atom, Atom, Window, c_ulong) -> c_int,
     XGetWindowProperty: unsafe extern "C" fn(*mut Display, Window, Atom, c_long, c_long, c_int, Atom, *mut Atom, *mut c_int, *mut c_ulong, *mut c_ulong, *mut *mut u8) -> c_int,
     XTranslateCoordinates: unsafe extern "C" fn(*mut Display, Window, Window, c_int, c_int, *mut c_int, *mut c_int, *mut Window) -> c_int,
+    XDisplayWidth: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
+    XDisplayHeight: unsafe extern "C" fn(*mut Display, c_int) -> c_int,
+    XWarpPointer: unsafe extern "C" fn(*mut Display, Window, Window, c_int, c_int, c_uint, c_uint, c_int, c_int) -> c_int,
     // Popup windows.
     XResizeWindow: unsafe extern "C" fn(*mut Display, Window, c_uint, c_uint) -> c_int,
     XRaiseWindow: unsafe extern "C" fn(*mut Display, Window) -> c_int,
@@ -264,6 +267,9 @@ fn load_xlib() -> Option<&'static XLib> {
             XConvertSelection: std::mem::transmute(sym(c"XConvertSelection")?),
             XGetWindowProperty: std::mem::transmute(sym(c"XGetWindowProperty")?),
             XTranslateCoordinates: std::mem::transmute(sym(c"XTranslateCoordinates")?),
+            XDisplayWidth: std::mem::transmute(sym(c"XDisplayWidth")?),
+            XDisplayHeight: std::mem::transmute(sym(c"XDisplayHeight")?),
+            XWarpPointer: std::mem::transmute(sym(c"XWarpPointer")?),
             XResizeWindow: std::mem::transmute(sym(c"XResizeWindow")?),
             XRaiseWindow: std::mem::transmute(sym(c"XRaiseWindow")?),
             XUngrabPointer: std::mem::transmute(sym(c"XUngrabPointer")?),
@@ -1065,7 +1071,16 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                 if canvas.width() != w.max(1) || canvas.height() != h.max(1) {
                     canvas.resize(w.max(1), h.max(1));
                 }
+                {
+                    // The screen, from the window's corner (all of X's screen).
+                    let (mut rx, mut ry, mut child) = (0, 0, 0);
+                    (xlib().XTranslateCoordinates)(d, win, root, 0, 0, &mut rx, &mut ry, &mut child);
+                    super::set_screen(Some(super::Screen { x: -rx, y: -ry, w: (xlib().XDisplayWidth)(d, screen), h: (xlib().XDisplayHeight)(d, screen) }));
+                }
                 let out = app.frame(&mut canvas);
+                if let Some((x, y)) = out.warp {
+                    (xlib().XWarpPointer)(d, 0, win, 0, 0, 0, 0, x, y);
+                }
                 if let Ok(g) = glx.as_mut() {
                     g.renderer.render(&canvas, &out.video);
                     (g.swap)(d, win);

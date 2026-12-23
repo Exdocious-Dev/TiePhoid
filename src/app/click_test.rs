@@ -968,6 +968,12 @@ fn preferences_cancel_goes_back_even_after_apply() {
             assert!(bw <= w && bh <= h && bw >= (w / 2).min(w - 20 * s) && bh >= (h / 2).min(h - 20 * s), "{s}x in {w}x{h}: {bw}x{bh}");
         }
     }
+    // Half the screen, not the window: in its own window as big as that
+    // even when the main window is small; inside the window, never past it.
+    let small = Rect::new(0, 0, 1100, 700);
+    assert_eq!(PrefsDialog::size_on(1, small, Some((2560, 1440)), true), (1280, 720));
+    assert_eq!(PrefsDialog::size_on(1, small, Some((2560, 1440)), false), (1080, 680));
+    assert_eq!(PrefsDialog::size_on(1, full, Some((2560, 1440)), false), (1280, 720));
 }
 
 /// Preferences asks before Apply and OK, with what changes: Apply then stays

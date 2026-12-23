@@ -774,6 +774,36 @@ pub(crate) fn timeline(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Acti
     crate::ui::audit::hscroll(ruler);
     time_ruler(ui, ruler, x2t(lanes.x), pxps, x2t(lanes.right()) - x2t(lanes.x), &t2x, &|t| short_tc(t, fps));
     // Highlights / Socials live in the Areas bar (not on the ruler face).
+    // In and Out on the ruler: their edges drag (before the ruler takes the press).
+    {
+        let (in_id, out_id) = (id("tl-mark-in"), id("tl-mark-out"));
+        let grab = 4 * s;
+        let near = [(true, ed.mark_in), (false, ed.mark_out)]
+            .into_iter()
+            .filter_map(|(first, m)| m.map(|t| (first, (t2x(t) - ui.inp.mx).abs())))
+            .filter(|(_, d)| *d <= grab)
+            .min_by_key(|(_, d)| *d)
+            .map(|(first, _)| first);
+        if ui.hover(ruler) && ed.drag.is_none() {
+            if let Some(first) = near {
+                ui.st.cursor = Cursor::ResizeH;
+                ui.tip(ruler, if first { "In: drag to move it (I sets it at the playhead)" } else { "Out: drag to move it (O sets it at the playhead)" });
+                if ui.inp.pressed[0] && ui.st.active == 0 {
+                    ui.st.active = if first { in_id } else { out_id };
+                }
+            }
+        }
+        if (ui.st.active == in_id || ui.st.active == out_id) && ui.inp.down[0] {
+            ui.st.cursor = Cursor::ResizeH;
+            let frame = 1.0 / ed.fps.max(1.0);
+            let t = ed.snap_frame(snap_time(ed, x2t(ui.inp.mx), pxps, ed.view.snap_px * s as f64).clamp(0.0, ed.duration));
+            if ui.st.active == in_id {
+                ed.mark_in = Some(ed.mark_out.map_or(t, |o| t.min(o - frame)));
+            } else {
+                ed.mark_out = Some(ed.mark_in.map_or(t, |i| t.max(i + frame)));
+            }
+        }
+    }
     let rb = ui.behave(id("tl-ruler"), ruler);
     if ui.hover(ruler) && ui.inp.pressed[1] {
         // On a marker's flag: that marker's menu; elsewhere the ruler's.
@@ -2206,7 +2236,7 @@ Put the file back, or use Replace media."));
     // ---- the chosen tool on the pointer, over the lanes and the bars above
     // them (last, so every tool shows; Select keeps the usual cursors, and the
     // channel-height edge its own).
-    if let Some(c) = super::panels::tool_cursor(if ed.tool == Tool::Area && ed.tool_alt { Tool::Suggest } else { ed.tool }) {
+    if let Some(c) = super::panels::hand_cursor(ed.tool, ed.tool_alt) {
         if ui.hover(lanes_all) && !ui.blocked && ui.st.cursor != Cursor::ResizeV {
             ui.st.cursor = c;
         }

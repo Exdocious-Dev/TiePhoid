@@ -698,6 +698,8 @@ impl Tiephoid {
             Cmd::MarkIn => actions.push(Action::MarkIn),
             Cmd::MarkOut => actions.push(Action::MarkOut),
             Cmd::ClearInOut => actions.push(Action::ClearInOut),
+            Cmd::InsertRange => actions.push(Action::PlaceRange(false)),
+            Cmd::OverwriteRange => actions.push(Action::PlaceRange(true)),
             Cmd::Loop => actions.push(Action::ToggleLoop),
             Cmd::Mute => actions.push(Action::ToggleMute),
             Cmd::Split => actions.push(Action::Split),
@@ -1389,6 +1391,7 @@ impl Tiephoid {
             animate: self.editor.program.playing || self.editor.source.playing || self.editor.video.busy() || self.tip_wait || fresh || fading || self.editor.fs_hold.is_some(),
             wake_ms: crate::ui::textfield::caret_wake(&self.ui),
             popups: Vec::new(),
+            warp: self.editor.warp.take(),
         }
     }
 
@@ -2474,6 +2477,7 @@ impl Tiephoid {
                 waits.into_iter().flatten().min()
             },
             popups: self.popup_specs(full, &m),
+            warp: self.editor.warp.take(),
         }
     }
 }
@@ -2851,7 +2855,9 @@ impl Tiephoid {
         if let Some(d) = self.prefs_dialog.as_mut().filter(|_| self.browser.is_none()) {
             d.detached = true;
             let sz = PrefsDialog::popup_size(s, full);
-            v.push(spec(POP_PREFS, "Preferences", full.cx() - sz.0 / 2, full.cy() - sz.1 / 2, sz, d.on_top));
+            // (Half the screen: in the middle of the screen when it is known.)
+            let (cx, cy) = crate::platform::screen().map_or((full.cx(), full.cy()), |sc| (sc.x + sc.w / 2, sc.y + sc.h / 2));
+            v.push(spec(POP_PREFS, "Preferences", cx - sz.0 / 2, cy - sz.1 / 2, sz, d.on_top));
         }
         if let Some(d) = self.export_dialog.as_mut().filter(|_| self.browser.is_none()) {
             d.detached = true;
@@ -4117,6 +4123,21 @@ mod tests {
             // TIEPHOID_SHOT_FXTAB=0 | 1 | 2: Video, Colour, Audio.
             app.editor.fx_tab = std::env::var("TIEPHOID_SHOT_FXTAB").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         }
+        // TIEPHOID_SHOT_SRCMARKS=1: the Media Preview with an In and Out on its file.
+        if std::env::var("TIEPHOID_SHOT_SRCMARKS").is_ok() {
+            if let Some(m) = app.editor.media.first().map(|m| (m.id, m.info.duration)) {
+                app.editor.select_media(m.0);
+                (app.editor.src_in, app.editor.src_out) = (Some(m.1 * 0.3), Some(m.1 * 0.55));
+                app.editor.source.position = m.1 * 0.4;
+                app.dock.show(crate::app::panels::PanelId::MediaPreview);
+            }
+        }
+        // TIEPHOID_SHOT_TRACKSIDE=hidden | out | pinned: Subject / tracking with its settings so.
+        if let Ok(v) = std::env::var("TIEPHOID_SHOT_TRACKSIDE") {
+            app.dock.show(crate::app::panels::PanelId::Tracking);
+            app.editor.track_hide = v != "pinned";
+            app.editor.track_peek = (v == "out").then(std::time::Instant::now);
+        }
         // TIEPHOID_SHOT_HLMENU=1: a highlight with its right-click menu open.
         if std::env::var("TIEPHOID_SHOT_HLMENU").is_ok() {
             if let Some(h) = app.editor.add_highlight(1.0, 3.0) {
@@ -4127,6 +4148,13 @@ mod tests {
         if let Ok(what) = std::env::var("TIEPHOID_SHOT_SOCIAL") {
             // (The window follows Preferences > Socials: the example goes there.)
             app.prefs.socials = social::posts::example();
+            // (Two Socials on the timeline, to be made as Shorts.)
+            if what.starts_with("post") && app.editor.shots.is_empty() {
+                let end = app.editor.content_end().max(4.0);
+                for (id, name, a) in [(901, "Bonk", 0.2), (902, "Dunk", 0.6)] {
+                    app.editor.shots.push(crate::app::shots::Shot { id, name: name.into(), start: end * a, end: end * a + end * 0.15 });
+                }
+            }
             let mut d = ExportDialog::new(&app.editor, &app.prefs);
             d.shot_social(&app.editor, &what);
             app.export_dialog = Some(d);

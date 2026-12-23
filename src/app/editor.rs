@@ -732,6 +732,12 @@ pub struct Editor {
     /// panel), kept for next time; changed by a drag not yet saved.
     pub track_sizes: (f32, f32),
     pub track_sizes_dirty: bool,
+    /// Subject / tracking: its column of settings hides at the side, a strip
+    /// showing where (on unless the user pinned it open).
+    pub track_hide: bool,
+    /// The hidden column is out (the mouse came to its strip): when the mouse
+    /// was last over it.
+    pub track_peek: Option<std::time::Instant>,
     /// A clip being reframed for vertical.
     pub reframe: Option<super::reframe::ReframeJob>,
     /// A colour match being worked out (Match colours).
@@ -756,6 +762,12 @@ pub struct Editor {
     /// "Even out loudness" measuring in the background.
     pub loudness_job: Option<super::loudness::LoudnessJob>,
     pub selected_media: Option<u64>,
+    /// In and Out on the Media Preview (its own time), for `src_marks_of`.
+    pub src_in: Option<f64>,
+    pub src_out: Option<f64>,
+    pub src_marks_of: Option<u64>,
+    /// The next `insert_media_with` puts only this stretch of the file (its own time).
+    pub insert_range: Option<(f64, f64)>,
     pub media_drag: Option<MediaDrag>,
     /// A title preset dragged from the Titles panel: (design, press point, moved far enough).
     pub title_new_drag: Option<(Box<super::design::Design>, (i32, i32), bool)>,
@@ -866,6 +878,15 @@ pub struct Editor {
     /// drawing it over the panels round the preview): handles, their half size,
     /// the box, the preview's own area, the placement.
     pub crop_hit: Option<CropHit>,
+    /// The Crop tool's drag past the screen's edge: how far the pointer was
+    /// put back (added to where it is), and a jump asked for but not seen yet
+    /// (where to, by how much, frames waited).
+    pub crop_off: (i32, i32),
+    pub crop_jump: Option<((i32, i32), (i32, i32), u8)>,
+    /// The lines the Crop tool's box snapped to (screen x, screen y).
+    pub crop_guides: [Option<i32>; 2],
+    /// Put the pointer here (window pixels) after this frame.
+    pub warp: Option<(i32, i32)>,
     /// Clip right-click menu: (x, y, clip, timeline time).
     pub clip_menu: Option<(i32, i32, u64, f64)>,
     /// Track right-click menu (empty part of a lane): (x, y, track, timeline time).
@@ -1139,6 +1160,8 @@ impl Default for Editor {
             track_free: false,
             track_sizes: super::tracking_panel::load_sizes(),
             track_sizes_dirty: false,
+            track_hide: super::tracking_panel::load_hide(),
+            track_peek: None,
             multicam: Vec::new(),
             compounds: Vec::new(),
             multicam_view: false,
@@ -1155,6 +1178,10 @@ impl Default for Editor {
             notice: None,
             episode: None,
             selected_media: None,
+            src_in: None,
+            src_out: None,
+            src_marks_of: None,
+            insert_range: None,
             media_drag: None,
             title_new_drag: None,
             titles_menu: None,
@@ -1215,6 +1242,10 @@ impl Default for Editor {
             pgm_frame: None,
             crop_drag: None,
             crop_hit: None,
+            crop_off: (0, 0),
+            crop_jump: None,
+            crop_guides: [None, None],
+            warp: None,
             clip_menu: None,
             lane_menu: None,
             level_drag: None,
@@ -2209,6 +2240,10 @@ impl Editor {
 
     pub fn select_media(&mut self, id: u64) {
         self.selected_media = Some(id);
+        // In / Out belong to the file they were set on.
+        if self.src_marks_of != Some(id) {
+            (self.src_in, self.src_out, self.src_marks_of) = (None, None, Some(id));
+        }
         let d = self.media_item(id).map(|m| m.info.duration).unwrap_or(0.0);
         if (self.source_duration - d).abs() > 1e-9 {
             self.source_duration = d;
@@ -2392,7 +2427,18 @@ impl Editor {
     pub fn insert_media_with(&mut self, media: u64, at: f64, target: Option<usize>, plan: Option<&AddPlan>) -> bool {
         let Some(item) = self.media_item(media).cloned() else { return false };
         let info = &item.info;
-        let dur = info.duration;
+        let full = info.duration;
+        if full <= 0.0 {
+            return false;
+        }
+        // Only a stretch of it (Insert / Overwrite from the Media Preview's In to Out).
+        let (in0, dur) = match self.insert_range.take() {
+            Some((a, b)) => {
+                let a = a.clamp(0.0, full);
+                (a, (b.min(full) - a).max(0.0))
+            }
+            None => (0.0, full),
+        };
         if dur <= 0.0 {
             return false;
         }
@@ -2526,9 +2572,9 @@ impl Editor {
             stream: 0,
             track: 0,
             start: at,
-            in_point: 0.0,
+            in_point: in0,
             dur,
-            src_len: dur,
+            src_len: full,
             link,
             label: info.file_name(),
             kind: TrackKind::Video,
@@ -3313,6 +3359,42 @@ pub(crate) mod tests_support {
 mod tests {
     use super::tests_support::*;
     use super::*;
+
+    /// Three-point editing: the Media Preview's In to Out goes in at the
+    /// playhead (Insert pushes what follows along; Overwrite takes its place),
+    /// one undo step each.
+    #[test]
+    fn insert_and_overwrite_place_the_media_previews_in_to_out() {
+        let mut e = Editor::default();
+        let a = add(&mut e, 1, 10.0);
+        let b = add(&mut e, 1, 30.0);
+        e.insert_media(a, 0.0, None);
+        e.fps = 60.0;
+        e.select_media(b);
+        (e.src_in, e.src_out) = (Some(12.0), Some(14.0));
+        assert_eq!(e.src_range(), Some((b, 12.0, 14.0)));
+        // Picking another file forgets the marks; back to it, none.
+        e.select_media(a);
+        e.select_media(b);
+        assert_eq!(e.src_range(), Some((b, 0.0, 30.0)));
+        (e.src_in, e.src_out) = (Some(12.0), Some(14.0));
+        let undo_before = e.undo.len();
+        assert!(e.place_range(b, 12.0, 14.0, 4.0, false));
+        assert_eq!(e.undo.len(), undo_before + 1, "one undo step");
+        let new: Vec<&Clip> = e.clips.iter().filter(|c| c.media == b).collect();
+        assert_eq!(new.len(), 2, "video and its sound");
+        assert!(new.iter().all(|c| (c.start - 4.0).abs() < 1e-6 && (c.in_point - 12.0).abs() < 1e-6 && (c.dur - 2.0).abs() < 1e-6 && (c.src_len - 30.0).abs() < 1e-6), "{new:?}");
+        // The rest of the first file moved along: it ends 2 s later.
+        let end_a = e.clips.iter().filter(|c| c.media == a).map(|c| c.end()).fold(0.0, f64::max);
+        assert!((end_a - 12.0).abs() < 1e-6, "{end_a}");
+        e.undo();
+        assert!(e.clips.iter().all(|c| c.media == a) && (e.program_duration() - 10.0).abs() < 1e-6);
+        // Overwrite: same length after, the stretch replaced.
+        assert!(e.place_range(b, 12.0, 14.0, 4.0, true));
+        let end_a = e.clips.iter().filter(|c| c.media == a).map(|c| c.end()).fold(0.0, f64::max);
+        assert!((end_a - 10.0).abs() < 1e-6, "{end_a}");
+        assert!(!e.clips.iter().any(|c| c.media == a && c.start < 6.0 - 1e-6 && c.end() > 4.0 + 1e-6), "nothing of the first file left under it");
+    }
 
     #[test]
     fn shuttle_plays_backwards_and_faster() {

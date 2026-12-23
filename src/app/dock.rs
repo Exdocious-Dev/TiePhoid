@@ -418,6 +418,11 @@ impl Dock {
         true
     }
 
+    /// The Media Preview is in use: in front in the field last worked in.
+    pub fn media_preview_in_use(&self) -> bool {
+        self.find(PanelId::MediaPreview).is_some_and(|q| q == self.focus && self.field(q).active_panel() == Some(PanelId::MediaPreview))
+    }
+
     /// Something is done on the timeline: a Media Preview in front of the
     /// Timeline Preview makes way for it. (Subject / tracking stays: it plays
     /// the timeline itself. The focus stays where it is.)

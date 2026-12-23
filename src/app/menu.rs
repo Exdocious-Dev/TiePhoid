@@ -95,6 +95,8 @@ pub enum Action {
     MarkIn,
     MarkOut,
     ClearInOut,
+    /// The Media Preview's In to Out onto the timeline at the playhead: true = overwrite.
+    PlaceRange(bool),
     ToggleLoop,
     ToggleFollow,
     ToggleMute,
@@ -284,6 +286,8 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             item("Clear In / Out", k(Cmd::ClearInOut), Action::ClearInOut),
             item("Go to In", k(Cmd::GoIn), Action::GoIn),
             item("Go to Out", k(Cmd::GoOut), Action::GoOut),
+            item("Insert from Media Preview", k(Cmd::InsertRange), Action::PlaceRange(false)),
+            item("Overwrite from Media Preview", k(Cmd::OverwriteRange), Action::PlaceRange(true)),
             item("Delete In to Out (close the gap)", "", Action::DeleteInOut),
             item("Lift In to Out (leave a gap)", "", Action::LiftInOut),
             Entry::Separator,

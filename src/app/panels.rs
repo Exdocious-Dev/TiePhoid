@@ -687,7 +687,13 @@ fn monitor_in(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool, full: bool) 
     ui.tip(bar, "Drag to move through the video (the time under the mouse shows over the bar)");
     let marks: Vec<(f32, u32)> = if program && dur > 0.0 { ed.markers.iter().map(|m| ((m.t / dur) as f32, m.kind.color())).collect() } else { Vec::new() };
     let label = |u: f32| timecode(u as f64 * dur, fps);
-    let look = crate::ui::ScrubLook { marks: &marks, label: (dur > 0.0).then_some(&label as &dyn Fn(f32) -> String), ..Default::default() };
+    // In to Out as a band: the timeline's, or the Media Preview's own for its file.
+    let (mi, mo) = if program { (ed.mark_in, ed.mark_out) } else if ed.src_marks_of == ed.selected_media { (ed.src_in, ed.src_out) } else { (None, None) };
+    let span = (dur > 0.0 && (mi.is_some() || mo.is_some())).then(|| ((mi.unwrap_or(0.0) / dur) as f32, (mo.unwrap_or(dur) / dur) as f32));
+    let look = crate::ui::ScrubLook { marks: &marks, label: (dur > 0.0).then_some(&label as &dyn Fn(f32) -> String), span, ..Default::default() };
+    if !program && span.is_some() {
+        ui.tip(bar, "Orange: the part between In and Out (I / O here). Comma puts it in at the timeline's playhead, full stop overwrites there");
+    }
     let tr = if program { &mut ed.program } else { &mut ed.source };
     let pos = if dur > 0.0 { (tr.position / dur) as f32 } else { 0.0 };
     if let (Some(u), true) = (ui.scrubber(id(&format!("{tag}-scrub")), bar, pos, &look), dur > 0.0) {
@@ -816,6 +822,9 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
     if !ui.inp.down[0] {
         ed.crop_drag = None;
     }
+    if ed.crop_drag.is_none() {
+        (ed.crop_off, ed.crop_jump, ed.crop_guides) = ((0, 0), None, [None, None]);
+    }
     let t = ed.program.position;
     let Some(ci) = ed.clips.iter().position(|c| c.kind == TrackKind::Video && ed.selected.contains(&c.id) && t >= c.start && t < c.end()) else { return };
     let c = ed.clips[ci].clone();
@@ -833,8 +842,33 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
     let (mxs, mys) = ((l + r) / 2.0, (tp + b) / 2.0);
     let spots: [(f32, f32); 8] = [(l, tp), (r, tp), (r, b), (l, b), (mxs, tp), (r, mys), (mxs, b), (l, mys)];
     ed.crop_hit = Some(super::editor::CropHit { spots, hs, bx, area, xf });
-    let (mx, my) = (ui.inp.mx, ui.inp.my);
     let Some((part, (x0, y0), start)) = ed.crop_drag else { return };
+    // Sizing and cropping go on past the screen's edge: there the pointer is
+    // put back towards the middle and the jump counted in.
+    if let Some((to, by, waited)) = ed.crop_jump {
+        if (ui.inp.mx - to.0).abs() <= 2 && (ui.inp.my - to.1).abs() <= 2 {
+            ed.crop_off = (ed.crop_off.0 - by.0, ed.crop_off.1 - by.1);
+            ed.crop_jump = None;
+        } else if waited > 20 {
+            ed.crop_jump = None;
+        } else {
+            // (Until the pointer is there the box waits.)
+            ed.crop_jump = Some((to, by, waited + 1));
+            return;
+        }
+    } else if part != 0 {
+        if let Some(sc) = crate::platform::screen() {
+            let (mx, my) = (ui.inp.mx, ui.inp.my);
+            let (cx, cy) = (sc.x + sc.w / 2, sc.y + sc.h / 2);
+            let tx = if mx <= sc.x + 1 || mx >= sc.x + sc.w - 2 { cx } else { mx };
+            let ty = if my <= sc.y + 1 || my >= sc.y + sc.h - 2 { cy } else { my };
+            if (tx, ty) != (mx, my) {
+                ed.warp = Some((tx, ty));
+                ed.crop_jump = Some(((tx, ty), (tx - mx, ty - my), 0));
+            }
+        }
+    }
+    let (mx, my) = (ui.inp.mx + ed.crop_off.0, ui.inp.my + ed.crop_off.1);
     let (dx, dy) = ((mx - x0) as f32, (my - y0) as f32);
     let mut n = start;
     let alt = ui.inp.mods.alt;
@@ -863,6 +897,13 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
             n.crop[ci_] = (start.crop[ci_] + delta).clamp(0.0, 0.45);
         }
     }
+    // Snapping to the picture's edges and middle (Shift: free).
+    ed.crop_guides = [None, None];
+    if !ui.inp.mods.shift && !(part == 0 && alt) {
+        let (snapped, guides) = snap_box(n, part, (fx as f32, fy as f32, fw as f32, fh as f32), (sw * k, sh * k), 8.0 * s as f32);
+        n = snapped;
+        ed.crop_guides = guides;
+    }
     // Never out of reach: a tenth of the box (or of the picture, if smaller)
     // stays over the picture.
     let (wf, hf) = (sw * k * n.scale / fw.max(1) as f32, sh * k * n.scale / fh.max(1) as f32);
@@ -881,6 +922,87 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
     }
 }
 
+/// The nearest of (where it is, where it would snap to) closer than `tol`:
+/// (the move that snaps it, the line it snaps to).
+fn nearest(pairs: &[(f32, f32)], tol: f32) -> Option<(f32, f32)> {
+    pairs.iter().map(|(v, t)| (t - v, *t)).filter(|(d, _)| d.abs() < tol).min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
+}
+
+/// The Crop tool's box snapped to the picture's edges and middle lines (no
+/// margin), for the part dragged (0 move, 1-4 corners, 5-8 sides: top,
+/// right, bottom, left); the lines it snapped to (screen x, y). `frame` is
+/// the picture on screen, `full` the clip's whole size there at scale 1.
+fn snap_box(mut n: super::compose::Transform, part: u8, frame: (f32, f32, f32, f32), full: (f32, f32), tol: f32) -> (super::compose::Transform, [Option<i32>; 2]) {
+    let (fx, fy, fw, fh) = frame;
+    let xs = [fx, fx + fw / 2.0, fx + fw];
+    let ys = [fy, fy + fh / 2.0, fy + fh];
+    let mut guides = [None, None];
+    // The box's centre, whole size, and cropped edges (left, top, right, bottom).
+    let at = |n: &super::compose::Transform| {
+        let (bw, bh) = (full.0 * n.scale, full.1 * n.scale);
+        let (cx, cy) = (fx + fw / 2.0 + n.x * fw, fy + fh / 2.0 + n.y * fh);
+        ((cx, cy), (bw, bh), [cx - bw / 2.0 + n.crop[0] * bw, cy - bh / 2.0 + n.crop[1] * bh, cx + bw / 2.0 - n.crop[2] * bw, cy + bh / 2.0 - n.crop[3] * bh])
+    };
+    let ((cx, cy), (bw, bh), e) = at(&n);
+    match part {
+        0 => {
+            let mid = ((e[0] + e[2]) / 2.0, (e[1] + e[3]) / 2.0);
+            let px: Vec<(f32, f32)> = [e[0], mid.0, e[2]].iter().flat_map(|v| xs.iter().map(move |t| (*v, *t))).collect();
+            let py: Vec<(f32, f32)> = [e[1], mid.1, e[3]].iter().flat_map(|v| ys.iter().map(move |t| (*v, *t))).collect();
+            if let Some((d, g)) = nearest(&px, tol) {
+                n.x += d / fw.max(1.0);
+                guides[0] = Some(g.round() as i32);
+            }
+            if let Some((d, g)) = nearest(&py, tol) {
+                n.y += d / fh.max(1.0);
+                guides[1] = Some(g.round() as i32);
+            }
+        }
+        1..=4 => {
+            // An edge meets a line at the size that puts it there (about the centre).
+            let mut best: Option<(f32, f32, usize, f32)> = None;
+            for (side, edge) in e.iter().enumerate() {
+                let (lines, c, half) = if side % 2 == 0 { (&xs, cx, full.0 * (0.5 - n.crop[side])) } else { (&ys, cy, full.1 * (0.5 - n.crop[side])) };
+                for t in lines.iter() {
+                    let d = (t - edge).abs();
+                    let k = if side < 2 { (c - t) / half.max(0.001) } else { (t - c) / half.max(0.001) };
+                    if d < tol && k > 0.05 && best.is_none_or(|b| d < b.0) {
+                        best = Some((d, k, side, *t));
+                    }
+                }
+            }
+            if let Some((_, k, side, t)) = best {
+                n.scale = k.clamp(0.05, 8.0);
+                guides[side % 2] = Some(t.round() as i32);
+            }
+        }
+        _ => {
+            // A side: top, right, bottom, left.
+            let side = (part - 5) as usize;
+            let (ci, lines) = match side {
+                0 => (1, &ys),
+                1 => (2, &xs),
+                2 => (3, &ys),
+                _ => (0, &xs),
+            };
+            let pairs: Vec<(f32, f32)> = lines.iter().map(|t| (e[ci], *t)).collect();
+            if let Some((_, t)) = nearest(&pairs, tol) {
+                let c = match ci {
+                    0 => (t - (cx - bw / 2.0)) / bw.max(1.0),
+                    1 => (t - (cy - bh / 2.0)) / bh.max(1.0),
+                    2 => ((cx + bw / 2.0) - t) / bw.max(1.0),
+                    _ => ((cy + bh / 2.0) - t) / bh.max(1.0),
+                };
+                if (0.0..=0.45).contains(&c) {
+                    n.crop[ci] = c;
+                    guides[ci % 2] = Some(t.round() as i32);
+                }
+            }
+        }
+    }
+    (n, guides)
+}
+
 /// A press on the Crop tool's box or a handle (as drawn last frame; a handle may
 /// be past the preview) starts its drag before any panel sees the press.
 pub(crate) fn crop_claim(ui: &mut Ui, ed: &mut Editor) {
@@ -892,6 +1014,7 @@ pub(crate) fn crop_claim(ui: &mut Ui, ed: &mut Editor) {
         ui.st.active = id("crop-drag");
         ed.record_edit(if p >= 5 { "Crop" } else { "Move / size" });
         ed.crop_drag = Some((p, (ui.inp.mx, ui.inp.my), h.xf));
+        (ed.crop_off, ed.crop_jump) = ((0, 0), None);
     }
 }
 
@@ -902,6 +1025,15 @@ pub(crate) fn crop_draw(ui: &mut Ui, ed: &Editor) {
     let th = ui.th;
     let s = ui.s();
     let (cur, stack) = ui.c.take_clips();
+    // The lines it snapped to, across the picture.
+    if let (Some((fx, fy, fw, fh)), true) = (ed.pgm_frame, ed.crop_drag.is_some()) {
+        if let Some(x) = ed.crop_guides[0] {
+            ui.c.fill_rect(Rect::new(x - s / 2, fy, s.max(1), fh), th.accent);
+        }
+        if let Some(y) = ed.crop_guides[1] {
+            ui.c.fill_rect(Rect::new(fx, y - s / 2, fw, s.max(1)), th.accent);
+        }
+    }
     ui.c.stroke_rect(h.bx, s.max(1), th.keyframe);
     for (i, (hx, hy)) in h.spots.iter().enumerate() {
         let hr = Rect::new(*hx as i32 - h.hs, *hy as i32 - h.hs, 2 * h.hs, 2 * h.hs);
@@ -921,7 +1053,7 @@ pub(crate) fn crop_draw(ui: &mut Ui, ed: &Editor) {
             _ => Cursor::Move,
         };
         if ed.crop_drag.is_none() {
-            ui.tip(h.bx.intersect(&h.area), "Crop tool: drag inside to move, a corner to resize, a side to crop; Alt+drag turns it\nThe handles work past the preview too");
+            ui.tip(h.bx.intersect(&h.area), "Crop tool: drag inside to move, a corner to resize, a side to crop; Alt+drag turns it\nIt snaps to the picture's edges and middle (Shift: free). The handles work past the preview too");
         }
     }
 }
@@ -997,7 +1129,7 @@ fn full_controls(ui: &mut Ui, ed: &mut Editor, r: Rect, program: bool) -> bool {
     // The same scrubber as the previews', see-through over the picture.
     let marks: Vec<(f32, u32)> = if program && dur > 0.0 { ed.markers.iter().map(|m| ((m.t / dur) as f32, m.kind.color())).collect() } else { Vec::new() };
     let label = |u: f32| timecode(u as f64 * dur, fps);
-    let look = crate::ui::ScrubLook { marks: &marks, label: (dur > 0.0).then_some(&label as &dyn Fn(f32) -> String), alpha, over_picture: true };
+    let look = crate::ui::ScrubLook { marks: &marks, label: (dur > 0.0).then_some(&label as &dyn Fn(f32) -> String), alpha, over_picture: true, span: None };
     let tr = if program { &mut ed.program } else { &mut ed.source };
     let pos = if dur > 0.0 { (tr.position / dur) as f32 } else { 0.0 };
     let r_bar = Rect::new(bar.x, grab.y, bar.w, grab.h);
@@ -1630,6 +1762,20 @@ pub(crate) fn tool_cursor(t: Tool) -> Option<crate::platform::Cursor> {
         return None;
     }
     crate::ui::CURSOR_ICONS.iter().position(|i| *i == tool_icon(t)).map(|k| crate::platform::Cursor::Tool(k as u8))
+}
+
+/// The cursor for the tool in hand, its Shift variant (Suggest cut, Chapter)
+/// ringed orange.
+pub(crate) fn hand_cursor(t: Tool, alt: bool) -> Option<crate::platform::Cursor> {
+    let icon = match (t, alt) {
+        (Tool::Area, true) | (Tool::Suggest, _) => Some(Icon::AreaSuggest),
+        (Tool::Marker, true) => Some(Icon::Marker),
+        _ => None,
+    };
+    match icon.and_then(|i| crate::ui::CURSOR_ALT.iter().position(|a| *a == i)) {
+        Some(k) => Some(crate::platform::Cursor::Tool((crate::ui::CURSOR_ICONS.len() + k) as u8)),
+        None => tool_cursor(t),
+    }
 }
 
 /// One tool tile: icon, its name under it, its key in the corner, lit when chosen.
@@ -2960,8 +3106,17 @@ mod tests {
                 h.at(x, y);
                 h.st.cursor = Cursor::Arrow;
                 h.frame();
-                assert_eq!(Some(h.st.cursor), tool_cursor(t), "{t:?} at x {x}");
+                assert_eq!(Some(h.st.cursor), hand_cursor(t, false), "{t:?} at x {x}");
             }
+        }
+        // The Shift variants (Suggest cut, Chapter) have their own, orange-ringed.
+        for t in [Tool::Area, Tool::Marker] {
+            let mut h = Harness::new();
+            (h.ed.tool, h.ed.tool_alt) = (t, true);
+            let (x, y) = (h.x(5.0), h.y(0));
+            h.at(x, y);
+            h.frame();
+            assert!(Some(h.st.cursor) == hand_cursor(t, true) && hand_cursor(t, true) != tool_cursor(t), "{t:?}");
         }
         // Select keeps the usual cursors (never a tool badge).
         let mut h = Harness::new();
@@ -3354,6 +3509,39 @@ mod tests {
         assert_eq!(h.ed.tracks[v1].fx.len(), 2);
     }
 
+    /// The In and Out on the ruler drag by their edges; the playhead stays.
+    #[test]
+    fn in_and_out_drag_on_the_ruler() {
+        let mut h = Harness::new();
+        h.ed.snapping = false;
+        let m = Metrics::new(1);
+        let y = m.row_h + 2 * m.pad + m.ruler_h / 2;
+        (h.ed.mark_in, h.ed.mark_out) = (Some(2.0), Some(6.0));
+        h.ed.program.position = 0.0;
+        let grab = |h: &mut Harness, from: f64, to: f64| {
+            h.at(h.x(from) + 1, y);
+            h.inp.pressed[0] = true;
+            h.inp.down[0] = true;
+            h.frame();
+            h.inp.pressed[0] = false;
+            h.at(h.x(to), y);
+            h.frame();
+            h.inp.down[0] = false;
+            h.inp.released[0] = true;
+            h.frame();
+            h.inp.released[0] = false;
+            h.frame();
+        };
+        grab(&mut h, 6.0, 8.0);
+        assert!((h.ed.mark_out.unwrap() - 8.0).abs() < 0.1, "{:?}", h.ed.mark_out);
+        grab(&mut h, 2.0, 1.0);
+        assert!((h.ed.mark_in.unwrap() - 1.0).abs() < 0.1, "{:?}", h.ed.mark_in);
+        assert!(h.ed.program.position.abs() < 1e-9, "the playhead stays: {}", h.ed.program.position);
+        // The In can't pass the Out.
+        grab(&mut h, 1.0, 9.0);
+        assert!(h.ed.mark_in.unwrap() < h.ed.mark_out.unwrap());
+    }
+
     /// Dragging the ruler moves the playhead and scrubs (the app plays a
     /// grain of sound from each spot).
     #[test]
@@ -3690,5 +3878,42 @@ fn path_mask_handles(ui: &mut Ui, ed: &mut Editor, frame: Rect) {
             let nf = crate::app::compose::keyed_fx(c, t);
             crate::app::compose::set_key(c, t, &nx, &nf, half * c.speed.max(0.01));
         }
+    }
+}
+#[cfg(test)]
+mod snap_tests {
+    use super::*;
+
+    /// The box snaps its middle and edges to the picture's middle and edges
+    /// (no margin), only when close.
+    #[test]
+    fn the_crop_box_snaps_to_the_middle_and_the_edges() {
+        let frame = (0.0, 0.0, 200.0, 100.0);
+        let full = (200.0, 100.0);
+        let mut n = crate::app::compose::Transform { scale: 0.5, ..Default::default() };
+        // Moved 3 px off the middle: back to it, the middle line shown.
+        n.x = 3.0 / 200.0;
+        let (m, g) = snap_box(n, 0, frame, full, 8.0);
+        assert!(m.x.abs() < 1e-4 && g[0] == Some(100), "{m:?} {g:?}");
+        // Its left edge 4 px from the picture's: on it.
+        n.x = -0.25 + 4.0 / 200.0;
+        let (m, g) = snap_box(n, 0, frame, full, 8.0);
+        assert!((m.x + 0.25).abs() < 1e-4 && g[0] == Some(0), "{m:?}");
+        // Far from every line: left as it is.
+        n.x = 0.1;
+        let (m, g) = snap_box(n, 0, frame, full, 8.0);
+        assert!(m.x == 0.1 && g[0].is_none(), "{m:?} {g:?}");
+        // A corner sized to 0.97: the box fills the picture.
+        let c = crate::app::compose::Transform { scale: 0.97, ..Default::default() };
+        let (m, g) = snap_box(c, 1, frame, full, 8.0);
+        assert!((m.scale - 1.0).abs() < 1e-4 && g.iter().any(|x| x.is_some()), "{m:?}");
+        // The top side cropped to 3 px below the picture's middle line: on it.
+        let mut t = crate::app::compose::Transform { scale: 1.0, ..Default::default() };
+        t.crop[1] = 0.53;
+        let (m, _) = snap_box(t, 5, frame, full, 8.0);
+        assert_eq!(m.crop[1], 0.53, "past the 0.45 limit: not snapped");
+        t.crop[1] = 0.03;
+        let (m, g) = snap_box(t, 5, frame, full, 8.0);
+        assert!(m.crop[1].abs() < 1e-4 && g[1] == Some(0), "{m:?}");
     }
 }

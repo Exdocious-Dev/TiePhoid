@@ -155,6 +155,7 @@ extern "system" {
     fn MonitorFromWindow(h: HWND, flags: u32) -> HANDLE;
     fn GetMonitorInfoW(m: HANDLE, info: *mut MONITORINFO) -> i32;
     fn ClientToScreen(h: HWND, p: *mut POINT) -> i32;
+    fn SetCursorPos(x: i32, y: i32) -> i32;
     fn SetWindowLongPtrW(h: HWND, index: i32, v: isize) -> isize;
     fn GetWindowLongPtrW(h: HWND, index: i32) -> isize;
 }
@@ -545,7 +546,7 @@ pub fn run(title: &str, width: i32, height: i32, app: Box<dyn App>) {
                 ];
                 // The tool cursors: the arrow with a tool badge (our own art,
                 // as a cursor resource: hotspot, then the image and its mask).
-                for k in 0..crate::ui::CURSOR_ICONS.len() as u8 {
+                for k in 0..crate::ui::cursor_count() as u8 {
                     let (px, n, (hx, hy)) = crate::ui::cursor_art(k);
                     let mut bits = Vec::new();
                     bits.extend_from_slice(&hx.to_le_bytes());
@@ -721,6 +722,15 @@ unsafe fn paint(st: &mut State, hwnd: HWND) {
         st.canvas.resize(w, h);
     }
 
+    // The screen it is on, from the window's corner (Preferences sizes to it;
+    // drags go on past its edge).
+    let mut mi = MONITORINFO { cb_size: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetMonitorInfoW(MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */), &mut mi) != 0 {
+        let mut o = POINT::default();
+        ClientToScreen(hwnd, &mut o);
+        let m = mi.rc_monitor;
+        super::set_screen(Some(super::Screen { x: m.left - o.x, y: m.top - o.y, w: m.right - m.left, h: m.bottom - m.top }));
+    }
     st.busy = true;
     let out = st.app.frame(&mut st.canvas);
     st.busy = false;
@@ -845,6 +855,11 @@ unsafe fn set_topmost(h: HWND, on: bool) {
 // SAFETY: caller upholds the documented invariants for this function (valid pointers, lifetimes, and feature checks).
 unsafe fn after_present(st: &mut State, hwnd: HWND, out: &super::FrameOutput) {
     sync_popups(st, &out.popups);
+    if let Some((x, y)) = out.warp {
+        let mut p = POINT { x, y };
+        ClientToScreen(hwnd, &mut p);
+        SetCursorPos(p.x, p.y);
+    }
     if out.cursor != st.cursor {
         st.cursor = out.cursor;
         SetCursor(st.cursors[cursor_index(st.cursor)]);
@@ -953,7 +968,7 @@ fn cursor_index(c: Cursor) -> usize {
         Cursor::Move => 3,
         Cursor::Hand => 4,
         Cursor::Hidden => 5,
-        Cursor::Tool(k) => 6 + (k as usize).min(crate::ui::CURSOR_ICONS.len() - 1),
+        Cursor::Tool(k) => 6 + (k as usize).min(crate::ui::cursor_count() - 1),
     }
 }
 
