@@ -263,6 +263,23 @@ impl TextField {
         self.anchor = None;
     }
 
+    /// `s` put in at the caret, over the selection if there is one.
+    pub fn insert(&mut self, s: &str) {
+        let mut chars: Vec<char> = self.text.chars().collect();
+        let mut at = self.caret.min(chars.len());
+        if let Some((a, b)) = self.selection() {
+            let (a, b) = (a.min(chars.len()), b.min(chars.len()));
+            chars.drain(a..b);
+            at = a;
+        }
+        let add: Vec<char> = s.chars().collect();
+        let n = add.len();
+        chars.splice(at..at, add);
+        self.text = chars.into_iter().collect();
+        self.caret = at + n;
+        self.anchor = None;
+    }
+
     /// Everything selected (e.g. a field just focused for renaming).
     pub fn select_all(&mut self) {
         self.caret = self.text.chars().count();

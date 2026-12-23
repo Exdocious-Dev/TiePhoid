@@ -846,10 +846,14 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
     // Sizing and cropping go on past the screen's edge: there the pointer is
     // put back towards the middle and the jump counted in.
     if let Some((to, by, waited)) = ed.crop_jump {
-        if (ui.inp.mx - to.0).abs() <= 2 && (ui.inp.my - to.1).abs() <= 2 {
+        // There once the pointer is nearer where it was sent than where it
+        // was (it may have moved on a little: the hand doesn't wait).
+        let from = (to.0 - by.0, to.1 - by.1);
+        let d2 = |p: (i32, i32)| (ui.inp.mx - p.0).pow(2) + (ui.inp.my - p.1).pow(2);
+        if d2(to) < d2(from) {
             ed.crop_off = (ed.crop_off.0 - by.0, ed.crop_off.1 - by.1);
             ed.crop_jump = None;
-        } else if waited > 20 {
+        } else if waited > 30 {
             ed.crop_jump = None;
         } else {
             // (Until the pointer is there the box waits.)
@@ -873,6 +877,8 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
     let mut n = start;
     let alt = ui.inp.mods.alt;
     let (full_w, full_h) = (sw * k * start.scale, sh * k * start.scale);
+    let frame = (fx as f32, fy as f32, fw as f32, fh as f32);
+    let anchor = corner_anchor(&start, part, frame, (sw * k, sh * k));
     match part {
         0 if alt => n.rot = start.rot + dx * 0.5,
         0 => {
@@ -880,11 +886,19 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
             n.y = start.y + dy / fh as f32;
         }
         1..=4 => {
-            // Resize about the centre, by how far the corner moved from it.
+            // Resize about the anchor (the centre, or the opposite corner's
+            // edges where they sit on a snap line), by how far the mouse went
+            // along the line from it to where the corner was taken: past the
+            // anchor it stays smallest rather than growing again.
             let (scx, scy) = (fx as f32 + fw as f32 / 2.0 + start.x * fw as f32, fy as f32 + fh as f32 / 2.0 + start.y * fh as f32);
-            let d0 = ((x0 as f32 - scx).powi(2) + (y0 as f32 - scy).powi(2)).sqrt().max(1.0);
-            let d1 = ((mx as f32 - scx).powi(2) + (my as f32 - scy).powi(2)).sqrt();
+            let (ax, ay) = anchor;
+            let (ux, uy) = (x0 as f32 - ax, y0 as f32 - ay);
+            let d0 = (ux * ux + uy * uy).sqrt().max(1.0);
+            let d1 = ((mx as f32 - ax) * ux + (my as f32 - ay) * uy) / d0;
             n.scale = (start.scale * d1 / d0).clamp(0.05, 8.0);
+            let kk = n.scale / start.scale.max(1e-6);
+            n.x = start.x + (ax - scx) * (1.0 - kk) / fw.max(1) as f32;
+            n.y = start.y + (ay - scy) * (1.0 - kk) / fh.max(1) as f32;
         }
         _ => {
             let side = (part - 5) as usize; // 0 top, 1 right, 2 bottom, 3 left
@@ -900,7 +914,7 @@ fn crop_overlay(ui: &mut Ui, ed: &mut Editor) {
     // Snapping to the picture's edges and middle (Shift: free).
     ed.crop_guides = [None, None];
     if !ui.inp.mods.shift && !(part == 0 && alt) {
-        let (snapped, guides) = snap_box(n, part, (fx as f32, fy as f32, fw as f32, fh as f32), (sw * k, sh * k), 8.0 * s as f32);
+        let (snapped, guides) = snap_box(n, part, frame, (sw * k, sh * k), 8.0 * s as f32, anchor);
         n = snapped;
         ed.crop_guides = guides;
     }
@@ -928,11 +942,40 @@ fn nearest(pairs: &[(f32, f32)], tol: f32) -> Option<(f32, f32)> {
     pairs.iter().map(|(v, t)| (t - v, *t)).filter(|(d, _)| d.abs() < tol).min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
 }
 
+/// The cropped box's edges (left, top, right, bottom) and centre on screen.
+fn box_edges(n: &super::compose::Transform, frame: (f32, f32, f32, f32), full: (f32, f32)) -> ([f32; 4], (f32, f32)) {
+    let (fx, fy, fw, fh) = frame;
+    let (bw, bh) = (full.0 * n.scale, full.1 * n.scale);
+    let (cx, cy) = (fx + fw / 2.0 + n.x * fw, fy + fh / 2.0 + n.y * fh);
+    ([cx - bw / 2.0 + n.crop[0] * bw, cy - bh / 2.0 + n.crop[1] * bh, cx + bw / 2.0 - n.crop[2] * bw, cy + bh / 2.0 - n.crop[3] * bh], (cx, cy))
+}
+
+/// What a corner (`part` 1-4: top left, top right, bottom right, bottom left)
+/// sizes about: on each axis the opposite corner's edge when it sits on one of
+/// the picture's snap lines (edges, middle), so a box snapped there stays put;
+/// otherwise the box's centre.
+fn corner_anchor(n: &super::compose::Transform, part: u8, frame: (f32, f32, f32, f32), full: (f32, f32)) -> (f32, f32) {
+    let (fx, fy, fw, fh) = frame;
+    let (e, (cx, cy)) = box_edges(n, frame, full);
+    let (ox, oy) = match part {
+        1 => (2, 3),
+        2 => (0, 3),
+        3 => (0, 1),
+        4 => (2, 1),
+        _ => return (cx, cy),
+    };
+    let on = |v: f32, lines: [f32; 3]| lines.iter().any(|t| (t - v).abs() < 1.5);
+    let ax = if on(e[ox], [fx, fx + fw / 2.0, fx + fw]) { e[ox] } else { cx };
+    let ay = if on(e[oy], [fy, fy + fh / 2.0, fy + fh]) { e[oy] } else { cy };
+    (ax, ay)
+}
+
 /// The Crop tool's box snapped to the picture's edges and middle lines (no
 /// margin), for the part dragged (0 move, 1-4 corners, 5-8 sides: top,
 /// right, bottom, left); the lines it snapped to (screen x, y). `frame` is
-/// the picture on screen, `full` the clip's whole size there at scale 1.
-fn snap_box(mut n: super::compose::Transform, part: u8, frame: (f32, f32, f32, f32), full: (f32, f32), tol: f32) -> (super::compose::Transform, [Option<i32>; 2]) {
+/// the picture on screen, `full` the clip's whole size there at scale 1,
+/// `anchor` what a corner sizes about (see `corner_anchor`).
+fn snap_box(mut n: super::compose::Transform, part: u8, frame: (f32, f32, f32, f32), full: (f32, f32), tol: f32, anchor: (f32, f32)) -> (super::compose::Transform, [Option<i32>; 2]) {
     let (fx, fy, fw, fh) = frame;
     let xs = [fx, fx + fw / 2.0, fx + fw];
     let ys = [fy, fy + fh / 2.0, fy + fh];
@@ -959,20 +1002,27 @@ fn snap_box(mut n: super::compose::Transform, part: u8, frame: (f32, f32, f32, f
             }
         }
         1..=4 => {
-            // An edge meets a line at the size that puts it there (about the centre).
+            // An edge meets a line at the size that puts it there, sized about
+            // the anchor (whose own edges stay where they are).
+            let (ax, ay) = anchor;
             let mut best: Option<(f32, f32, usize, f32)> = None;
             for (side, edge) in e.iter().enumerate() {
-                let (lines, c, half) = if side % 2 == 0 { (&xs, cx, full.0 * (0.5 - n.crop[side])) } else { (&ys, cy, full.1 * (0.5 - n.crop[side])) };
+                let (lines, a) = if side % 2 == 0 { (&xs, ax) } else { (&ys, ay) };
+                if (edge - a).abs() < 1.0 {
+                    continue;
+                }
                 for t in lines.iter() {
                     let d = (t - edge).abs();
-                    let k = if side < 2 { (c - t) / half.max(0.001) } else { (t - c) / half.max(0.001) };
-                    if d < tol && k > 0.05 && best.is_none_or(|b| d < b.0) {
-                        best = Some((d, k, side, *t));
+                    let m = (t - a) / (edge - a);
+                    if d < tol && m > 0.0 && (0.05..=8.0).contains(&(n.scale * m)) && best.is_none_or(|b| d < b.0) {
+                        best = Some((d, m, side, *t));
                     }
                 }
             }
-            if let Some((_, k, side, t)) = best {
-                n.scale = k.clamp(0.05, 8.0);
+            if let Some((_, m, side, t)) = best {
+                n.scale *= m;
+                n.x = (ax + (cx - ax) * m - fx - fw / 2.0) / fw.max(1.0);
+                n.y = (ay + (cy - ay) * m - fy - fh / 2.0) / fh.max(1.0);
                 guides[side % 2] = Some(t.round() as i32);
             }
         }
@@ -3893,27 +3943,48 @@ mod snap_tests {
         let mut n = crate::app::compose::Transform { scale: 0.5, ..Default::default() };
         // Moved 3 px off the middle: back to it, the middle line shown.
         n.x = 3.0 / 200.0;
-        let (m, g) = snap_box(n, 0, frame, full, 8.0);
+        let (m, g) = snap_box(n, 0, frame, full, 8.0, (0.0, 0.0));
         assert!(m.x.abs() < 1e-4 && g[0] == Some(100), "{m:?} {g:?}");
         // Its left edge 4 px from the picture's: on it.
         n.x = -0.25 + 4.0 / 200.0;
-        let (m, g) = snap_box(n, 0, frame, full, 8.0);
+        let (m, g) = snap_box(n, 0, frame, full, 8.0, (0.0, 0.0));
         assert!((m.x + 0.25).abs() < 1e-4 && g[0] == Some(0), "{m:?}");
         // Far from every line: left as it is.
         n.x = 0.1;
-        let (m, g) = snap_box(n, 0, frame, full, 8.0);
+        let (m, g) = snap_box(n, 0, frame, full, 8.0, (0.0, 0.0));
         assert!(m.x == 0.1 && g[0].is_none(), "{m:?} {g:?}");
         // A corner sized to 0.97: the box fills the picture.
         let c = crate::app::compose::Transform { scale: 0.97, ..Default::default() };
-        let (m, g) = snap_box(c, 1, frame, full, 8.0);
+        let (m, g) = snap_box(c, 1, frame, full, 8.0, corner_anchor(&c, 1, frame, full));
         assert!((m.scale - 1.0).abs() < 1e-4 && g.iter().any(|x| x.is_some()), "{m:?}");
         // The top side cropped to 3 px below the picture's middle line: on it.
         let mut t = crate::app::compose::Transform { scale: 1.0, ..Default::default() };
         t.crop[1] = 0.53;
-        let (m, _) = snap_box(t, 5, frame, full, 8.0);
+        let (m, _) = snap_box(t, 5, frame, full, 8.0, (0.0, 0.0));
         assert_eq!(m.crop[1], 0.53, "past the 0.45 limit: not snapped");
         t.crop[1] = 0.03;
-        let (m, g) = snap_box(t, 5, frame, full, 8.0);
+        let (m, g) = snap_box(t, 5, frame, full, 8.0, (0.0, 0.0));
         assert!(m.crop[1].abs() < 1e-4 && g[1] == Some(0), "{m:?}");
+    }
+
+    /// A box snapped into the top left corner sizes from its bottom right
+    /// about that corner: the top left stays, and it snaps to the far edges.
+    #[test]
+    fn a_box_snapped_in_a_corner_sizes_about_it() {
+        let frame = (0.0, 0.0, 200.0, 100.0);
+        let full = (200.0, 100.0);
+        let n = crate::app::compose::Transform { scale: 0.5, x: -0.25, y: -0.25, ..Default::default() };
+        let a = corner_anchor(&n, 3, frame, full);
+        assert_eq!(a, (0.0, 0.0), "the top left corner");
+        // Not snapped anywhere: about the centre.
+        let free = crate::app::compose::Transform { scale: 0.5, x: -0.2, y: 0.1, ..Default::default() };
+        assert_eq!(corner_anchor(&free, 3, frame, full), (60.0, 60.0));
+        // Sized to 0.98 about the corner: snaps to fill the picture, centred.
+        let mut big = n;
+        big.scale = 0.98;
+        big.x = (0.0 + (50.0 - 0.0) * (0.98 / 0.5) - 100.0) / 200.0;
+        big.y = (0.0 + (25.0 - 0.0) * (0.98 / 0.5) - 50.0) / 100.0;
+        let (m, g) = snap_box(big, 3, frame, full, 8.0, a);
+        assert!((m.scale - 1.0).abs() < 1e-4 && m.x.abs() < 1e-4 && m.y.abs() < 1e-4 && g.iter().any(|x| x.is_some()), "{m:?}");
     }
 }

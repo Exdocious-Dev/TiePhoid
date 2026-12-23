@@ -922,6 +922,7 @@ impl ExportDialog {
             "scheduled" => self.up.d.visibility = Visibility::Scheduled,
             // (Scrolled down to the last fields.)
             "bottom" | "post-bottom" => (self.scroll[0], self.up.finished) = ((20_000, 40_000), true),
+            "post-mid" => self.scroll[0] = (420, 40_000),
             "sending" => {
                 let p = youtube::Progress::default();
                 p.sent.store(98_000_000, Ordering::Relaxed);

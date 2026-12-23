@@ -213,7 +213,12 @@ pub fn draw_select(ui: &mut Ui) {
     let (cur, stack) = ui.c.take_clips();
     let was = ui.blocked;
     ui.blocked = false;
+    // The list is in front of everything, a popup drawn over the panels too
+    // (e.g. Subject / tracking's settings out over the picture).
+    let was_cover = ui.st.on_cover;
+    ui.st.on_cover = true;
     let result = draw_select_inner(ui);
+    ui.st.on_cover = was_cover;
     ui.blocked = was;
     ui.c.restore_clips(cur, stack);
     if let Some(pick) = result {
@@ -413,6 +418,9 @@ mod tests {
         // App clears active on release at end of frame.
         st.active = 0;
         inp.end_frame();
+        // The list opened from a popup over the rest (a cover, as Subject /
+        // tracking's settings out over the picture): its rows still take clicks.
+        st.cover_prev = vec![Rect::new(0, 0, 400, 300)];
         // Click the third row (index 2) under the face.
         let row_y = r.bottom() + 2 + 3 + 20 * 2 + 10;
         inp.mx = r.x + 20;

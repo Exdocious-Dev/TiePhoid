@@ -7,7 +7,7 @@
 //! upload page, which a button then opens. Nothing goes online by itself.
 
 use super::*;
-use crate::app::social::{self, posts::{Defaults, Flipped}, Facts, Kind, Level, PLATFORMS};
+use crate::app::social::{self, posts::Defaults, Facts, Kind, Level, PLATFORMS};
 use crate::platform::secrets::open_browser;
 
 /// A setting chosen for a platform in Tiephoid (written into the post file).
@@ -121,10 +121,8 @@ pub(super) struct Post {
     pub text: TextField,
     /// The description as last filled in from the defaults (renewed while untouched).
     filled: String,
-    /// The description picked from Preferences > Socials (None: the platform's default; BLANK: none).
+    /// The description picked from Preferences > Socials (None: the first; BLANK: none).
     pub desc: Option<usize>,
-    /// Links ticked in or out for this video against their default.
-    pub flipped: Flipped,
     pub tags: TextField,
     /// Vertical 9:16 (Short, Reel) instead of 16:9 (the main video).
     pub tall: bool,
@@ -146,7 +144,6 @@ impl Post {
             text: TextField { wrap: true, ..field("", 5000) },
             filled: String::new(),
             desc: None,
-            flipped: Flipped::new(),
             tags: field("", 500),
             // (TikTok and Instagram are vertical.)
             tall: tall || p == 1 || p == 2,
@@ -259,7 +256,15 @@ impl Handover {
     fn wanted_for(&self, p: usize, title: &str, chapters: &str) -> String {
         let post = &self.posts[p];
         let office = |code: &str| self.office.as_ref().and_then(|(o, ep)| crate::app::office::code(code, o, ep));
-        self.defaults.fill_from(post.desc, p, title, chapters, &post.flipped, &office)
+        self.defaults.fill_from(post.desc, p, title, chapters, &office)
+    }
+
+    /// One code filled in for platform `p`'s main video (what Insert code puts
+    /// in a description here).
+    fn code_value(&self, p: usize, code: &str, chapters: &str) -> String {
+        let office = |c: &str| self.office.as_ref().and_then(|(o, ep)| crate::app::office::code(c, o, ep));
+        let chapters = if p == 0 { chapters } else { "" };
+        self.defaults.fill_text(code, &self.posts[p].title.text, chapters, &office)
     }
 
     /// Platform `p`'s description as its picks fill it in now.
@@ -308,7 +313,6 @@ impl Handover {
                 if post.desc.is_some_and(|i| i != BLANK && i >= d.descriptions.len()) {
                     post.desc = None;
                 }
-                post.flipped.clear();
             }
         }
     }
@@ -563,18 +567,17 @@ impl ExportDialog {
         self.hand.refresh(&chapters);
         let label = if p == 0 || p == 3 { "Description" } else { "Caption" };
         // Which of your descriptions (or none), and filling it in again.
-        let mut choices = self.hand.defaults.description_choices(p);
+        let mut choices = self.hand.defaults.description_choices();
         choices.push((BLANK, "Blank".into()));
         let r = form.label(ui, y, rh, label);
         let names: Vec<&str> = choices.iter().map(|c| c.1.as_str()).collect();
-        let picked = self.hand.posts[p].desc.or_else(|| self.hand.defaults.default_description(p)).unwrap_or(BLANK);
+        let picked = self.hand.posts[p].desc.or_else(|| self.hand.defaults.default_description()).unwrap_or(BLANK);
         let cur = choices.iter().position(|c| c.0 == picked).unwrap_or(choices.len() - 1);
         let rb = ui.measure("Refresh") + 24 * s;
         let sr = Rect::new(r.x, r.y, (r.w - rb - 8 * s).clamp(0, 260 * s), rh);
         if let Some(k) = form::select(ui, id("exp-ho-desc"), sr, &names, cur) {
             if k != cur {
                 self.hand.posts[p].desc = Some(choices[k].0);
-                self.hand.posts[p].flipped.clear();
                 self.hand.renew(p, &chapters);
             }
         }
@@ -591,52 +594,23 @@ impl ExportDialog {
             ui.c.pop_clip();
         }
         y += step;
-        // The links of the lists it uses: in or out for this video.
-        let template = Some(picked).filter(|i| *i != BLANK).and_then(|i| self.hand.defaults.descriptions.get(i)).map(|d| d.text.clone()).unwrap_or_default();
-        let lists = self.hand.defaults.lists_in(&template);
-        if !lists.is_empty() {
-            let cx = form.x + form.label_w + form.gap;
-            let cw = x + w - cx;
-            let mut changed = false;
-            for (l, g) in lists {
-                let gr = self.hand.defaults.groups(l)[g].clone();
-                ui.text_left(Rect::new(cx, y, cw, 18 * s), &format!("{{{}}}", gr.code()), th.text_dim);
-                y += 20 * s;
-                let mut px = cx;
-                for (k, link) in gr.links.iter().enumerate().filter(|(_, k)| !k.url.trim().is_empty()) {
-                    let shown = link.url.trim().trim_start_matches("https://").trim_start_matches("http://").trim_start_matches("www.");
-                    let bw = (ui.measure(shown) + 30 * s).min(cw);
-                    if px > cx && px + bw > cx + cw {
-                        px = cx;
-                        y += rh + 2 * s;
-                    }
-                    let mut v = self.hand.defaults.link_in(l, g, k, &self.hand.posts[p].flipped);
-                    let cr = Rect::new(px, y, bw, rh);
-                    if ui.checkbox(id_n("exp-ho-link", (l as usize) * 100_000 + g * 100 + k), cr, shown, &mut v) {
-                        let f = &mut self.hand.posts[p].flipped;
-                        if !f.remove(&(l, g, k)) {
-                            f.insert((l, g, k));
-                        }
-                        changed = true;
-                    }
-                    ui.tip(cr, if link.on { "In by default: untick to leave it out of this video" } else { "Optional: tick to add it to this video" });
-                    px += bw + 8 * s;
-                }
-                y += rh + 6 * s;
-            }
-            if changed {
-                self.hand.renew(p, &chapters);
-            }
-        }
         let post = &mut self.hand.posts[p];
         let r = Rect::new(form.x + form.label_w + form.gap, y, x + w - (form.x + form.label_w + form.gap), 130 * s);
         field_edge(ui, r);
         post.text.area(ui, r, "Pick one of your descriptions above, or write it here");
         ui.tip(r, if p == 0 { "The main video's description (Shorts get the same, filled in for their own title). Chapters on the timeline are added for YouTube." } else { "The main video's caption (Shorts get the same, filled in for their own title)" });
-        y += r.h + 2 * s;
+        y += r.h + 4 * s;
         let count = format!("{} characters{}", post.caption(p).chars().count(), if p == 0 { " of 5000" } else { "" });
-        ui.text_left(Rect::new(r.x, y, r.w, 16 * s), &count, th.text_faint);
-        y += 22 * s;
+        // Insert code: one of your lists (filled in) where the caret is.
+        let iw = form::select_w(ui, "Insert code", 200 * s);
+        let ir = Rect::new(r.right() - iw, y, iw, rh);
+        ui.text_left(Rect::new(r.x, y, (ir.x - r.x - 8 * s).max(0), rh), &count, th.text_faint);
+        let mut f = std::mem::take(&mut self.hand.posts[p].text);
+        let hand = &self.hand;
+        super::super::prefs_socials::insert_code(ui, id("exp-ho-insert"), ir, &hand.defaults, &mut f, &|c| hand.code_value(p, c, &chapters));
+        self.hand.posts[p].text = f;
+        let post = &mut self.hand.posts[p];
+        y += rh + 6 * s;
         let r = form.label(ui, y, rh, if p == 0 { "Tags" } else { "Hashtags" });
         field_edge(ui, r);
         post.tags.ui(ui, r, "dogs, beach, road trip");
@@ -962,12 +936,11 @@ mod tests {
         assert!(t.contains("https://www.tiktok.com/upload"), "{t}");
         // The settings chosen in Tiephoid.
         assert!(t.contains("Visibility: Private") && t.contains("Allow Duet: Yes") && t.contains("Share to Facebook: No"), "{t}");
-        // The list's links that are in; an optional one only when ticked.
+        // The list it names, all its links (only that list).
         let yt = &t[t.find("==== YouTube").unwrap()..t.find("==== TikTok").unwrap()];
         assert!(yt.contains("https://tiktok.com/@weekendtrips\nhttps://facebook.com/weekendtrips") && !yt.contains("kick.com"), "{yt}");
-        d.hand.posts[0].flipped.insert((social::posts::List::Socials, 0, 3));
-        d.hand.renew(0, "");
-        assert!(d.hand.posts[0].text.text.contains("https://kick.com/weekendtrips"));
+        // Insert code here puts a list in filled in.
+        assert_eq!(d.hand.code_value(0, "{Socials_Shorts}", ""), "https://youtube.com/@weekendtrips\nhttps://kick.com/weekendtrips");
     }
 
     /// The whole way: both videos made, then the post file beside them.

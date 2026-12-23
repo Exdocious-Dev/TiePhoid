@@ -3,14 +3,31 @@
 //! Preferences > Socials: the descriptions a video can start with on each
 //! platform, and named lists of social links and of contribution links
 //! (`social::posts`). A list's name is its code ({Socials_YT}); its links are
-//! in the user's order, each in by default or optional (ticked for a video in
-//! the Export window when wanted).
+//! in the user's order, all of them where the code is (a different mix is a
+//! list of its own).
 
 use super::social::posts::{Defaults, Group, Link, List, CODES};
-use super::social::PLATFORMS;
 use crate::gfx::Rect;
 use crate::ui::textfield::TextField;
-use crate::ui::{id_n, Icon, Ui};
+use crate::ui::{form, id_n, Icon, Ui};
+
+/// "Insert code": a list of the codes (your lists first) that puts the one
+/// picked into `f` at its caret, as `value` gives it (the code itself, or
+/// filled in). True when one went in.
+pub(crate) fn insert_code(ui: &mut Ui, wid: u64, r: Rect, d: &Defaults, f: &mut TextField, value: &dyn Fn(&str) -> String) -> bool {
+    let codes = d.insert_codes();
+    let names: Vec<&str> = codes.iter().map(|c| c.as_str()).collect();
+    let picked = form::select_face(ui, wid, r, Some("Insert code"), &names, &[], usize::MAX, &[]);
+    ui.tip(r, "Put one of your lists ({Socials_YT}) or another code in where the caret is");
+    match picked.and_then(|k| codes.get(k)) {
+        Some(c) => {
+            f.insert(&value(c));
+            f.focused = true;
+            true
+        }
+        None => false,
+    }
+}
 
 /// A list's typing boxes.
 #[derive(Default)]
@@ -86,7 +103,7 @@ impl SocialsPage {
         self.sync(d);
         let (th, s) = (ui.th, ui.s());
         let w = r.w - 10 * s;
-        let intro = "What every video can start with in Export > Social uploading: pick a description for each platform there, tick the optional links, and change anything for that video.";
+        let intro = "What every video can start with in Export > Social uploading: pick a description for each platform there, and change anything for that video.";
         ui.text_wrap(Rect::new(r.x + 4 * s, *y, w - 8 * s, 4 * ui.m.text_h()), intro, th.text_faint);
         *y += ui.wrap_h(w - 8 * s, intro) + 10 * s;
         self.descriptions(ui, r, y, d);
@@ -100,7 +117,7 @@ impl SocialsPage {
         let rh = 24 * s;
         let w = r.w - 10 * s;
         super::prefs_dialog::heading(ui, r, y, &format!("Descriptions ({})", d.descriptions.len()));
-        let about = "As many as you like. Tick the platforms each is offered on (the first ticked is that platform's default). Codes in { } are filled in for each video: your lists by their names, and the ones under Codes.";
+        let about = "As many as you like, each offered on every platform (the first is where they start). Codes in { } are filled in for each video: your lists by their names, and the ones under Codes; Insert code puts one in.";
         let aw = w - 68 * s;
         ui.text_wrap(Rect::new(r.x + 4 * s, *y, aw, 4 * rh), about, th.text_faint);
         let cr = Rect::new(r.x + w - 60 * s, *y, 60 * s, 18 * s);
@@ -108,7 +125,7 @@ impl SocialsPage {
         let mut tip = String::from("Codes, filled in for each video and platform:\n");
         for l in List::GROUPS {
             for g in d.groups(l).iter().filter(|g| !g.name.trim().is_empty()) {
-                tip.push_str(&format!("{{{}}}: your list's links that are in\n", g.code()));
+                tip.push_str(&format!("{{{}}}: your list's links\n", g.code()));
             }
         }
         for (c, v) in CODES {
@@ -127,36 +144,21 @@ impl SocialsPage {
             if ui.icon_button(id_n("ps-open", base), ch, if open { Icon::ChevronDown } else { Icon::ChevronRight }, false) {
                 self.descs[i].2 = !open;
             }
-            ui.tip(ch, if open { "Close" } else { "Open: its text and platforms" });
+            ui.tip(ch, if open { "Close" } else { "Open: its text" });
             let (c, bx) = row_buttons(ui, base + 1, row, "this description");
             if c.is_some() {
                 change = c.map(|c| (i, c));
             }
-            let on = d.descriptions[i].on;
-            let names: Vec<&str> = PLATFORMS.iter().enumerate().filter(|(p, _)| on & (1 << p) != 0).map(|(_, p)| p.0).collect();
-            let summary = if names.is_empty() { "No platform".to_string() } else if names.len() == PLATFORMS.len() { "Every platform".to_string() } else { names.join(", ") };
-            let sw = (ui.measure(&summary) + 10 * s).min(row.w / 3);
-            let sr = Rect::new(bx - sw - 6 * s, row.y, sw, rh);
-            ui.text_left(sr, &summary, if names.is_empty() { th.caution_text } else { th.text_dim });
-            let nr = Rect::new(ch.right() + 6 * s, row.y + 2 * s, (sr.x - ch.right() - 14 * s).max(40 * s), rh - 4 * s);
-            self.descs[i].0.ui(ui, nr, "Name (e.g. Main, Shorts)");
+            let nr = Rect::new(ch.right() + 6 * s, row.y + 2 * s, (bx - ch.right() - 14 * s).max(40 * s), rh - 4 * s);
+            self.descs[i].0.ui(ui, nr, "Name (e.g. YouTube, Shorts)");
             *y += rh + 4 * s;
             if open {
                 let x = r.x + 26 * s;
                 let tr = Rect::new(x, *y, w - 30 * s, 170 * s);
                 self.descs[i].1.area(ui, tr, EXAMPLE);
                 *y += tr.h + 6 * s;
-                let mut px = x;
-                for (p, (name, _)) in PLATFORMS.iter().enumerate() {
-                    let cw = ui.measure(name) + 30 * s;
-                    let mut v = on & (1 << p) != 0;
-                    let cr = Rect::new(px, *y, cw, rh);
-                    if ui.checkbox(id_n("ps-tick", base + 5 + p), cr, name, &mut v) {
-                        d.tick(i, p, v);
-                    }
-                    ui.tip(cr, &format!("Offered for {name} videos"));
-                    px += cw + 8 * s;
-                }
+                let iw = form::select_w(ui, "Insert code", 200 * s);
+                insert_code(ui, id_n("ps-insert", base + 5), Rect::new(x, *y, iw, rh), d, &mut self.descs[i].1, &|c| c.to_string());
                 *y += rh + 8 * s;
             }
             let e = &mut d.descriptions[i];
@@ -194,7 +196,7 @@ impl SocialsPage {
         let rh = 24 * s;
         let w = r.w - 10 * s;
         let (head, about, hint, add) = if l == List::Socials {
-            ("Social links", "Lists of your social links. A list goes where a description has its name in { }: Socials_YT for {Socials_YT}. Order the links as they should show; untick \"In\" for one that is only added when you tick it for a video (Kick, say).", "List name (e.g. Socials_YT)", "+ Add social list")
+            ("Social links", "Lists of your social links. A list goes where a description has its name in { }: Socials_YT for {Socials_YT}, all its links in the order shown. For a different mix (only the YouTube ones, say), make another list.", "List name (e.g. Socials_YT)", "+ Add social list")
         } else {
             ("Contributions", "Lists of where people can support you, used the same way: Support for {Support}.", "List name (e.g. Support)", "+ Add contribution list")
         };
@@ -232,17 +234,11 @@ impl SocialsPage {
                 for i in 0..n {
                     let lrow = Rect::new(x, *y, w - 26 * s, rh);
                     let lb = base + 10 + i * 8;
-                    let mut v = d.groups(l)[g].links[i].on;
-                    let cr = Rect::new(x, *y, 44 * s, rh);
-                    if ui.checkbox(id_n("ps-in", lb), cr, "In", &mut v) {
-                        d.groups_mut(l)[g].links[i].on = v;
-                    }
-                    ui.tip(cr, "Ticked: in by default. Unticked: optional, added only when you tick it for a video in the Export window");
                     let (c, lbx) = row_buttons(ui, lb + 1, lrow, "this link");
                     if let Some(c) = c {
                         link_change = Some((g, i, c));
                     }
-                    let ur = Rect::new(cr.right() + 6 * s, *y + 2 * s, (lbx - cr.right() - 12 * s).max(40 * s), rh - 4 * s);
+                    let ur = Rect::new(x, *y + 2 * s, (lbx - x - 6 * s).max(40 * s), rh - 4 * s);
                     self.groups[k][g].urls[i].ui(ui, ur, "https://...");
                     d.groups_mut(l)[g].links[i].url = self.groups[k][g].urls[i].text.clone();
                     *y += rh + 4 * s;
@@ -257,7 +253,7 @@ impl SocialsPage {
             d.groups_mut(l)[g].name = self.groups[k][g].name.text.clone();
         }
         if let Some(g) = add_link {
-            d.groups_mut(l)[g].links.push(Link { url: String::new(), on: true });
+            d.groups_mut(l)[g].links.push(Link { url: String::new() });
             let mut f = field("", 500, false);
             f.focused = true;
             self.groups[k][g].urls.push(f);
