@@ -30,6 +30,13 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Added:** right-click the Master fader to go back to the playback level set in Preferences (80% unless changed).
 - **Fixed:** the Caption style close-up shows the whole caption, larger, in a rounded box (the ends of lines were cut off).
 - **Changed:** the platform buttons in Export use the program's button look, with the platform's colour on a small icon badge.
+- **Added:** the post document as a PDF (Preferences > Export: PDF, text or both; A4 or Letter; a contents page): a contents page and bookmarks to each platform's part, links to each upload page, and a copy box for each title, description, tags and file path (click in it, Ctrl+A, Ctrl+C).
+- **Changed:** while Social uploading makes the videos, each platform's words and settings can still be changed; the post document is written when the videos are done, and Update the post document writes later changes in.
+- **Added:** TikTok, Instagram and Facebook length rules checked on their pages and in the post document (as YouTube's were), from the edited length of the main video and each Social.
+- **Changed:** posting is by hand with the post document; uploading straight from Tiephoid is set aside (the platforms restrict it, and doing it safely needs servers with security checks).
+- **Fixed:** the Mixer's level marks were missing; the Master fader now shows its playback level in percent (80% sits at 80%).
+- **Fixed:** in the Title designer, words placed left and right on one line no longer overlap: the title widens so they sit side by side with a space between.
+- **Added:** the Title designer's text box wraps long lines and numbers each line (a line that goes on below has no number).
 - **Fixed:** Tiephoid closed when a subtitle on top of another of the same voice (several added at one place) was dragged; one over another no longer holds it, so it can be dragged off.
 - **Added:** Ctrl+V pastes from the system clipboard into the text box with the caret (one line in a one-line box, spaces at the ends taken off), and Ctrl+C / Ctrl+X copy and cut its selection to it (never a hidden pass phrase).
 - **Added:** Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) undo and redo in every text box, while it has the caret: each word typed is a step, and so is a paste, a cut or a deletion.

@@ -47,6 +47,28 @@ pub struct TextField {
     pub redo: Vec<(String, usize)>,
     /// The last change was typing in the middle of a word (more typing joins it).
     pub in_word: bool,
+    /// An `area` with line numbers in a column on the left: one per line
+    /// (Enter), none on the rows a long line goes on to.
+    pub numbers: bool,
+}
+
+/// Each shown row's line (counting from 0) when the row starts that line;
+/// None for the rows a long line goes on to.
+pub fn row_numbers(chars: &[char], starts: &[(usize, usize)]) -> Vec<Option<usize>> {
+    let mut line = 0;
+    starts
+        .iter()
+        .map(|&(ls, _)| {
+            if ls == 0 {
+                Some(0)
+            } else if chars[ls - 1] == '\n' {
+                line += 1;
+                Some(line)
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// The most undo steps a box keeps.
@@ -631,16 +653,22 @@ impl TextField {
                 self.anchor = None;
             }
         }
-        let inner = r.shrink_xy(6 * s, 4 * s);
+        let mut inner = r.shrink_xy(6 * s, 4 * s);
+        // (The line numbers' column, wide enough for the highest.)
+        let n_lines = self.text.chars().filter(|c| *c == '\n').count() + 1;
+        let gutter = if self.numbers { ui.measure(&n_lines.max(10).to_string()) + 10 * s } else { 0 };
+        inner = Rect::new(inner.x + gutter, inner.y, (inner.w - gutter).max(1), inner.h);
         let lh = font::line_height(s) + 2 * s;
         let rows = (inner.h / lh).max(1) as usize;
         let chars: Vec<char> = self.text.chars().collect();
         let starts = self.lay_lines(&chars, inner.w, s);
         let aligns = self.line_align.clone();
         let lifts = self.word_align.clone();
+        // A row's alignment is its line's (a long line's rows all follow it).
         let xs_of = |chars: &[char], starts: &[(usize, usize)], li: usize| -> (Vec<i32>, Vec<i32>) {
             let (ls, le) = starts[li];
-            line_xs(chars, ls, le, aligns.get(li).copied().unwrap_or(0), li + 1 == starts.len(), inner.w, s, &lifts)
+            let line = chars[..ls].iter().filter(|c| **c == '\n').count();
+            line_xs(chars, ls, le, aligns.get(line).copied().unwrap_or(0), li + 1 == starts.len(), inner.w, s, &lifts)
         };
         // Mouse: the line under the pointer, then the nearest caret place on it.
         if self.focused {
@@ -753,6 +781,21 @@ impl TextField {
             }
         }
         ui.c.pop_clip();
+        if self.numbers {
+            // The line numbers: on the first row of each line (the rows a long
+            // line goes on to have none); the caret's line brighter.
+            let gx = r.x + 4 * s;
+            ui.c.vline(inner.x - 5 * s, inner.y, inner.bottom(), 1, with_alpha(th.text_faint, 70));
+            let caret_line = chars[..self.caret.min(chars.len())].iter().filter(|c| **c == '\n').count();
+            let numbered = row_numbers(&chars, &starts);
+            for li in self.top..(self.top + rows).min(starts.len()) {
+                let Some(line) = numbered[li] else { continue };
+                let t = (line + 1).to_string();
+                let y = inner.y + (li - self.top) as i32 * lh;
+                let x = inner.x - 9 * s - ui.measure(&t);
+                ui.text(x.max(gx), y + s, &t, if self.focused && line == caret_line { th.text_dim } else { th.text_faint });
+            }
+        }
         ev
     }
 
@@ -1005,6 +1048,12 @@ mod tests {
         assert!(shown.iter().all(|l| crate::gfx::font::measure(l.trim_end(), 1) <= w), "{shown:?}");
         assert_eq!(shown.concat().len() + 2, text.len(), "nothing lost but the two line ends");
         assert_eq!(lines_of(&[], &[]), vec![(0, 0)]);
+        // Numbers: a line each, none on the rows a long line goes on to.
+        let t: Vec<char> = "short\nsomething that needs to wrap\nend".chars().collect();
+        let rows = lines_of(&t, &wrap_at(&t, w, 1));
+        let nums = row_numbers(&t, &rows);
+        assert_eq!(nums.iter().flatten().copied().collect::<Vec<_>>(), vec![0, 1, 2], "{rows:?}");
+        assert!(nums.len() > 3 && nums[0] == Some(0) && nums[1] == Some(1) && nums[2].is_none(), "{nums:?}");
         let mut f = TextField { focused: true, multiline: true, wrap: true, ..Default::default() };
         f.set("one two three four");
         f.broken.0 = vec![8];

@@ -12,11 +12,11 @@ pub mod link;
 pub mod posts;
 pub mod youtube;
 
-/// Uploading is work in progress: switched off, with nothing to fill in or
-/// press, unless the program is built with TIEPHOID_UPLOADS=1 (build.rs).
+/// Uploading straight from Tiephoid is set aside (the platforms restrict it,
+/// and doing it safely needs servers with security checks): posting is by
+/// hand with the post document. The upload code stays, switched off, unless
+/// the program is built with TIEPHOID_UPLOADS=1 (build.rs).
 pub const OPEN: bool = option_env!("TIEPHOID_UPLOADS_ON").is_some();
-/// By when it will be there.
-pub const EXPECTED: &str = "1 February 2027";
 
 /// The platforms' buttons: (name, works yet).
 pub const PLATFORMS: [(&str, bool); 4] = [("YouTube", true), ("TikTok", false), ("Instagram", false), ("Facebook", false)];
@@ -100,6 +100,65 @@ pub fn check(kind: Kind, f: &Facts) -> Vec<(Level, String)> {
     v
 }
 
+/// TikTok: uploads up to 60 minutes (some accounts still 10); Instagram
+/// Reels up to 20 minutes (some accounts still 3, and over 3 only followers
+/// see them); Facebook Reels: no length limit, 4 GB the usual file limit
+/// (checked 2026-12-23).
+const TIKTOK_SECS: f64 = 3600.0;
+const TIKTOK_EVERYONE_SECS: f64 = 600.0;
+const INSTAGRAM_SECS: f64 = 20.0 * 60.0;
+const INSTAGRAM_REACH_SECS: f64 = 180.0;
+const FACEBOOK_BYTES: f64 = 4.0 * (1u64 << 30) as f64;
+
+/// How `f` fits platform `p`'s rules (`PLATFORMS` order); `tall` on YouTube
+/// makes it a Short.
+pub fn check_on(p: usize, tall: bool, f: &Facts) -> Vec<(Level, String)> {
+    if p == 0 {
+        return check(if tall { Kind::Short } else { Kind::Video }, f);
+    }
+    let len = |s: f64| {
+        let s = s.round() as u64;
+        if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
+    };
+    let mut v = Vec::new();
+    match p {
+        1 => {
+            if f.secs > TIKTOK_SECS + 0.1 {
+                v.push((Level::Stop, format!("TikTok takes uploads of up to 60 minutes; this is {}.", len(f.secs))));
+            } else if f.secs > TIKTOK_EVERYONE_SECS + 0.1 {
+                v.push((Level::Note, format!("Length {}: over 10 minutes, which some TikTok accounts can't upload yet.", len(f.secs))));
+            } else {
+                v.push((Level::Good, format!("Length {}: TikTok takes it.", len(f.secs))));
+            }
+        }
+        2 => {
+            if f.secs > INSTAGRAM_SECS + 0.1 {
+                v.push((Level::Stop, format!("An Instagram Reel can be up to 20 minutes; this is {}.", len(f.secs))));
+            } else if f.secs > INSTAGRAM_REACH_SECS + 0.1 {
+                v.push((Level::Note, format!("Length {}: over 3:00 Instagram shows the Reel only to your followers, and some accounts can't post it yet.", len(f.secs))));
+            } else {
+                v.push((Level::Good, format!("Length {}: Instagram takes it as a Reel.", len(f.secs))));
+            }
+        }
+        _ => {
+            v.push((Level::Good, format!("Length {}: Facebook takes it.", len(f.secs))));
+            if f.bytes > FACEBOOK_BYTES {
+                v.push((Level::Note, "Over 4 GB: Facebook may refuse a file this large. Pick a lower quality.".into()));
+            }
+        }
+    }
+    if f.width.min(f.height) < 720 {
+        v.push((Level::Note, format!("{}x{} is small: it will look soft. 1080p or more looks better.", f.width, f.height)));
+    }
+    if f.bars {
+        v.push((Level::Note, "Black bars will be part of the picture. Fill the frame in Exporting to crop instead.".into()));
+    }
+    if f.fps > 60.5 {
+        v.push((Level::Note, "Phones and these sites play up to 60 pictures a second.".into()));
+    }
+    v
+}
+
 /// Text from outside as one plain line of at most `max` characters: no tags,
 /// line breaks or control characters.
 pub fn clean_line(s: &str, max: usize) -> String {
@@ -155,6 +214,26 @@ mod tests {
         assert_eq!(worst(Kind::Video, Facts { secs: 43_300.0, ..HD }), Level::Stop);
         assert_eq!(worst(Kind::Video, Facts { bytes: 3e11, ..HD }), Level::Stop);
         assert_eq!(worst(Kind::Video, Facts { bars: true, ..HD }), Level::Note);
+    }
+
+    #[test]
+    fn every_platform_checks_its_own_length() {
+        use super::{check_on, Facts, Level};
+        let f = |secs: f64| Facts { width: 1080, height: 1920, secs, bytes: 1e6, fps: 30.0, bars: false };
+        let worst = |p: usize, tall: bool, secs: f64| check_on(p, tall, &f(secs)).iter().map(|c| c.0).max_by_key(|l| *l as u8).unwrap();
+        // Three minutes and a few frames: a YouTube Short is too long, a vertical video is fine.
+        assert_eq!(worst(0, true, 180.4), Level::Stop);
+        assert_ne!(worst(0, false, 180.4), Level::Stop);
+        // TikTok: fine to 10 minutes, a note to 60, then too long.
+        assert_eq!(worst(1, true, 180.4), Level::Good);
+        assert_eq!(worst(1, true, 900.0), Level::Note);
+        assert_eq!(worst(1, true, 3700.0), Level::Stop);
+        // Instagram: a note past 3:00, too long past 20 minutes.
+        assert_eq!(worst(2, true, 180.0), Level::Good);
+        assert_eq!(worst(2, true, 181.0), Level::Note);
+        assert_eq!(worst(2, true, 1300.0), Level::Stop);
+        // Facebook: no length limit.
+        assert_eq!(worst(3, false, 5.0 * 3600.0), Level::Good);
     }
 
     #[test]

@@ -1858,6 +1858,9 @@ impl Designer {
                         let lh = crate::gfx::font::line_height(s) + 2 * s;
                         let rows = (n_lines as i32 + 2).clamp(6, 16);
                         let box_h = rows * lh + 8 * s;
+                        // (Long lines go on below; each line numbered, so a line
+                        // going on is told apart from a new one.)
+                        (self.text.wrap, self.text.numbers) = (true, true);
                         self.text.area(ui, Rect::new(r.x, y, r.w, box_h), "Type the words... (Enter starts a new line)");
                         if self.text.text != *text {
                             changed_text = Some(self.text.text.clone());

@@ -1241,7 +1241,29 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32, size: Option<(f32, f32)>) 
             let shifts: Vec<f32> = (0..lines.len()).flat_map(|li| std::iter::once(shift_of(li)).chain(spans.iter().map(move |sp| shift_of(li) + sp.shift * em))).collect();
             let left_room = shifts.iter().map(|v| (-v).max(0.0)).fold(0.0, f32::max);
             let right_room = shifts.iter().map(|v| v.max(0.0)).fold(0.0, f32::max);
-            let tw0 = widths.iter().cloned().chain(runs.iter().flatten().map(|r| r.1)).fold(0.0, f32::max);
+            // Each line as three groups side by side, never on top of each other:
+            // its words placed on the left, the rest (with words placed in the
+            // middle after it), its words placed on the right; at least a space
+            // between groups. The block is as wide as the widest line needs.
+            let gap = glyph(fp, &f, ' ', em, *bold).adv.max(em * 0.25);
+            let group_w = |li: usize, al: u8| {
+                let ws: Vec<f32> = runs[li].iter().filter(|r| r.0.align == al).map(|r| r.1).collect();
+                if ws.is_empty() { 0.0 } else { ws.iter().sum::<f32>() + gap * (ws.len() - 1) as f32 }
+            };
+            let groups: Vec<(f32, f32, f32, f32)> = (0..rows.len())
+                .map(|li| {
+                    // (Text of only spaces between placed words takes no room.)
+                    let uw = if rows[li].iter().any(|g| !lifted(&g.2) && !g.0.is_whitespace()) { widths[li] } else { 0.0 };
+                    let cw = group_w(li, 1);
+                    let mw = uw + cw + if uw > 0.0 && cw > 0.0 { gap } else { 0.0 };
+                    (group_w(li, 0), mw, group_w(li, 2), uw)
+                })
+                .collect();
+            let need = |g: &(f32, f32, f32, f32)| {
+                let n = [g.0, g.1, g.2].iter().filter(|w| **w > 0.0).count();
+                g.0 + g.1 + g.2 + gap * n.saturating_sub(1) as f32
+            };
+            let tw0 = widths.iter().cloned().chain(groups.iter().map(need)).fold(0.0, f32::max);
             let tw = tw0 + left_room + right_room;
             let th = line_h * lines.len() as f32;
             let ow = if *outline != 0 { (outline_w * em).max(1.0) } else { 0.0 };
@@ -1284,20 +1306,29 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32, size: Option<(f32, f32)>) 
                 };
                 // Justified: each line but the last spread across the block (the
                 // spaces between its words grow); a line without spaces stays left.
+                let (lw, mw, rw, uw) = groups[li];
+                let has_runs = !runs[li].is_empty();
+                // The middle group's room: between the left and right groups.
+                let ms = if lw > 0.0 { lw + gap } else { 0.0 };
+                let me = tw0 - if rw > 0.0 { rw + gap } else { 0.0 };
+                let room = (me - ms).max(0.0);
                 let spaces = row.iter().filter(|g| !lifted(&g.2) && g.0 == ' ').count();
                 let (a, widen) = match a {
-                    3 if li + 1 < rows.len() && spaces > 0 => (0, (tw0 - widths[li]) / spaces as f32),
+                    3 if li + 1 < rows.len() && spaces > 0 && !has_runs => (0, (tw0 - widths[li]) / spaces as f32),
                     3 => (0, 0.0),
+                    // (Only words placed in the middle: they sit in the middle.)
+                    _ if uw == 0.0 && mw > 0.0 => (1, 0.0),
                     a => (a, 0.0),
                 };
-                let place = |a: u8, w: f32| match a {
+                let place_in = |a: u8, w: f32| match a {
                     0 => 0.0,
-                    2 => tw0 - w,
-                    _ => (tw0 - w) / 2.0,
+                    2 => room - w,
+                    _ => (room - w) / 2.0,
                 };
                 let x0 = margin as f32 + left_room + shift_of(li);
                 let base = margin as f32 + li as f32 * line_h + asc;
-                let mut pen = x0 + place(a, widths[li]);
+                let mid_x = x0 + ms + place_in(a, if has_runs { mw } else { widths[li] });
+                let mut pen = mid_x;
                 for (c, adv, sp) in row {
                     if lifted(sp) {
                         continue;
@@ -1308,9 +1339,17 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32, size: Option<(f32, f32)>) 
                         pen += widen;
                     }
                 }
-                // Words placed on their own: at the block's edge or centre on this line.
+                // Words placed on their own: from the left edge, after the middle
+                // text, or from the right group's start, one after another.
+                let (mut at_l, mut at_c, mut at_r) = (x0, mid_x + if uw > 0.0 { uw + gap } else { 0.0 }, x0 + tw0 - rw);
                 for (sp, w, chars) in &runs[li] {
-                    let mut pen = x0 + place(sp.align, *w) + sp.shift * em;
+                    let slot = match sp.align {
+                        0 => &mut at_l,
+                        2 => &mut at_r,
+                        _ => &mut at_c,
+                    };
+                    let mut pen = *slot + sp.shift * em;
+                    *slot += w + gap;
                     let mut prev: Option<char> = None;
                     for c in chars {
                         if let Some(p) = prev {
@@ -2506,9 +2545,20 @@ mod tests {
         let shifted = render_layer(&with(vec![Span { a: 8, b: 11, align: 3, shift: 2.0 }]), 0.0, 640, 360).unwrap();
         let em = 0.1 * 360.0;
         assert!((shifted.w - plain.w) as f32 > 1.5 * em, "{} vs {}", shifted.w, plain.w);
-        // "aaa" lifted out to the right edge: the line closes up (narrower), and it draws differently.
+        // "aaa" lifted out to the right edge: it draws differently, and the rest of
+        // the line keeps its room beside it (never under it).
         let lifted = render_layer(&with(vec![Span { a: 0, b: 3, align: 2, shift: 0.0 }]), 0.0, 640, 360).unwrap();
-        assert!(lifted.w < plain.w && lifted.px != plain.px);
+        assert!(lifted.w >= plain.w - 2 && lifted.px != plain.px, "{} vs {}", lifted.w, plain.w);
+        // A short line over "Testing" (left) and "Things" (right): the block
+        // widens so both fit side by side with a space between, as wide as the
+        // words written out on one line.
+        let mut two = Layer::text("a", "Hi\nTesting Things", 0.1, 0xFFFF_FFFF);
+        if let Content::Text { spans, .. } = &mut two.content {
+            *spans = vec![Span { a: 3, b: 10, align: 0, shift: 0.0 }, Span { a: 11, b: 17, align: 2, shift: 0.0 }];
+        }
+        let split = render_layer(&two, 0.0, 640, 360).unwrap();
+        let one = render_layer(&Layer::text("a", "Testing Things", 0.1, 0xFFFF_FFFF), 0.0, 640, 360).unwrap();
+        assert!(split.w >= one.w - 2, "{} vs {}", split.w, one.w);
         // Typing before a word moves its span; deleting into it shrinks it; deleting it all removes it.
         let mut sp = vec![Span { a: 4, b: 7, align: 1, shift: 0.0 }];
         follow_spans(&mut sp, "aaa bbb ccc", "xx aaa bbb ccc");

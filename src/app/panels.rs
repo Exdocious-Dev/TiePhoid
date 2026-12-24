@@ -2091,6 +2091,8 @@ struct StripVals<'a> {
     max_db: f32,
     /// Where a right-click on the fader puts it (0 dB; the Master: Preferences' playback level).
     reset: f32,
+    /// The fader in percent (0-100 %, straight along its travel) instead of dB: the Master.
+    percent: bool,
 }
 
 #[derive(Default)]
@@ -2190,23 +2192,44 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
         ui.text_center(r, "S", if solo { th.dark_ink } else { th.text_dim });
         out.toggle_solo = sb.clicked;
     }
-    let dbl = db_label(*v.volume);
+    let dbl = if v.percent { format!("{}%", (*v.volume * 100.0).round() as i32) } else { db_label(*v.volume) };
     ui.text_center(db_r, &dbl, if v.muted { th.text_faint } else { th.text });
+    if v.percent {
+        ui.tip(db_r, &format!("Playback level {dbl} ({})", db_label(*v.volume)));
+    }
 
     // Fader + scale + meters.
     let fa = fader_area.shrink_xy(0, ui.m.text_h() / 2);
     if fa.h > 4 * s {
         let max_db = v.max_db;
         let y_of = |db: f32| fa.y + (((max_db - db) / (max_db - FADER_MIN_DB)).clamp(0.0, 1.0) * fa.h as f32) as i32;
-        let scale_w = ui.measure("-36") + 3 * s;
+        // (The Master's fader: straight in percent.)
+        let y_pct = |p: f32| fa.y + ((1.0 - p.clamp(0.0, 1.0)) * fa.h as f32) as i32;
+        let scale_w = ui.measure(if v.percent { "100" } else { "-36" }) + 3 * s;
         let bar_w = 4 * s;
         let meters_w = bar_w * 2 + 2 * s;
         let (scale_r, rest) = fa.take_left(scale_w);
         let (met_r, fad_r) = rest.take_right(meters_w + 2 * s);
         // The scale: marks down to minus infinity at the bottom (silent), a
         // mark left out where it would crowd the one above.
-        let mut last_y = i32::MIN;
+        let mut last_y = i32::MIN / 2;
+        if v.percent {
+            for p in [100, 80, 60, 40, 20, 0] {
+                let y = y_pct(p as f32 / 100.0);
+                if y - last_y < font::CAP_H * s + 3 * s && p != 0 {
+                    continue;
+                }
+                last_y = y;
+                let lbl = format!("{p}");
+                let w = ui.measure(&lbl);
+                ui.text(scale_r.right() - 2 * s - w, y - font::CAP_H * s / 2, &lbl, th.text_dim);
+                ui.c.hline(fad_r.x + 2 * s, fad_r.right() - 2 * s, y, 1, with_alpha(th.text_faint, 70));
+            }
+        }
         for db in [12, 6, 3, 0, -3, -6, -9, -12, -18, -24, -30, -36, -42, -48, -54, -60] {
+            if v.percent {
+                break;
+            }
             if db as f32 > max_db {
                 continue;
             }
@@ -2218,7 +2241,7 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
             last_y = y;
             let lbl = if bottom { minus_inf().to_string() } else if db > 0 { format!("+{db}") } else { format!("{db}") };
             let w = ui.measure(&lbl);
-            ui.text(scale_r.right() - 2 * s - w, y - font::CAP_H * s / 2, &lbl, if db == 0 { th.text_dim } else { th.text_faint });
+            ui.text(scale_r.right() - 2 * s - w, y - font::CAP_H * s / 2, &lbl, if db == 0 { th.text } else { th.text_dim });
             ui.c.hline(fad_r.x + 2 * s, fad_r.right() - 2 * s, y, 1, with_alpha(th.text_faint, if db == 0 { 120 } else { 60 }));
         }
         // Fader: drag, wheel (1 dB per notch), right-click resets to 0 dB.
@@ -2227,12 +2250,15 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
         if b.held && fa.h > 0 {
             let t = ((ui.inp.my - fa.y) as f32 / fa.h as f32).clamp(0.0, 1.0);
             let db = max_db - t * (max_db - FADER_MIN_DB);
-            *v.volume = if db <= FADER_MIN_DB + 0.5 { 0.0 } else { 10f32.powf(db / 20.0) };
+            *v.volume = if v.percent { ((1.0 - t) * 100.0).round() / 100.0 } else if db <= FADER_MIN_DB + 0.5 { 0.0 } else { 10f32.powf(db / 20.0) };
         }
         if b.hovered && ui.inp.pressed[1] {
             *v.volume = v.reset;
         }
-        if b.hovered && ui.inp.wheel != 0.0 {
+        if v.percent && b.hovered && ui.inp.wheel != 0.0 {
+            // (1 % a notch.)
+            *v.volume = ((*v.volume * 100.0).round() + ui.inp.wheel.signum()).clamp(0.0, 100.0) / 100.0;
+        } else if b.hovered && ui.inp.wheel != 0.0 {
             let db = to_db(*v.volume).max(FADER_MIN_DB) + ui.inp.wheel.signum();
             *v.volume = if db <= FADER_MIN_DB + 0.5 { 0.0 } else { 10f32.powf(db.min(max_db) / 20.0) };
         }
@@ -2240,7 +2266,7 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
         let cx = fad_r.cx();
         let slot = Rect::new(cx - 2 * s, fa.y - 2 * s, 5 * s, fa.h + 4 * s);
         ui.c.fill_round_rect(slot, (5 * s / 2).max(1), th.app_bg);
-        let vy = y_of(to_db(*v.volume).max(FADER_MIN_DB));
+        let vy = if v.percent { y_pct(*v.volume) } else { y_of(to_db(*v.volume).max(FADER_MIN_DB)) };
         if fa.bottom() > vy {
             ui.c.fill_round_rect(Rect::new(slot.x + s, vy, slot.w - 2 * s, fa.bottom() + s - vy), (3 * s / 2).max(1), if v.muted { th.text_faint } else { th.accent });
         }
@@ -2288,7 +2314,7 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
         th.accent,
         "Master",
         "Monitor",
-        StripVals { volume: &mut vol, pan: None, muted: ed.muted, solo: None, meter: ed.meter, max_db: 0.0, reset: ed.volume_default },
+        StripVals { volume: &mut vol, pan: None, muted: ed.muted, solo: None, meter: ed.meter, max_db: 0.0, reset: ed.volume_default, percent: true },
     );
     ed.volume = vol.min(1.0);
     if o.toggle_mute {
@@ -2340,7 +2366,7 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
             Some(v) => v,
             None => &mut t.volume,
         };
-        let o = strip(ui, ti, sr, color, &name, &label, StripVals { volume: vol, pan: Some(&mut t.pan), muted, solo: Some(solo), meter, max_db: FADER_MAX_DB, reset: 1.0 });
+        let o = strip(ui, ti, sr, color, &name, &label, StripVals { volume: vol, pan: Some(&mut t.pan), muted, solo: Some(solo), meter, max_db: FADER_MAX_DB, reset: 1.0, percent: false });
         if let (Some(i), Some(v)) = (point, pv) {
             t.levels[i].1 = v;
         }
@@ -2708,6 +2734,11 @@ mod tests {
         h.inp.pressed[1] = true;
         mixer_frame(&mut h);
         assert_eq!(h.ed.volume, 0.65);
+        // Its fader is in percent: one wheel notch is 1 %.
+        h.at(m.pad + 34, 150);
+        h.inp.wheel = 1.0;
+        mixer_frame(&mut h);
+        assert!((h.ed.volume - 0.66).abs() < 1e-4, "{}", h.ed.volume);
     }
 
     fn r3(v: f64) -> f64 {

@@ -36,6 +36,7 @@ pub mod encpick;
 pub mod effects_panel;
 pub mod export;
 pub mod export_dialog;
+pub mod pdf;
 pub mod fades;
 pub mod fxregion;
 pub mod highlights;

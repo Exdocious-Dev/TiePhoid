@@ -458,6 +458,9 @@ impl PrefsDialog {
                 p.export_size = d.export_size;
                 p.export_folder = d.export_folder;
                 p.export_notice = d.export_notice;
+                p.post_doc = d.post_doc;
+                p.post_page = d.post_page;
+                p.post_contents = d.post_contents;
             }
             5 => {
                 p.hw_decode = d.hw_decode;
@@ -750,6 +753,19 @@ impl PrefsDialog {
         );
         choice(ui, r, y, "Save to", "Where a new export's file path starts; Change... in the Export window picks any folder. Social exports name the file after the Social so queued ones do not overwrite each other.", "p-dest", &["Next to the first clip", "Videos folder", "Last used folder"], &mut p.export_folder);
         toggle(ui, r, y, "Tell me when a long export is done", "An export that took more than 20 seconds plays a short chime when it finishes and the taskbar button flashes (useful when working in another program meanwhile).", "p-expnotice", &mut p.export_notice);
+        heading(ui, r, y, "Post document (Social uploading)");
+        choice(
+            ui,
+            r,
+            y,
+            "Format",
+            "What Social uploading writes beside the videos: each platform's title, description, tags and settings, and links to its upload page. The PDF has a box for each part (click in it, Ctrl+A, Ctrl+C) and opens in any PDF reader or browser.",
+            "p-postdoc",
+            &["PDF", "Text", "Both"],
+            &mut p.post_doc,
+        );
+        choice(ui, r, y, "Page size", "The PDF's pages.", "p-postpage", &["A4", "US Letter"], &mut p.post_page);
+        toggle(ui, r, y, "Contents page", "The PDF starts with a page of links to each platform's part (and the same as bookmarks in the reader's side list).", "p-postcont", &mut p.post_contents);
     }
 
     fn page_performance(&mut self, ui: &mut Ui, r: Rect, y: &mut i32) {

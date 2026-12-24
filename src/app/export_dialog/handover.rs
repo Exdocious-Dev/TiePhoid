@@ -7,7 +7,9 @@
 //! upload page, which a button then opens. Nothing goes online by itself.
 
 use super::*;
-use crate::app::social::{self, posts::Defaults, Facts, Kind, Level, PLATFORMS};
+use crate::app::social::{self, posts::Defaults, Facts, Level, PLATFORMS};
+
+mod post_doc;
 use crate::platform::secrets::open_browser;
 
 /// A setting chosen for a platform in Tiephoid (written into the post file).
@@ -198,6 +200,9 @@ pub(super) struct Handover {
     pub made: Option<Made>,
     /// The project's office and episode (for {S#E#} and the other office codes).
     office: Option<(crate::app::office::Office, crate::app::office::EpisodeInfo)>,
+    /// The post document (Preferences > Export): 0 PDF, 1 text, 2 both; the
+    /// page size (0 A4, 1 Letter); a contents page.
+    pub doc: (u8, u8, bool),
 }
 
 /// Which video: the main one, or the Short made from a Social (by its id).
@@ -218,11 +223,17 @@ pub(super) struct MadeVideo {
 
 pub(super) struct Made {
     pub videos: Vec<MadeVideo>,
+    /// The post document: as text, and as a PDF (written as Preferences >
+    /// Export say), from the words as they are when it is written.
     pub post_file: PathBuf,
-    /// The post file's words, written once the videos are done.
-    pub text: String,
-    /// It was written (or why not).
+    pub pdf_file: PathBuf,
+    /// Each Short's Social name (its title starts as that), the frame rate, when made.
+    pub names: Vec<(u64, String)>,
+    pub fps: f64,
+    pub made_on: String,
+    /// It was written (or why not), and at what time.
     pub written: Option<Result<(), String>>,
+    pub written_at: String,
 }
 
 impl Handover {
@@ -230,7 +241,7 @@ impl Handover {
         let tall = ed.height > ed.width;
         let office = ed.episode.as_ref().and_then(|ep| crate::app::office::load(&ep.office).map(|o| (o, ep.clone())));
         let media = if ed.mark_in.is_some() || ed.mark_out.is_some() { MediaSel::InOut } else { MediaSel::Whole };
-        let mut h = Handover { posts: (0..PLATFORMS.len()).map(|p| Post::new(p, title, tall)).collect(), defaults, main: true, media, shorts: Vec::new(), made: None, office };
+        let mut h = Handover { posts: (0..PLATFORMS.len()).map(|p| Post::new(p, title, tall)).collect(), defaults, main: true, media, shorts: Vec::new(), made: None, office, doc: (0, 0, true) };
         h.sync_shorts(ed);
         h
     }
@@ -345,7 +356,7 @@ fn length(secs: f64) -> String {
 pub(super) fn post_text(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> String, made_on: &str) -> String {
     let mut o = String::new();
     let name = h.posts.iter().find(|p| p.on).map_or(String::new(), |p| p.title.text.trim().to_string());
-    o.push_str(&format!("Tiephoid post file: {name}\nMade {made_on}. For each video and platform: open the upload page, upload the video named, copy the words below into it, and set what is listed.\n"));
+    o.push_str(&format!("Tiephoid post document: {name}\nMade {made_on}. For each video and platform: open the upload page, upload the video named, copy the words below into it, and set what is listed.\n"));
     o.push_str("\nVideos:\n");
     for v in videos {
         o.push_str(&format!("- {} ({} x {}, {})\n", file_name(&v.path), v.size.0, v.size.1, length(v.secs)));
@@ -405,6 +416,24 @@ pub(super) fn post_text(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) 
         }
     }
     o
+}
+
+impl Handover {
+    /// A Short's title, by its Social's id (from what was made).
+    fn made_name(&self, m: &Made, id: u64) -> String {
+        self.short_title(id, &m.names.iter().find(|n| n.0 == id).map(|n| n.1.clone()).unwrap_or_default())
+    }
+
+    /// The post document as text, from the words as they are now.
+    pub(super) fn text_of(&self, m: &Made) -> String {
+        post_text(self, &m.videos, &|id| self.made_name(m, id), &m.made_on)
+    }
+
+    /// The post document as a PDF, from the words as they are now.
+    pub(super) fn pdf_of(&self, m: &Made) -> Vec<u8> {
+        let size = if self.doc.1 == 1 { crate::app::pdf::LETTER } else { crate::app::pdf::A4 };
+        post_doc::pdf(self, &m.videos, &|id| self.made_name(m, id), &m.made_on, m.fps, size, self.doc.2)
+    }
 }
 
 impl ExportDialog {
@@ -502,25 +531,40 @@ impl ExportDialog {
         let step = rh + 6 * s;
         let p = self.up.platform;
         let name = PLATFORMS[p].0;
-        if self.is_running() || self.done.is_some() {
+        let busy = self.is_running() || self.done.is_some();
+        if busy && self.hand.made.is_none() {
             return self.handover_progress(ui, x, y, w);
         }
-        self.hand.seen(p);
-        let head = format!("{name}");
-        ui.c.text(x, y, &head, 2 * s, th.text);
-        let cr = Rect::new(x + crate::gfx::font::measure(&head, 2 * s) + 16 * s, y + 4 * s, (ui.measure("Post here") + 30 * s).min(w), rh);
-        ui.checkbox(id("exp-ho-on"), cr, "Post here", &mut self.hand.posts[p].on);
-        ui.tip(cr, &format!("Make the videos for {name} and put its parts in the post file"));
-        y += crate::gfx::font::line_height(2 * s) + 8 * s;
-        let later = if p == 0 { format!(" Uploading straight to YouTube from Tiephoid is work in progress, being finalised for ease of use and security (by {}).", social::EXPECTED) } else { String::new() };
-        let about = format!("Tiephoid makes the videos ticked below and a post file with everything for {name}: the words and the settings. Then open {name}'s upload page and copy it in.{later}");
-        y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), &about, th.text_dim) + 10 * s;
-
         let mut labels = vec!["File name", "Folder", "Videos", "Shape", "Title", "Description", "Hashtags"];
         labels.extend(SITES[p].fields.iter().map(|f| match f {
             Field::Pick(l, _) | Field::Tick(l, _) | Field::Text(l, _) => *l,
         }));
         let form = FormCol::new(ui, x, w, &labels);
+        if busy {
+            // Being made (or made): how it goes, then this platform's words
+            // and settings, still to change until the post document is written.
+            y = self.handover_progress(ui, x, y, w);
+            if !self.hand.posts[p].on {
+                return y;
+            }
+            ui.c.hline(x, x + w, y, s, th.border);
+            y += 10 * s;
+            ui.c.text(x, y, name, 2 * s, th.text);
+            y += crate::gfx::font::line_height(2 * s) + 6 * s;
+            let note = "These can still change while the videos are made. The post document is written when they are done; after that, Update the post document writes your changes in.";
+            y += ui.text_wrap(Rect::new(x, y, w, 4 * rh), note, th.text_dim) + 10 * s;
+        } else {
+        self.hand.seen(p);
+        let head = name.to_string();
+        ui.c.text(x, y, &head, 2 * s, th.text);
+        let cr = Rect::new(x + crate::gfx::font::measure(&head, 2 * s) + 16 * s, y + 4 * s, (ui.measure("Post here") + 30 * s).min(w), rh);
+        ui.checkbox(id("exp-ho-on"), cr, "Post here", &mut self.hand.posts[p].on);
+        ui.tip(cr, &format!("Make the videos for {name} and put its parts in the post document"));
+        y += crate::gfx::font::line_height(2 * s) + 8 * s;
+        let about = format!(
+            "Tiephoid makes the videos ticked below and a post document with everything for {name}: a link to its upload page, the words to paste and the settings. Posting is done by hand on {name}: the platforms restrict posting from other programs, and doing it for you safely needs servers with security checks, so for now this is the simplest and safest way."
+        );
+        y += ui.text_wrap(Rect::new(x, y, w, 5 * rh), &about, th.text_dim) + 10 * s;
         y = self.videos_rows(ui, ed, &form, y, rh);
         // The main video's shape: YouTube and Facebook pick; TikTok and Instagram are vertical.
         let r = form.label(ui, y, rh, "Shape");
@@ -534,15 +578,21 @@ impl ExportDialog {
             ui.text_left(r, "Vertical 1080 x 1920", th.text);
         }
         y += step;
-        // YouTube's own rules for the shape and length.
-        if p == 0 {
+        // This platform's own rules for the shape and length, from the
+        // edited lengths (so they follow every change): the main video and
+        // each Social ticked.
+        {
             let cx = form.x + form.label_w + form.gap;
-            let kind = if self.hand.posts[0].tall { Kind::Short } else { Kind::Video };
-            let mut notes = if self.hand.main { social::check(kind, &self.post_facts(ed, self.main_range(ed), kind == Kind::Short)) } else { Vec::new() };
+            let tall = self.hand.posts[p].tall || p == 1 || p == 2;
+            let mut notes = if self.hand.main { social::check_on(p, tall, &self.post_facts(ed, self.main_range(ed), tall)) } else { Vec::new() };
             for short in self.hand.shorts.iter().filter(|x| x.on) {
                 if let Some(sh) = ed.shots.iter().find(|x| x.id == short.id) {
-                    if ed.to_play(sh.end) - ed.to_play(sh.start) > 180.0 {
+                    let secs = ed.to_play(sh.end) - ed.to_play(sh.start);
+                    if p == 0 && secs > 180.0 {
                         notes.push((Level::Note, format!("{} is longer than 3 minutes: YouTube takes it as a normal video, not a Short.", sh.name)));
+                    } else if p != 0 {
+                        let facts = self.post_facts(ed, (sh.start, sh.end), true);
+                        notes.extend(social::check_on(p, true, &facts).into_iter().filter(|c| c.0 != Level::Good).map(|(l, t)| (l, format!("{}: {t}", sh.name))));
                     }
                 }
             }
@@ -556,6 +606,7 @@ impl ExportDialog {
                 y += ui.text_wrap(tr, &text, col) + 2 * s;
             }
             y += 6 * s;
+        }
         }
         let r = form.label(ui, y, rh, "Title");
         field_edge(ui, r);
@@ -683,18 +734,20 @@ impl ExportDialog {
         let (head, col) = match (&self.done, &m.written) {
             (None, _) => (if m.videos.len() > 1 { "Making the videos..." } else { "Making the video..." }.to_string(), th.text),
             (Some(Err(e)), _) => (format!("It couldn't be made: {e}"), th.warn_text),
-            (_, Some(Err(e))) => (format!("The videos are made, but the post file couldn't be written: {e}"), th.warn_text),
-            _ => ("Ready to post.".to_string(), th.ok_text),
+            (_, Some(Err(e))) => (format!("The videos are made, but the post document couldn't be written: {e}"), th.warn_text),
+            _ => (format!("Ready to post. Post document written at {}.", m.written_at), th.ok_text),
         };
         y += ui.text_wrap(Rect::new(x, y, w, 6 * rh), &head, col) + 8 * s;
         let dir = m.post_file.parent().map(|d| d.to_path_buf()).unwrap_or_default();
         let mut files = vec![format!("In {}:", dir.display())];
         files.extend(m.videos.iter().map(|v| format!("  {}", file_name(&v.path))));
-        files.push(format!("  {} (everything to paste, for each video and platform)", file_name(&m.post_file)));
+        for f in self.post_files() {
+            files.push(format!("  {} (links to each upload page and everything to paste)", file_name(&f)));
+        }
         for f in &files {
             y += ui.text_wrap(Rect::new(x, y, w, 3 * rh), f, th.text_dim) + 2 * s;
         }
-        if self.done.is_none() || failed {
+        if self.done.is_none() || matches!(&self.done, Some(Err(_))) {
             return y + 6 * s;
         }
         y += 10 * s;
@@ -704,6 +757,16 @@ impl ExportDialog {
                 self.error = Some(e);
             }
         }
+        // Your words as they are now, into the post document.
+        let ul = "Update the post document";
+        let ur = Rect::new(fr.right() + 8 * s, y, ui.measure(ul) + 24 * s, rh);
+        if ui.button(id("exp-ho-update"), ur, ul) {
+            self.write_post();
+        }
+        ui.tip(ur, "Writes the post document again with the words and settings as they are now");
+        if failed {
+            return y + rh + 6 * s;
+        }
         y += rh + 12 * s;
         let mut opened = None;
         for (p, post) in self.hand.posts.iter().enumerate().filter(|(_, x)| x.on) {
@@ -712,7 +775,7 @@ impl ExportDialog {
             if ui.button(id_n("exp-ho-site", p), r, &label) {
                 opened = Some(SITES[p].url);
             }
-            ui.tip(r, &format!("Opens {} in your browser. The words for \"{}\" are in the post file.", SITES[p].url, post.title.text.trim()));
+            ui.tip(r, &format!("Opens {} in your browser. The words for \"{}\" are in the post document.", SITES[p].url, post.title.text.trim()));
             y += rh + 6 * s;
         }
         if let Some(url) = opened {
@@ -806,11 +869,12 @@ impl ExportDialog {
         }
         let refs: Vec<&Path> = taken.iter().map(|p| p.as_path()).collect();
         let post_file = free_variant(&dir.join(format!("{stem} - post.txt")), &refs);
+        let pdf_file = free_variant(&dir.join(format!("{stem} - post.pdf")), &refs);
         let (yr, mo, d) = crate::app::office::today();
         let (h, mi) = crate::app::office::now_hm();
-        let names = |id: u64| self.hand.short_title(id, &ed.shots.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap_or_default());
-        let text = post_text(&self.hand, &videos, &names, &format!("{yr:04}-{mo:02}-{d:02} {h:02}:{mi:02}"));
-        Ok((jobs, Made { videos, post_file, text, written: None }))
+        let names = ed.shots.iter().map(|x| (x.id, x.name.clone())).collect();
+        let made_on = format!("{yr:04}-{mo:02}-{d:02} {h:02}:{mi:02}");
+        Ok((jobs, Made { videos, post_file, pdf_file, names, fps: ed.fps, made_on, written: None, written_at: String::new() }))
     }
 
     /// The button: says what is missing, or starts making.
@@ -829,11 +893,41 @@ impl ExportDialog {
         }
     }
 
-    /// The videos are done: the post file goes beside them.
+    /// The videos are done: the post document goes beside them.
     pub(super) fn after_handover(&mut self) {
-        let Some(m) = self.hand.made.as_mut().filter(|m| m.written.is_none()) else { return };
-        if matches!(self.done, Some(Ok(_))) {
-            m.written = Some(crate::app::safe_write::write_atomic(&m.post_file, m.text.replace('\n', if cfg!(windows) { "\r\n" } else { "\n" })).map_err(|e| e.to_string()));
+        if self.hand.made.as_ref().is_some_and(|m| m.written.is_none()) && matches!(self.done, Some(Ok(_))) {
+            self.write_post();
+        }
+    }
+
+    /// (Re)writes the post document from the words as they are now: the PDF,
+    /// the text or both (Preferences > Export).
+    pub(super) fn write_post(&mut self) {
+        let Some(m) = self.hand.made.as_ref() else { return };
+        let fmt = self.hand.doc.0;
+        let mut res: Result<(), String> = Ok(());
+        if fmt != 0 {
+            let text = self.hand.text_of(m).replace('\n', if cfg!(windows) { "\r\n" } else { "\n" });
+            res = res.and(crate::app::safe_write::write_atomic(&m.post_file, text).map_err(|e| e.to_string()));
+        }
+        if fmt != 1 {
+            let pdf = self.hand.pdf_of(m);
+            res = res.and(crate::app::safe_write::write_atomic(&m.pdf_file, pdf).map_err(|e| e.to_string()));
+        }
+        let (h, mi) = crate::app::office::now_hm();
+        if let Some(m) = self.hand.made.as_mut() {
+            m.written = Some(res);
+            m.written_at = format!("{h:02}:{mi:02}");
+        }
+    }
+
+    /// The post document's files, as Preferences > Export say.
+    pub(super) fn post_files(&self) -> Vec<PathBuf> {
+        let Some(m) = &self.hand.made else { return Vec::new() };
+        match self.hand.doc.0 {
+            1 => vec![m.post_file.clone()],
+            2 => vec![m.pdf_file.clone(), m.post_file.clone()],
+            _ => vec![m.pdf_file.clone()],
         }
     }
 
@@ -877,15 +971,15 @@ impl ExportDialog {
         }
         let n = self.videos_planned();
         let label = match n {
-            0 | 1 => "Make the video and post file".to_string(),
-            n => format!("Make {n} videos and the post file"),
+            0 | 1 => "Make the video and post document".to_string(),
+            n => format!("Make {n} videos and the post document"),
         };
         let r = place(ui, &label);
         if ui.accent_button(id("exp-ho-make"), r, &label) {
             self.start_handover(ed);
         }
         let names: Vec<&str> = self.hand.posts.iter().enumerate().filter(|(_, p)| p.on).map(|(i, _)| PLATFORMS[i].0).collect();
-        ui.tip(r, &if names.is_empty() { "Tick \"Post here\" on a platform's page first".to_string() } else { format!("For {}: the videos ticked, and one post file with everything to paste", names.join(", ")) });
+        ui.tip(r, &if names.is_empty() { "Tick \"Post here\" on a platform's page first".to_string() } else { format!("For {}: the videos ticked, and one post document with everything to paste", names.join(", ")) });
         let r = place(ui, "Cancel");
         if ui.button(id("exp-cancel0"), r, "Cancel") {
             result = ExportUi::Close;
@@ -930,7 +1024,11 @@ mod tests {
         assert_eq!(file_name(&m.videos[1].path), format!("{stem} Vertical.mp4"));
         assert!(jobs[1].fill && jobs[1].settings.codec == VideoCodec::H264);
         assert_eq!(before, (d.size, d.fill, d.path.clone()), "the Exporting half's settings stay");
-        let t = &m.text;
+        // The PDF: an upload-page link and a copy box for each part, a bookmark each.
+        let pdf: String = d.hand.pdf_of(&m).iter().map(|&b| if b < 128 { b as char } else { '?' }).collect();
+        assert!(pdf.contains("/URI (https://studio.youtube.com)") && pdf.contains("/URI (https://www.tiktok.com/upload)") && !pdf.contains("facebook.com)"));
+        assert!(pdf.matches("/FT /Tx").count() >= 8 && pdf.matches("/Parent").count() >= 3, "boxes and bookmarks");
+        let t = &d.hand.text_of(&m);
         assert!(t.contains("==== YouTube ====") && t.contains("==== TikTok ====") && !t.contains("==== Facebook"), "{t}");
         assert!(t.contains("Tags ---\nbeach, road trip") && t.contains("#beach #roadtrip"), "{t}");
         assert!(t.contains("https://www.tiktok.com/upload"), "{t}");
@@ -959,7 +1057,7 @@ mod tests {
             // (Tiephoid's own encoder: the same on every PC, no graphics card.)
             j.settings.own_encoder = true;
         }
-        let (videos, post) = (made.videos.iter().map(|v| v.path.clone()).collect::<Vec<_>>(), made.post_file.clone());
+        let (videos, post) = (made.videos.iter().map(|v| v.path.clone()).collect::<Vec<_>>(), made.pdf_file.clone());
         d.hand.made = Some(made);
         d.run(jobs.into());
         let t0 = Instant::now();
@@ -996,7 +1094,7 @@ mod tests {
         assert_eq!(jobs.len(), 4);
         assert!(jobs[2].social && jobs[2].fill, "a Short uses the Social's framing");
         assert_eq!((m.videos[2].mask, m.videos[2].size), (0b11, (1080, 1920)));
-        let t = &m.text;
+        let t = &d.hand.text_of(&m);
         assert!(t.contains("#### Short: Bonk ####") && t.contains("#### Short: The dunk ####"), "{t}");
         let dunk = &t[t.find("Short: The dunk").unwrap()..];
         assert!(dunk.contains("--- Title ---\nThe dunk") && dunk.contains("Posted as: a Short"), "{dunk}");
@@ -1020,22 +1118,55 @@ mod tests {
         assert!(d.up.told.iter().any(|t| t.contains("Facebook video a title")), "{:?}", d.up.told);
     }
 
+    /// A sample post document to look at: TIEPHOID_POST_PDF=<out.pdf>
+    /// [TIEPHOID_POST_LETTER=1] cargo test post_doc_sample -- --ignored
+    #[test]
+    #[ignore]
+    fn post_doc_sample() {
+        let Ok(out) = std::env::var("TIEPHOID_POST_PDF") else { return };
+        let (mut ed, mut d) = dialog();
+        ed.shots.push(crate::app::shots::Shot { id: 7, name: "The dunk".into(), start: 1.0, end: 2.5 });
+        d.path = std::env::temp_dir().join("Beach trip.mp4");
+        for p in 0..4 {
+            d.hand.seen(p);
+            d.hand.posts[p].title.set("Beach trip: sunset run");
+            d.hand.posts[p].tags.set("beach, road trip, sunset");
+        }
+        d.hand.sync_shorts(&ed);
+        d.hand.shorts.iter_mut().for_each(|x| x.on = true);
+        d.hand.doc.1 = std::env::var("TIEPHOID_POST_LETTER").map_or(0, |_| 1);
+        let (_, m) = d.handover_jobs(&ed).unwrap();
+        std::fs::write(out, d.hand.pdf_of(&m)).unwrap();
+    }
+
+    /// Written when the videos are done (the PDF and the text, as Preferences
+    /// say), from the words as they are then; Update writes later changes in.
     #[test]
     fn the_post_file_is_written_when_the_videos_are_done() {
         let (ed, mut d) = dialog();
         d.hand.seen(1);
+        d.hand.doc.0 = 2;
         let dir = std::env::temp_dir().join(format!("tie-post-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         d.path = dir.join("Trip.mp4");
         let (_, m) = d.handover_jobs(&ed).unwrap();
-        let file = m.post_file.clone();
+        let (file, pdf) = (m.post_file.clone(), m.pdf_file.clone());
         d.hand.made = Some(m);
         d.after_handover();
-        assert!(!file.exists(), "not before the videos are done");
+        assert!(!file.exists() && !pdf.exists(), "not before the videos are done");
+        // Typed while the videos were being made: in the document.
+        d.hand.posts[1].tags.set("sunset");
         d.done = Some(Ok("done".into()));
         d.after_handover();
         let text = std::fs::read_to_string(&file).unwrap_or_default();
+        let pdf_ok = std::fs::read(&pdf).is_ok_and(|b| b.starts_with(b"%PDF-1.7"));
+        // Changed after: Update writes it in.
+        d.hand.posts[1].tags.set("sunrise");
+        d.write_post();
+        let again = std::fs::read_to_string(&file).unwrap_or_default();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(text.contains("TikTok") && file_name(&file) == "Trip - post.txt", "{text}");
+        assert!(text.contains("TikTok") && text.contains("#sunset") && file_name(&file) == "Trip - post.txt", "{text}");
+        assert!(pdf_ok && file_name(&pdf) == "Trip - post.pdf");
+        assert!(again.contains("#sunrise") && !again.contains("#sunset"), "{again}");
     }
 }

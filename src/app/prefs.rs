@@ -592,6 +592,12 @@ pub struct Prefs {
     pub export_notice: bool,
     /// The folder the last export went to.
     pub export_dir: PathBuf,
+    /// Social uploading's post document: 0 PDF, 1 text, 2 both.
+    pub post_doc: u8,
+    /// Its page size: 0 A4, 1 US Letter.
+    pub post_page: u8,
+    /// A contents page (links to each platform's part) and bookmarks.
+    pub post_contents: bool,
     // Performance
     pub hw_decode: bool,
     /// Exports through the graphics card's encoder (else Tiephoid's own).
@@ -703,6 +709,9 @@ impl Default for Prefs {
             export_folder: 2,
             export_notice: true,
             export_dir: PathBuf::new(),
+            post_doc: 0,
+            post_page: 0,
+            post_contents: true,
             hw_decode: true,
             hw_encode: true,
             light_preview: false,
@@ -935,6 +944,9 @@ impl Prefs {
                 "export.folder" => p.export_folder = num(2).map(|n| n as u8).unwrap_or(p.export_folder),
                 "export.notice" => p.export_notice = b(v),
                 "export.dir" => p.export_dir = PathBuf::from(v),
+                "export.post_doc" => p.post_doc = num(2).map(|n| n as u8).unwrap_or(p.post_doc),
+                "export.post_page" => p.post_page = num(1).map(|n| n as u8).unwrap_or(p.post_page),
+                "export.post_contents" => p.post_contents = b(v),
                 "performance.hw_decode" => p.hw_decode = b(v),
                 "performance.hw_encode" => p.hw_encode = b(v),
                 "performance.light_preview" => p.light_preview = b(v),
@@ -1071,6 +1083,9 @@ impl Prefs {
         kv("export.folder", self.export_folder.to_string());
         kv("export.notice", self.export_notice.to_string());
         kv("export.dir", self.export_dir.to_string_lossy().into_owned());
+        kv("export.post_doc", self.post_doc.to_string());
+        kv("export.post_page", self.post_page.to_string());
+        kv("export.post_contents", self.post_contents.to_string());
         kv("performance.hw_decode", self.hw_decode.to_string());
         kv("performance.hw_encode", self.hw_encode.to_string());
         kv("performance.light_preview", self.light_preview.to_string());

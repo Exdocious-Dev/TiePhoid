@@ -534,7 +534,7 @@ impl ExportDialog {
             y += 6 * s;
             ui.c.text(x, y, "Where does it go?", 2 * s, th.text);
             y += font::line_height(2 * s) + 8 * s;
-            let more = "Pick a platform with the buttons below the video. Each has its own page: the shape, the title, the description from your own text (Preferences > Socials) and the tags. Then one button makes the video for every platform you ticked, with a post file holding everything to paste.";
+            let more = "Pick a platform with the buttons below the video. Each has its own page: the shape, the title, the description from your own text (Preferences > Socials) and the tags. Then one button makes the video for every platform you ticked, with a post document (PDF) holding links to each upload page and everything to paste. Posting is by hand: the platforms restrict posting from other programs.";
             return y + ui.text_wrap(Rect::new(x, y, w, 8 * rh), more, th.text) + 6 * s;
         }
         if !self.direct() {
@@ -913,8 +913,12 @@ impl ExportDialog {
                 self.hand.made = Some(handover::Made {
                     videos: vec![v("Beach trip.mp4", handover::Item::Main, 1, (1920, 1080)), v("Beach trip Vertical.mp4", handover::Item::Main, 2, (1080, 1920)), v("Beach trip Dunk.mp4", handover::Item::Short(1), 3, (1080, 1920))],
                     post_file: std::env::temp_dir().join("Beach trip - post.txt"),
-                    text: String::new(),
+                    pdf_file: std::env::temp_dir().join("Beach trip - post.pdf"),
+                    names: vec![(1, "Dunk".into())],
+                    fps: 30.0,
+                    made_on: "2026-12-23 21:00".into(),
                     written: Some(Ok(())),
+                    written_at: "21:00".into(),
                 });
                 self.done = Some(Ok("2 of 2 exported.".into()));
             }
