@@ -72,22 +72,24 @@ pub fn caption_row_of(caps: &[Caption], i: usize, rows: &[String]) -> usize {
     rows.iter().position(|r| r.eq_ignore_ascii_case(key)).unwrap_or(0)
 }
 
-/// Neighbour bounds for dragging caption `i` (same speaker only — other speakers may overlap).
+/// Neighbour bounds for dragging caption `i` (same speaker only — other
+/// speakers may overlap): the end of the last one wholly before it and the
+/// start of the first one wholly after. Ones it overlaps don't hold it (so
+/// it can be dragged off them).
 pub fn same_speaker_neighbors(caps: &[Caption], i: usize) -> (f64, f64) {
     let Some(c) = caps.get(i) else {
         return (0.0, f64::MAX);
     };
     let key = speaker_key(&c.who);
-    let mut idxs: Vec<usize> = caps
-        .iter()
-        .enumerate()
-        .filter(|(_, o)| speaker_key(&o.who).eq_ignore_ascii_case(key))
-        .map(|(j, _)| j)
-        .collect();
-    idxs.sort_by(|&a, &b| caps[a].start.total_cmp(&caps[b].start).then(a.cmp(&b)));
-    let pos = idxs.iter().position(|&j| j == i).unwrap_or(0);
-    let lo = if pos > 0 { caps[idxs[pos - 1]].end } else { 0.0 };
-    let hi = idxs.get(pos + 1).map(|&j| caps[j].start).unwrap_or(f64::MAX);
+    let others = caps.iter().enumerate().filter(|(j, o)| *j != i && speaker_key(&o.who).eq_ignore_ascii_case(key)).map(|(_, o)| o);
+    let (mut lo, mut hi) = (0.0f64, f64::MAX);
+    for o in others {
+        if o.end <= c.start + 1e-9 {
+            lo = lo.max(o.end);
+        } else if o.start >= c.end - 1e-9 {
+            hi = hi.min(o.start);
+        }
+    }
     (lo, hi)
 }
 
@@ -1661,6 +1663,10 @@ mod tests {
         let (lo2, hi2) = same_speaker_neighbors(&caps, 1);
         assert!((lo2 - 0.0).abs() < 1e-9 && hi2 == f64::MAX, "Ben alone on their lane: lo={lo2} hi={hi2}");
         assert!(same_speaker("Ann", "ann") && !same_speaker("Ann", "Ben"));
+        // Two of the same voice on top of each other: neither holds the other.
+        let over = vec![cap(0.0, 2.0, "a", ""), cap(0.0, 2.0, "b", ""), cap(5.0, 6.0, "c", "")];
+        assert_eq!(same_speaker_neighbors(&over, 0), (0.0, 5.0));
+        assert_eq!(same_speaker_neighbors(&over, 1), (0.0, 5.0));
     }
 
     #[test]

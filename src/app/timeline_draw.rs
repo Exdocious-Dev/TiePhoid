@@ -1469,9 +1469,10 @@ Put the file back, or use Replace media."));
                 let min = super::captions::MIN_LEN;
                 let (lo, hi) = super::captions::same_speaker_neighbors(&ed.captions, i);
                 let (a, b) = (ed.captions[i].start, ed.captions[i].end);
+                // (Bounds that can't hold, e.g. a neighbour over it: it stays as it is.)
                 let (na, nb) = match part {
-                    0 => (t.clamp(lo, b - min), b),
-                    1 => (a, t.clamp(a + min, hi)),
+                    0 => (t.clamp(lo.min(b - min), b - min), b),
+                    1 => (a, t.clamp(a + min, hi.max(a + min))),
                     _ => {
                         let len = b - a;
                         let na = (if ui.inp.mods.shift { raw - off } else { ed.snap_frame(raw - off) }).clamp(lo, (hi - len).max(lo));
