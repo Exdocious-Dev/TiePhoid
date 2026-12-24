@@ -2095,11 +2095,12 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
     let s = ui.s();
     let mut out = StripOut::default();
     let hovered = ui.hover(sr);
-    ui.c.fill_round_rect(sr, 4 * s, th.panel_alt);
-    if hovered || !crate::ui::FLAT {
-        ui.c.stroke_rect(sr, 1, if hovered { color } else { th.border });
-    }
-    ui.c.fill_rect(Rect::new(sr.x + 1, sr.y + 1, sr.w - 2, 3 * s), color);
+    // A rounded field with the fade outline (turned round when hovered), its
+    // channel's colour as a rounded bar along the top.
+    let rad = 6 * s;
+    ui.c.fill_round_rect(sr, rad, th.panel_alt);
+    ui.outline(sr, rad, hovered);
+    ui.c.fill_round_rect(Rect::new(sr.x + 4 * s, sr.y + 2 * s, sr.w - 8 * s, 3 * s), (s * 3 / 2).max(1), color);
     let inner = Rect::new(sr.x + 4 * s, sr.y + 6 * s, sr.w - 8 * s, sr.h - 10 * s);
     if inner.w <= 0 || inner.h <= 0 {
         return out;
@@ -2161,14 +2162,14 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
     let mb = ui.behave(id_n("mx-mute", key), mr);
     ui.tip(mr, "Mute");
     let bg = if v.muted { th.mute } else if mb.hovered { th.button_hover } else { th.button };
-    ui.c.fill_round_rect(mr, 2 * s, bg);
+    ui.c.fill_round_rect(mr, 4 * s, bg);
     ui.text_center(mr, "M", if v.muted { th.clip_ink } else { th.text_dim });
     out.toggle_mute = mb.clicked;
     if let (Some(solo), Some(r)) = (v.solo, sr2) {
         let sb = ui.behave(id_n("mx-solo", key), r);
         ui.tip(r, "Solo: hear only the soloed channels");
         let bg = if solo { th.solo } else if sb.hovered { th.button_hover } else { th.button };
-        ui.c.fill_round_rect(r, 2 * s, bg);
+        ui.c.fill_round_rect(r, 4 * s, bg);
         ui.text_center(r, "S", if solo { th.dark_ink } else { th.text_dim });
         out.toggle_solo = sb.clicked;
     }
@@ -2228,8 +2229,13 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
     out
 }
 
-/// The mixer: one bordered strip per audio track (fader, pan, mute / solo,
-/// meters), scrolling sideways when they overflow, and the Master strip.
+/// A mixer strip's width (times the scale).
+const STRIP_W: i32 = 66;
+
+/// The mixer: the Master strip on the left, always in view, and one strip
+/// per audio track beside it (fader, pan, mute / solo, meters), side by side
+/// from there; when they don't fit they scroll sideways, passing behind the
+/// Master strip.
 fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
     let th = ui.th;
     let s = ui.s();
@@ -2238,11 +2244,10 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
         return;
     }
     let gap = 4 * s;
-    let n_audio = ed.tracks.iter().filter(|t| t.kind == TrackKind::Audio).count().max(1) as i32;
-    // Strips share the width (master included), within a usable range.
-    let sw = ((inner.w - gap * n_audio) / (n_audio + 1)).clamp(62 * s, 90 * s);
-    let (master_r, tracks_r) = inner.take_right(sw.min(inner.w));
-    let tracks_r = Rect::new(tracks_r.x, tracks_r.y, (tracks_r.w - gap).max(0), tracks_r.h);
+    let sw = (STRIP_W * s).min(inner.w);
+    let (master_r, tracks_r) = inner.take_left(sw);
+    // (A wider gap after the Master: the channels go behind it there.)
+    let tracks_r = Rect::new(tracks_r.x + 2 * gap, tracks_r.y, (tracks_r.w - 2 * gap).max(0), tracks_r.h);
 
     // Master = playback (monitor) level; the export is not affected by it.
     let mut vol = ed.volume;
@@ -2259,6 +2264,8 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
     if o.toggle_mute {
         ed.muted = !ed.muted;
     }
+    // A line between the Master and the channels.
+    ui.c.vline(master_r.right() + gap, master_r.y + 6 * s, master_r.bottom() - 6 * s, s.max(1), th.border);
 
     let audio: Vec<usize> = (0..ed.tracks.len()).filter(|&i| ed.tracks[i].kind == TrackKind::Audio).collect();
     if audio.is_empty() {
@@ -2278,6 +2285,8 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
     #[cfg(test)]
     crate::ui::audit::hscroll(strips_r);
     ui.c.push_clip(strips_r);
+    // Scrolled: a soft shade at the left edge, where they pass behind the Master.
+    let shade = ed.mixer_scroll > 0;
     for (k, &ti) in audio.iter().enumerate() {
         let x = strips_r.x + k as i32 * (sw + gap) - ed.mixer_scroll;
         if x + sw < strips_r.x || x > strips_r.right() {
@@ -2315,6 +2324,11 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
         }
         if o.toggle_solo {
             t.solo = !t.solo;
+        }
+    }
+    if shade {
+        for i in 0..6 {
+            ui.c.fill_rect(Rect::new(strips_r.x + i * s, strips_r.y, s, strips_r.h), with_alpha(th.panel, (150 - i * 25).max(0) as u8));
         }
     }
     ui.c.pop_clip();
@@ -2607,8 +2621,8 @@ mod tests {
         h.r = Rect::new(0, 0, 600, 300);
         let a = h.ed.tracks.iter().position(|t| t.kind == TrackKind::Audio).unwrap();
         let m = Metrics::new(1);
-        let x0 = m.pad; // first audio strip
-        let fx = x0 + 42; // fader column
+        let x0 = m.pad + STRIP_W + 8; // first audio strip (after the Master and its gap)
+        let fx = x0 + 34; // fader column
         // Drag the first strip's fader to the bottom: silence.
         h.at(fx, 150);
         h.inp.down[0] = true;
@@ -2633,7 +2647,7 @@ mod tests {
         h.inp.down[0] = true;
         h.inp.pressed[0] = true;
         mixer_frame(&mut h);
-        h.at(x0 + 89, pan_y);
+        h.at(x0 + STRIP_W - 1, pan_y);
         mixer_frame(&mut h);
         h.inp.down[0] = false;
         h.inp.released[0] = true;
@@ -2642,7 +2656,7 @@ mod tests {
         assert_eq!(h.ed.track_gains()[a], [0.0, 1.0]);
         // Mute (M) and solo (S) buttons at the bottom of the strip.
         let by = 300 - m.pad - 4 - rh / 2;
-        for (x, _) in [(x0 + 12, "M"), (x0 + 60, "S")] {
+        for (x, _) in [(x0 + 12, "M"), (x0 + STRIP_W - 12, "S")] {
             h.at(x, by);
             h.inp.down[0] = true;
             h.inp.pressed[0] = true;

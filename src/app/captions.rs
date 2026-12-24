@@ -456,14 +456,18 @@ impl Editor {
         }
     }
 
-    /// A new caption at `t` (2.5 s, shorter if the next same-speaker line starts sooner).
+    /// A new caption at `t` (2.5 s, shorter if the next same-speaker line starts sooner);
+    /// never on top of a line of the same voice: inside one, it starts where that ends.
     /// Returns its index.
     pub fn add_caption(&mut self, t: f64, text: &str) -> usize {
-        let t = self.snap_frame(t.max(0.0));
+        let mut t = self.snap_frame(t.max(0.0));
         let who = {
             let names = self.speaker_names();
             if names.len() == 1 { names[0].clone() } else { String::new() }
         };
+        while let Some(e) = self.captions.iter().filter(|c| same_speaker(&c.who, &who) && c.start <= t + 1e-9 && c.end > t + 1e-9).map(|c| c.end).reduce(f64::max) {
+            t = e;
+        }
         let next = self
             .captions
             .iter()
@@ -639,6 +643,28 @@ impl Editor {
             None => (String::new(), String::new()),
         };
         super::voice_people::person_name_for(&cap.who, &track_person, &channel, &self.voice_people, &self.voice_channels)
+    }
+
+    /// Line `i` taken off the lines of the same voice it sits on: moved (its
+    /// length kept) to just after them, one undo step. Its new place (the lines
+    /// stay in time order), or None when nothing was under it.
+    pub fn settle_caption(&mut self, i: usize) -> Option<usize> {
+        let c = self.captions.get(i)?.clone();
+        let len = c.end - c.start;
+        let mut start = c.start;
+        // (Each step starts later, past one it sat on: it ends.)
+        while let Some(e) = self.captions.iter().enumerate().filter(|(j, o)| *j != i && same_speaker(&o.who, &c.who) && o.start < start + len - 1e-9 && o.end > start + 1e-9).map(|(_, o)| o.end).reduce(f64::max) {
+            start = e;
+        }
+        if start == c.start {
+            return None;
+        }
+        self.record_edit("Line moved off another");
+        self.captions[i].start = start;
+        self.captions[i].end = start + len;
+        let moved = self.captions[i].clone();
+        self.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
+        self.captions.iter().position(|x| *x == moved)
     }
 
     /// Set who says line `i` (empty = nobody). One undo step when it changes.
@@ -1648,6 +1674,24 @@ mod tests {
         assert_eq!(at, [0, 1], "both speakers active; Ann older, Ben primary (last)");
         assert!(active_caption_indices(&caps, 10.5) == [2]);
         assert!(active_caption_indices(&caps, 6.0).is_empty());
+    }
+
+    #[test]
+    fn lines_of_one_voice_never_sit_on_each_other() {
+        let mut ed = crate::app::editor::Editor::default();
+        let a = ed.add_caption(0.0, "one");
+        let (s, e) = (ed.captions[a].start, ed.captions[a].end);
+        // Added inside it: starts where it ends.
+        let b = ed.add_caption(1.0, "two");
+        assert!((ed.captions[b].start - e).abs() < 1e-9 && s == 0.0, "{:?}", ed.captions);
+        // Another voice may sit on it; given the first one's voice, it moves after both.
+        ed.captions[b].who = "Someone else".into();
+        ed.captions[b].start = 0.5;
+        ed.captions[b].end = 1.5;
+        assert_eq!(ed.settle_caption(b), None, "another voice: it stays");
+        ed.captions[b].who = ed.captions[a].who.clone();
+        let j = ed.settle_caption(b).expect("moved");
+        assert!((ed.captions[j].start - e).abs() < 1e-9 && (ed.captions[j].end - ed.captions[j].start - 1.0).abs() < 1e-9, "{:?}", ed.captions);
     }
 
     #[test]

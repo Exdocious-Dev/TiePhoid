@@ -443,6 +443,11 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let pr = Rect::new((r.right() - tw - rh).max(r.x), y, rh, rh);
     if ui.button(id("tr-plus"), pr, "+") {
         let i = ed.add_caption(ed.program.position, "");
+        // The playhead to its end: the next line goes after it.
+        if let Some(c) = ed.captions.get(i) {
+            ed.program.playing = false;
+            ed.program.position = c.end;
+        }
         tv.start_edit(ed, i);
     }
     ui.tip(pr, "A new line at the playhead, ready to type");
@@ -658,6 +663,16 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             Some((n, false)) => out.push(Action::Notify(format!("Flagged {n} stretch(es) of words to cut (where they were said isn't known exactly, so they're blue suggestions: check them on the timeline, then close them to cut)"))),
             None => super::captions::commit_line(ed, i, text),
         }
+        // Done: on top of a line of its voice (its speaker changed), it goes after it.
+        let i = match ed.settle_caption(i) {
+            Some(j) => {
+                ed.program.playing = false;
+                ed.program.position = ed.captions[j].end;
+                out.push(Action::Notify("The line sat on another of the same voice: moved to just after it".into()));
+                j
+            }
+            None => i,
+        };
         tv.editing = None;
         if next && i + 1 < ed.captions.len() {
             tv.start_edit(ed, i + 1);
