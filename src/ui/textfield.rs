@@ -41,7 +41,16 @@ pub struct TextField {
     pub wrap: bool,
     /// Where those go on (characters), and for which text, width and scale.
     pub broken: (Vec<usize>, String, i32, i32),
+    /// Ctrl+Z / Ctrl+Y: the text (and caret) before each change, and after
+    /// each undone one. Typing a word is one step.
+    pub undo: Vec<(String, usize)>,
+    pub redo: Vec<(String, usize)>,
+    /// The last change was typing in the middle of a word (more typing joins it).
+    pub in_word: bool,
 }
+
+/// The most undo steps a box keeps.
+const UNDO_STEPS: usize = 200;
 
 /// The places (in characters) where lines of `chars` go on below, for `w` pixels.
 fn wrap_at(chars: &[char], w: i32, s: i32) -> Vec<usize> {
@@ -268,6 +277,7 @@ impl TextField {
         self.text = s.to_string();
         self.caret = self.text.chars().count();
         self.anchor = None;
+        self.in_word = false;
     }
 
     /// `s` put in at the caret, over the selection if there is one.
@@ -306,6 +316,9 @@ impl TextField {
     /// Apply this frame's typing (only call while focused).
     pub fn edit(&mut self, inp: &Input, max_chars: usize) -> FieldEvent {
         let mut ev = FieldEvent::default();
+        let before = (self.text.clone(), self.caret);
+        // Undo / redo this frame (their change isn't a step of its own).
+        let mut history = false;
         let broken = if self.wrap { self.broken.0.clone() } else { Vec::new() };
         let mut chars: Vec<char> = self.text.chars().collect();
         self.caret = self.caret.min(chars.len());
@@ -342,6 +355,20 @@ impl TextField {
                 Key::Char('a') if m.ctrl => {
                     self.anchor = Some(0);
                     self.caret = n;
+                }
+                // Undo (Ctrl+Z) and redo (Ctrl+Y, Ctrl+Shift+Z).
+                Key::Char('z' | 'Z' | 'y' | 'Y') if m.ctrl && !m.alt => {
+                    let back = matches!(k, Key::Char('z' | 'Z')) && !m.shift;
+                    let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+                    if let Some((text, caret)) = from.pop() {
+                        to.push((chars.iter().collect(), self.caret));
+                        chars = text.chars().collect();
+                        self.caret = caret.min(chars.len());
+                        self.anchor = None;
+                        self.in_word = false;
+                        history = true;
+                        ev.changed = true;
+                    }
                 }
                 // Copy / cut the selection to the system clipboard (not from a
                 // hidden pass phrase); Ctrl+V's text comes as `inp.paste`.
@@ -467,6 +494,18 @@ impl TextField {
         }
         if ev.changed {
             self.text = chars.into_iter().collect();
+            // A step to undo: what it was before (typing on in a word joins the last).
+            let only_typing = inp.paste.is_empty() && !inp.text.is_empty() && inp.keys.iter().all(|(k, _)| matches!(k, Key::Char(_)) && !matches!(k, Key::Char(' ')));
+            if !history && self.text != before.0 {
+                if !(only_typing && self.in_word) {
+                    self.undo.push(before);
+                    if self.undo.len() > UNDO_STEPS {
+                        self.undo.remove(0);
+                    }
+                }
+                self.redo.clear();
+                self.in_word = only_typing && !inp.text.ends_with(char::is_whitespace);
+            }
         }
         ev
     }
@@ -835,6 +874,41 @@ mod tests {
         p.select_all();
         keys(&mut p, &[(Key::Char('c'), C)], "");
         assert_eq!(crate::platform::take_copy(), None);
+    }
+
+    #[test]
+    fn undo_and_redo() {
+        let mut f = TextField { focused: true, ..Default::default() };
+        // Typed a letter a frame: a word is one step, the space ends it.
+        for c in "hello world".chars() {
+            keys(&mut f, &[], &c.to_string());
+        }
+        keys(&mut f, &[(Key::Backspace, N)], "");
+        assert_eq!(f.text, "hello worl");
+        keys(&mut f, &[(Key::Char('z'), C)], "");
+        assert_eq!(f.text, "hello world", "the backspace undone");
+        keys(&mut f, &[(Key::Char('z'), C)], "");
+        assert_eq!(f.text, "hello ", "the second word undone");
+        keys(&mut f, &[(Key::Char('z'), C)], "");
+        assert_eq!(f.text, "", "the first word (with its space)");
+        keys(&mut f, &[(Key::Char('z'), C)], "");
+        assert_eq!(f.text, "", "nothing more");
+        keys(&mut f, &[(Key::Char('y'), C)], "");
+        assert_eq!(f.text, "hello ");
+        let cs = Mods { ctrl: true, shift: true, alt: false };
+        keys(&mut f, &[(Key::Char('Z'), cs)], "");
+        assert_eq!(f.text, "hello world", "Ctrl+Shift+Z redoes too");
+        // A new change after undoing: nothing left to redo.
+        keys(&mut f, &[(Key::Char('z'), C)], "");
+        keys(&mut f, &[], "x");
+        keys(&mut f, &[(Key::Char('y'), C)], "");
+        assert_eq!(f.text, "hello x");
+        // A paste is a step of its own.
+        let inp = Input { keys: vec![(Key::Char('v'), C)], paste: "PASTE".into(), ..Default::default() };
+        f.edit(&inp, 100);
+        assert_eq!(f.text, "hello xPASTE");
+        keys(&mut f, &[(Key::Char('z'), C)], "");
+        assert_eq!(f.text, "hello x");
     }
 
     #[test]
