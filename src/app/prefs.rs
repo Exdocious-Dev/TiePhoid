@@ -58,6 +58,8 @@ pub enum Cmd {
     Unlink,
     AddMarker,
     AddChapter,
+    /// Key the selected clip at the playhead (the Keyframe tool's job).
+    KeyframeHere,
     ToolSelect,
     ToolRazor,
     ToolRipple,
@@ -162,7 +164,7 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::OverwriteRange, "overwrite_range", "Overwrite at the playhead with the Media Preview's In to Out", "Editing", &["."]),
     c(Cmd::Loop, "loop", "Loop playback on / off", "Playback", &["Alt+L"]),
     c(Cmd::Mute, "mute", "Mute / unmute", "Playback", &["M"]),
-    c(Cmd::Split, "split", "Split at the playhead (also: S twice)", "Editing", &[]),
+    c(Cmd::Split, "split", "Split at the playhead", "Editing", &[]),
     c(Cmd::Delete, "delete", "Delete", "Editing", &["Delete", "Backspace"]),
     c(Cmd::RippleDelete, "ripple_delete", "Ripple delete", "Editing", &["Shift+Delete", "Shift+Backspace"]),
     c(Cmd::Undo, "undo", "Undo", "Editing", &["Ctrl+Z"]),
@@ -175,7 +177,8 @@ pub const CMDS: &[CmdInfo] = &[
     c(Cmd::Link, "link", "Link clips", "Editing", &["Ctrl+L"]),
     c(Cmd::Unlink, "unlink", "Unlink clips", "Editing", &["Ctrl+Shift+L"]),
     c(Cmd::AddMarker, "add_marker", "Add / remove a marker", "Editing", &[]),
-    c(Cmd::AddChapter, "add_chapter", "Chapter at playhead", "Editing", &[]),
+    c(Cmd::AddChapter, "add_chapter", "Chapter at the playhead", "Editing", &[]),
+    c(Cmd::KeyframeHere, "keyframe_here", "Key the selected clip at the playhead", "Editing", &[]),
     c(Cmd::ToolSelect, "tool_select", "Select tool", "Tools", &["Q"]),
     c(Cmd::ToolRazor, "tool_razor", "Razor tool", "Tools", &["S"]),
     c(Cmd::ToolRipple, "tool_ripple", "Ripple edit (Select tool)", "Tools", &[]),
@@ -549,6 +552,12 @@ pub struct Prefs {
     pub follow_default: bool,
     /// While playing, holding the Cut area / Highlight / Social key marks what plays.
     pub hold_to_mark: bool,
+    /// After a tool is used with the mouse: 0 back to Select (Alt held keeps
+    /// it), 1 keep it (Alt held goes back).
+    pub tool_keep: u8,
+    /// A tool's key pressed while that tool is in hand: 0 does its job at the
+    /// playhead (then Select), 1 nothing (the do-it-now keys are set apart).
+    pub tool_twice: u8,
     pub filmstrips: bool,
     /// Tools panel layout: flow and wrap (true) or a row per group.
     pub tools_flow: bool,
@@ -688,6 +697,8 @@ impl Default for Prefs {
             ramp_slow: 0.3,
             follow_default: true,
             hold_to_mark: false,
+            tool_keep: 0,
+            tool_twice: 0,
             filmstrips: true,
             tools_flow: false,
             fade_in: 0.5,
@@ -920,6 +931,8 @@ impl Prefs {
                 "timeline.hold_secs" => p.hold_secs = v.parse::<f64>().ok().filter(|x| (0.1..=60.0).contains(x)).unwrap_or(p.hold_secs),
                 "timeline.follow_default" => p.follow_default = b(v),
                 "timeline.hold_to_mark" => p.hold_to_mark = b(v),
+                "timeline.tool_keep" => p.tool_keep = num(1).map(|n| n as u8).unwrap_or(p.tool_keep),
+                "keys.tool_twice" => p.tool_twice = num(1).map(|n| n as u8).unwrap_or(p.tool_twice),
                 "timeline.filmstrips" => p.filmstrips = b(v),
                 // (timeline.tools_flow: the old setting, when Flow was the default: ignored.)
                 "timeline.tools_wrap" => p.tools_flow = b(v),
@@ -1063,6 +1076,8 @@ impl Prefs {
         kv("timeline.ramp_slow", self.ramp_slow.to_string());
         kv("timeline.follow_default", self.follow_default.to_string());
         kv("timeline.hold_to_mark", self.hold_to_mark.to_string());
+        kv("timeline.tool_keep", self.tool_keep.to_string());
+        kv("keys.tool_twice", self.tool_twice.to_string());
         kv("timeline.filmstrips", self.filmstrips.to_string());
         kv("timeline.tools_wrap", self.tools_flow.to_string());
         kv("audio.fade_in", self.fade_in.to_string());
@@ -1216,6 +1231,14 @@ mod tests {
         assert_eq!(back.keys.hint(Cmd::ToolSelect), "A");
         assert_eq!(back.common_key, Some(Key::F(13)));
         assert_eq!(Prefs::from_text("keys.common = Q\n").common_key, None, "only the offered keys");
+        // A tool's key twice: does its job (0) or nothing (1), kept; S for Split kept too.
+        p.tool_twice = 1;
+        p.keys.add(Cmd::Split, Combo::parse("S").unwrap());
+        p.keys.remove(Cmd::ToolRazor, &Combo::parse("S").unwrap());
+        p.keys.add(Cmd::ToolRazor, Combo::parse("R").unwrap());
+        let back = Prefs::from_text(&p.to_text());
+        assert_eq!((back.tool_twice, back.keys.hint(Cmd::Split), back.keys.hint(Cmd::ToolRazor)), (1, "S".into(), "R".into()));
+        assert_eq!(Prefs::default().tool_twice, 0);
     }
 
     #[test]

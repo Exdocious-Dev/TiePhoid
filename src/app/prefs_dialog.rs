@@ -435,6 +435,7 @@ impl PrefsDialog {
                 p.ramp_slow = d.ramp_slow;
                 p.follow_default = d.follow_default;
                 p.hold_to_mark = d.hold_to_mark;
+                p.tool_keep = d.tool_keep;
                 p.filmstrips = d.filmstrips;
                 p.waveforms = d.waveforms;
                 p.wave_fx = d.wave_fx;
@@ -493,6 +494,7 @@ impl PrefsDialog {
             }
             _ => {
                 p.keys = Keymap::default();
+                p.tool_twice = d.tool_twice;
                 self.capture = None;
             }
         }
@@ -629,6 +631,7 @@ impl PrefsDialog {
             p.snap_px = dists[i as usize];
         }
         toggle(ui, r, y, "Follow playhead on at start", "Scroll the timeline to keep the playhead in view while playing.", "p-follow", &mut p.follow_default);
+        choice(ui, r, y, "After using a tool", "After a tool does its job with the mouse (a cut, a marker, an area...): back to Select, or keep the tool in hand. Holding Alt while using it does the other. (What a tool's key pressed twice does: Keyboard page.)", "p-toolkeep", &["Back to Select (Alt keeps it)", "Keep it (Alt: back to Select)"], &mut p.tool_keep);
         toggle(ui, r, y, "Hold a key to mark while playing", "While the timeline plays, hold the Cut area, Highlight or Social key for a second or more: what plays from the press to the release is marked (Cut area only suggests the cut). A short press picks the tool as always.", "p-holdmark", &mut p.hold_to_mark);
         if let Some(v) = slider_row(ui, r, y, "Hold the last frame", "How long Hold the last frame (clip menu, Inspector) shows a clip's last picture.", "p-hold", p.hold_secs as f32, 0.5, 10.0, 0.5, "s") {
             p.hold_secs = v as f64;
@@ -960,94 +963,75 @@ impl PrefsDialog {
         self.search.ui(ui, sr, "Search actions or keys (:d = the D key, down, page down)");
         *y += 30 * s;
         let q = self.search.text.clone();
-        let mut group = "";
         let rowh = 26 * s;
         let mut shown = 0;
+        let found = |ci: &super::prefs::CmdInfo, keys: &Keymap| crate::app::prefs::key_search(&q, ci, keys.combos(ci.cmd));
+        // The tools first: each tool's key beside the key that does its job at
+        // once at the playhead (with the tool not in hand).
+        let tools: Vec<(Cmd, Option<Cmd>)> = TOOL_ROWS.iter().copied().filter(|(t, n)| found(info(*t), &self.draft.keys) || n.is_some_and(|n| found(info(n), &self.draft.keys))).collect();
+        if !tools.is_empty() {
+            *y += 6 * s;
+            heading(ui, r, y, "Tools");
+            let mut v = self.draft.tool_twice;
+            choice(ui, r, y, "A tool's key again", "Pressed with the tool in hand: its job at the playhead, then Select (S S splits). Pick Nothing if you use the right-hand column.", "p-tooltwice", &["Does its job at the playhead", "Nothing (only picks the tool)"], &mut v);
+            self.draft.tool_twice = v;
+            let w = r.w - 10 * s;
+            let name_w = (150 * s).min(w / 3);
+            let col_w = (w - name_w) / 2;
+            let (c1, c2) = (r.x + name_w, r.x + name_w + col_w);
+            ui.text_left(Rect::new(c1 + 4 * s, *y, col_w - 4 * s, 18 * s), "Pick the tool", th.text_dim);
+            ui.text_left(Rect::new(c2 + 4 * s, *y, col_w - 4 * s, 18 * s), "Do it now (at the playhead)", th.text_dim);
+            *y += 20 * s;
+            for (tool, now) in tools {
+                shown += 1;
+                let row = Rect::new(r.x, *y, w, rowh);
+                if row.bottom() > r.y && row.y < r.bottom() {
+                    let name = info(tool).label.trim_end_matches(" tool");
+                    ui.c.push_clip(Rect::new(row.x, row.y, name_w - 4 * s, rowh));
+                    ui.text_left(Rect::new(row.x + 4 * s, row.y, name_w - 8 * s, rowh), name, th.text);
+                    ui.c.pop_clip();
+                    ui.c.push_clip(Rect::new(c1, row.y, col_w - 4 * s, rowh));
+                    self.key_chips(ui, tool, c1, row.y, rowh);
+                    ui.c.pop_clip();
+                    ui.c.push_clip(Rect::new(c2, row.y, col_w, rowh));
+                    match now {
+                        Some(n) => {
+                            self.key_chips(ui, n, c2, row.y, rowh);
+                            ui.tip(Rect::new(c2, row.y, col_w, rowh), info(n).label);
+                        }
+                        None => ui.text_left(Rect::new(c2 + 4 * s, row.y, col_w - 4 * s, rowh), "-", th.text_faint),
+                    }
+                    ui.c.pop_clip();
+                }
+                *y += rowh;
+            }
+        }
+        // Then the rest, a group at a time (in the order the groups first come).
+        let mut groups: Vec<&str> = Vec::new();
         for ci in CMDS {
-            // (A chapter at the playhead is Shift+G pressed twice; the Edit menu has it too.)
-            if ci.cmd == Cmd::AddChapter || !crate::app::prefs::key_search(&q, ci, self.draft.keys.combos(ci.cmd)) {
-                continue;
+            if !groups.contains(&ci.group) {
+                groups.push(ci.group);
             }
-            shown += 1;
-            if ci.group != group {
-                group = ci.group;
-                *y += 6 * s;
-                heading(ui, r, y, group);
+        }
+        for group in groups {
+            let mut first = true;
+            for ci in CMDS.iter().filter(|ci| ci.group == group) {
+                if TOOL_ROWS.iter().any(|(t, n)| *t == ci.cmd || *n == Some(ci.cmd)) || !found(ci, &self.draft.keys) {
+                    continue;
+                }
+                shown += 1;
+                if first {
+                    first = false;
+                    *y += 6 * s;
+                    heading(ui, r, y, group);
+                }
+                let row = Rect::new(r.x, *y, r.w - 10 * s, rowh);
+                if row.bottom() > r.y && row.y < r.bottom() {
+                    ui.text_left(Rect::new(row.x + 4 * s, row.y, 220 * s, rowh), ci.label, th.text);
+                    self.key_chips(ui, ci.cmd, row.x + 230 * s, row.y, rowh);
+                }
+                *y += rowh;
             }
-            let row = Rect::new(r.x, *y, r.w - 10 * s, rowh);
-            if row.bottom() > r.y && row.y < r.bottom() {
-                ui.text_left(Rect::new(row.x + 4 * s, row.y, 220 * s, rowh), ci.label, th.text);
-                let mut x = row.x + 230 * s;
-                let combos: Vec<Combo> = self.draft.keys.combos(ci.cmd).to_vec();
-                for (j, combo) in combos.iter().enumerate() {
-                    let label = combo.label();
-                    let cw = ui.measure(&label) + 14 * s;
-                    let cr = Rect::new(x, row.y + 3 * s, cw, rowh - 6 * s);
-                    let clash = !self.draft.keys.users(combo, Some(ci.cmd)).is_empty();
-                    let picked = self.picked == Some((ci.cmd, *combo));
-                    let changing = self.capture == Some(ci.cmd) && self.replace == Some(*combo);
-                    let bh = ui.behave(id_n("key-chip", (ci.cmd as usize) * 16 + j), cr);
-                    let bg = if changing {
-                        th.accent_dim
-                    } else if clash {
-                        th.danger
-                    } else if bh.hovered || picked {
-                        th.button_hover
-                    } else {
-                        th.button
-                    };
-                    ui.c.fill_round_rect(cr, 4 * s, bg);
-                    ui.text_center(cr, if changing { "Press keys..." } else { &label }, th.text);
-                    if picked || bh.hovered {
-                        ui.c.stroke_rect(cr, 1, th.accent_hover);
-                    }
-                    ui.tip(cr, if picked { "Click again to change this shortcut; x removes it" } else { "Click to pick this shortcut (then x removes it, another click changes it)" });
-                    if bh.clicked {
-                        if picked {
-                            // Second click: the next key press replaces it.
-                            self.capture = Some(ci.cmd);
-                            self.replace = Some(*combo);
-                        } else {
-                            self.picked = Some((ci.cmd, *combo));
-                            self.capture = None;
-                            self.replace = None;
-                        }
-                    }
-                    x += cw + 4 * s;
-                    if picked {
-                        let xr = Rect::new(x, cr.y, cr.h, cr.h);
-                        let xb = ui.behave(id_n("key-x", (ci.cmd as usize) * 16 + j), xr);
-                        ui.c.fill_round_rect(xr, 4 * s, if xb.hovered { th.danger } else { th.button });
-                        ui.text_center(xr, "x", th.text);
-                        ui.tip(xr, "Remove this shortcut");
-                        if xb.clicked {
-                            self.draft.keys.remove(ci.cmd, combo);
-                            self.note = Some(format!("Removed {} from {}", label, ci.label));
-                            self.picked = None;
-                            self.capture = None;
-                            self.replace = None;
-                        }
-                        x += xr.w + 4 * s;
-                    }
-                    x += 2 * s;
-                }
-                let capturing = self.capture == Some(ci.cmd) && self.replace.is_none();
-                let pw = if capturing { ui.measure("Press keys... (Esc)") + 14 * s } else { 24 * s };
-                let pr = Rect::new(x, row.y + 3 * s, pw, rowh - 6 * s);
-                let bh = ui.behave(id_n("key-add", ci.cmd as usize), pr);
-                if capturing {
-                    ui.c.fill_round_rect(pr, ui.radius(), th.accent);
-                } else {
-                    ui.button_face(pr, ui.radius(), &bh, true);
-                }
-                ui.text_center(pr, if capturing { "Press keys... (Esc)" } else { "+" }, if capturing { th.on_accent } else { th.text });
-                if bh.clicked {
-                    self.capture = if capturing { None } else { Some(ci.cmd) };
-                    self.replace = None;
-                    self.picked = None;
-                }
-            }
-            *y += rowh;
         }
         if shown == 0 {
             ui.text_left(Rect::new(r.x, *y, r.w, 18 * s), "No action or key matches the search.", th.text_faint);
@@ -1055,7 +1039,103 @@ impl PrefsDialog {
         }
         *y += 8 * s;
     }
+
+    /// One command's shortcuts as chips from `x` (click: pick, again: change,
+    /// x: remove) and its + (add one).
+    fn key_chips(&mut self, ui: &mut Ui, cmd: Cmd, x: i32, ry: i32, rowh: i32) {
+        let th = ui.th;
+        let s = ui.s();
+        let mut x = x;
+        let label_of = info(cmd).label;
+        let combos: Vec<Combo> = self.draft.keys.combos(cmd).to_vec();
+        for (j, combo) in combos.iter().enumerate() {
+            let label = combo.label();
+            let cw = ui.measure(&label) + 14 * s;
+            let cr = Rect::new(x, ry + 3 * s, cw, rowh - 6 * s);
+            let clash = !self.draft.keys.users(combo, Some(cmd)).is_empty();
+            let picked = self.picked == Some((cmd, *combo));
+            let changing = self.capture == Some(cmd) && self.replace == Some(*combo);
+            let bh = ui.behave(id_n("key-chip", (cmd as usize) * 16 + j), cr);
+            let bg = if changing {
+                th.accent_dim
+            } else if clash {
+                th.danger
+            } else if bh.hovered || picked {
+                th.button_hover
+            } else {
+                th.button
+            };
+            ui.c.fill_round_rect(cr, 4 * s, bg);
+            ui.text_center(cr, if changing { "Press keys..." } else { &label }, th.text);
+            if picked || bh.hovered {
+                ui.c.stroke_rect(cr, 1, th.accent_hover);
+            }
+            ui.tip(cr, if picked { "Click again to change this shortcut; x removes it" } else { "Click to pick this shortcut (then x removes it, another click changes it)" });
+            if bh.clicked {
+                if picked {
+                    // Second click: the next key press replaces it.
+                    self.capture = Some(cmd);
+                    self.replace = Some(*combo);
+                } else {
+                    self.picked = Some((cmd, *combo));
+                    self.capture = None;
+                    self.replace = None;
+                }
+            }
+            x += cw + 4 * s;
+            if picked {
+                let xr = Rect::new(x, cr.y, cr.h, cr.h);
+                let xb = ui.behave(id_n("key-x", (cmd as usize) * 16 + j), xr);
+                ui.c.fill_round_rect(xr, 4 * s, if xb.hovered { th.danger } else { th.button });
+                ui.text_center(xr, "x", th.text);
+                ui.tip(xr, "Remove this shortcut");
+                if xb.clicked {
+                    self.draft.keys.remove(cmd, combo);
+                    self.note = Some(format!("Removed {} from {}", label, label_of));
+                    self.picked = None;
+                    self.capture = None;
+                    self.replace = None;
+                }
+                x += xr.w + 4 * s;
+            }
+            x += 2 * s;
+        }
+        let capturing = self.capture == Some(cmd) && self.replace.is_none();
+        let pw = if capturing { ui.measure("Press keys... (Esc)") + 14 * s } else { 24 * s };
+        let pr = Rect::new(x, ry + 3 * s, pw, rowh - 6 * s);
+        let bh = ui.behave(id_n("key-add", cmd as usize), pr);
+        if capturing {
+            ui.c.fill_round_rect(pr, ui.radius(), th.accent);
+        } else {
+            ui.button_face(pr, ui.radius(), &bh, true);
+        }
+        ui.text_center(pr, if capturing { "Press keys... (Esc)" } else { "+" }, if capturing { th.on_accent } else { th.text });
+        if bh.clicked {
+            self.capture = if capturing { None } else { Some(cmd) };
+            self.replace = None;
+            self.picked = None;
+        }
+    }
 }
+
+/// The Keyboard page's tool rows: each tool and the command that does its
+/// job at once at the playhead (if it has one).
+const TOOL_ROWS: &[(Cmd, Option<Cmd>)] = &[
+    (Cmd::ToolSelect, None),
+    (Cmd::ToolRazor, Some(Cmd::Split)),
+    (Cmd::ToolMarker, Some(Cmd::AddMarker)),
+    (Cmd::ToolChapter, Some(Cmd::AddChapter)),
+    (Cmd::ToolHighlight, Some(Cmd::Highlight)),
+    (Cmd::ToolSpeed, Some(Cmd::SpeedZone)),
+    (Cmd::ToolKeyframe, Some(Cmd::KeyframeHere)),
+    (Cmd::ToolArea, None),
+    (Cmd::ToolSuggest, None),
+    (Cmd::ToolSlip, None),
+    (Cmd::ToolRipple, None),
+    (Cmd::ToolDuck, None),
+    (Cmd::ToolSocial, None),
+    (Cmd::ToolCrop, None),
+];
 
 // ----- widgets ------------------------------------------------------------------
 

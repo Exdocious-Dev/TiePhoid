@@ -718,6 +718,7 @@ impl Tiephoid {
             Cmd::Unlink => actions.push(Action::Unlink),
             Cmd::AddMarker => actions.push(Action::AddMarker),
             Cmd::AddChapter => actions.push(Action::AddChapter),
+            Cmd::KeyframeHere => actions.push(Action::KeyframeHere),
             Cmd::ToolSelect => tool(self, actions, Tool::Select),
             Cmd::ToolRazor => tool(self, actions, Tool::Razor),
             // (The Ripple trim tool is gone: Alt+drag ripples. Suggest cut is Cut area's Shift variant.)
@@ -3725,6 +3726,8 @@ impl App for Tiephoid {
         // The transport fed by a healthy audio device follows the audio clock.
         self.enforce_exclusive_playback();
         let audio_clock = self.engine.as_ref().filter(|(e, _)| e.position().is_some()).map(|(_, p)| *p);
+        self.editor.tool_keep = self.prefs.tool_keep == 1;
+        self.editor.tool_twice = self.prefs.tool_twice == 0;
         self.editor.tick(audio_clock);
         if let Some(m) = self.editor.hold_tick() {
             self.status = m;

@@ -1759,41 +1759,39 @@ pub(crate) fn tool_icon(t: Tool) -> Icon {
 }
 
 /// Picks a tool (its key, its tile, its button on the timeline bar). Picking the
-/// tool already in hand does its job at the playhead (Esc goes back to Select):
-/// Razor splits there, Highlight keeps 1 s each side, Speed adds a speed zone,
-/// Keyframe keys the clip there, Marker drops a marker there.
+/// tool already in hand does its job at the playhead and puts Select back in
+/// hand (unless Preferences > Keyboard sets that off, for people who give the
+/// do-it-now actions keys of their own): Razor splits there, Highlight keeps
+/// 1 s each side, Speed adds a speed zone, Keyframe keys the clip there,
+/// Marker drops a marker there (Chapter: a chapter).
 /// With `alt` (Shift), the tool's Shift variant: Cut area's Suggest
-/// cut, Marker's Chapter (shown orange, kept until another tool or Select).
-/// Pressed again, the Razor and Keyframe tools do their job at the playhead
-/// and put Select back in hand (clicks keep them in hand).
+/// cut, Marker's Chapter (shown orange).
 pub(crate) fn pick_tool_as(ed: &mut Editor, t: Tool, alt: bool, out: &mut Vec<Action>) {
     let (t, alt) = if t == Tool::Suggest { (Tool::Area, true) } else { (t, alt && t.has_alt()) };
     ed.area_new = None;
     if ed.tool == t && t != Tool::Select {
+        // The other variant's key (G then Shift+G): that variant in hand.
+        if t.has_alt() && ed.tool_alt != alt {
+            ed.tool_alt = alt;
+            out.push(Action::Notify(format!("Tool: {} (Esc: back to Select)", ed.tool_name())));
+            return;
+        }
+        // The same key again: the tool's job at the playhead, then Select
+        // (or nothing, when that is set off).
+        if !ed.tool_twice {
+            return;
+        }
         let again = match t {
-            Tool::Razor => {
-                ed.tool = Tool::Select;
-                ed.tool_alt = false;
-                Some(Action::Split)
-            }
+            Tool::Razor => Some(Action::Split),
             Tool::Highlight => Some(Action::HighlightAround),
             Tool::Speed => Some(Action::Command(super::prefs::Cmd::SpeedZone)),
-            Tool::Keyframe => {
-                ed.tool = Tool::Select;
-                ed.tool_alt = false;
-                Some(Action::KeyframeHere)
-            }
-            Tool::Marker if alt => {
-                (ed.tool, ed.tool_alt) = (Tool::Select, false);
-                Some(Action::AddChapter)
-            }
+            Tool::Keyframe => Some(Action::KeyframeHere),
+            Tool::Marker if alt => Some(Action::AddChapter),
             Tool::Marker => Some(Action::AddMarker),
             _ => None,
         };
-        let switched = t.has_alt() && ed.tool_alt != alt;
-        ed.tool_alt = alt;
-        if switched && again.is_none() {
-            out.push(Action::Notify(format!("Tool: {} (Esc: back to Select)", ed.tool_name())));
+        if again.is_some() {
+            (ed.tool, ed.tool_alt) = (Tool::Select, false);
         }
         out.extend(again);
         return;
@@ -1802,8 +1800,8 @@ pub(crate) fn pick_tool_as(ed: &mut Editor, t: Tool, alt: bool, out: &mut Vec<Ac
     ed.tool_alt = alt;
     let back = match t {
         Tool::Select => "",
-        Tool::Razor => " (click to cut; S again: a cut at the playhead, then Select)",
-        Tool::Keyframe => " (click to key; D again: a key at the playhead, then Select)",
+        Tool::Razor if ed.tool_twice => " (click to cut; its key again: a cut at the playhead)",
+        Tool::Keyframe if ed.tool_twice => " (click to key; its key again: a key at the playhead)",
         _ => " (Esc: back to Select)",
     };
     out.push(Action::Notify(format!("Tool: {}{back}", ed.tool_name())));
@@ -3219,12 +3217,22 @@ mod tests {
         assert_eq!(ch.len(), 2, "Intro at 0:00 and the clicked one: {ch:?}");
         assert!((ch[1] - 5.0).abs() < 0.2, "{ch:?}");
         assert!(h.ed.marker_naming.is_some(), "the name box opens");
-        assert_eq!(h.ed.tool, Tool::Marker, "it stays picked for more");
+        assert_eq!(h.ed.tool, Tool::Select, "used with the mouse: back to Select");
         h.ed.marker_naming = None;
         h.ed.naming_field.focused = false;
+        // Alt held: it stays in hand.
+        h.ed.tool = Tool::Marker;
         let x = h.x(3.0);
-        h.click((x, y));
+        h.drag((x, y), (x, y), 0, Mods { alt: true, ..Mods::default() });
         assert!(h.ed.markers.iter().any(|m| m.kind == MarkerKind::Editor && (m.t - 3.0).abs() < 0.2));
+        assert_eq!(h.ed.tool, Tool::Marker, "Alt keeps it");
+        // Preferences say keep tools: it stays, and Alt puts Select back.
+        h.ed.tool_keep = true;
+        h.click((h.x(8.0), y));
+        assert_eq!(h.ed.tool, Tool::Marker);
+        h.drag((h.x(9.0), y), (h.x(9.0), y), 0, Mods { alt: true, ..Mods::default() });
+        assert_eq!(h.ed.tool, Tool::Select);
+        h.ed.tool_keep = false;
         // The Chapter tool: one chapter, its name box open (not closed by the
         // same click), then back to Select.
         (h.ed.tool, h.ed.tool_alt) = (Tool::Marker, true);
@@ -3232,6 +3240,28 @@ mod tests {
         h.click((x, y));
         assert!(h.ed.marker_naming.is_some() && h.ed.naming_fresh, "the name box opens and stays");
         assert_eq!((h.ed.tool, h.ed.tool_alt), (Tool::Select, false));
+    }
+
+    #[test]
+    fn a_tools_key_twice_does_its_job_unless_set_off() {
+        use crate::app::editor::Tool;
+        let mut ed = Editor::default();
+        let mut out = Vec::new();
+        pick_tool_as(&mut ed, Tool::Razor, false, &mut out);
+        pick_tool_as(&mut ed, Tool::Razor, false, &mut out);
+        assert!(out.iter().any(|a| matches!(a, Action::Split)), "S S: a cut at the playhead");
+        assert_eq!(ed.tool, Tool::Select);
+        // Set off (the jobs have keys of their own): the tool just stays in hand.
+        ed.tool_twice = false;
+        out.clear();
+        pick_tool_as(&mut ed, Tool::Razor, false, &mut out);
+        pick_tool_as(&mut ed, Tool::Razor, false, &mut out);
+        assert!(!out.iter().any(|a| matches!(a, Action::Split)));
+        assert_eq!(ed.tool, Tool::Razor);
+        // The other variant's key still switches (G then Shift+G).
+        pick_tool_as(&mut ed, Tool::Marker, false, &mut out);
+        pick_tool_as(&mut ed, Tool::Marker, true, &mut out);
+        assert_eq!((ed.tool, ed.tool_alt), (Tool::Marker, true));
     }
 
     #[test]

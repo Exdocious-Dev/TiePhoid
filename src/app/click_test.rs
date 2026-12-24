@@ -367,14 +367,14 @@ fn every_dialog_closes_with_its_x() {
 }
 
 /// G and Shift+G both pick the Marker tool; the second press says what lands at
-/// the playhead (G a marker, Shift+G a chapter): a marker stays in hand, a
-/// chapter goes back to Select.
+/// the playhead (G G a marker, Shift+G Shift+G a chapter) and puts Select
+/// back; the other variant's key only switches to it.
 #[test]
 fn g_and_shift_g_markers_and_chapters() {
     use super::editor::{MarkerKind, Tool};
     use super::prefs::Cmd;
     let count = |app: &Tiephoid, k: MarkerKind| app.editor.markers.iter().filter(|m| m.kind == k).count();
-    for (first, second, chapter) in [(Cmd::ToolMarker, Cmd::ToolMarker, false), (Cmd::ToolMarker, Cmd::ToolChapter, true), (Cmd::ToolChapter, Cmd::ToolMarker, false), (Cmd::ToolChapter, Cmd::ToolChapter, true)] {
+    for (first, second, chapter) in [(Cmd::ToolMarker, Cmd::ToolMarker, false), (Cmd::ToolChapter, Cmd::ToolChapter, true)] {
         let mut app = editor_app();
         app.editor.program.position = 6.0;
         let (m0, c0) = (count(&app, MarkerKind::Editor), count(&app, MarkerKind::Chapter));
@@ -382,8 +382,7 @@ fn g_and_shift_g_markers_and_chapters() {
         app.run_command(first, &mut acts);
         assert_eq!(app.editor.tool, Tool::Marker, "{first:?} picks the Marker tool");
         app.run_command(second, &mut acts);
-        let after = if chapter { Tool::Select } else { Tool::Marker };
-        assert_eq!(app.editor.tool, after, "{first:?} then {second:?}");
+        assert_eq!(app.editor.tool, Tool::Select, "{first:?} then {second:?}");
         for a in acts {
             app.apply(a);
         }
@@ -396,29 +395,23 @@ fn g_and_shift_g_markers_and_chapters() {
     }
 }
 
-/// A marking tool stays in hand after its job, over and over, until Esc; the
-/// Razor and Keyframe stay for clicks, and pressed twice do their job at the
-/// playhead and put Select back.
+/// A tool's key pressed twice: its job at the playhead, then Select. Used
+/// with the mouse: back to Select (Alt held, or Preferences: it stays).
 #[test]
-fn tools_stay_in_hand_until_esc() {
+fn tools_go_back_to_select_after_their_job() {
     use super::editor::Tool;
     use super::prefs::Cmd;
     for (tool, cmd) in [(Tool::Highlight, Cmd::ToolHighlight), (Tool::Speed, Cmd::ToolSpeed)] {
-        let mut c = Canvas::new(W, H);
         let mut app = editor_app();
         app.editor.selected = app.editor.clips.iter().map(|c| c.id).collect();
         app.editor.program.position = 6.0;
         let mut acts = Vec::new();
-        for _ in 0..3 {
-            app.run_command(cmd, &mut acts);
-            assert_eq!(app.editor.tool, tool);
-        }
-        assert_eq!(acts.len(), 2, "{tool:?}: its job at the playhead each time it is pressed again");
-        app.input.keys = vec![(Key::Escape, Mods::default())];
-        app.frame(&mut c);
-        assert_eq!(app.editor.tool, Tool::Select);
+        app.run_command(cmd, &mut acts);
+        assert_eq!(app.editor.tool, tool);
+        app.run_command(cmd, &mut acts);
+        assert_eq!((app.editor.tool, acts.len()), (Tool::Select, 1), "{tool:?}: its job at the playhead, then Select");
     }
-    // With the mouse: two cuts, one after the other.
+    // With the mouse: a cut, then Select; with Preferences keeping tools, two cuts.
     let mut c = Canvas::new(W, H);
     let mut app = editor_app();
     app.editor.tool = Tool::Razor;
@@ -430,10 +423,15 @@ fn tools_stay_in_hand_until_esc() {
         app.editor.clips.len() > n
     });
     let y = y.expect("a clip to cut");
+    assert_eq!(app.editor.tool, Tool::Select, "one cut, then Select");
+    app.prefs.tool_keep = 1;
+    app.editor.tool = Tool::Razor;
     let n = app.editor.clips.len();
     press(&mut app, &mut c, (lane.x + 120, y), 0);
-    assert!(app.editor.clips.len() > n, "the second cut needs no second pick");
-    assert_eq!(app.editor.tool, Tool::Razor, "clicks keep it in hand");
+    press(&mut app, &mut c, (lane.x + 160, y), 0);
+    assert!(app.editor.clips.len() > n + 1, "the second cut needs no second pick");
+    assert_eq!(app.editor.tool, Tool::Razor, "kept in hand (Preferences)");
+    app.prefs.tool_keep = 0;
     // S twice / D twice: the job at the playhead, then Select.
     for (tool, cmd) in [(Tool::Razor, Cmd::ToolRazor), (Tool::Keyframe, Cmd::ToolKeyframe)] {
         let mut acts = Vec::new();
@@ -525,13 +523,16 @@ fn shift_variants_stay_until_select() {
     app.input.released[0] = false;
     app.frame(&mut c);
     assert_eq!(reviews(&app), n + 1, "a suggested cut");
-    assert_eq!((app.editor.tool, app.editor.tool_alt), (Tool::Area, true), "still in hand");
+    assert_eq!((app.editor.tool, app.editor.tool_alt), (Tool::Select, false), "used: back to Select");
     // The Chapter variant: a click on the timeline is a chapter.
     app.run_command(Cmd::ToolChapter, &mut acts);
     assert_eq!((app.editor.tool, app.editor.tool_name()), (Tool::Marker, "Chapter"));
     let c0 = app.editor.markers.iter().filter(|m| m.kind == MarkerKind::Chapter).count();
     press(&mut app, &mut c, (ruler.x + 200, y), 0);
     assert!(app.editor.markers.iter().filter(|m| m.kind == MarkerKind::Chapter).count() > c0, "a chapter where clicked");
+    assert!(app.editor.marker_naming.is_some(), "its name box is open after the click (in the whole app)");
+    assert_eq!(app.editor.tool, Tool::Select, "one chapter, then Select");
+    app.editor.marker_naming = None;
     app.editor.name_at_playhead = None;
     app.run_command(Cmd::ToolSelect, &mut acts);
     assert_eq!((app.editor.tool, app.editor.tool_alt), (Tool::Select, false));

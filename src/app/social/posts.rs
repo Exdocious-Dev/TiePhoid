@@ -18,7 +18,7 @@ pub const ALL: u8 = (1 << PLATFORMS.len()) - 1;
 /// The codes a description takes besides the lists' own, with what each gives.
 pub const CODES: [(&str, &str); 9] = [
     ("Title", "the video's title"),
-    ("Chapters", "the chapter list from the timeline (YouTube only; added at the end on YouTube when the code isn't there)"),
+    ("Chapters", "the chapter list from the timeline's chapter markers (YouTube only; only where this code is)"),
     ("S#E#", "the episode's code from its office (S1E3, or E3 without seasons)"),
     ("Season", "the office season"),
     ("Episode", "the episode number"),
@@ -225,56 +225,60 @@ impl Defaults {
         gr.links.iter().filter(|x| !x.url.trim().is_empty()).map(|x| x.url.trim().to_string()).collect()
     }
 
+    /// Description `desc`'s text (None: the first; one that isn't there: empty).
+    pub fn template(&self, desc: Option<usize>) -> String {
+        desc.or_else(|| self.default_description()).and_then(|i| self.descriptions.get(i)).map_or(String::new(), |d| d.text.clone())
+    }
+
     /// Description `desc` (None: the first) for a video on platform `p`, its
-    /// codes filled in: `chapters` (used on YouTube only, at the end there when
-    /// it has no {Chapters}), and `other` for the rest (the Offices' codes);
-    /// unknown codes stay.
+    /// codes filled in: `chapters` (YouTube only, where {Chapters} is), and
+    /// `other` for the rest (the Offices' codes); unknown codes stay.
+    #[cfg(test)]
     pub fn fill_from(&self, desc: Option<usize>, p: usize, title: &str, chapters: &str, other: &dyn Fn(&str) -> Option<String>) -> String {
         let chapters = if p == 0 { chapters.trim() } else { "" };
-        let template = desc.or_else(|| self.default_description()).and_then(|i| self.descriptions.get(i)).map_or("", |d| d.text.as_str());
-        let mut text = self.fill_text(template, title, chapters, other);
-        // YouTube finds chapters only in the description: they go at the end
-        // when the description has no place for them.
-        if !chapters.is_empty() && !template.to_ascii_lowercase().contains("{chapters}") {
-            if !text.is_empty() {
-                text.push_str("\n\n");
-            }
-            text.push_str(chapters);
+        self.fill_text(&self.template(desc), title, chapters, other)
+    }
+
+    /// A code's value for a video titled `title` (None: not a code).
+    pub fn value(&self, code: &str, title: &str, chapters: &str, other: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        if code.eq_ignore_ascii_case("Title") {
+            return Some(title.trim().to_string());
         }
-        text
+        if code.eq_ignore_ascii_case("Chapters") {
+            return Some(chapters.trim().to_string());
+        }
+        // A list by its name; {Socials} / {Contributions} (when no list is
+        // called that): every list of the kind.
+        for l in List::GROUPS {
+            if let Some(g) = self.groups(l).iter().position(|g| !g.name.trim().is_empty() && g.code().eq_ignore_ascii_case(code)) {
+                return Some(self.list_text(l, g).join("\n"));
+            }
+        }
+        for l in List::GROUPS {
+            if code.eq_ignore_ascii_case(if l == List::Socials { "Socials" } else { "Contributions" }) {
+                let mut lines: Vec<String> = Vec::new();
+                for g in 0..self.groups(l).len() {
+                    for x in self.list_text(l, g) {
+                        if !lines.contains(&x) {
+                            lines.push(x);
+                        }
+                    }
+                }
+                return Some(lines.join("\n"));
+            }
+        }
+        other(code)
     }
 
     /// `template`'s codes filled in (see `fill_from`).
     pub fn fill_text(&self, template: &str, title: &str, chapters: &str, other: &dyn Fn(&str) -> Option<String>) -> String {
-        fill_codes(template, |code| {
-            if code.eq_ignore_ascii_case("Title") {
-                return Some(title.trim().to_string());
-            }
-            if code.eq_ignore_ascii_case("Chapters") {
-                return Some(chapters.to_string());
-            }
-            // A list by its name; {Socials} / {Contributions} (when no list is
-            // called that): every list of the kind.
-            for l in List::GROUPS {
-                if let Some(g) = self.groups(l).iter().position(|g| !g.name.trim().is_empty() && g.code().eq_ignore_ascii_case(code)) {
-                    return Some(self.list_text(l, g).join("\n"));
-                }
-            }
-            for l in List::GROUPS {
-                if code.eq_ignore_ascii_case(if l == List::Socials { "Socials" } else { "Contributions" }) {
-                    let mut lines: Vec<String> = Vec::new();
-                    for g in 0..self.groups(l).len() {
-                        for x in self.list_text(l, g) {
-                            if !lines.contains(&x) {
-                                lines.push(x);
-                            }
-                        }
-                    }
-                    return Some(lines.join("\n"));
-                }
-            }
-            other(code)
-        })
+        fill_codes(template, |code| self.value(code, title, chapters, other))
+    }
+
+    /// `template` filled in line by line, each line with the code it came
+    /// from (for showing what goes where).
+    pub fn lines(&self, template: &str, title: &str, chapters: &str, other: &dyn Fn(&str) -> Option<String>) -> Vec<Line> {
+        collapse(fill_lines(template, |code| self.value(code, title, chapters, other)))
     }
 
     /// Platform `p`'s default description, codes filled in (no office codes).
@@ -284,13 +288,23 @@ impl Defaults {
     }
 }
 
-/// Fills the {codes} in `template` (`value` gives None for a code it doesn't
-/// know, which stays as it is). A line that was only codes and came out empty
-/// goes, and so does a run of more than one empty line that leaves.
-pub fn fill_codes(template: &str, value: impl Fn(&str) -> Option<String>) -> String {
-    let mut out: Vec<String> = Vec::new();
+/// A line of a filled-in description: its words, and the codes it came from
+/// when it was a line of only codes (None: words typed, any code in them
+/// filled in). `empty`: such a line with nothing for it (left out when posted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub text: String,
+    pub code: Option<String>,
+    pub empty: bool,
+}
+
+/// `template` filled in line by line (`value` gives None for a code it
+/// doesn't know, which stays as it is).
+pub fn fill_lines(template: &str, value: impl Fn(&str) -> Option<String>) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
     for line in template.replace("\r\n", "\n").split('\n') {
         let mut filled = String::new();
+        let mut codes: Vec<String> = Vec::new();
         let (mut rest, mut had_code, mut only_codes) = (line, false, true);
         while let Some(i) = rest.find('{') {
             let Some(j) = rest[i..].find('}') else { break };
@@ -301,6 +315,7 @@ pub fn fill_codes(template: &str, value: impl Fn(&str) -> Option<String>) -> Str
             match value(code) {
                 Some(v) => {
                     had_code = true;
+                    codes.push(format!("{{{code}}}"));
                     filled.push_str(&v);
                 }
                 None => {
@@ -312,29 +327,43 @@ pub fn fill_codes(template: &str, value: impl Fn(&str) -> Option<String>) -> Str
         }
         only_codes &= rest.trim().is_empty();
         filled.push_str(rest);
-        if had_code && only_codes && filled.trim().is_empty() {
+        let code = (had_code && only_codes).then(|| codes.join(" "));
+        if code.is_some() && filled.trim().is_empty() {
+            out.push(Line { text: String::new(), code, empty: true });
             continue;
         }
-        out.push(filled.trim_end().to_string());
+        for l in filled.split('\n') {
+            out.push(Line { text: l.trim_end().to_string(), code: code.clone(), empty: false });
+        }
     }
-    // No empty lines at either end, and at most one between paragraphs.
-    let mut text = String::new();
+    out
+}
+
+/// No empty lines at either end, and at most one between paragraphs (a line
+/// with nothing for its code is not an empty line here).
+pub fn collapse(lines: Vec<Line>) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
     let mut blank = false;
-    for l in out {
-        if l.trim().is_empty() {
-            blank = !text.is_empty();
+    for l in lines {
+        if !l.empty && l.text.trim().is_empty() {
+            blank = !out.is_empty();
             continue;
         }
         if blank {
-            text.push('\n');
+            out.push(Line { text: String::new(), code: None, empty: false });
             blank = false;
         }
-        if !text.is_empty() {
-            text.push('\n');
-        }
-        text.push_str(&l);
+        out.push(l);
     }
-    text
+    out
+}
+
+/// Fills the {codes} in `template` (`value` gives None for a code it doesn't
+/// know, which stays as it is). A line that was only codes and came out empty
+/// goes, and so does a run of more than one empty line that leaves.
+pub fn fill_codes(template: &str, value: impl Fn(&str) -> Option<String>) -> String {
+    let lines: Vec<Line> = fill_lines(template, value).into_iter().filter(|l| !l.empty).collect();
+    collapse(lines).into_iter().map(|l| l.text).collect::<Vec<_>>().join("\n")
 }
 
 fn escape(s: &str) -> String {
@@ -405,15 +434,26 @@ mod tests {
     }
 
     #[test]
-    fn chapters_go_where_asked_or_at_the_end_on_youtube() {
+    fn chapters_go_only_where_asked() {
         let mut d = example();
         let c = "CHAPTERS:\n00:00 Intro\n00:30 Swim";
-        assert!(d.fill(YT, "T", c).ends_with(c));
+        assert!(!d.fill(YT, "T", c).contains("CHAPTERS"), "not added by themselves");
         d.descriptions[0].text = "Chapters:\n{Chapters}\nThe end".into();
         assert_eq!(d.fill(YT, "T", c), format!("Chapters:\n{c}\nThe end"));
-        let none = Defaults::default();
-        assert_eq!(none.fill(YT, "T", c), c);
-        assert_eq!(none.fill(TT, "T", c), "");
+        assert_eq!(d.fill(TT, "T", c), "Chapters:\nThe end", "YouTube only");
+        assert_eq!(Defaults::default().fill(YT, "T", c), "");
+    }
+
+    #[test]
+    fn each_line_says_which_code_it_came_from() {
+        let d = example();
+        let lines = d.lines("Hi {Title}\n\n\n{Socials_YT}\n{Chapters}\nBye", "Swim", "", &|_| None);
+        let shown: Vec<(&str, Option<&str>, bool)> = lines.iter().map(|l| (l.text.as_str(), l.code.as_deref(), l.empty)).collect();
+        assert_eq!(shown[0], ("Hi Swim", None, false));
+        assert_eq!(shown[1], ("", None, false), "one empty line kept");
+        assert_eq!(shown[2], ("https://tiktok.com/@weekendtrips", Some("{Socials_YT}"), false));
+        assert_eq!(shown[5], ("", Some("{Chapters}"), true), "nothing for it: shown, not posted");
+        assert_eq!(shown[6], ("Bye", None, false));
     }
 
     #[test]

@@ -208,7 +208,7 @@ impl SoundDraft {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Go {
+pub(super) enum Go {
     Export,
     Queue,
     Upload,
@@ -1513,8 +1513,22 @@ enum Answer {
 }
 
 impl ExportDialog {
-    /// `go` now, or first the question when channels are muted or soloed.
+    /// `go` now, or first a window when the chapter markers give YouTube no
+    /// chapters, and the question when channels are muted or soloed.
     fn ask_first(&mut self, ed: &Editor, go: Go) -> Option<Go> {
+        if go != Go::Upload && !self.wav {
+            let (a, b) = self.range(ed);
+            if let Some(n) = super::chapters::chapters_note(&ed.played_markers(), (ed.to_play(a), ed.to_play(b))) {
+                let look = vec![format!("YouTube chapters: {n} (the .chapters.txt beside the video isn't written)")];
+                self.warn = Some(handover::Warn { stop: Vec::new(), look, then: Some(go) });
+                return None;
+            }
+        }
+        self.ask_muted(ed, go)
+    }
+
+    /// `go` now, or first the question when channels are muted or soloed.
+    pub(super) fn ask_muted(&mut self, ed: &Editor, go: Go) -> Option<Go> {
         let (muted, soloed) = ed.muted_and_soloed();
         if muted.is_empty() && soloed.is_empty() {
             Some(go)

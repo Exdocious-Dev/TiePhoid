@@ -50,6 +50,9 @@ pub struct TextField {
     /// An `area` with line numbers in a column on the left: one per line
     /// (Enter), none on the rows a long line goes on to.
     pub numbers: bool,
+    /// Where the caret and text were when the area last followed the caret
+    /// (it scrolls to it only after a change, so the wheel and bar can look elsewhere).
+    pub followed: (usize, usize),
 }
 
 /// Each shown row's line (counting from 0) when the row starts that line;
@@ -661,7 +664,14 @@ impl TextField {
         let lh = font::line_height(s) + 2 * s;
         let rows = (inner.h / lh).max(1) as usize;
         let chars: Vec<char> = self.text.chars().collect();
-        let starts = self.lay_lines(&chars, inner.w, s);
+        let mut starts = self.lay_lines(&chars, inner.w, s);
+        // More lines than it shows: a scroll bar at the right (the text a little narrower).
+        let bw = ui.bar_w();
+        let scrolls = starts.len() > rows && inner.w > 3 * bw;
+        if scrolls {
+            inner.w -= bw;
+            starts = self.lay_lines(&chars, inner.w, s);
+        }
         let aligns = self.line_align.clone();
         let lifts = self.word_align.clone();
         // A row's alignment is its line's (a long line's rows all follow it).
@@ -683,7 +693,7 @@ impl TextField {
                 let k = (0..n).min_by_key(|&k| (xs[k] + ws[k] / 2 - x).abs()).map_or(0, |k| if x < xs[k] + ws[k] / 2 { k } else { k + 1 });
                 starts[li].0 + k.min(n)
             };
-            if ui.inp.pressed[0] && hovered {
+            if ui.inp.pressed[0] && hovered && mx < inner.right() + 3 * s {
                 let i = pos_at(ui, self.top);
                 let now = std::time::Instant::now();
                 let double = self.last_press.is_some_and(|(t, j)| j == i && now.duration_since(t).as_millis() < 450);
@@ -724,15 +734,28 @@ impl TextField {
         let starts = self.lay_lines(&chars, inner.w, s);
         let line_at = |pos: usize| starts.iter().rposition(|st| st.0 <= pos).unwrap_or(0);
         let cl = line_at(self.caret.min(chars.len()));
-        if cl < self.top {
-            self.top = cl;
-        } else if cl >= self.top + rows {
-            self.top = cl + 1 - rows;
+        // The caret moved or the text changed: keep the caret in view.
+        let now = (self.caret, chars.len());
+        if now != self.followed || self.dragging {
+            self.followed = now;
+            if cl < self.top {
+                self.top = cl;
+            } else if cl >= self.top + rows {
+                self.top = cl + 1 - rows;
+            }
         }
-        self.top = self.top.min(starts.len().saturating_sub(1));
         // A well with the border fade; turned round while typing or hovered.
         ui.c.fill_round_rect(r, 4 * s, well(th));
         ui.outline(r, 4 * s, self.focused || hovered);
+        if scrolls {
+            // The wheel over it and the bar scroll it a line at a time.
+            let mut px = self.top as i32 * lh;
+            let content = starts.len() as i32 * lh + (r.h - rows as i32 * lh);
+            let wid = super::id_n("tf-scroll", self as *const TextField as usize);
+            ui.vscroll(wid, Rect::new(r.x, r.y + 2 * s, r.w - 2 * s, r.h - 4 * s), &mut px, content, lh * 3);
+            self.top = ((px + lh / 2) / lh).max(0) as usize;
+        }
+        self.top = self.top.min(starts.len().saturating_sub(rows.min(starts.len())));
         ui.c.push_clip(inner);
         // Lined-up lines: faint guides at the edges and the middle.
         if self.line_align.iter().any(|a| *a > 0) || !self.word_align.is_empty() {

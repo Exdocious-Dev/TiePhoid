@@ -5,7 +5,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 Version numbers read **major.feature.fix**: the first steps for a major change, the second for new features and
 content, the third for fixes to what is already out (1.1.0 is a feature version, 1.1.1 would fix it).
 
-## [1.1.0]
+## [1.0.1]
 
 - **Changed:** the Export window plays the video as it will be written (without sound), and has two halves: Social uploading and Exporting. File name and folder come first.
 - **Added:** Social uploading in the Export window has a page for YouTube, TikTok, Instagram and Facebook: pick a platform with its button (the buttons then move to a strip at the side), and fill in its shape, title, description and tags. One button makes the video in each shape the ticked platforms need, and a post file beside it with everything to paste on each platform; buttons then open each platform's upload page.
@@ -13,10 +13,12 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Added:** Social uploading makes several videos at once: the main video (whole, or In to Out) and each Social on the timeline ticked under Videos, each a vertical Short with its own title. Files are named after the main video, a Short with its Social's name added ("All Cobble Finite E3 Bonk").
 - **Added:** each platform's own settings are set in the Export window (YouTube: visibility, schedule, audience, altered content, category, playlist, comments; TikTok: who can watch, comments, Duet, Stitch, disclosure, AI label; Instagram and Facebook likewise) and written into the post file, which has a part for every video on every platform.
 - **Added:** the Export window's post page picks which description to use, fills it from Preferences (lists, chapters, office codes of the episode), has a tick for each link of the lists it uses, and a Refresh button that fills it again after a change.
-- **Work in progress:** uploading straight from the Export window. Its place is there, switched off while it is finalised for ease of use and security; it will be here by 1 February 2027.
-- **Changed:** Cut area, Highlight, Social, Keyframe and Marker stay in hand after use; Esc goes back to Select. The Razor stays in hand for cuts with the mouse; S twice cuts at the playhead and puts Select back. D twice likewise puts a keyframe at the playhead and goes back to Select.
-- **Added:** Shift variants of two tools, shown orange and kept until another tool or Select: Shift+A (or Shift+click its button) is Suggest cut, the Cut area tool that suggests; Shift+G is Chapter, the Marker tool whose clicks make chapters. Pressed again, Shift+G puts a chapter at the playhead.
-- **Changed:** Shift+M no longer adds a marker (G twice does); "Chapter at playhead" is left out of Preferences > Keyboard (Shift+G twice, or the Edit menu). Key names there are shorter so none is cut off.
+- **Planned:** uploading straight from the Export window, in a later version. Until then the post document has everything to post by hand.
+- **Changed:** a tool goes back to Select after doing its job with the mouse (a cut, a marker, an area...); hold Alt while using it to keep it in hand. Preferences > Timeline > After using a tool turns this round (tools stay, Alt goes back). Crop stays in hand.
+- **Added:** a tool's key pressed twice does its job at the playhead and goes back to Select (S S splits, D D keys, G G a marker, Shift+G Shift+G a chapter, H H a highlight, R R a speed zone).
+- **Added:** Preferences > Keyboard lists each tool with two keys side by side: one picks the tool, the other does its job at once at the playhead (R for the Razor and S to split, if you like). "A tool's key again" can be set to Nothing for people who use the second keys.
+- **Added:** Shift variants of two tools, shown orange and kept until another tool or Select: Shift+A (or Shift+click its button) is Suggest cut, the Cut area tool that suggests; Shift+G is Chapter, the Marker tool whose clicks make chapters (each opens its name box).
+- **Changed:** Shift+M no longer adds a marker (G twice does). Key names in Preferences > Keyboard are shorter so none is cut off.
 - **Changed:** the Crop tool's box and handles show over the panels round the Timeline Preview and can be taken hold of there; a drag carries on wherever the mouse goes, and part of the box always stays over the picture so it can be grabbed again.
 - **Changed:** Ctrl + / Ctrl - only make the interface bigger where the window holds all of it (else the status line says what window it needs); a window made too small for the scale draws at the one that fits.
 - **Changed:** Preferences is half the window each way, whatever the interface scale (more only where its pages need it, never past the window), and nothing behind it is dimmed. Apply saves and stays open, OK saves and closes, both saying how many settings changed; Cancel, Esc and its x put back the settings as they were when it opened, even after Apply.
@@ -35,9 +37,12 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Added:** TikTok, Instagram and Facebook length rules checked on their pages and in the post document (as YouTube's were), from the edited length of the main video and each Social.
 - **Added:** with several sound tracks, each gets its own subtitle file ("Trip.English.srt") with the lines of the speakers whose channels are in it (and lines without a speaker); Burned picks whose captions are drawn into the picture.
 - **Changed:** the post document is named for the project (in an office: its export name, with season / episode and office), not the first platform's title; it lists YouTube's chapters (or what to add, or why the chapter markers give none), and has a link that opens the folder with the videos.
-- **Added:** the Export window shows under the description whether the chapters are in it, and a Codes hover lists every { } code and what it gives; {Date}, {Year} ... {Time} also work outside an office.
+- **Added:** a Codes hover lists every { } code and what it gives; {Date}, {Year} ... {Time} also work outside an office.
 - **Added:** Social uploading opens a window before making the videos when something is wrong for the platforms picked: what must be put right first, or what is worth a look (go back, or make them anyway).
 - **Changed:** the chapter note says which chapters break YouTube's rules ("test 2" is only 4 s after "test 1"); the Chapter tool goes back to Select after one chapter, and its name box no longer closes on the click that made it.
+- **Changed:** the description box holds the description with its codes ({Socials}, {Chapters}...); under it, "How it will show" shows each code's name with what it fills in, ghosted (or why it is empty).
+- **Changed:** chapters go in a description only where {Chapters} is. When the timeline has chapters YouTube won't take, or the description has no {Chapters}, a window says so before making or exporting the videos (the red count under the description is gone).
+- **Added:** every multi-line text box scrolls with the mouse wheel and has a scrollbar when its text is longer than the box.
 - **Added:** Show the folder when an export is done; the post document also has the folder's path in a copy box (a web browser opens the folder link as a tab).
 - **Changed:** Preferences > Export > Save to: the Videos folder or your own folder (the last one picked with Change...); next to the first clip and the last used folder are gone, and office exports no longer change where other exports go.
 - **Changed:** posting is by hand with the post document; uploading straight from Tiephoid is set aside (the platforms restrict it, and doing it safely needs servers with security checks).

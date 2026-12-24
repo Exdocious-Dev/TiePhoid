@@ -933,7 +933,7 @@ impl ExportDialog {
                 self.hand.seen(1);
                 self.start_handover(ed);
                 if self.warn.is_none() {
-                    self.warn = Some(handover::Warn { stop: Vec::new(), look: vec!["TikTok: Bonk: shorter than 3 seconds.".into()] });
+                    self.warn = Some(handover::Warn { stop: Vec::new(), look: vec!["TikTok: Bonk: shorter than 3 seconds.".into()], then: None });
                 }
             }
             "sending" => {

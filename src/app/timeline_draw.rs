@@ -1790,6 +1790,7 @@ Put the file back, or use Replace media."));
                         "Drag across the timeline to highlight a stretch (at least 0.2 s)".to_string()
                     };
                     out.push(Action::Notify(msg));
+                    tool_used(ed, mods.alt);
                 } else if !ui.inp.down[0] && ed.tool == Tool::Shot {
                     ed.area_new = None;
                     let msg = if b - a >= 0.2 && ed.add_shot(a, b).is_some() {
@@ -1798,6 +1799,7 @@ Put the file back, or use Replace media."));
                         "Drag across the timeline to mark a Social (at least 0.2 s)".to_string()
                     };
                     out.push(Action::Notify(msg));
+                    tool_used(ed, mods.alt);
                 } else if !ui.inp.down[0] && ed.tool == Tool::Area && !suggest {
                     ed.area_new = None;
                     let keys = ed.keys_in_span(a, b);
@@ -1820,6 +1822,7 @@ Put the file back, or use Replace media."));
                         }
                         out.push(Action::Notify(msg));
                     }
+                    tool_used(ed, mods.alt);
                 } else if !ui.inp.down[0] {
                     ed.area_new = None;
                     let (kind, closed) = if !suggest { (MarkKind::Cut, true) } else { (MarkKind::Review, false) };
@@ -1832,6 +1835,7 @@ Put the file back, or use Replace media."));
                         None => "Drag across the timeline to mark an area (at least 0.2 s)".to_string(),
                     };
                     out.push(Action::Notify(msg));
+                    tool_used(ed, mods.alt);
                 }
             }
         }
@@ -1873,6 +1877,7 @@ Put the file back, or use Replace media."));
                         ed.add_level_point(tr, a, now, "Add level point");
                         out.push(Action::Notify("Level point added: drag it up / down to change the level from here".into()));
                     }
+                    tool_used(ed, mods.alt);
                 }
             }
         }
@@ -1893,12 +1898,9 @@ Put the file back, or use Replace media."));
                     } else if let Some(i) = ed.add_chapter(t) {
                         let x = xx.clamp(lanes.x, (lanes.right() - 220 * s).max(lanes.x));
                         ed.name_marker(i, x, my + 6 * s);
-                        // The Chapter tool is for one chapter: back to Select.
-                        if ed.tool_alt {
-                            (ed.tool, ed.tool_alt) = (Tool::Select, false);
-                        }
                         out.push(Action::Notify(format!("Chapter at {}: type its name, Enter to keep it", ed.timecode(t))));
                     }
+                    tool_used(ed, mods.alt);
                 }
             }
         }
@@ -1918,8 +1920,8 @@ Put the file back, or use Replace media."));
                     }
                     ui.c.pop_clip();
                     if pressed && ed.razor_at(cid, t) {
-                        // (It stays in hand for the next cut; S twice cuts at the playhead and puts Select back.)
                         out.push(Action::Notify(format!("Split at {}", ed.timecode(t))));
+                        tool_used(ed, mods.alt);
                     }
                 }
             }
@@ -1964,6 +1966,7 @@ Put the file back, or use Replace media."));
                         ed.add_speed_zone(id, t0)
                     };
                     out.push(Action::Notify(msg));
+                    tool_used(ed, mods.alt);
                 }
             }
         }
@@ -2009,6 +2012,7 @@ Put the file back, or use Replace media."));
                                 super::compose::set_key(&mut ed.clips[ci], t, &nx, &nf, half);
                                 ed.program.position = t;
                                 out.push(Action::Notify("Keyframe added: change the picture here (Crop tool on the preview, or the Inspector); it eases to the next keyframe".into()));
+                                tool_used(ed, mods.alt);
                             }
                         }
                     }
@@ -2176,8 +2180,14 @@ Put the file back, or use Replace media."));
             if ui.st.active == lanes_id {
                 ui.st.active = 0;
             }
+            let slipping = matches!(ed.tool, Tool::Ripple | Tool::Slip);
             match ed.end_drag() {
-                Some(label) => out.push(Action::Notify(label)),
+                Some(label) => {
+                    out.push(Action::Notify(label));
+                    if slipping {
+                        tool_used(ed, mods.alt);
+                    }
+                }
                 None => {
                     // A plain click on empty space just deselects (done at the press).
                 }
@@ -4591,4 +4601,12 @@ fn icon_chip(ui: &mut Ui, wid: u64, r: Rect, icon: Icon, on: bool) -> bool {
     let s = ui.s();
     ui.icon(r.shrink(s), icon, col);
     b.clicked
+}
+
+/// A tool was used with the mouse: back to Select, unless Alt was held or
+/// Preferences say to keep tools (then Alt puts Select back).
+fn tool_used(ed: &mut Editor, alt: bool) {
+    if ed.tool != Tool::Select && ed.tool_keep == alt {
+        (ed.tool, ed.tool_alt) = (Tool::Select, false);
+    }
 }

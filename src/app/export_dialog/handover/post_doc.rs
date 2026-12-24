@@ -216,10 +216,10 @@ pub(super) fn pdf(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> Str
         }
         f.para(&format!("3. Copy each box into the same field on {platform} (click in it, Ctrl+A, Ctrl+C):"), 11.0, true, INK, 0.0);
         let (title, text) = match it {
-            Item::Main => (post.title.text.trim().to_string(), post.caption(p)),
+            Item::Main => (post.title.text.trim().to_string(), h.caption(p)),
             Item::Short(id) => {
                 let t = names(id);
-                let text = post.caption_of(p, &h.short_text(p, &t));
+                let text = h.short_caption(p, &t);
                 (t, text)
             }
         };
@@ -233,11 +233,11 @@ pub(super) fn pdf(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> Str
         }
         // YouTube makes chapters from the description.
         if p == 0 && it == Item::Main {
-            match chapters_where(&text, chapters, note) {
-                Chapters::InText(n) => f.para(&format!("Chapters: {n}, in the description above (YouTube makes them from it)."), 10.0, false, DIM, 0.0),
-                Chapters::Add => {
+            match chapters_where(&post.text.text, chapters, note) {
+                Chapters::In(n) => f.para(&format!("Chapters: {n}, in the description above (YouTube makes them from it)."), 10.0, false, DIM, 0.0),
+                Chapters::Missing(_) => {
                     let list = chapters.trim();
-                    f.copy_box("Chapters (add them at the end of the description: it was changed without them)", list, list.lines().count(), true);
+                    f.copy_box("Chapters (not in the description, which has no {Chapters}: paste them at its end if you want them)", list, list.lines().count(), true);
                 }
                 Chapters::Note => f.para(&format!("Chapters: {note}"), 10.0, false, CAUTION, 0.0),
                 Chapters::None => {}

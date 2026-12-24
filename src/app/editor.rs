@@ -655,6 +655,10 @@ pub struct Editor {
     /// The tool's Shift variant is in hand (shown orange): Cut area suggests a
     /// cut, Marker drops chapters. Stays until another tool or Select.
     pub tool_alt: bool,
+    /// Tools stay in hand after a mouse action (Preferences; Alt does the other).
+    pub tool_keep: bool,
+    /// A tool's key again (that tool in hand) does its job at the playhead.
+    pub tool_twice: bool,
     /// Each tool's key as bound in Preferences (shown on the tool tiles).
     pub tool_keys: Vec<(Tool, String)>,
     /// Every command's key as bound now ("" for none), for tooltips.
@@ -1127,6 +1131,8 @@ impl Default for Editor {
             source_duration: 0.0,
             tool: Tool::Select,
             tool_alt: false,
+            tool_keep: false,
+            tool_twice: true,
             tool_keys: Vec::new(),
             cmd_keys: Vec::new(),
             snapping: true,
