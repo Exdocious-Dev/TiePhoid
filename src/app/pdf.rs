@@ -106,6 +106,12 @@ impl Doc {
         self.links.push(Link { page, rect, to: Target::Uri(url.to_string()) });
     }
 
+    /// A box that opens a folder (or file) on this computer when clicked
+    /// (the reader asks first; some don't follow such links).
+    pub fn link_file(&mut self, page: usize, x: f32, top: f32, w: f32, h: f32, path: &std::path::Path) {
+        self.link_uri(page, x, top, w, h, &file_url(path));
+    }
+
     /// A box that goes to `to_top` on page `to` when clicked.
     pub fn link_to(&mut self, page: usize, x: f32, top: f32, w: f32, h: f32, to: usize, to_top: f32) {
         let rect = self.rect(x, top, w, h);
@@ -390,6 +396,24 @@ pub fn wrap(s: &str, size: f32, bold: bool, w: f32) -> Vec<String> {
     out
 }
 
+/// `path` as a file:/// address (forward slashes, anything else than letters,
+/// digits and - . _ ~ / : as %XX of its UTF-8 bytes).
+pub fn file_url(path: &std::path::Path) -> String {
+    let s = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file://");
+    if !s.starts_with('/') {
+        out.push('/');
+    }
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +456,12 @@ mod tests {
         assert!(s.contains(&utf16("Line one\nLine two 🎬 日本")));
         assert!(s.contains("(Post document \\(x\\) \\\\ \\351 \\226 ok)"));
         assert!(s.contains("/URI (https://studio.youtube.com)") && s.contains("/Outlines") && s.contains("/NeedAppearances true"));
+    }
+
+    #[test]
+    fn folders_become_file_addresses() {
+        assert_eq!(file_url(std::path::Path::new("C:\\Videos\\My trip (2)")), "file:///C:/Videos/My%20trip%20%282%29");
+        assert_eq!(file_url(std::path::Path::new("/home/me/Vid\u{e9}os")), "file:///home/me/Vid%C3%A9os");
     }
 
     #[test]

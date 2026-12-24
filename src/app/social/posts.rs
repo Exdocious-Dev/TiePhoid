@@ -16,7 +16,7 @@ use super::PLATFORMS;
 pub const ALL: u8 = (1 << PLATFORMS.len()) - 1;
 
 /// The codes a description takes besides the lists' own, with what each gives.
-pub const CODES: [(&str, &str); 8] = [
+pub const CODES: [(&str, &str); 9] = [
     ("Title", "the video's title"),
     ("Chapters", "the chapter list from the timeline (YouTube only; added at the end on YouTube when the code isn't there)"),
     ("S#E#", "the episode's code from its office (S1E3, or E3 without seasons)"),
@@ -24,6 +24,7 @@ pub const CODES: [(&str, &str); 8] = [
     ("Episode", "the episode number"),
     ("Office", "the office's name"),
     ("Date", "today (2026-12-23)"),
+    ("Year / {Month} / {Day} / {Hour} / {Minute} / {Time}", "parts of today's date and the time now"),
     ("Socials / {Contributions}", "every list of that kind, their links together"),
 ];
 

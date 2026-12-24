@@ -452,6 +452,13 @@ fn token(name: &str, o: &Office, ep: &EpisodeInfo, padded: bool, date: (i32, u32
             }
         }
         "episode" | "e#" => num(ep.episode),
+        _ => return date_token(&key, date),
+    })
+}
+
+/// The date and time tokens ({Date}, {Year}, ... {Time}) by their lowercase key.
+fn date_token(key: &str, date: (i32, u32, u32)) -> Option<String> {
+    Some(match key {
         "date" => format!("{:04}-{:02}-{:02}", date.0, date.1, date.2),
         "year" | "yyyy" => format!("{:04}", date.0),
         "month" | "mm" => format!("{:02}", date.1),
@@ -461,6 +468,13 @@ fn token(name: &str, o: &Office, ep: &EpisodeInfo, padded: bool, date: (i32, u32
         "time" => format!("{:02}-{:02}", now_hm().0, now_hm().1),
         _ => return None,
     })
+}
+
+/// A date or time code's value today ({Date}, {Year}, ...: they need no
+/// office); None = not one of them.
+pub fn date_code(name: &str) -> Option<String> {
+    let key: String = name.chars().filter(|c| !c.is_whitespace() && *c != '_').flat_map(char::to_lowercase).collect();
+    date_token(&key, today())
 }
 
 /// A code's value for this office and episode today (for descriptions:

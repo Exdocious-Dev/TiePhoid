@@ -5,7 +5,7 @@
 //! each video and platform: its upload page (a link), numbered steps, and a
 //! copy box for each thing to paste (click in it, Ctrl+A, Ctrl+C).
 
-use super::{length, Field, Handover, Item, MadeVideo, SITES};
+use super::{chapters_where, length, Chapters, Field, Handover, Item, MadeVideo, SITES};
 use crate::app::pdf::{self, Doc, Rgb};
 use crate::app::social::{self, Facts, Level, PLATFORMS};
 
@@ -91,6 +91,18 @@ impl Flow {
         self.y += h + 12.0;
     }
 
+    /// "Open the folder": opens `dir` in the computer's file manager (the
+    /// reader asks first).
+    fn folder_link(&mut self, dir: &std::path::Path) {
+        let (size, label) = (10.0, "Open the folder with the videos");
+        self.need(size * 1.6);
+        let w = pdf::width(label, size, false);
+        self.d.text(self.page, M, self.y + size, size, false, LINK, label);
+        self.d.hline(self.page, M, M + w, self.y + size + 1.5, 0.6, LINK);
+        self.d.link_file(self.page, M - 2.0, self.y - 1.0, w + 4.0, size + 4.0, dir);
+        self.y += size * 1.6;
+    }
+
     /// A thin rule across the page.
     fn rule(&mut self) {
         self.need(12.0);
@@ -103,8 +115,8 @@ impl Flow {
 
 /// The PDF's bytes: for the videos made (`names` gives each Short's title).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn pdf(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> String, made_on: &str, fps: f64, size: (f32, f32), contents: bool) -> Vec<u8> {
-    let name = h.posts.iter().find(|p| p.on).map_or(String::new(), |p| p.title.text.trim().to_string());
+pub(super) fn pdf(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> String, made_on: &str, fps: f64, size: (f32, f32), contents: bool, (chapters, note): (&str, &str)) -> Vec<u8> {
+    let name = &h.name;
     let mut d = Doc::new(size, &format!("Post document: {name}"));
     let first = d.add_page();
     let mut f = Flow { d, page: first, y: M, boxes: 0 };
@@ -133,6 +145,7 @@ pub(super) fn pdf(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> Str
     f.para("Videos", 13.0, true, INK, 0.0);
     if let Some(dir) = videos.first().and_then(|v| v.path.parent()) {
         f.para(&format!("In {}", dir.display()), 9.0, false, DIM, 0.0);
+        f.folder_link(dir);
     }
     for v in videos {
         f.para(&format!("{}   ({} x {}, {})", super::file_name(&v.path), v.size.0, v.size.1, length(v.secs)), 10.0, false, INK, 8.0);
@@ -194,6 +207,11 @@ pub(super) fn pdf(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> Str
         };
         f.para(&format!("2. Upload this video ({} x {}, {}{posted}):", v.size.0, v.size.1, length(v.secs)), 11.0, true, INK, 0.0);
         f.copy_box("Video file", &v.path.display().to_string(), 1, false);
+        if let Some(dir) = v.path.parent() {
+            f.y -= 6.0;
+            f.folder_link(dir);
+            f.gap(4.0);
+        }
         f.para(&format!("3. Copy each box into the same field on {platform} (click in it, Ctrl+A, Ctrl+C):"), 11.0, true, INK, 0.0);
         let (title, text) = match it {
             Item::Main => (post.title.text.trim().to_string(), post.caption(p)),
@@ -210,6 +228,19 @@ pub(super) fn pdf(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> Str
         f.copy_box(if p == 0 || p == 3 { "Description" } else { "Caption" }, &text, 4, true);
         if p == 0 && !post.tag_line(0).is_empty() {
             f.copy_box("Tags", &post.tag_line(0), 1, true);
+        }
+        // YouTube makes chapters from the description.
+        if p == 0 && it == Item::Main {
+            match chapters_where(&text, chapters, note) {
+                Chapters::InText(n) => f.para(&format!("Chapters: {n}, in the description above (YouTube makes them from it)."), 10.0, false, DIM, 0.0),
+                Chapters::Add => {
+                    let list = chapters.trim();
+                    f.copy_box("Chapters (add them at the end of the description: it was changed without them)", list, list.lines().count(), true);
+                }
+                Chapters::Note => f.para(&format!("Chapters: {note}"), 10.0, false, CAUTION, 0.0),
+                Chapters::None => {}
+            }
+            f.gap(4.0);
         }
         f.para(&format!("4. Set on {platform}:"), 11.0, true, INK, 0.0);
         for (fd, val) in site.fields.iter().zip(&post.vals) {

@@ -2255,7 +2255,7 @@ impl Tiephoid {
             d.path = p;
         }
         if let Some(d) = self.export_dialog.as_mut() {
-            d.socials_defaults(&self.prefs.socials);
+            d.socials_defaults(&self.prefs);
         }
         if let Some(d) = self.export_dialog.as_ref() {
             self.editor.cap_burn = d.burn;
@@ -6002,6 +6002,7 @@ mod tests {
                     d.shot_sound(&mut app.editor, v == "ask");
                     if v == "several" {
                         d.shot_settings();
+                        app.editor.captions.push(captions::Caption { start: 1.0, end: 3.0, text: "Hello".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() });
                     }
                 }
                 app.export_dialog = Some(d);

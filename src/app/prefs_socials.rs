@@ -18,7 +18,7 @@ pub(crate) fn insert_code(ui: &mut Ui, wid: u64, r: Rect, d: &Defaults, f: &mut 
     let codes = d.insert_codes();
     let names: Vec<&str> = codes.iter().map(|c| c.as_str()).collect();
     let picked = form::select_face(ui, wid, r, Some("Insert code"), &names, &[], usize::MAX, &[]);
-    ui.tip(r, "Put one of your lists ({Socials_YT}) or another code in where the caret is");
+    ui.tip(r, &format!("Put one of your lists ({{Socials_YT}}) or another code in where the caret is.\n\n{}", codes_tip(d)));
     match picked.and_then(|k| codes.get(k)) {
         Some(c) => {
             f.insert(&value(c));
@@ -27,6 +27,21 @@ pub(crate) fn insert_code(ui: &mut Ui, wid: u64, r: Rect, d: &Defaults, f: &mut 
         }
         None => false,
     }
+}
+
+/// Every code a description takes, with what each gives (a tooltip).
+pub(crate) fn codes_tip(d: &Defaults) -> String {
+    let mut tip = String::from("Codes in { }, filled in for each video and platform:\n");
+    for l in List::GROUPS {
+        for g in d.groups(l).iter().filter(|g| !g.name.trim().is_empty()) {
+            tip.push_str(&format!("{{{}}}: your list's links\n", g.code()));
+        }
+    }
+    for (c, v) in CODES {
+        tip.push_str(&format!("{{{c}}}: {v}\n"));
+    }
+    tip.push_str("A line that is only a code with nothing for it is left out.");
+    tip
 }
 
 /// A list's typing boxes.
@@ -122,17 +137,7 @@ impl SocialsPage {
         ui.text_wrap(Rect::new(r.x + 4 * s, *y, aw, 4 * rh), about, th.text_faint);
         let cr = Rect::new(r.x + w - 60 * s, *y, 60 * s, 18 * s);
         ui.text_center(cr, "Codes", th.accent_hover);
-        let mut tip = String::from("Codes, filled in for each video and platform:\n");
-        for l in List::GROUPS {
-            for g in d.groups(l).iter().filter(|g| !g.name.trim().is_empty()) {
-                tip.push_str(&format!("{{{}}}: your list's links\n", g.code()));
-            }
-        }
-        for (c, v) in CODES {
-            tip.push_str(&format!("{{{c}}}: {v}\n"));
-        }
-        tip.push_str("A line that is only a code with nothing for it is left out.");
-        ui.tip(cr, &tip);
+        ui.tip(cr, &codes_tip(d));
         *y += ui.wrap_h(aw, about) + 8 * s;
         let mut change = None;
         for i in 0..d.descriptions.len() {

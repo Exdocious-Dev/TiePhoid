@@ -917,6 +917,8 @@ impl ExportDialog {
                     names: vec![(1, "Dunk".into())],
                     fps: 30.0,
                     made_on: "2026-12-23 21:00".into(),
+                    chapters: String::new(),
+                    chapters_note: String::new(),
                     written: Some(Ok(())),
                     written_at: "21:00".into(),
                 });

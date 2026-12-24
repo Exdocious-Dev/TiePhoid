@@ -203,6 +203,10 @@ pub(super) struct Handover {
     /// The post document (Preferences > Export): 0 PDF, 1 text, 2 both; the
     /// page size (0 A4, 1 Letter); a contents page.
     pub doc: (u8, u8, bool),
+    /// The post document's name: the export's name without what is added for
+    /// each video (Vertical, a Short's name): in an office its export name
+    /// (the project, its season / episode, the office), else the project's.
+    pub name: String,
 }
 
 /// Which video: the main one, or the Short made from a Social (by its id).
@@ -231,6 +235,10 @@ pub(super) struct Made {
     pub names: Vec<(u64, String)>,
     pub fps: f64,
     pub made_on: String,
+    /// The main video's YouTube chapter list ("" when none), or why the
+    /// timeline's chapter markers give none.
+    pub chapters: String,
+    pub chapters_note: String,
     /// It was written (or why not), and at what time.
     pub written: Option<Result<(), String>>,
     pub written_at: String,
@@ -241,7 +249,8 @@ impl Handover {
         let tall = ed.height > ed.width;
         let office = ed.episode.as_ref().and_then(|ep| crate::app::office::load(&ep.office).map(|o| (o, ep.clone())));
         let media = if ed.mark_in.is_some() || ed.mark_out.is_some() { MediaSel::InOut } else { MediaSel::Whole };
-        let mut h = Handover { posts: (0..PLATFORMS.len()).map(|p| Post::new(p, title, tall)).collect(), defaults, main: true, media, shorts: Vec::new(), made: None, office, doc: (0, 0, true) };
+        let name = office.as_ref().map_or_else(|| title.trim().to_string(), |(o, ep)| crate::app::office::expand(&o.export_name, o, ep, false).trim().to_string());
+        let mut h = Handover { posts: (0..PLATFORMS.len()).map(|p| Post::new(p, title, tall)).collect(), defaults, main: true, media, shorts: Vec::new(), made: None, office, doc: (0, 0, true), name };
         h.sync_shorts(ed);
         h
     }
@@ -266,16 +275,24 @@ impl Handover {
     /// Platform `p`'s description as its picks fill it in for `title`.
     fn wanted_for(&self, p: usize, title: &str, chapters: &str) -> String {
         let post = &self.posts[p];
-        let office = |code: &str| self.office.as_ref().and_then(|(o, ep)| crate::app::office::code(code, o, ep));
+        let office = |code: &str| self.office_code(code);
         self.defaults.fill_from(post.desc, p, title, chapters, &office)
     }
 
     /// One code filled in for platform `p`'s main video (what Insert code puts
     /// in a description here).
     fn code_value(&self, p: usize, code: &str, chapters: &str) -> String {
-        let office = |c: &str| self.office.as_ref().and_then(|(o, ep)| crate::app::office::code(c, o, ep));
+        let office = |c: &str| self.office_code(c);
         let chapters = if p == 0 { chapters } else { "" };
         self.defaults.fill_text(code, &self.posts[p].title.text, chapters, &office)
+    }
+
+    /// An office code's value ({S#E#}, ...); the date and time codes also without an office.
+    fn office_code(&self, code: &str) -> Option<String> {
+        match &self.office {
+            Some((o, ep)) => crate::app::office::code(code, o, ep),
+            None => crate::app::office::date_code(code),
+        }
     }
 
     /// Platform `p`'s description as its picks fill it in now.
@@ -353,9 +370,9 @@ fn length(secs: f64) -> String {
 
 /// The post file: for each video, a part for each platform with its file,
 /// upload page, words and settings. `names` gives each Short's title.
-pub(super) fn post_text(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> String, made_on: &str) -> String {
+pub(super) fn post_text(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> String, made_on: &str, (chapters, note): (&str, &str)) -> String {
     let mut o = String::new();
-    let name = h.posts.iter().find(|p| p.on).map_or(String::new(), |p| p.title.text.trim().to_string());
+    let name = &h.name;
     o.push_str(&format!("Tiephoid post document: {name}\nMade {made_on}. For each video and platform: open the upload page, upload the video named, copy the words below into it, and set what is listed.\n"));
     o.push_str("\nVideos:\n");
     for v in videos {
@@ -400,6 +417,14 @@ pub(super) fn post_text(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) 
             if p == 0 && !post.tag_line(0).is_empty() {
                 o.push_str(&format!("\n--- Tags ---\n{}\n", post.tag_line(0)));
             }
+            if p == 0 && item == Item::Main {
+                match chapters_where(&text, chapters, note) {
+                    Chapters::InText(n) => o.push_str(&format!("\nChapters: {n}, in the description above (YouTube makes them from it).\n")),
+                    Chapters::Add => o.push_str(&format!("\n--- Chapters (add them at the end of the description: it was changed without them) ---\n{}\n", chapters.trim())),
+                    Chapters::Note => o.push_str(&format!("\nChapters: {note}\n")),
+                    Chapters::None => {}
+                }
+            }
             o.push_str(&format!("\n--- Set on {platform} ---\n"));
             for (f, val) in site.fields.iter().zip(&post.vals) {
                 let label = match f {
@@ -418,6 +443,31 @@ pub(super) fn post_text(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) 
     o
 }
 
+/// Where the main video's chapters stand in its YouTube description.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Chapters {
+    /// In it: how many.
+    InText(usize),
+    /// Not in it (the description was changed): to be added.
+    Add,
+    /// The timeline's markers give none (the note says why).
+    Note,
+    None,
+}
+
+pub(super) fn chapters_where(text: &str, chapters: &str, note: &str) -> Chapters {
+    let list = chapters.trim();
+    if !list.is_empty() {
+        // (The lines after "CHAPTERS:".)
+        let n = list.lines().skip(1).count();
+        if text.contains(list) { Chapters::InText(n) } else { Chapters::Add }
+    } else if !note.is_empty() {
+        Chapters::Note
+    } else {
+        Chapters::None
+    }
+}
+
 impl Handover {
     /// A Short's title, by its Social's id (from what was made).
     fn made_name(&self, m: &Made, id: u64) -> String {
@@ -426,20 +476,21 @@ impl Handover {
 
     /// The post document as text, from the words as they are now.
     pub(super) fn text_of(&self, m: &Made) -> String {
-        post_text(self, &m.videos, &|id| self.made_name(m, id), &m.made_on)
+        post_text(self, &m.videos, &|id| self.made_name(m, id), &m.made_on, (&m.chapters, &m.chapters_note))
     }
 
     /// The post document as a PDF, from the words as they are now.
     pub(super) fn pdf_of(&self, m: &Made) -> Vec<u8> {
         let size = if self.doc.1 == 1 { crate::app::pdf::LETTER } else { crate::app::pdf::A4 };
-        post_doc::pdf(self, &m.videos, &|id| self.made_name(m, id), &m.made_on, m.fps, size, self.doc.2)
+        post_doc::pdf(self, &m.videos, &|id| self.made_name(m, id), &m.made_on, m.fps, size, self.doc.2, (&m.chapters, &m.chapters_note))
     }
 }
 
 impl ExportDialog {
     /// Preferences > Socials as they are now (they may change while the window is open).
-    pub fn socials_defaults(&mut self, d: &Defaults) {
-        self.hand.set_defaults(d);
+    pub fn socials_defaults(&mut self, p: &crate::app::prefs::Prefs) {
+        self.hand.set_defaults(&p.socials);
+        self.hand.doc = (p.post_doc, p.post_page, p.post_contents);
     }
 
     /// The big platform buttons were put away: a page for one platform shows.
@@ -615,6 +666,7 @@ impl ExportDialog {
         y += step;
         // The description from Preferences > Socials, codes filled in, renewed while nobody typed in it.
         let chapters = self.chapters(ed);
+        let note = if p == 0 { self.chapters_note(ed) } else { String::new() };
         self.hand.refresh(&chapters);
         let label = if p == 0 || p == 3 { "Description" } else { "Caption" };
         // Which of your descriptions (or none), and filling it in again.
@@ -651,11 +703,37 @@ impl ExportDialog {
         post.text.area(ui, r, "Pick one of your descriptions above, or write it here");
         ui.tip(r, if p == 0 { "The main video's description (Shorts get the same, filled in for their own title). Chapters on the timeline are added for YouTube." } else { "The main video's caption (Shorts get the same, filled in for their own title)" });
         y += r.h + 4 * s;
-        let count = format!("{} characters{}", post.caption(p).chars().count(), if p == 0 { " of 5000" } else { "" });
-        // Insert code: one of your lists (filled in) where the caret is.
+        let mut count = format!("{} characters{}", post.caption(p).chars().count(), if p == 0 { " of 5000" } else { "" });
+        let ch_tip = match chapters_where(&post.text.text, &chapters, &note) {
+            Chapters::InText(n) => {
+                count.push_str(&format!(", {n} chapters"));
+                Some((format!("{n} chapters from the timeline's chapter markers are in the description: YouTube makes its chapters from them."), false))
+            }
+            Chapters::Add => {
+                count.push_str(", chapters not in it");
+                Some(("The description was changed and the timeline's chapters aren't in it: Refresh, or put {Chapters} in (Insert code). The post document lists them to add.".into(), true))
+            }
+            Chapters::Note => {
+                count.push_str(", no chapters");
+                Some((note.clone(), true))
+            }
+            Chapters::None => None,
+        };
+        // Insert code: one of your lists (filled in) where the caret is; and
+        // what the codes are.
         let iw = form::select_w(ui, "Insert code", 200 * s);
         let ir = Rect::new(r.right() - iw, y, iw, rh);
-        ui.text_left(Rect::new(r.x, y, (ir.x - r.x - 8 * s).max(0), rh), &count, th.text_faint);
+        let cw = ui.measure("Codes") + 16 * s;
+        let cr = Rect::new(ir.x - cw - 8 * s, y, cw, rh);
+        ui.text_center(cr, "Codes", th.accent_hover);
+        ui.tip(cr, &super::super::prefs_socials::codes_tip(&self.hand.defaults));
+        let tr = Rect::new(r.x, y, (cr.x - r.x - 8 * s).max(0), rh);
+        ui.c.push_clip(tr);
+        ui.text_left(tr, &count, if ch_tip.as_ref().is_some_and(|t| t.1) { th.warn_text } else { th.text_faint });
+        ui.c.pop_clip();
+        if let Some((t, _)) = &ch_tip {
+            ui.tip(tr, t);
+        }
         let mut f = std::mem::take(&mut self.hand.posts[p].text);
         let hand = &self.hand;
         super::super::prefs_socials::insert_code(ui, id("exp-ho-insert"), ir, &hand.defaults, &mut f, &|c| hand.code_value(p, c, &chapters));
@@ -712,6 +790,12 @@ impl ExportDialog {
     fn chapters(&self, ed: &Editor) -> String {
         let (a, b) = self.main_range(ed);
         crate::app::chapters::youtube_chapters(&ed.played_markers(), (ed.to_play(a), ed.to_play(b))).unwrap_or_default()
+    }
+
+    /// Why the timeline's chapter markers give the main video no chapters ("" when they do, or there are none).
+    fn chapters_note(&self, ed: &Editor) -> String {
+        let (a, b) = self.main_range(ed);
+        crate::app::chapters::chapters_note(&ed.played_markers(), (ed.to_play(a), ed.to_play(b))).unwrap_or_default()
     }
 
     /// A planned video for one platform.
@@ -874,7 +958,8 @@ impl ExportDialog {
         let (h, mi) = crate::app::office::now_hm();
         let names = ed.shots.iter().map(|x| (x.id, x.name.clone())).collect();
         let made_on = format!("{yr:04}-{mo:02}-{d:02} {h:02}:{mi:02}");
-        Ok((jobs, Made { videos, post_file, pdf_file, names, fps: ed.fps, made_on, written: None, written_at: String::new() }))
+        let (chapters, chapters_note) = (self.chapters(ed), self.chapters_note(ed));
+        Ok((jobs, Made { videos, post_file, pdf_file, names, fps: ed.fps, made_on, chapters, chapters_note, written: None, written_at: String::new() }))
     }
 
     /// The button: says what is missing, or starts making.
@@ -1039,6 +1124,35 @@ mod tests {
         assert!(yt.contains("https://tiktok.com/@weekendtrips\nhttps://facebook.com/weekendtrips") && !yt.contains("kick.com"), "{yt}");
         // Insert code here puts a list in filled in.
         assert_eq!(d.hand.code_value(0, "{Socials_Shorts}", ""), "https://youtube.com/@weekendtrips\nhttps://kick.com/weekendtrips");
+    }
+
+    /// Named for the project (not the first post's title); YouTube's chapters
+    /// in the description, or what to add, or why there are none.
+    #[test]
+    fn the_post_document_is_named_for_the_project_and_lists_chapters() {
+        let (mut ed, mut d) = dialog();
+        // (No clips: the timeline's length is its duration.)
+        (ed.duration, ed.mark_out) = (100.0, Some(100.0));
+        d.suggest_title("Beach trip");
+        d.hand.posts[0].title.set("Something else");
+        assert_eq!(d.hand.name, "Beach trip");
+        d.hand.seen(0);
+        ed.add_chapter(30.0);
+        let (_, m) = d.handover_jobs(&ed).unwrap();
+        assert!(m.chapters.is_empty() && m.chapters_note.contains("at least 3 chapters"), "{}", m.chapters_note);
+        let t = d.hand.text_of(&m);
+        assert!(t.starts_with("Tiephoid post document: Beach trip\n") && t.contains("Chapters: 2 chapter markers"), "{t}");
+        ed.add_chapter(60.0);
+        let (_, m) = d.handover_jobs(&ed).unwrap();
+        assert!(m.chapters.contains("00:30") && m.chapters_note.is_empty(), "{} / {:?}", m.chapters_note, d.main_range(&ed));
+        let t = d.hand.text_of(&m);
+        assert!(t.contains("Chapters: 3, in the description above"), "{t}");
+        // Changed without them: the list to add.
+        d.hand.posts[0].text.set("My own words");
+        let t = d.hand.text_of(&m);
+        assert!(t.contains("--- Chapters (add them") && t.contains("01:00"), "{t}");
+        let pdf: String = d.hand.pdf_of(&m).iter().map(|&b| if b < 128 { b as char } else { '?' }).collect();
+        assert!(pdf.contains("(Post document: Beach trip)") && pdf.contains("/URI (file:///"), "the name and the folder link");
     }
 
     /// The whole way: both videos made, then the post file beside them.

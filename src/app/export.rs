@@ -70,9 +70,13 @@ pub struct ExportJob {
     /// Files whose picture has its own transparency.
     alpha_media: std::collections::HashSet<u64>,
     audio: Vec<Source>,
-    /// Captions in exported time, and whether they're burned into the picture.
+    /// Captions in exported time, and whether they're burned into the picture
+    /// (`burn_only` keeps one sound track's).
     captions: Vec<super::captions::Caption>,
     pub burn: bool,
+    /// Every caption, for the .srt files beside the video (one per sound track
+    /// when there are several).
+    subtitles: Vec<super::captions::Caption>,
     /// Fill the frame (crop the picture's sides or top / bottom) instead of
     /// fitting it with bars, e.g. widescreen footage in a vertical export.
     pub fill: bool,
@@ -195,6 +199,7 @@ impl ExportJob {
             mixes: ed.track_mixes(true),
             sound_sets: if any_audio { ed.sound_sets() } else { Vec::new() },
             captions: ed.played_captions(),
+            subtitles: ed.played_captions(),
             burn: ed.cap_burn,
             fill: false,
             social: false,
@@ -257,6 +262,7 @@ impl ExportJob {
             mixes: Vec::new(),
             sound_sets: Vec::new(),
             captions: ed.played_captions(),
+            subtitles: ed.played_captions(),
             burn: ed.cap_burn,
             fill: false,
             social: false,
@@ -576,17 +582,11 @@ impl ExportJob {
                 Ok(n) => {
                     // Files written beside the video that failed (named after the result).
                     let mut extra = pr.note.lock().map(|g| g.clone()).unwrap_or_default();
-                    // Captions also go next to the video as SubRip (.srt), timed to the export.
-                    if !self.captions.is_empty() {
-                        let (a, b) = self.range;
-                        let caps: Vec<super::captions::Caption> = self
-                            .captions
-                            .iter()
-                            .filter(|c| c.end > a && c.start < b)
-                            .map(|c| super::captions::Caption { start: (c.start - a).max(0.0), end: c.end.min(b) - a, text: c.text.clone(), top: false, color: 0, check: false, confirmed: false, who: String::new() })
-                            .collect();
-                        if let Err(e) = std::fs::write(self.path.with_extension("srt"), super::captions::to_srt(&caps)) {
-                            extra += &format!("; the captions file (.srt) could not be written: {e}");
+                    // Captions also go next to the video as SubRip (.srt), timed to the
+                    // export: one per sound track when there are several.
+                    for (file, caps) in self.subtitle_files() {
+                        if let Err(e) = std::fs::write(&file, super::captions::to_srt(&caps)) {
+                            extra += &format!("; the captions file {} could not be written: {e}", file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default());
                         }
                     }
                     // Markers as YouTube chapters, when there are enough of them.
@@ -637,6 +637,59 @@ impl ExportJob {
             self.settings.sound_names = sets.iter().map(|s| s.0.clone()).collect();
             self.sound_sets = sets;
         }
+    }
+
+    /// Whether caption `c` belongs in sound track `k`: its speaker's channel
+    /// is in it. A line without a speaker (or one no channel is named after)
+    /// is in every track.
+    pub fn caption_in(&self, c: &super::captions::Caption, k: usize) -> bool {
+        let who = super::captions::speaker_key(&c.who);
+        let Some(set) = self.sound_sets.get(k) else { return true };
+        let ch = self.tracks.iter().position(|t| !who.is_empty() && t.kind == super::editor::TrackKind::Audio && (t.name.trim().eq_ignore_ascii_case(who) || t.label.trim().eq_ignore_ascii_case(who)));
+        ch.is_none_or(|i| set.1.get(i).copied().unwrap_or(true))
+    }
+
+    /// Burns only sound track `k`'s captions (its speakers' lines and lines
+    /// without a speaker) into the picture.
+    pub fn burn_only(&mut self, k: usize) {
+        if k < self.sound_sets.len() {
+            let keep: Vec<bool> = self.captions.iter().map(|c| self.caption_in(c, k)).collect();
+            let mut it = keep.into_iter();
+            self.captions.retain(|_| it.next().unwrap_or(true));
+        }
+    }
+
+    /// The .srt files beside the video: (path, captions in exported time).
+    /// Several sound tracks: one each, named after it ("Trip.English.srt"),
+    /// with its speakers' lines; otherwise one with every line.
+    pub fn subtitle_files(&self) -> Vec<(PathBuf, Vec<super::captions::Caption>)> {
+        let (a, b) = self.range;
+        let timed = |keep: &dyn Fn(&super::captions::Caption) -> bool| -> Vec<super::captions::Caption> {
+            self.subtitles
+                .iter()
+                .filter(|c| c.end > a && c.start < b && keep(c))
+                .map(|c| super::captions::Caption { start: (c.start - a).max(0.0), end: c.end.min(b) - a, text: c.text.clone(), top: false, color: 0, check: false, confirmed: false, who: String::new() })
+                .collect()
+        };
+        if self.subtitles.is_empty() {
+            return Vec::new();
+        }
+        if self.sound_sets.len() < 2 {
+            return vec![(self.path.with_extension("srt"), timed(&|_| true))];
+        }
+        let stem = self.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut used: Vec<String> = Vec::new();
+        (0..self.sound_sets.len())
+            .map(|k| {
+                // (A name safe for a file, and not used twice.)
+                let mut name: String = self.sound_sets[k].0.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '_' { c } else { '_' }).collect::<String>().trim().to_string();
+                if name.is_empty() || used.iter().any(|u| u.eq_ignore_ascii_case(&name)) {
+                    name = format!("{} {}", if name.is_empty() { "Sound" } else { &name }, k + 1);
+                }
+                used.push(name.clone());
+                (self.path.with_file_name(format!("{stem}.{name}.srt")), timed(&|c| self.caption_in(c, k)))
+            })
+            .collect()
     }
 
     /// How many sound tracks it writes.
@@ -1589,6 +1642,44 @@ fn part_path(target: &std::path::Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two sound tracks: an .srt each with its speakers' lines (and lines
+    /// without a speaker); burning keeps only the chosen track's.
+    #[test]
+    fn each_sound_track_gets_its_own_subtitles() {
+        use super::super::captions::Caption;
+        use super::super::editor::TrackKind;
+        let mut ed = Editor::default();
+        (ed.width, ed.height) = (1280, 720);
+        for who in ["Jimmy", "Austin", "Tommy", "Gabe"] {
+            ed.add_track(TrackKind::Audio, who);
+        }
+        let line = |t: f64, text: &str, who: &str| Caption { start: t, end: t + 2.0, text: text.into(), top: false, color: 0, check: false, confirmed: false, who: who.into() };
+        ed.captions = vec![line(1.0, "Hello", "Jimmy"), line(4.0, "Howzit", "Tommy"), line(7.0, "Music", ""), line(10.0, "Hi", "Austin"), line(13.0, "Lekker", "Gabe")];
+        let dir = std::env::temp_dir().join(format!("tie-subs-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut job = ExportJob::from_editor(&ed, dir.join("Trip.mp4"), (0.0, 20.0), 1280, 720, Quality::Small).unwrap();
+        // One file with every line when there is one sound track.
+        let one = job.subtitle_files();
+        assert_eq!((one.len(), one[0].1.len()), (1, 5));
+        assert_eq!(file_name_of(&one[0].0), "Trip.srt");
+        job.settings.audio = true;
+        let speakers = |names: &[&str]| job.tracks.iter().map(|t| t.kind != TrackKind::Audio || names.contains(&t.label.as_str())).collect::<Vec<bool>>();
+        let sets = vec![("English".to_string(), speakers(&["Jimmy", "Austin"])), ("Afrikaans".to_string(), speakers(&["Tommy", "Gabe"]))];
+        job.set_sound_sets(sets);
+        let files = job.subtitle_files();
+        let texts = |k: usize| files[k].1.iter().map(|c| c.text.as_str()).collect::<Vec<_>>();
+        assert_eq!(file_name_of(&files[0].0), "Trip.English.srt");
+        assert_eq!(file_name_of(&files[1].0), "Trip.Afrikaans.srt");
+        assert_eq!(texts(0), ["Hello", "Music", "Hi"]);
+        assert_eq!(texts(1), ["Howzit", "Music", "Lekker"]);
+        job.burn_only(1);
+        assert_eq!(job.captions.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(), ["Howzit", "Music", "Lekker"]);
+    }
+
+    fn file_name_of(p: &std::path::Path) -> String {
+        p.file_name().unwrap().to_string_lossy().into_owned()
+    }
 
     /// Shot export path: a sequence frame with the subject already centred
     /// (as Vertical / Zoom keys do), then filled into 9:16, keeps that centre

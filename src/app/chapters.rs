@@ -65,6 +65,19 @@ pub fn youtube_chapters(markers: &[(f64, String)], range: (f64, f64)) -> Option<
     Some(format!("CHAPTERS:\n{}\n", lines.join("\n")))
 }
 
+/// Why the chapter markers in `range` give YouTube no chapter list (None:
+/// there are none there, or the list is fine).
+pub fn chapters_note(markers: &[(f64, String)], range: (f64, f64)) -> Option<String> {
+    let n = markers.iter().filter(|(t, _)| *t >= range.0 - 0.5 && *t < range.1).count();
+    if n == 0 || youtube_chapters(markers, range).is_some() {
+        return None;
+    }
+    Some(format!(
+        "{n} chapter marker{} on the timeline, but YouTube needs at least 3 chapters (the first at 0:00, each 10 seconds or longer), so no chapters are in the description. Add chapter markers, or space them further apart.",
+        if n == 1 { "" } else { "s" }
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,6 +111,9 @@ mod tests {
         assert_eq!(c, "CHAPTERS:\n00:00 Start\n01:00 Mid\n02:00 Late\n");
         // Too few: nothing.
         assert!(youtube_chapters(&m(&[(30.0, "Only")]), (0.0, 300.0)).is_none());
+        assert!(chapters_note(&m(&[(30.0, "Only")]), (0.0, 300.0)).is_some_and(|n| n.starts_with("1 chapter marker on")));
+        assert_eq!(chapters_note(&m(&[]), (0.0, 300.0)), None);
+        assert_eq!(chapters_note(&m(&[(30.0, "A"), (95.0, "B"), (200.0, "C")]), (0.0, 300.0)), None);
         // In to Out: times from the range start; hours when long.
         let c = youtube_chapters(&m(&[(100.0, "A"), (1000.0, "B"), (4000.0, "C")]), (100.0, 5000.0)).unwrap();
         assert_eq!(c, "CHAPTERS:\n00:00:00 A\n00:15:00 B\n01:05:00 C\n");

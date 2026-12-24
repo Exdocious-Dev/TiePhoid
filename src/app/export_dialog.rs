@@ -79,6 +79,9 @@ pub struct ExportDialog {
     fill: bool,
     /// Draw the captions into the picture (remembered in the project).
     pub burn: bool,
+    /// With several sound tracks: whose captions are burned in (a sound
+    /// track's index); every caption goes in the .srt of its own track(s).
+    burn_set: usize,
     /// Drawn in its own popup window (filling it) instead of over the editor.
     pub detached: bool,
     /// Its own window stays in front of every window (pinned on top).
@@ -391,7 +394,11 @@ impl ExportDialog {
             preview: None,
             scroll: [(0, 0); 2],
             up: upload::Upload::new(ed, &path),
-            hand: handover::Handover::new(ed, p.socials.clone(), &upload::first_title(ed, &path)),
+            hand: {
+                let mut h = handover::Handover::new(ed, p.socials.clone(), &upload::first_title(ed, &path));
+                h.doc = (p.post_doc, p.post_page, p.post_contents);
+                h
+            },
             path,
             size: (p.export_size as usize).min(SIZES.len() - 1),
             quality: Quality::ALL[(p.export_quality as usize).min(2)],
@@ -410,6 +417,7 @@ impl ExportDialog {
             media: if ed.mark_in.is_some() || ed.mark_out.is_some() { MediaSel::InOut } else { MediaSel::Whole },
             fill: false,
             burn: ed.cap_burn,
+            burn_set: 0,
             detached: false,
             on_top: false,
             queue: Vec::new(),
@@ -437,6 +445,8 @@ impl ExportDialog {
     /// A better first title for an upload than the file's name (the project's).
     pub fn suggest_title(&mut self, name: &str) {
         self.up.suggest_title(name);
+        // (Not in an office: the post document is named for the project.)
+        self.hand.name = name.trim().to_string();
         for post in &mut self.hand.posts {
             post.title.set(&crate::app::social::title_from(name));
         }
@@ -552,8 +562,10 @@ impl ExportDialog {
     }
 
     #[cfg(test)]
+    /// (With captions burned: whose, with several sound tracks.)
     pub fn shot_settings(&mut self) {
         self.page = Page::Settings;
+        self.burn = true;
     }
 
     /// Screenshots: where the file goes, a preset picked, different exports queued.
@@ -645,6 +657,11 @@ impl ExportDialog {
         }
     }
 
+    /// Several sound tracks are written (so a .srt each, and a choice of whose captions are burned).
+    fn several_sounds(&self) -> bool {
+        self.sound.on && self.sound.names.len() > 1 && !self.wav
+    }
+
     /// True when the chosen media is a shot (social area).
     fn exporting_shot(&self) -> bool {
         matches!(self.media, MediaSel::Shot(_))
@@ -661,6 +678,9 @@ impl ExportDialog {
             j.settings.own_encoder |= self.own_encoder && self.codec == crate::platform::hwenc::VideoCodec::H264;
             j.settings.video_bitrate = self.codec.bitrate_for(j.settings.video_bitrate);
             j.burn = self.burn;
+            if self.burn && self.several_sounds() {
+                j.burn_only(self.burn_set);
+            }
             // Shots: compound orange + blue keys; compose at the sequence size
             // then fill into the vertical frame (same as the tracking preview).
             j.social = social;
@@ -1246,12 +1266,34 @@ impl ExportDialog {
                     let why = if self.wav { "None (sound only)" } else { "None in this project" };
                     ui.text_left(r, why, th.text_faint);
                 } else {
-                    let a = format!(".srt only ({n})");
+                    let several = self.several_sounds();
+                    let a = if several { format!(".srt per track ({n})") } else { format!(".srt only ({n})") };
                     let b = "Burn into video";
                     if let Some(left) = form::pair(ui, id("exp-burn"), r, &a, b, !self.burn) {
                         self.burn = !left;
                     }
-                    ui.tip(r, "Burn: draw captions into the picture in the caption style; the .srt is written too. .srt only: players show them as subtitles that can be turned off.");
+                    ui.tip(
+                        r,
+                        if several {
+                            "With several sound tracks, each gets its own .srt (\"Trip.English.srt\"): the lines of the speakers whose channels are in it, and lines without a speaker. Burn: one sound track's captions drawn into the picture too (pick whose below)."
+                        } else {
+                            "Burn: draw captions into the picture in the caption style; the .srt is written too. .srt only: players show them as subtitles that can be turned off."
+                        },
+                    );
+                    if several && self.burn {
+                        // Whose captions are drawn into the picture.
+                        y += step;
+                        let r = form.label(ui, y, rh, "Burned");
+                        let names: Vec<String> = self.sound.names().iter().enumerate().map(|(k, n)| if n.is_empty() { format!("Sound {}", k + 1) } else { n.clone() }).collect();
+                        let labels: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
+                        self.burn_set = self.burn_set.min(labels.len() - 1);
+                        let widest = labels.iter().copied().max_by_key(|l| ui.measure(l)).unwrap_or("");
+                        let sw = form::select_w(ui, widest, r.w);
+                        if let Some(k) = form::select(ui, id("exp-burnset"), Rect::new(r.x, r.y, sw, rh), &labels, self.burn_set) {
+                            self.burn_set = k;
+                        }
+                        ui.tip(r, "The sound track whose captions are drawn into the picture: the lines of its speakers, and lines without a speaker");
+                    }
                 }
             }
             y += step;
