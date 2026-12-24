@@ -553,6 +553,7 @@ impl Tiephoid {
             ed.snapping = p.snap_default;
             ed.follow = p.follow_default;
             ed.volume = p.volume as f32 / 100.0;
+            ed.volume_default = ed.volume;
             ed.program.looping = p.loop_default;
         }
     }

@@ -801,6 +801,8 @@ pub struct Editor {
     redo: Vec<Snapshot>,
     pub sections: [bool; 8],
     pub volume: f32,
+    /// The playback level from Preferences (right-click on the Master fader goes back to it).
+    pub volume_default: f32,
     pub muted: bool,
     /// Decoded audio per (media, stream).
     pub audio: super::audio::AudioCache,
@@ -1198,6 +1200,7 @@ impl Default for Editor {
             redo: Vec::new(),
             sections: [true; 8],
             volume: 0.8,
+            volume_default: 0.8,
             muted: false,
             audio: Default::default(),
             fx_waves: Default::default(),

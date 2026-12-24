@@ -189,6 +189,14 @@ fn smooth() -> Option<&'static Font> {
     }
 }
 
+/// Can the text in use draw `c` (the built-in pixel font: printable ASCII only)?
+pub fn draws(c: char) -> bool {
+    match smooth() {
+        Some(f) => f.has(c),
+        None => (32..127).contains(&(c as u32)),
+    }
+}
+
 /// Is the system font available (Preferences shows the choice)?
 pub fn smooth_available() -> bool {
     system().is_some()

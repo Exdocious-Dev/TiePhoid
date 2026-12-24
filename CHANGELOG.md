@@ -26,6 +26,10 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Fixed:** the lists in Subject / tracking's settings could not be picked from while the settings were out over the picture.
 - **Changed:** a new transcript line (+) never goes on top of a line of the same voice: inside one, it starts where that ends, and the playhead moves to its end, ready for the next. A line whose speaker is changed to one it sits on moves to just after that line once it is typed (other speakers may overlap).
 - **Changed:** the Mixer has Master on the left, always in view, with the channels beside it in narrower, rounded strips; when they don't fit they scroll behind the Master.
+- **Changed:** Mixer strips restyled (grey rounded strips, tinted heads, rounded fader slots and meters); the scale has more marks below 0 dB and -∞ at the bottom.
+- **Added:** right-click the Master fader to go back to the playback level set in Preferences (80% unless changed).
+- **Fixed:** the Caption style close-up shows the whole caption, larger, in a rounded box (the ends of lines were cut off).
+- **Changed:** the platform buttons in Export use the program's button look, with the platform's colour on a small icon badge.
 - **Fixed:** Tiephoid closed when a subtitle on top of another of the same voice (several added at one place) was dragged; one over another no longer holds it, so it can be dragged off.
 - **Added:** Ctrl+V pastes from the system clipboard into the text box with the caret (one line in a one-line box, spaces at the ends taken off), and Ctrl+C / Ctrl+X copy and cut its selection to it (never a hidden pass phrase).
 - **Added:** Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) undo and redo in every text box, while it has the caret: each word typed is a step, and so is a paste, a cut or a deletion.

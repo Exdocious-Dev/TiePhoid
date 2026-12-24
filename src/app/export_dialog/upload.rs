@@ -393,17 +393,16 @@ impl ExportDialog {
     }
 
     /// Below the video, filling `area`: a button per platform, one under the
-    /// other, each in its own colour; a whole chain on it when it is linked,
-    /// a broken one when it isn't.
+    /// other (the program's own button face; the platform's colour on its icon
+    /// badge); a whole chain on it when it is linked, a broken one when it isn't.
     pub(super) fn platforms(&mut self, ui: &mut Ui, ed: &Editor, area: Rect) {
         const ICONS: [Icon; 4] = [Icon::Play, Icon::Note, Icon::Camera, Icon::LetterF];
-        let (th, s) = (ui.th, ui.s());
+        let s = ui.s();
         let open = self.up.open;
         if open {
             self.up.account.look();
         }
         let status = self.up.status();
-        let ink = theme::PLATFORM_INK;
         let (n, gap) = (ICONS.len() as i32, 8 * s);
         let h = ((area.h - gap * (n - 1)) / n).clamp(26 * s, 72 * s);
         for (i, (name, works)) in social::PLATFORMS.iter().enumerate() {
@@ -411,16 +410,16 @@ impl ExportDialog {
             let r = Rect::new(area.x, area.y + i as i32 * (h + gap), area.w, h).shrink(2 * s);
             let b = ui.behave(id_n("exp-plat", i), r);
             let on = self.tab == Tab::Social && self.up.chosen && self.up.platform == i;
-            // (The picked one has a green edge; the others a faint one, which also
-            // keeps the black one apart from a dark window.)
-            let e = if on { 2 * s } else { s };
-            ui.c.fill_round_rect(Rect::new(r.x - e, r.y - e, r.w + 2 * e, r.h + 2 * e), 9 * s, if on { th.accent } else { th.border });
-            let back = theme::PLATFORM_COLORS[i];
-            ui.c.fill_round_rect(r, 8 * s, if b.hovered { crate::gfx::mix(back, ink, 40) } else { back });
-            // Icon and name on the left, the chain on the right.
+            // (The picked one is the solid green of a picked choice.)
+            let ink = ui.choice_face(r, 8 * s, on, &b);
+            // The platform's colour on a rounded badge holding its icon; the
+            // name beside it, the chain on the right.
             let k = (r.h * 3 / 5).clamp(20 * s, 32 * s);
-            let ir = Rect::new(r.x + 14 * s, r.cy() - k / 2, k, k);
-            ui.icon(ir, ICONS[i], ink);
+            let badge = Rect::new(r.x + 10 * s, r.cy() - k / 2 - 3 * s, k + 6 * s, k + 6 * s);
+            ui.c.fill_round_rect(badge, 7 * s, theme::PLATFORM_COLORS[i]);
+            let ir = badge.shrink(3 * s + k / 6);
+            ui.icon(ir, ICONS[i], theme::PLATFORM_INK);
+            let ir = Rect::new(badge.x + 2 * s, ir.y, badge.w - 4 * s, ir.h);
             let big = if r.h >= 30 * s { 2 * s } else { s };
             ui.c.text(ir.right() + 12 * s, r.cy() - crate::gfx::font::line_height(big) / 2 + big / 2, name, big, ink);
             let cr = Rect::new(r.right() - 14 * s - k, r.cy() - k / 2, k, k);

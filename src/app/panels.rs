@@ -2031,9 +2031,14 @@ fn to_db(v: f32) -> f32 {
     if v <= 0.0 { f32::NEG_INFINITY } else { 20.0 * v.log10() }
 }
 
+/// Minus infinity (silent): the sign when the font has it.
+fn minus_inf() -> &'static str {
+    if font::draws('\u{221e}') { "-\u{221e}" } else { "-inf" }
+}
+
 pub(crate) fn db_label(v: f32) -> String {
     let db = to_db(v);
-    if db <= FADER_MIN_DB + 0.05 { "-inf dB".into() } else { format!("{db:+.1} dB") }
+    if db <= FADER_MIN_DB + 0.05 { format!("{} dB", minus_inf()) } else { format!("{db:+.1} dB") }
 }
 
 fn pan_label(p: f32) -> String {
@@ -2053,7 +2058,10 @@ fn meter_bar(ui: &mut Ui, br: Rect, lvl: f32, max_db: f32) {
     }
     let y_of = |db: f32| br.y + (((max_db - db) / (max_db - FADER_MIN_DB)).clamp(0.0, 1.0) * br.h as f32) as i32;
     let (y6, y18) = (y_of(-6.0), y_of(-18.0));
-    ui.c.fill_rect(br, th.monitor_bg);
+    // A rounded slot, its zones faintly coloured.
+    let rad = (br.w / 2).max(1);
+    ui.c.fill_round_rect(br, rad, th.app_bg);
+    ui.c.push_clip(br);
     ui.c.fill_rect(Rect::new(br.x, br.y, br.w, y6 - br.y), with_alpha(th.meter_high, 40));
     ui.c.fill_rect(Rect::new(br.x, y6, br.w, y18 - y6), with_alpha(th.meter_mid, 30));
     ui.c.fill_rect(Rect::new(br.x, y18, br.w, br.bottom() - y18), with_alpha(th.meter_low, 25));
@@ -2070,6 +2078,7 @@ fn meter_bar(ui: &mut Ui, br: Rect, lvl: f32, max_db: f32) {
         // Clip indicator.
         ui.c.fill_rect(Rect::new(br.x, br.y, br.w, 2 * ui.s()), th.meter_high);
     }
+    ui.c.pop_clip();
 }
 
 /// What one mixer strip edits.
@@ -2080,6 +2089,8 @@ struct StripVals<'a> {
     solo: Option<bool>,
     meter: [f32; 2],
     max_db: f32,
+    /// Where a right-click on the fader puts it (0 dB; the Master: Preferences' playback level).
+    reset: f32,
 }
 
 #[derive(Default)]
@@ -2095,12 +2106,18 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
     let s = ui.s();
     let mut out = StripOut::default();
     let hovered = ui.hover(sr);
-    // A rounded field with the fade outline (turned round when hovered), its
-    // channel's colour as a rounded bar along the top.
-    let rad = 6 * s;
-    ui.c.fill_round_rect(sr, rad, th.panel_alt);
+    // A rounded grey field with the fade outline (turned round when hovered);
+    // its head (name, label, pan) tinted with the channel's colour, a bar of it
+    // along the top.
+    let rad = 10 * s;
+    ui.c.fill_round_rect(sr, rad, th.panel_header);
+    let rh0 = ui.m.text_h() + 4 * s;
+    let head = Rect::new(sr.x, sr.y, sr.w, 6 * s + 3 * rh0 + 2 * s);
+    ui.c.push_clip(head);
+    ui.c.fill_round_rect(sr, rad, with_alpha(color, if th.dark { 34 } else { 46 }));
+    ui.c.pop_clip();
+    ui.c.fill_round_rect(Rect::new(sr.x + 8 * s, sr.y + 3 * s, sr.w - 16 * s, 3 * s), (s * 3 / 2).max(1), color);
     ui.outline(sr, rad, hovered);
-    ui.c.fill_round_rect(Rect::new(sr.x + 4 * s, sr.y + 2 * s, sr.w - 8 * s, 3 * s), (s * 3 / 2).max(1), color);
     let inner = Rect::new(sr.x + 4 * s, sr.y + 6 * s, sr.w - 8 * s, sr.h - 10 * s);
     if inner.w <= 0 || inner.h <= 0 {
         return out;
@@ -2186,39 +2203,52 @@ fn strip(ui: &mut Ui, key: usize, sr: Rect, color: u32, name: &str, label: &str,
         let meters_w = bar_w * 2 + 2 * s;
         let (scale_r, rest) = fa.take_left(scale_w);
         let (met_r, fad_r) = rest.take_right(meters_w + 2 * s);
-        for db in [12, 6, 0, -6, -12, -24, -36, -60] {
+        // The scale: marks down to minus infinity at the bottom (silent), a
+        // mark left out where it would crowd the one above.
+        let mut last_y = i32::MIN;
+        for db in [12, 6, 3, 0, -3, -6, -9, -12, -18, -24, -30, -36, -42, -48, -54, -60] {
             if db as f32 > max_db {
                 continue;
             }
             let y = y_of(db as f32);
-            let lbl = if db > 0 { format!("+{db}") } else { format!("{db}") };
+            let bottom = db as f32 <= FADER_MIN_DB;
+            if y - last_y < font::CAP_H * s + 3 * s && !bottom {
+                continue;
+            }
+            last_y = y;
+            let lbl = if bottom { minus_inf().to_string() } else if db > 0 { format!("+{db}") } else { format!("{db}") };
             let w = ui.measure(&lbl);
-            ui.text(scale_r.right() - 2 * s - w, y - font::CAP_H * s / 2, &lbl, th.text_faint);
-            ui.c.hline(fad_r.x + 2 * s, fad_r.right() - 2 * s, y, 1, with_alpha(th.text_faint, 60));
+            ui.text(scale_r.right() - 2 * s - w, y - font::CAP_H * s / 2, &lbl, if db == 0 { th.text_dim } else { th.text_faint });
+            ui.c.hline(fad_r.x + 2 * s, fad_r.right() - 2 * s, y, 1, with_alpha(th.text_faint, if db == 0 { 120 } else { 60 }));
         }
         // Fader: drag, wheel (1 dB per notch), right-click resets to 0 dB.
         let b = ui.behave(id_n("mx-fader", key), fad_r);
-        ui.tip(fad_r, "Level: drag the fader");
+        ui.tip(fad_r, if v.reset < 1.0 { "Level: drag the fader; right-click: back to your playback level (Preferences > Playback)" } else { "Level: drag the fader; right-click: back to 0 dB" });
         if b.held && fa.h > 0 {
             let t = ((ui.inp.my - fa.y) as f32 / fa.h as f32).clamp(0.0, 1.0);
             let db = max_db - t * (max_db - FADER_MIN_DB);
             *v.volume = if db <= FADER_MIN_DB + 0.5 { 0.0 } else { 10f32.powf(db / 20.0) };
         }
         if b.hovered && ui.inp.pressed[1] {
-            *v.volume = 1.0;
+            *v.volume = v.reset;
         }
         if b.hovered && ui.inp.wheel != 0.0 {
             let db = to_db(*v.volume).max(FADER_MIN_DB) + ui.inp.wheel.signum();
             *v.volume = if db <= FADER_MIN_DB + 0.5 { 0.0 } else { 10f32.powf(db.min(max_db) / 20.0) };
         }
+        // A rounded slot filled up to the level, and a rounded cap with a line at the level.
         let cx = fad_r.cx();
-        ui.c.fill_rect(Rect::new(cx - s, fa.y, 3 * s, fa.h), th.monitor_bg);
+        let slot = Rect::new(cx - 2 * s, fa.y - 2 * s, 5 * s, fa.h + 4 * s);
+        ui.c.fill_round_rect(slot, (5 * s / 2).max(1), th.app_bg);
         let vy = y_of(to_db(*v.volume).max(FADER_MIN_DB));
-        ui.c.fill_rect(Rect::new(cx - s, vy, 3 * s, fa.bottom() - vy), if v.muted { th.text_faint } else { th.accent });
-        let tw = (fad_r.w - 4 * s).clamp(6 * s, 22 * s);
-        let thumb = Rect::new(cx - tw / 2 + s / 2, vy - 4 * s, tw, 8 * s);
-        ui.c.fill_round_rect(thumb, 2 * s, if b.held || b.hovered { th.text } else { th.text_dim });
-        ui.c.hline(thumb.x + 2 * s, thumb.right() - 2 * s, vy, 1, th.panel);
+        if fa.bottom() > vy {
+            ui.c.fill_round_rect(Rect::new(slot.x + s, vy, slot.w - 2 * s, fa.bottom() + s - vy), (3 * s / 2).max(1), if v.muted { th.text_faint } else { th.accent });
+        }
+        let tw = (fad_r.w - 4 * s).clamp(8 * s, 22 * s);
+        let thumb = Rect::new(cx - tw / 2 + s / 2, vy - 5 * s, tw, 10 * s);
+        let hot = b.held || b.hovered;
+        ui.c.fill_round_rect(thumb, 4 * s, if hot { th.text } else { th.text_dim });
+        ui.c.hline(thumb.x + 3 * s, thumb.right() - 3 * s, vy, s.max(1), if hot { th.accent } else { th.panel });
         // Meters (post-fader).
         for (i, lvl) in v.meter.iter().enumerate() {
             let br = Rect::new(met_r.x + 2 * s + i as i32 * (bar_w + 2 * s), fa.y, bar_w, fa.h);
@@ -2258,7 +2288,7 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
         th.accent,
         "Master",
         "Monitor",
-        StripVals { volume: &mut vol, pan: None, muted: ed.muted, solo: None, meter: ed.meter, max_db: 0.0 },
+        StripVals { volume: &mut vol, pan: None, muted: ed.muted, solo: None, meter: ed.meter, max_db: 0.0, reset: ed.volume_default },
     );
     ed.volume = vol.min(1.0);
     if o.toggle_mute {
@@ -2310,7 +2340,7 @@ fn meters(ui: &mut Ui, ed: &mut Editor, r: Rect) {
             Some(v) => v,
             None => &mut t.volume,
         };
-        let o = strip(ui, ti, sr, color, &name, &label, StripVals { volume: vol, pan: Some(&mut t.pan), muted, solo: Some(solo), meter, max_db: FADER_MAX_DB });
+        let o = strip(ui, ti, sr, color, &name, &label, StripVals { volume: vol, pan: Some(&mut t.pan), muted, solo: Some(solo), meter, max_db: FADER_MAX_DB, reset: 1.0 });
         if let (Some(i), Some(v)) = (point, pv) {
             t.levels[i].1 = v;
         }
@@ -2671,6 +2701,13 @@ mod tests {
         for (i, t) in h.ed.tracks.iter().enumerate().filter(|(i, _)| *i != a) {
             assert_eq!((t.volume, t.pan, t.solo), (1.0, 0.0, false), "track {i}");
         }
+        // The Master (left): right-click goes back to the playback level from Preferences.
+        h.ed.volume = 0.3;
+        h.ed.volume_default = 0.65;
+        h.at(m.pad + 34, 150);
+        h.inp.pressed[1] = true;
+        mixer_frame(&mut h);
+        assert_eq!(h.ed.volume, 0.65);
     }
 
     fn r3(v: f64) -> f64 {

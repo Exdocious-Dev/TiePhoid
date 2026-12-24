@@ -1031,7 +1031,7 @@ use super::captions::CaptionStyle;
 
 /// The sample's caption: long enough to run onto a second line (more with a
 /// larger size or a shorter longest line).
-const SAMPLE_TEXT: &str = "This is how your captions look on the video, and here is the second line of a longer caption";
+const SAMPLE_TEXT: &str = "This is how your captions look on the video, and a second line";
 
 fn sample_caption() -> super::captions::Caption {
     super::captions::Caption { start: 0.0, end: 2.0, text: SAMPLE_TEXT.into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }
@@ -1045,17 +1045,19 @@ fn dusk(c: &mut crate::gfx::Canvas, y0: usize, h: usize) {
     }
 }
 
-/// The caption close up: drawn on a full-size (1920 x 1080) frame as an export
-/// draws it, then cut to the caption and a little around it. (w, h, pixels).
+/// The caption close up: drawn on a 1080 high frame as an export draws it (a
+/// square one, so the lines wrap short and the close-up stays compact; sizes
+/// follow the height, so the letters match a 1080p export), then cut to the
+/// caption and a little around it. (w, h, pixels).
 fn caption_closeup(st: &super::captions::CaptionStyle) -> (usize, usize, Vec<u32>) {
-    let (fw, fh) = (1920i32, 1080i32);
+    let (fw, fh) = (1080i32, 1080i32);
     let patches = super::captions::caption_patches(fw as usize, fh as usize, &sample_caption(), 1.0, st, false);
     let Some(first) = patches.first() else { return (16, 9, vec![0; 16 * 9]) };
     let (mut x0, mut y0, mut x1, mut y1) = (first.x, first.y, first.x + first.w, first.y + first.h);
     for p in &patches {
         (x0, y0, x1, y1) = (x0.min(p.x), y0.min(p.y), x1.max(p.x + p.w), y1.max(p.y + p.h));
     }
-    let pad = fh * 3 / 100;
+    let pad = fh * 2 / 100;
     let (x0, y0, x1, y1) = ((x0 - pad).max(0), (y0 - pad).max(0), (x1 + pad).min(fw), (y1 + pad).min(fh));
     let (w, h) = ((x1 - x0).max(16), (y1 - y0).max(9));
     let mut c = crate::gfx::Canvas::new(w, h);
@@ -1075,29 +1077,27 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
     // Pinned at the top (it stays in view while the settings below scroll):
     // the caption close up, as large as the box allows (the text shows best).
     let gap = 6 * s;
-    let close = Rect::new(r.x, r.y, r.w, (r.w * 9 / 32).clamp(48 * s, (r.h * 2 / 5).max(48 * s)));
-    // The close-up: the caption alone, as large as the box allows.
+    // The close-up: the whole caption (every line, end to end), scaled to fit
+    // a rounded box whose height follows the caption's shape.
     if !matches!(&tv.closeup_cache, Some((cs, ..)) if *cs == st) {
         let (w, h, px) = caption_closeup(&st);
         tv.closeup_cache = Some((st.clone(), w, h, px));
     }
-    ui.c.fill_rect(close, th.panel_alt);
+    let (rad, m) = (8 * s, 8 * s);
+    let (cw, ch) = tv.closeup_cache.as_ref().map(|(_, w, h, _)| (*w, *h)).unwrap_or((16, 9));
+    let fit_h = ((r.w - 2 * m).max(1) as f32 * ch as f32 / cw.max(1) as f32) as i32 + 2 * m;
+    let close = Rect::new(r.x, r.y, r.w, fit_h.clamp(48 * s, (r.h * 2 / 5).max(48 * s)));
+    ui.c.fill_round_rect(close, rad, th.panel_alt);
     if let Some((_, cw, ch, px)) = &tv.closeup_cache {
-        // Its lines fill the box's height (much larger than in the frame): the
-        // middle of the caption (lines are centred), as far as the box is wide.
         let (cw, ch) = (*cw, *ch);
-        let sw = ((ch as f32 * close.w as f32 / close.h.max(1) as f32) as usize).clamp(1, cw);
-        let x0 = (cw - sw) / 2;
-        let mut part = vec![0u32; sw * ch];
-        for yy in 0..ch {
-            part[yy * sw..(yy + 1) * sw].copy_from_slice(&px[yy * cw + x0..yy * cw + x0 + sw]);
-        }
-        let k = (close.w as f32 / sw as f32).min(close.h as f32 / ch as f32);
-        let (dw, dh) = ((sw as f32 * k) as i32, (ch as f32 * k) as i32);
-        let dr = Rect::new(close.x + (close.w - dw) / 2, close.y + (close.h - dh) / 2, dw.max(1), dh.max(1));
-        ui.c.blit_scaled(dr, &part, sw, ch);
-        ui.c.stroke_rect(dr, 1, with_alpha(0, 160));
+        let inner = Rect::new(close.x + m, close.y + m, (close.w - 2 * m).max(1), (close.h - 2 * m).max(1));
+        let k = (inner.w as f32 / cw as f32).min(inner.h as f32 / ch as f32);
+        let (dw, dh) = ((cw as f32 * k) as i32, (ch as f32 * k) as i32);
+        let dr = Rect::new(inner.x + (inner.w - dw) / 2, inner.y + (inner.h - dh) / 2, dw.max(1), dh.max(1));
+        ui.c.blit_scaled(dr, px, cw, ch);
+        ui.c.round_corners(dr, 5 * s, th.panel_alt);
     }
+    ui.outline(close, rad, false);
     ui.tip(close, "The caption close up, as it is drawn on a 1080p export: its letters, outline, box and shadows");
     let y = close.bottom() + gap + 3 * s;
     // The settings: a scroll box under the pinned part.
