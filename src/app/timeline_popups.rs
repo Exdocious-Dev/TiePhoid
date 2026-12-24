@@ -906,6 +906,8 @@ pub fn draw_shot_naming(ui: &mut Ui, ed: &mut Editor) {
 pub fn draw_marker_naming(ui: &mut Ui, ed: &mut Editor) {
     let s = ui.s();
     let Some((ax, ay, i)) = ed.marker_naming else { return };
+    // (The click that made the chapter is not a click elsewhere.)
+    let fresh = std::mem::take(&mut ed.naming_fresh);
     let Some(kind) = ed.markers.get(i).map(|m| m.kind) else {
         ed.marker_naming = None;
         return;
@@ -928,7 +930,7 @@ pub fn draw_marker_naming(ui: &mut Ui, ed: &mut Editor) {
             ed.rename_marker(i, &name);
         }
         ed.marker_naming = None;
-    } else if ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape) || (ui.inp.pressed[0] && !b.contains(ui.inp.mx, ui.inp.my)) {
+    } else if ui.inp.keys.iter().any(|(k, _)| *k == Key::Escape) || (ui.inp.pressed[0] && !fresh && !b.contains(ui.inp.mx, ui.inp.my)) {
         ed.marker_naming = None;
     }
 }

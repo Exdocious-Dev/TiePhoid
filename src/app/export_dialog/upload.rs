@@ -928,6 +928,14 @@ impl ExportDialog {
             // (Scrolled down to the last fields.)
             "bottom" | "post-bottom" => (self.scroll[0], self.up.finished) = ((20_000, 40_000), true),
             "post-mid" => self.scroll[0] = (420, 40_000),
+            "post-warn" => {
+                self.hand.seen(0);
+                self.hand.seen(1);
+                self.start_handover(ed);
+                if self.warn.is_none() {
+                    self.warn = Some(handover::Warn { stop: Vec::new(), look: vec!["TikTok: Bonk: shorter than 3 seconds.".into()] });
+                }
+            }
             "sending" => {
                 let p = youtube::Progress::default();
                 p.sent.store(98_000_000, Ordering::Relaxed);

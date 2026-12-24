@@ -144,8 +144,10 @@ pub(super) fn pdf(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) -> Str
     f.rule();
     f.para("Videos", 13.0, true, INK, 0.0);
     if let Some(dir) = videos.first().and_then(|v| v.path.parent()) {
-        f.para(&format!("In {}", dir.display()), 9.0, false, DIM, 0.0);
         f.folder_link(dir);
+        // (Web browsers don't open folders from a document: by hand there.)
+        f.para("In a web browser that link only opens a tab. Then copy this box, press Windows+E, then Ctrl+L, Ctrl+V and Enter:", 9.0, false, DIM, 0.0);
+        f.copy_box("Folder with the videos", &dir.display().to_string(), 1, false);
     }
     for v in videos {
         f.para(&format!("{}   ({} x {}, {})", super::file_name(&v.path), v.size.0, v.size.1, length(v.secs)), 10.0, false, INK, 8.0);

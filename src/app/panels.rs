@@ -1783,7 +1783,10 @@ pub(crate) fn pick_tool_as(ed: &mut Editor, t: Tool, alt: bool, out: &mut Vec<Ac
                 ed.tool_alt = false;
                 Some(Action::KeyframeHere)
             }
-            Tool::Marker if alt => Some(Action::AddChapter),
+            Tool::Marker if alt => {
+                (ed.tool, ed.tool_alt) = (Tool::Select, false);
+                Some(Action::AddChapter)
+            }
             Tool::Marker => Some(Action::AddMarker),
             _ => None,
         };
@@ -3222,6 +3225,13 @@ mod tests {
         let x = h.x(3.0);
         h.click((x, y));
         assert!(h.ed.markers.iter().any(|m| m.kind == MarkerKind::Editor && (m.t - 3.0).abs() < 0.2));
+        // The Chapter tool: one chapter, its name box open (not closed by the
+        // same click), then back to Select.
+        (h.ed.tool, h.ed.tool_alt) = (Tool::Marker, true);
+        let x = h.x(7.0);
+        h.click((x, y));
+        assert!(h.ed.marker_naming.is_some() && h.ed.naming_fresh, "the name box opens and stays");
+        assert_eq!((h.ed.tool, h.ed.tool_alt), (Tool::Select, false));
     }
 
     #[test]

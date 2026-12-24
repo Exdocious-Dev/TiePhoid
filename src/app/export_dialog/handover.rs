@@ -255,6 +255,10 @@ impl Handover {
         h
     }
 
+    pub fn in_office(&self) -> bool {
+        self.office.is_some()
+    }
+
     /// The Socials as they are on the timeline (new ones unticked, deleted ones gone).
     pub fn sync_shorts(&mut self, ed: &Editor) {
         self.shorts.retain(|x| ed.shots.iter().any(|s| s.id == x.id));
@@ -441,6 +445,70 @@ pub(super) fn post_text(h: &Handover, videos: &[MadeVideo], names: &dyn Fn(u64) 
         }
     }
     o
+}
+
+/// What is wrong before making, in a window over the Export window: what
+/// must be put right first, and what is worth a look (made anyway if wanted).
+pub(super) struct Warn {
+    pub stop: Vec<String>,
+    pub look: Vec<String>,
+}
+
+impl ExportDialog {
+    /// The warning window, when there is one (everything under it is blocked).
+    pub(super) fn warn_box(&mut self, ui: &mut Ui, ed: &Editor) {
+        let Some(wn) = &self.warn else { return };
+        let (th, s) = (ui.th, ui.s());
+        let full = ui.c.bounds();
+        let w = (560 * s).min(full.w - 40 * s);
+        let inner_w = w - 32 * s;
+        let rh = 26 * s;
+        let head = if wn.stop.is_empty() { "Before making the videos" } else { "Put these right first" };
+        let about = if wn.stop.is_empty() {
+            "Something may not suit the platforms you picked. You can go back and change it, or make the videos as they are."
+        } else {
+            "The videos can't be made yet:"
+        };
+        // (Each line with a dot in front, wrapped.)
+        let lines: Vec<(String, u32)> = wn.stop.iter().map(|t| (format!("- {t}"), th.warn_text)).chain(wn.look.iter().map(|t| (format!("- {t}"), th.caution_text))).collect();
+        let mut h = 16 * s + crate::gfx::font::line_height(2 * s) + 10 * s + ui.wrap_h(inner_w, about) + 10 * s;
+        for (t, _) in &lines {
+            h += ui.wrap_h(inner_w - 8 * s, t) + 6 * s;
+        }
+        h += 14 * s + rh + 16 * s;
+        let h = h.min(full.h - 40 * s);
+        ui.c.fill_rect(full, crate::gfx::with_alpha(0, 90));
+        let b = full.center_sized(w, h);
+        ui.popup_box(b);
+        ui.c.push_clip(b);
+        let x = b.x + 16 * s;
+        let mut y = b.y + 16 * s;
+        ui.c.text(x, y, head, 2 * s, th.text);
+        y += crate::gfx::font::line_height(2 * s) + 10 * s;
+        y += ui.text_wrap(Rect::new(x, y, inner_w, 6 * rh), about, th.text_dim) + 10 * s;
+        for (t, col) in &lines {
+            y += ui.text_wrap(Rect::new(x + 8 * s, y, inner_w - 8 * s, 10 * rh), t, *col) + 6 * s;
+        }
+        ui.c.pop_clip();
+        let by = b.bottom() - rh - 16 * s;
+        let can_make = wn.stop.is_empty();
+        let back = if can_make { "Go back and change it" } else { "OK" };
+        let bw = ui.measure(back) + 28 * s;
+        let (mut make, mut right) = (false, b.right() - 16 * s);
+        if can_make {
+            let mk = "Make them anyway";
+            let mw = ui.measure(mk) + 28 * s;
+            let mr = Rect::new(right - mw, by, mw, rh);
+            make = ui.button(id("exp-warn-make"), mr, mk);
+            right = mr.x - 8 * s;
+        }
+        let go_back = ui.accent_button(id("exp-warn-back"), Rect::new(right - bw, by, bw, rh), back) || ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape);
+        if make {
+            self.make_handover(ed);
+        } else if go_back {
+            self.warn = None;
+        }
+    }
 }
 
 /// Where the main video's chapters stand in its YouTube description.
@@ -634,20 +702,7 @@ impl ExportDialog {
         // each Social ticked.
         {
             let cx = form.x + form.label_w + form.gap;
-            let tall = self.hand.posts[p].tall || p == 1 || p == 2;
-            let mut notes = if self.hand.main { social::check_on(p, tall, &self.post_facts(ed, self.main_range(ed), tall)) } else { Vec::new() };
-            for short in self.hand.shorts.iter().filter(|x| x.on) {
-                if let Some(sh) = ed.shots.iter().find(|x| x.id == short.id) {
-                    let secs = ed.to_play(sh.end) - ed.to_play(sh.start);
-                    if p == 0 && secs > 180.0 {
-                        notes.push((Level::Note, format!("{} is longer than 3 minutes: YouTube takes it as a normal video, not a Short.", sh.name)));
-                    } else if p != 0 {
-                        let facts = self.post_facts(ed, (sh.start, sh.end), true);
-                        notes.extend(social::check_on(p, true, &facts).into_iter().filter(|c| c.0 != Level::Good).map(|(l, t)| (l, format!("{}: {t}", sh.name))));
-                    }
-                }
-            }
-            for (level, text) in notes {
+            for (level, text) in self.platform_notes(ed, p) {
                 let col = match level {
                     Level::Good => th.text_dim,
                     Level::Note => th.caution_text,
@@ -710,11 +765,11 @@ impl ExportDialog {
                 Some((format!("{n} chapters from the timeline's chapter markers are in the description: YouTube makes its chapters from them."), false))
             }
             Chapters::Add => {
-                count.push_str(", chapters not in it");
+                count.push_str(", chapters not in it (hover)");
                 Some(("The description was changed and the timeline's chapters aren't in it: Refresh, or put {Chapters} in (Insert code). The post document lists them to add.".into(), true))
             }
             Chapters::Note => {
-                count.push_str(", no chapters");
+                count.push_str(", no chapters: YouTube needs 3+, 10 s apart (hover)");
                 Some((note.clone(), true))
             }
             Chapters::None => None,
@@ -796,6 +851,49 @@ impl ExportDialog {
     fn chapters_note(&self, ed: &Editor) -> String {
         let (a, b) = self.main_range(ed);
         crate::app::chapters::chapters_note(&ed.played_markers(), (ed.to_play(a), ed.to_play(b))).unwrap_or_default()
+    }
+
+    /// Platform `p`'s rules for the videos planned (the main one and each
+    /// Social ticked), from their edited lengths.
+    fn platform_notes(&self, ed: &Editor, p: usize) -> Vec<(Level, String)> {
+        let tall = self.hand.posts[p].tall || p == 1 || p == 2;
+        let mut notes = if self.hand.main { social::check_on(p, tall, &self.post_facts(ed, self.main_range(ed), tall)) } else { Vec::new() };
+        for short in self.hand.shorts.iter().filter(|x| x.on) {
+            if let Some(sh) = ed.shots.iter().find(|x| x.id == short.id) {
+                let secs = ed.to_play(sh.end) - ed.to_play(sh.start);
+                if p == 0 && secs > 180.0 {
+                    notes.push((Level::Note, format!("{} is longer than 3 minutes: YouTube takes it as a normal video, not a Short.", sh.name)));
+                } else if p != 0 {
+                    let facts = self.post_facts(ed, (sh.start, sh.end), true);
+                    notes.extend(social::check_on(p, true, &facts).into_iter().filter(|c| c.0 != Level::Good).map(|(l, t)| (l, format!("{}: {t}", sh.name))));
+                }
+            }
+        }
+        notes
+    }
+
+    /// What is wrong for the platforms ticked, before making: (must be put
+    /// right, worth a look). Shown in a window over the Export window.
+    pub(super) fn handover_warnings(&self, ed: &Editor) -> (Vec<String>, Vec<String>) {
+        let stop = self.handover_problems();
+        let mut look: Vec<String> = Vec::new();
+        for p in (0..PLATFORMS.len()).filter(|&p| self.hand.posts[p].on) {
+            for (level, text) in self.platform_notes(ed, p) {
+                let line = format!("{}: {text}", PLATFORMS[p].0);
+                if level != Level::Good && !look.contains(&line) {
+                    look.push(line);
+                }
+            }
+        }
+        if self.hand.main && self.hand.posts[0].on {
+            let (chapters, note) = (self.chapters(ed), self.chapters_note(ed));
+            match chapters_where(&self.hand.posts[0].text.text, &chapters, &note) {
+                Chapters::Note => look.push(format!("YouTube chapters: {note}")),
+                Chapters::Add => look.push("YouTube chapters: the description was changed and the timeline's chapters aren't in it (Refresh, or Insert code {Chapters}). The post document lists them to add.".into()),
+                _ => {}
+            }
+        }
+        (stop, look)
     }
 
     /// A planned video for one platform.
@@ -962,12 +1060,21 @@ impl ExportDialog {
         Ok((jobs, Made { videos, post_file, pdf_file, names, fps: ed.fps, made_on, chapters, chapters_note, written: None, written_at: String::new() }))
     }
 
-    /// The button: says what is missing, or starts making.
+    /// The button: a window saying what is wrong for the platforms ticked
+    /// (to put right, or to make anyway), else starts making.
     pub(super) fn start_handover(&mut self, ed: &Editor) {
-        self.up.told = self.handover_problems();
-        if !self.up.told.is_empty() {
+        let (stop, look) = self.handover_warnings(ed);
+        self.up.told = stop.clone();
+        if !stop.is_empty() || !look.is_empty() {
+            self.warn = Some(Warn { stop, look });
             return;
         }
+        self.make_handover(ed);
+    }
+
+    /// Makes the videos (and then the post document).
+    pub(super) fn make_handover(&mut self, ed: &Editor) {
+        self.warn = None;
         match self.handover_jobs(ed) {
             Err(e) => self.up.told.push(e),
             Ok((jobs, made)) => {
@@ -1139,9 +1246,9 @@ mod tests {
         d.hand.seen(0);
         ed.add_chapter(30.0);
         let (_, m) = d.handover_jobs(&ed).unwrap();
-        assert!(m.chapters.is_empty() && m.chapters_note.contains("at least 3 chapters"), "{}", m.chapters_note);
+        assert!(m.chapters.is_empty() && m.chapters_note.contains("at least 3"), "{}", m.chapters_note);
         let t = d.hand.text_of(&m);
-        assert!(t.starts_with("Tiephoid post document: Beach trip\n") && t.contains("Chapters: 2 chapter markers"), "{t}");
+        assert!(t.starts_with("Tiephoid post document: Beach trip\n") && t.contains("Chapters: 2 chapters marked"), "{t}");
         ed.add_chapter(60.0);
         let (_, m) = d.handover_jobs(&ed).unwrap();
         assert!(m.chapters.contains("00:30") && m.chapters_note.is_empty(), "{} / {:?}", m.chapters_note, d.main_range(&ed));
@@ -1226,10 +1333,22 @@ mod tests {
         let (ed, mut d) = dialog();
         d.start_handover(&ed);
         assert!(d.up.told[0].contains("Post here") && d.running.is_none());
+        assert!(d.warn.as_ref().is_some_and(|w| w.stop[0].contains("Post here")), "a window says so");
         d.hand.seen(3);
         d.hand.posts[3].title.set("");
         d.start_handover(&ed);
         assert!(d.up.told.iter().any(|t| t.contains("Facebook video a title")), "{:?}", d.up.told);
+        // Put right, but a chapter too few for YouTube: worth a look, made anyway if wanted.
+        d.hand.posts[3].title.set("Beach");
+        let mut ed = ed;
+        (ed.duration, ed.mark_out) = (100.0, Some(100.0));
+        d.hand.seen(0);
+        ed.add_chapter(30.0);
+        d.warn = None;
+        d.start_handover(&ed);
+        let w = d.warn.as_ref().expect("a window");
+        assert!(w.stop.is_empty() && w.look.iter().any(|t| t.starts_with("YouTube chapters:")), "{:?}", w.look);
+        assert!(d.running.is_none(), "nothing made until Make them anyway");
     }
 
     /// A sample post document to look at: TIEPHOID_POST_PDF=<out.pdf>

@@ -58,6 +58,8 @@ pub struct ExportDialog {
     up: upload::Upload,
     /// Posting by hand: a page a platform, and what was made for them.
     hand: handover::Handover,
+    /// What is wrong before making, in a window on top (Social uploading).
+    warn: Option<handover::Warn>,
     /// Where it goes: (for which path, looked at when, bytes free, a file of
     /// that name is there).
     free: Option<(PathBuf, std::time::Instant, Option<u64>, bool)>,
@@ -351,15 +353,14 @@ pub enum ExportUi {
 }
 
 /// The user's Videos folder (Windows / Linux), if it exists.
-fn videos_dir() -> Option<PathBuf> {
+pub(super) fn videos_dir() -> Option<PathBuf> {
     let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
     let d = PathBuf::from(home).join("Videos");
     d.is_dir().then_some(d)
 }
 
 /// A free file name: <folder>/<stem>_export.mp4, numbered if taken. The
-/// folder: 0 = next to the first clip, 1 = Videos, 2 = the last one used
-/// (Videos until there is one).
+/// folder: 0 = Videos, 1 = the user's own (`last`; Videos until there is one).
 fn default_path(ed: &Editor, folder: u8, last: &std::path::Path) -> PathBuf {
     let first = ed.clips.iter().min_by(|a, b| a.start.total_cmp(&b.start)).and_then(|c| ed.media_item(c.media)).map(|m| m.info.path.clone());
     let (dir, stem) = match &first {
@@ -370,9 +371,7 @@ fn default_path(ed: &Editor, folder: u8, last: &std::path::Path) -> PathBuf {
         None => (std::env::current_dir().unwrap_or_default(), "Tiephoid".into()),
     };
     let dir = match folder {
-        0 => dir,
-        1 => videos_dir().unwrap_or(dir),
-        _ if last.is_dir() => last.to_path_buf(),
+        1 if last.is_dir() => last.to_path_buf(),
         _ => videos_dir().unwrap_or(dir),
     };
     let mut p = dir.join(format!("{stem}_export.mp4"));
@@ -418,6 +417,7 @@ impl ExportDialog {
             fill: false,
             burn: ed.cap_burn,
             burn_set: 0,
+            warn: None,
             detached: false,
             on_top: false,
             queue: Vec::new(),
@@ -429,6 +429,11 @@ impl ExportDialog {
             error: None,
             browse_asked: false,
         }
+    }
+
+    /// An office episode's export (its folder is the office's, never remembered).
+    pub fn in_office(&self) -> bool {
+        self.hand.in_office()
     }
 
     /// The sound track choices into the project (kept with it).
@@ -745,6 +750,19 @@ impl ExportDialog {
     }
 
     pub fn draw(&mut self, ui: &mut Ui, ed: &Editor) -> ExportUi {
+        if self.warn.is_none() {
+            return self.draw_body(ui, ed);
+        }
+        // A warning window on top: nothing under it takes clicks.
+        let was = ui.blocked;
+        ui.blocked = true;
+        let result = self.draw_body(ui, ed);
+        ui.blocked = was;
+        self.warn_box(ui, ed);
+        result
+    }
+
+    fn draw_body(&mut self, ui: &mut Ui, ed: &Editor) -> ExportUi {
         let th = ui.th;
         let s = ui.s();
         self.step();
@@ -1391,6 +1409,18 @@ impl ExportDialog {
         if self.done.is_some() {
             if ui.accent_button(id("exp-close"), right, "Close") {
                 result = ExportUi::Close;
+            }
+            // Made: straight to the folder it is in.
+            if let (Some(Ok(_)), Some(dir)) = (&self.done, self.path.parent().map(|d| d.to_path_buf())) {
+                let label = "Show the folder";
+                let fw = ui.measure(label) + 24 * s;
+                let fr = Rect::new(right.x - fw - 8 * s, right.y, fw, rh);
+                if ui.button(id("exp-done-folder"), fr, label) {
+                    if let Err(e) = crate::app::office::open_folder(&dir) {
+                        self.error = Some(e);
+                    }
+                }
+                ui.tip(fr, &format!("Opens {} in the file manager", dir.display()));
             }
             return (result, go);
         }

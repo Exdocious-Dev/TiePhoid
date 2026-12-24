@@ -751,7 +751,9 @@ impl PrefsDialog {
             &["Sequence", "1080p", "720p", "480p", "4K", "Vertical 9:16", "Square 1:1", "Portrait 4:5"],
             &mut p.export_size,
         );
-        choice(ui, r, y, "Save to", "Where a new export's file path starts; Change... in the Export window picks any folder. Social exports name the file after the Social so queued ones do not overwrite each other.", "p-dest", &["Next to the first clip", "Videos folder", "Last used folder"], &mut p.export_folder);
+        let own = if p.export_dir.as_os_str().is_empty() { "none picked yet: Videos until then".to_string() } else { p.export_dir.display().to_string() };
+        let tip = format!("Where a new export goes. My own folder: the one you last picked with Change... in the Export window (now: {own}). Office episodes always go to their office's Exports folder. The file browser shows recent folders for going anywhere else.");
+        choice(ui, r, y, "Save to", &tip, "p-dest", &["Videos folder", "My own folder"], &mut p.export_folder);
         toggle(ui, r, y, "Tell me when a long export is done", "An export that took more than 20 seconds plays a short chime when it finishes and the taskbar button flashes (useful when working in another program meanwhile).", "p-expnotice", &mut p.export_notice);
         heading(ui, r, y, "Post document (Social uploading)");
         choice(

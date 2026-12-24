@@ -36,6 +36,10 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Added:** with several sound tracks, each gets its own subtitle file ("Trip.English.srt") with the lines of the speakers whose channels are in it (and lines without a speaker); Burned picks whose captions are drawn into the picture.
 - **Changed:** the post document is named for the project (in an office: its export name, with season / episode and office), not the first platform's title; it lists YouTube's chapters (or what to add, or why the chapter markers give none), and has a link that opens the folder with the videos.
 - **Added:** the Export window shows under the description whether the chapters are in it, and a Codes hover lists every { } code and what it gives; {Date}, {Year} ... {Time} also work outside an office.
+- **Added:** Social uploading opens a window before making the videos when something is wrong for the platforms picked: what must be put right first, or what is worth a look (go back, or make them anyway).
+- **Changed:** the chapter note says which chapters break YouTube's rules ("test 2" is only 4 s after "test 1"); the Chapter tool goes back to Select after one chapter, and its name box no longer closes on the click that made it.
+- **Added:** Show the folder when an export is done; the post document also has the folder's path in a copy box (a web browser opens the folder link as a tab).
+- **Changed:** Preferences > Export > Save to: the Videos folder or your own folder (the last one picked with Change...); next to the first clip and the last used folder are gone, and office exports no longer change where other exports go.
 - **Changed:** posting is by hand with the post document; uploading straight from Tiephoid is set aside (the platforms restrict it, and doing it safely needs servers with security checks).
 - **Fixed:** the Mixer's level marks were missing; the Master fader now shows its playback level in percent (80% sits at 80%).
 - **Fixed:** in the Title designer, words placed left and right on one line no longer overlap: the title widens so they sit side by side with a space between.

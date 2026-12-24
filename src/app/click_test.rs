@@ -367,7 +367,8 @@ fn every_dialog_closes_with_its_x() {
 }
 
 /// G and Shift+G both pick the Marker tool; the second press says what lands at
-/// the playhead (G a marker, Shift+G a chapter) and stays in hand.
+/// the playhead (G a marker, Shift+G a chapter): a marker stays in hand, a
+/// chapter goes back to Select.
 #[test]
 fn g_and_shift_g_markers_and_chapters() {
     use super::editor::{MarkerKind, Tool};
@@ -381,7 +382,8 @@ fn g_and_shift_g_markers_and_chapters() {
         app.run_command(first, &mut acts);
         assert_eq!(app.editor.tool, Tool::Marker, "{first:?} picks the Marker tool");
         app.run_command(second, &mut acts);
-        assert_eq!(app.editor.tool, Tool::Marker, "{first:?} then {second:?}: it stays in hand");
+        let after = if chapter { Tool::Select } else { Tool::Marker };
+        assert_eq!(app.editor.tool, after, "{first:?} then {second:?}");
         for a in acts {
             app.apply(a);
         }

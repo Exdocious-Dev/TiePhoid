@@ -585,8 +585,8 @@ pub struct Prefs {
     pub export_format: u8,
     /// Index into Export dialog sizes: Sequence, 1080p, 720p, 480p, 4K, Vertical 9:16, Square 1:1, Portrait 4:5.
     pub export_size: u8,
-    /// false = next to the first clip's file, true = the Videos folder.
-    /// Export folder: 0 next to the first clip, 1 Videos, 2 the last one used.
+    /// Where a new export starts: 0 the Videos folder, 1 the user's own
+    /// folder (`export_dir`: the one last picked with Change... outside an office).
     pub export_folder: u8,
     /// A long export finishing: a chime and the taskbar button flashes.
     pub export_notice: bool,
@@ -706,7 +706,7 @@ impl Default for Prefs {
             export_quality: 0,
             export_format: 0,
             export_size: 0,
-            export_folder: 2,
+            export_folder: 0,
             export_notice: true,
             export_dir: PathBuf::new(),
             post_doc: 0,
@@ -940,8 +940,9 @@ impl Prefs {
                 "export.format" => p.export_format = num(3).map(|n| n as u8).unwrap_or(p.export_format),
                 "export.size" => p.export_size = num(7).map(|n| n as u8).unwrap_or(p.export_size),
                 // (older settings files)
-                "export.to_videos" => p.export_folder = if b(v) { 1 } else { 0 },
-                "export.folder" => p.export_folder = num(2).map(|n| n as u8).unwrap_or(p.export_folder),
+                // (The older "export.folder" / "export.to_videos" choices,
+                // next to the clip and the last folder used, are gone: Videos.)
+                "export.dest" => p.export_folder = num(1).map(|n| n as u8).unwrap_or(p.export_folder),
                 "export.notice" => p.export_notice = b(v),
                 "export.dir" => p.export_dir = PathBuf::from(v),
                 "export.post_doc" => p.post_doc = num(2).map(|n| n as u8).unwrap_or(p.post_doc),
@@ -1080,7 +1081,7 @@ impl Prefs {
         kv("export.quality", self.export_quality.to_string());
         kv("export.format", self.export_format.to_string());
         kv("export.size", self.export_size.to_string());
-        kv("export.folder", self.export_folder.to_string());
+        kv("export.dest", self.export_folder.to_string());
         kv("export.notice", self.export_notice.to_string());
         kv("export.dir", self.export_dir.to_string_lossy().into_owned());
         kv("export.post_doc", self.post_doc.to_string());

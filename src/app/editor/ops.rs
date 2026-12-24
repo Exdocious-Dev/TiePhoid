@@ -1321,6 +1321,7 @@ impl Editor {
         self.naming_field.select_all();
         self.naming_field.focused = true;
         self.marker_naming = Some((x, y, i));
+        self.naming_fresh = true;
     }
 
     /// Changes marker `i`'s kind (undoable).

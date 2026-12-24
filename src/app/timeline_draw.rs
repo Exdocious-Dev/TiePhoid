@@ -1893,6 +1893,10 @@ Put the file back, or use Replace media."));
                     } else if let Some(i) = ed.add_chapter(t) {
                         let x = xx.clamp(lanes.x, (lanes.right() - 220 * s).max(lanes.x));
                         ed.name_marker(i, x, my + 6 * s);
+                        // The Chapter tool is for one chapter: back to Select.
+                        if ed.tool_alt {
+                            (ed.tool, ed.tool_alt) = (Tool::Select, false);
+                        }
                         out.push(Action::Notify(format!("Chapter at {}: type its name, Enter to keep it", ed.timecode(t))));
                     }
                 }

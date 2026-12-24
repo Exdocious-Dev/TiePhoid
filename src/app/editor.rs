@@ -856,6 +856,8 @@ pub struct Editor {
     pub marker_menu: Option<(i32, i32, usize)>,
     /// The small box naming a marker (a new chapter, or Rename...): where, which.
     pub marker_naming: Option<(i32, i32, usize)>,
+    /// The name box was opened by this frame's click (which mustn't close it).
+    pub naming_fresh: bool,
     /// A chapter just added from the keys: the timeline opens its name box at the playhead.
     pub name_at_playhead: Option<usize>,
     pub naming_field: crate::ui::textfield::TextField,
@@ -1233,6 +1235,7 @@ impl Default for Editor {
             marker_field: Default::default(),
             marker_menu: None,
             marker_naming: None,
+            naming_fresh: false,
             name_at_playhead: None,
             naming_field: Default::default(),
             areas: Vec::new(),

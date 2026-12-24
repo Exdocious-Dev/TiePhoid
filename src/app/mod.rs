@@ -2246,9 +2246,10 @@ impl Tiephoid {
             }
         }
 
-        // A file chosen for the export: it goes there, and the folder is remembered.
+        // A file chosen for the export: it goes there, and the folder is
+        // remembered as the user's own (not an office's).
         if let (Some(p), Some(d)) = (export_target, self.export_dialog.as_mut()) {
-            if let Some(dir) = p.parent() {
+            if let Some(dir) = p.parent().filter(|_| !d.in_office()) {
                 self.prefs.export_dir = dir.to_path_buf();
                 save_prefs_into(&self.prefs, &mut self.status);
             }
@@ -2363,13 +2364,6 @@ impl Tiephoid {
         if self.input.released[0] {
             ui.st.active = 0;
             self.editor.fx_drag = None;
-        }
-        // The last export's folder is the next one's start (Preferences > Export).
-        if let Some(dir) = self.export_dialog.as_ref().filter(|d| d.is_running()).and_then(|d| d.path.parent().map(|p| p.to_path_buf())) {
-            if dir != self.prefs.export_dir {
-                self.prefs.export_dir = dir;
-                save_prefs_into(&self.prefs, &mut self.status);
-            }
         }
         let cursor = ui.st.cursor;
         if hide_export {

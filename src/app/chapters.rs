@@ -68,14 +68,31 @@ pub fn youtube_chapters(markers: &[(f64, String)], range: (f64, f64)) -> Option<
 /// Why the chapter markers in `range` give YouTube no chapter list (None:
 /// there are none there, or the list is fine).
 pub fn chapters_note(markers: &[(f64, String)], range: (f64, f64)) -> Option<String> {
-    let n = markers.iter().filter(|(t, _)| *t >= range.0 - 0.5 && *t < range.1).count();
+    let (a, b) = range;
+    let mut m: Vec<(f64, String)> = markers.iter().filter(|(t, _)| *t >= a - 0.5 && *t < b).map(|(t, n)| ((t - a).max(0.0), n.trim().to_string())).collect();
+    let n = m.len();
     if n == 0 || youtube_chapters(markers, range).is_some() {
         return None;
     }
-    Some(format!(
-        "{n} chapter marker{} on the timeline, but YouTube needs at least 3 chapters (the first at 0:00, each 10 seconds or longer), so no chapters are in the description. Add chapter markers, or space them further apart.",
-        if n == 1 { "" } else { "s" }
-    ))
+    m.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let name = |s: &str| if s.is_empty() { "a chapter".to_string() } else { format!("\"{s}\"") };
+    // Which ones break the 10-second rule.
+    let mut why: Vec<String> = Vec::new();
+    for w in m.windows(2) {
+        let gap = w[1].0 - w[0].0;
+        if gap < MIN_CHAPTER {
+            why.push(format!("{} is only {:.0} s after {}", name(&w[1].1), gap, name(&w[0].1)));
+        }
+    }
+    if let Some(l) = m.last().filter(|l| (b - a) - l.0 < MIN_CHAPTER && l.0 > 0.0) {
+        why.push(format!("{} is only {:.0} s before the end", name(&l.1), (b - a) - l.0));
+    }
+    let head = format!("{n} chapter{} marked, but YouTube needs at least 3, the first at 0:00 and each 10 seconds or longer", if n == 1 { "" } else { "s" });
+    Some(if why.is_empty() {
+        format!("{head}: add more, then they go in the description.")
+    } else {
+        format!("{head}: {}. Space them further apart, then they go in the description.", why.join("; "))
+    })
 }
 
 #[cfg(test)]
@@ -111,7 +128,9 @@ mod tests {
         assert_eq!(c, "CHAPTERS:\n00:00 Start\n01:00 Mid\n02:00 Late\n");
         // Too few: nothing.
         assert!(youtube_chapters(&m(&[(30.0, "Only")]), (0.0, 300.0)).is_none());
-        assert!(chapters_note(&m(&[(30.0, "Only")]), (0.0, 300.0)).is_some_and(|n| n.starts_with("1 chapter marker on")));
+        assert!(chapters_note(&m(&[(30.0, "Only")]), (0.0, 300.0)).is_some_and(|n| n.starts_with("1 chapter marked") && n.contains("add more")));
+        let close = chapters_note(&m(&[(0.0, "Intro"), (12.0, "test 1"), (16.0, "test 2"), (55.0, "test 3")]), (0.0, 60.0)).unwrap();
+        assert!(close.contains("\"test 2\" is only 4 s after \"test 1\"") && close.contains("\"test 3\" is only 5 s before the end"), "{close}");
         assert_eq!(chapters_note(&m(&[]), (0.0, 300.0)), None);
         assert_eq!(chapters_note(&m(&[(30.0, "A"), (95.0, "B"), (200.0, "C")]), (0.0, 300.0)), None);
         // In to Out: times from the range start; hours when long.
