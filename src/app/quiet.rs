@@ -508,8 +508,8 @@ impl Drop for QuietJob {
 }
 
 impl QuietJob {
-    pub fn poll(&self) -> Option<Vec<ClipLevels>> {
-        self.rx.try_recv().ok()
+    pub fn poll(&self) -> Option<Option<Vec<ClipLevels>>> {
+        super::job::finished(&self.rx)
     }
 }
 
@@ -615,7 +615,11 @@ impl Editor {
     /// A finished listen: mark the areas (or duck, when that's what it was
     /// for). Some(message) when one finished.
     pub fn poll_quiet(&mut self) -> Option<String> {
-        let levels = self.quiet.job.as_ref()?.poll()?;
+        let Some(levels) = self.quiet.job.as_ref()?.poll()? else {
+            self.quiet.job = None;
+            self.quiet.duck_after = None;
+            return Some(super::job::stopped("Listening for quiet times"));
+        };
         let sig = self.quiet.job.take().map(|j| j.sig).unwrap_or(0);
         self.quiet.levels = Some((sig, levels));
         if let Some(only) = self.quiet.duck_after.take() {

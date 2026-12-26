@@ -199,7 +199,10 @@ impl Editor {
 
     /// A finished reframe: the clip's placement keyframes set (one undo step).
     pub fn poll_reframe(&mut self) -> Option<String> {
-        let res = self.reframe.as_ref()?.rx.try_recv().ok()?;
+        let Some(res) = super::job::finished(&self.reframe.as_ref()?.rx)? else {
+            self.reframe = None;
+            return Some(super::job::stopped("Reframing"));
+        };
         let job = self.reframe.take()?;
         Some(match res {
             Err(e) => format!("Couldn't reframe: {e}"),

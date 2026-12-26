@@ -141,7 +141,10 @@ impl Editor {
 
     /// A finished sync: moves and links the clips. Some(message) when done.
     pub fn poll_sync(&mut self) -> Option<String> {
-        let res = self.sync.as_ref()?.rx.try_recv().ok()?;
+        let Some(res) = super::job::finished(&self.sync.as_ref()?.rx)? else {
+            self.sync = None;
+            return Some(super::job::stopped("Syncing"));
+        };
         let job = self.sync.take()?;
         self.record_edit("Sync audio");
         let mut weak = 0;

@@ -7,6 +7,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 
 ## [1.0.1]
 
+- **Fixed:** a job in the background (tracking, stabilizing, syncing, reframing, scene cuts, loudness, quiet times, colour match, transcribing) that stops on a fault now says so and can be started again; the editor used to wait for it until it was closed.
 - **Changed:** the Export window plays the video as it will be written (without sound), and has two halves: Social uploading and Exporting. File name and folder come first.
 - **Added:** Social uploading in the Export window has a page for YouTube, TikTok, Instagram and Facebook: pick a platform with its button (the buttons then move to a strip at the side), and fill in its shape, title, description and tags. One button makes the video in each shape the ticked platforms need, and a post file beside it with everything to paste on each platform; buttons then open each platform's upload page.
 - **Added:** Preferences > Socials: your own descriptions (as many as you like, each offered on every platform), and named lists of social and contribution links (Socials_YT, Support...), all of a list's links going where its code is (a different mix is another list). A description uses a list by its code, {Socials_YT}, and also {Title}, {Chapters}, {S#E#} and the other office codes; {Socials} and {Contributions} bring every list of that kind. Insert code (in Preferences and in the Export window) puts a list or code in where the caret is.

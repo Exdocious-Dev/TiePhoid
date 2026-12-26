@@ -100,7 +100,10 @@ impl Editor {
 
     /// A finished measurement: set the gains (one undo step). Some(message) when done.
     pub fn poll_loudness(&mut self) -> Option<String> {
-        let res = self.loudness_job.as_ref()?.rx.try_recv().ok()?;
+        let Some(res) = super::job::finished(&self.loudness_job.as_ref()?.rx)? else {
+            self.loudness_job = None;
+            return Some(super::job::stopped("Measuring the loudness"));
+        };
         self.loudness_job = None;
         let mut changes = Vec::new();
         let mut silent = 0;

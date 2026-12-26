@@ -924,7 +924,10 @@ impl Editor {
     /// A finished track: the looks go into the subject's path, and its whole
     /// path drives the clip (one undo step).
     pub fn poll_track(&mut self) -> Option<String> {
-        let res = self.tracking.as_ref()?.rx.try_recv().ok()?;
+        let Some(res) = super::job::finished(&self.tracking.as_ref()?.rx)? else {
+            self.tracking = None;
+            return Some(super::job::stopped("Tracking"));
+        };
         let job = self.tracking.take()?;
         let msg = match res {
             Err(e) => format!("Couldn't track: {e}"),

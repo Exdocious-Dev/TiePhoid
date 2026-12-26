@@ -76,6 +76,7 @@ pub mod transcript;
 pub mod voice_people;
 pub mod voice_train;
 pub mod voice_fit;
+pub mod job;
 pub mod transitions;
 pub mod titles;
 pub mod video;

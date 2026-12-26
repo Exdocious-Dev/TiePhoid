@@ -139,8 +139,8 @@ pub struct MatchJob {
 }
 
 impl MatchJob {
-    fn poll(&self) -> Option<Result<VideoFx, String>> {
-        self.rx.try_recv().ok()
+    fn poll(&self) -> Option<Option<Result<VideoFx, String>>> {
+        super::job::finished(&self.rx)
     }
 }
 
@@ -223,7 +223,10 @@ impl Editor {
 
     /// A finished colour match: the clip's grade set (one undo step).
     pub fn poll_color_match(&mut self) -> Option<String> {
-        let res = self.color_match.as_ref()?.poll()?;
+        let Some(res) = self.color_match.as_ref()?.poll()? else {
+            self.color_match = None;
+            return Some(super::job::stopped("Matching the colours"));
+        };
         let job = self.color_match.take()?;
         Some(match res {
             Err(e) => format!("Couldn't match the colours: {e}"),

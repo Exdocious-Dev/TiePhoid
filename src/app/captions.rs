@@ -596,7 +596,7 @@ pub fn speakers_from_text(lines: &mut [Caption], names: &[String]) {
 
 /// A running "captions from speech".
 pub struct SpeechJob {
-    rx: std::sync::mpsc::Receiver<Result<(Vec<Caption>, Vec<crate::media::speech::Word>, bool), String>>,
+    pub rx: std::sync::mpsc::Receiver<Result<(Vec<Caption>, Vec<crate::media::speech::Word>, bool), String>>,
     /// Share done, in thousandths.
     pub progress: std::sync::Arc<std::sync::atomic::AtomicU32>,
     pub cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -783,7 +783,10 @@ impl Editor {
 
     /// A finished recognition: its lines are added where there are no captions yet.
     pub fn poll_speech(&mut self) -> Option<String> {
-        let r = self.speech.as_ref()?.rx.try_recv().ok()?;
+        let Some(r) = super::job::finished(&self.speech.as_ref()?.rx)? else {
+            self.speech = None;
+            return Some(super::job::stopped("Listening for speech"));
+        };
         self.speech = None;
         Some(match r {
             Ok((lines, words, on_gpu)) => {

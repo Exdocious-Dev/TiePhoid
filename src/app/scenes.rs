@@ -172,7 +172,10 @@ impl Editor {
 
     /// A finished look: the cuts become markers (one undo step). Some(message) when one finished.
     pub fn poll_scenes(&mut self) -> Option<String> {
-        let r = self.scenes.as_ref()?.rx.try_recv().ok()?;
+        let Some(r) = super::job::finished(&self.scenes.as_ref()?.rx)? else {
+            self.scenes = None;
+            return Some(super::job::stopped("Looking for scene cuts"));
+        };
         self.scenes = None;
         Some(match r {
             Err(e) => format!("Couldn't look for scene cuts: {e}"),

@@ -461,7 +461,10 @@ impl Editor {
 
     /// A finished analysis: the clip gets its stabilization (one undo step).
     pub fn poll_stabilize(&mut self) -> Option<String> {
-        let r = self.stab_job.as_ref()?.rx.try_recv().ok()?;
+        let Some(r) = super::job::finished(&self.stab_job.as_ref()?.rx)? else {
+            self.stab_job = None;
+            return Some(super::job::stopped("Stabilizing"));
+        };
         let cid = self.stab_job.take().map(|j| j.clip)?;
         Some(match r {
             Err(e) => format!("Couldn't steady the clip: {e}"),
