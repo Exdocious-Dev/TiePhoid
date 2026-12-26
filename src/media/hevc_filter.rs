@@ -690,9 +690,7 @@ mod band_row_tests {
             *v = ((i * 17 + 3) % 256) as u16;
         }
         let mut table = [0i32; 32];
-        for k in 0..4 {
-            table[k] = [2, -1, 3, -2][k];
-        }
+        table[..4].copy_from_slice(&[2, -1, 3, -2]);
         let shift = 3u32;
         let max = 255i32;
         let mut want = vec![0u16; src.len()];

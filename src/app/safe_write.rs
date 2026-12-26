@@ -221,7 +221,7 @@ mod tests {
     #[ignore]
     fn child_saves_forever() {
         let Ok(p) = std::env::var("TIEPHOID_CHILD_SAVE") else { return };
-        for i in 0.. {
+        for i in 0..u64::MAX {
             let _ = write_atomic(&p, version_text(i));
         }
     }

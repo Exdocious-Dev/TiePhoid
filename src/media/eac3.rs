@@ -1169,7 +1169,7 @@ mod tests {
         let (Some(file), Some(refp)) = (std::env::var_os("TIEPHOID_EAC3_FILE"), std::env::var_os("TIEPHOID_EAC3_REF")) else { return };
         let d = std::fs::read(file).unwrap();
         let (rate, ch, ours) = super::super::decode(&d).unwrap();
-        let mut r: Vec<f32> = std::fs::read(refp).unwrap().chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let mut r: Vec<f32> = std::fs::read(refp).unwrap().as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         if std::env::var_os("TIEPHOID_EAC3_ALIGN").is_some() {
             // A reference with its own delay: the lag with the best correlation (channel 0).
             let chs = ch as usize;

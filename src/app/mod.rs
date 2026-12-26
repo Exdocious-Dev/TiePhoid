@@ -1325,10 +1325,10 @@ impl Tiephoid {
                     cmd,
                     Cmd::NewProject | Cmd::OpenProject | Cmd::Save | Cmd::SaveAs | Cmd::Preferences | Cmd::Quit | Cmd::ScaleUp | Cmd::ScaleDown | Cmd::About | Cmd::Shortcuts
                 );
-                if self.home.is_none() || (here && self.home.as_ref().is_some_and(|h| h.form.is_none())) {
-                    if !self.hold_starts(cmd, k) {
-                        self.run_command(cmd, actions);
-                    }
+                if (self.home.is_none() || (here && self.home.as_ref().is_some_and(|h| h.form.is_none())))
+                    && !self.hold_starts(cmd, k)
+                {
+                    self.run_command(cmd, actions);
                 }
             }
         }
@@ -4683,7 +4683,7 @@ mod tests {
         let office = crate::app::office::to_text(&crate::app::office::Office { name: "Show".into(), register: vec!["S01E01".into()], ..Default::default() });
         assert!(crate::app::office::from_text(&office).is_some());
         let hostile = ["-1", "0", "1e308", "-1e308", "NaN", "inf", "18446744073709551615", "-9223372036854775808", "", "99999999", "0.0000001"];
-        let mut seed = 0x5EED_0F_F1CE_u64;
+        let mut seed = 0x005E_ED0F_F1CE_u64;
         let mut next = move || {
             seed ^= seed << 13;
             seed ^= seed >> 7;
@@ -5192,7 +5192,7 @@ mod tests {
         w.resize(w.len() + n as usize * 2, 0);
         std::fs::write(sub.join("tone.wav"), &w).unwrap();
         std::fs::write(sub.join("broken.mp4"), b"   ftypisom-not-really-a-movie").unwrap();
-        app.import_paths(&[sub.clone()], None);
+        app.import_paths(std::slice::from_ref(&sub), None);
         assert!(app.import_job.is_some(), "a folder reads in the background");
         let t = std::time::Instant::now();
         while app.import_job.is_some() && t.elapsed().as_secs() < 30 {
@@ -5320,7 +5320,8 @@ mod tests {
         w.extend_from_slice(b"RIFF");
         w.extend_from_slice(&(36 + n * 2).to_le_bytes());
         w.extend_from_slice(b"WAVEfmt ");
-        for v in [16u32] {
+        {
+            let v = 16u32;
             w.extend_from_slice(&v.to_le_bytes());
         }
         for v in [1u16, 1u16] {

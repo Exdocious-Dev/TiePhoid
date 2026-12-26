@@ -567,7 +567,7 @@ mod tests {
         assert_eq!(n(Details { title: "é".repeat(100), ..good() }), 0);
         assert_eq!(n(Details { description: "é".repeat(2501), ..good() }), 1);
         assert_eq!(n(Details { description: "a <b>".into(), ..good() }), 1);
-        assert_eq!(n(Details { tags: "word,".repeat(1) + &"y".repeat(500), ..good() }), 1);
+        assert_eq!(n(Details { tags: "word,".to_string() + &"y".repeat(500), ..good() }), 1);
         let at = |d: &str, t: &str| n(Details { visibility: Visibility::Scheduled, date: d.into(), time: t.into(), ..good() });
         assert_eq!((at("2099-02-28", "18:00"), at("2099-02-29", "18:00"), at("2020-01-01", "18:00"), at("2099-01-01", "24:00"), at("", "")), (0, 1, 1, 1, 1));
         assert_eq!(n(Details { recorded: "yesterday".into(), ..good() }), 1);

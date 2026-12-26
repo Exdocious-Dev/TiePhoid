@@ -304,7 +304,6 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
         "caption-style" => variants.push(Box::new(|app: &mut Tiephoid| {
             app.dock.show(crate::app::panels::PanelId::Transcript);
             app.editor.transcript.tab = 1;
-            app.editor.selected_area().map(|_| ());
             app.editor.area_sel = None;
             app.editor.marker_menu = None;
             app.editor.marker_naming = None;

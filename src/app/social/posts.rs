@@ -57,7 +57,7 @@ impl Group {
 
 /// A name as a code: trimmed, spaces as _.
 pub fn code_of(name: &str) -> String {
-    name.trim().split_whitespace().collect::<Vec<_>>().join("_")
+    name.split_whitespace().collect::<Vec<_>>().join("_")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

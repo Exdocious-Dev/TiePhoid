@@ -2281,8 +2281,8 @@ mod stt_prep_tests {
         let t = 40;
         let mut a = vec![0.5f32; MELS * t];
         let mut b = a.clone();
-        let mut s1 = 0xC0FF_EEu64;
-        let mut s2 = 0xC0FF_EEu64;
+        let mut s1 = 0x00C0_FFEE_u64;
+        let mut s2 = 0x00C0_FFEE_u64;
         train_noise(&mut a, t, &mut s1);
         train_noise(&mut b, t, &mut s2);
         assert_eq!(a, b, "same seed → same noise");

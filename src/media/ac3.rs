@@ -1392,7 +1392,7 @@ mod tests {
         }
         let Ok(r) = std::env::var("TIEPHOID_AC3_REF") else { return };
         let rb = std::fs::read(r).unwrap();
-        let refs: Vec<f32> = rb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let refs: Vec<f32> = rb.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let rch: usize = std::env::var("TIEPHOID_AC3_REF_CH").ok().and_then(|v| v.parse().ok()).unwrap_or(ch as usize);
         assert_eq!(rch, ch as usize, "channel count");
         let n = s.len().min(refs.len());
@@ -1428,7 +1428,7 @@ mod in_files {
         eprintln!("{} stereo frames at {} Hz", s.len() / 2, pcm.rate);
         let Ok(r) = std::env::var("TIEPHOID_AC3_IN_REF") else { return };
         let rb = std::fs::read(r).unwrap();
-        let refs: Vec<f32> = rb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let refs: Vec<f32> = rb.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         // Best alignment within a few ms (containers' first time stamps differ).
         let mut best = (f64::MAX, 0i64);
         for lag in -400i64..=400 {

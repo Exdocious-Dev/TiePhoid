@@ -3531,7 +3531,7 @@ mod tests {
         assert!(m.is_empty());
     }
 
-    /// + Text adds a layer and leaves the text already there exactly as it was
+    /// The + Text button adds a layer and leaves the text already there exactly as it was
     /// (it was overwritten with "New text": the panel edited the old last layer
     /// with the new layer's words).
     #[test]

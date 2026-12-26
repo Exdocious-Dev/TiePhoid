@@ -512,7 +512,7 @@ mod tests {
             assert!((mx - dx).abs() < 0.35 && (my - dy).abs() < 0.35, "moved ({dx}, {dy}), measured ({mx:.2}, {my:.2})");
         }
         // A steady pan with shake on top: the corrections cancel the shake, not the pan.
-        let shake = |i: usize| if i % 2 == 0 { 2.0 } else { -2.0 };
+        let shake = |i: usize| if i.is_multiple_of(2) { 2.0 } else { -2.0 };
         let moves: Vec<(f32, f32)> = (0..60).map(|i| (1.0 + shake(i), 0.0)).collect();
         let (cx, cy, zoom) = corrections(&moves, 15.0);
         assert!(zoom > 1.0 && zoom <= MAX_ZOOM);

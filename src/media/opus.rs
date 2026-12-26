@@ -2353,7 +2353,7 @@ mod tests {
         }
         let Ok(r) = std::env::var("TIEPHOID_OPUS_REF") else { return };
         let rb = std::fs::read(r).unwrap();
-        let refs: Vec<f32> = rb.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let refs: Vec<f32> = rb.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let n = s.len().min(refs.len());
         let (mut sig, mut err) = (0f64, 0f64);
         for i in 0..n {

@@ -5204,7 +5204,7 @@ mod tests {
         let mut y = vec![0u8; w * h];
         for yy in 0..h {
             for xx in 0..w {
-                let mut v = ((xx * 255 / w) as i32 + ((yy * 7 + xx * 3) % 23) as i32) as i32;
+                let mut v = (xx * 255 / w) as i32 + ((yy * 7 + xx * 3) % 23) as i32;
                 let (sx, sy) = (10 + t * 3, 12 + t * 2);
                 if xx >= sx && xx < sx + 24 && yy >= sy && yy < sy + 20 {
                     v = 230 - ((xx + yy) % 9) as i32 * 4;
@@ -5235,7 +5235,7 @@ mod tests {
             let mut enc = Encoder::new(Settings { width: w, height: h, fps: 30.0, bitrate: 0, qp: 26, gop: 5, cabac, bframes });
             enc.keep_rebuilt(true);
             let mut dec = crate::media::h264::H264Decoder::new(&enc.avcc()).expect("our decoder takes the avcC");
-            let mut sizes = vec![0usize; 12];
+            let mut sizes = [0usize; 12];
             let mut seen = 0;
             for k in 0..=12 {
                 let coded = if k < 12 {
@@ -5248,7 +5248,7 @@ mod tests {
                 let t = c.display as usize;
                 seen += 1;
                 let (y, _, _) = picture(w, h, t);
-                assert_eq!(c.key, t % 5 == 0, "{w}x{h} picture {t}");
+                assert_eq!(c.key, t.is_multiple_of(5), "{w}x{h} picture {t}");
                 sizes[t] = c.data.len();
                 let (f, _) = dec.decode(&c.data).expect("decodes").expect("a picture");
                 let rec = c.rebuilt.expect("kept");

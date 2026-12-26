@@ -2474,7 +2474,7 @@ mod tests {
         }).count();
         assert!(soft > 80, "glow halo: {soft}");
         assert_eq!(Shadow::GLOW.distance, 0.0);
-        assert!(Shadow::GLOW.fade > 0.0 && Shadow::GLOW.on);
+        const { assert!(Shadow::GLOW.fade > 0.0 && Shadow::GLOW.on) };
     }
 
     /// Drop and inner shadows: each lands where its direction and distance put

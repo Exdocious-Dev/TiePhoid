@@ -847,8 +847,8 @@ mod tests {
 
     #[test]
     fn explicit_weighted_pred_matches_scalar() {
-        let a: Vec<i32> = (0..64).map(|i| 100 + i as i32 * 2).collect();
-        let b: Vec<i32> = (0..64).map(|i| 50 + i as i32).collect();
+        let a: Vec<i32> = (0..64).map(|i| 100 + i * 2).collect();
+        let b: Vec<i32> = (0..64).map(|i| 50 + i).collect();
         let w0 = Weights { w: [3, 3, 3], o: [1, 1, 1], log2_denom: [1, 1, 1] };
         let w1 = Weights { w: [5, 5, 5], o: [-1, -1, -1], log2_denom: [1, 1, 1] };
         let mut got = vec![0u16; 64];

@@ -1827,8 +1827,6 @@ Put the file back, or use Replace media."));
                     ed.area_new = None;
                     let (kind, closed) = if !suggest { (MarkKind::Cut, true) } else { (MarkKind::Review, false) };
                     let added = ed.add_area(a, b, kind, "", closed);
-                    if added.is_some() {
-                    }
                     let msg = match added {
                         Some(_) if closed => "Area flagged to cut: left out when playing; click its strip to keep it, Finish cuts it".to_string(),
                         Some(_) => "Suggested cut added (open: nothing is cut until its flag is closed)".to_string(),

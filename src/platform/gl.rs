@@ -498,7 +498,7 @@ mod tests {
     #[test]
     fn dx_interop_rejects_wgl_stub_pointers() {
         // 0/1/2/3/-1 are the documented "missing" window for wglGetProcAddress.
-        let stubs = |_: &str| -> *const c_void { 1 as *const c_void };
+        let stubs = |_: &str| -> *const c_void { std::ptr::dangling::<c_void>() };
         assert!(!dx_interop_entry_points(&stubs));
     }
 }

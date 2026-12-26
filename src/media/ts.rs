@@ -274,11 +274,12 @@ impl TsDemuxer {
             if !pusi || pl.is_empty() {
                 continue;
             }
-            let sec = &pl[1 + pl[0] as usize..];
+            // (A pointer past the packet: damaged, skipped.)
+            let Some(sec) = pl.get(1 + pl[0] as usize..) else { continue };
             if pid == 0 && pmt_pid.is_none() && sec.len() >= 12 && sec[0] == 0 {
                 let len = ((((sec[1] & 0x0F) as usize) << 8) | sec[2] as usize).min(sec.len() - 3);
                 let mut i = 8;
-                while i + 4 <= 3 + len - 4 {
+                while i + 8 <= 3 + len {
                     let prog = ((sec[i] as u16) << 8) | sec[i + 1] as u16;
                     if prog != 0 {
                         pmt_pid = Some((((sec[i + 2] & 0x1F) as u16) << 8) | sec[i + 3] as u16);
@@ -290,7 +291,7 @@ impl TsDemuxer {
                 let len = ((((sec[1] & 0x0F) as usize) << 8) | sec[2] as usize).min(sec.len() - 3);
                 let pil = ((((sec[10] & 0x0F) as usize) << 8) | sec[11] as usize).min(len);
                 let mut i = 12 + pil;
-                while i + 5 <= 3 + len - 4 {
+                while i + 9 <= 3 + len {
                     let st = sec[i];
                     let epid = (((sec[i + 1] & 0x1F) as u16) << 8) | sec[i + 2] as u16;
                     let il = (((sec[i + 3] & 0x0F) as usize) << 8) | sec[i + 4] as usize;
@@ -404,8 +405,8 @@ impl TsDemuxer {
                         if let (Some(vps), Some(sps), Some(pps)) = (find(32), find(33), find(34)) {
                             if let Some(h) = hvcc(vps, sps, pps) {
                                 if let Ok(sp) = super::hevc::parse_sps(&super::hevc::rbsp(&sps[2..])) {
-                                    s.width = sp.width - sp.crop[0] - sp.crop[1];
-                                    s.height = sp.height - sp.crop[2] - sp.crop[3];
+                                    s.width = sp.width.saturating_sub(sp.crop[0]).saturating_sub(sp.crop[1]);
+                                    s.height = sp.height.saturating_sub(sp.crop[2]).saturating_sub(sp.crop[3]);
                                 }
                                 s.extradata = h;
                                 done[i] = true;
@@ -680,6 +681,23 @@ mod tests {
         // 3 channels stored as 4, 24-bit: the fourth (padding) is dropped, the low byte cut.
         let d = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0xEE, 0xEE, 0xEE];
         assert_eq!(super::lpcm_to_s16(&d, 3, 24), vec![2, 1, 5, 4, 8, 7]);
+    }
+
+    /// Damaged tables (a pointer past the packet, a length of nothing) are
+    /// passed over; the file is refused, not a fault.
+    #[test]
+    fn damaged_tables_are_refused() {
+        let dir = std::env::temp_dir().join(format!("tiephoid-ts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (k, head) in [[255u8, 0, 0xB0, 13], [0, 0, 0xB0, 0], [0, 0, 0xBF, 0xFF]].iter().enumerate() {
+            let mut packet = [0xFFu8; 188];
+            packet[..4].copy_from_slice(&[0x47, 0x40, 0, 0x10]);
+            packet[4..8].copy_from_slice(head);
+            let p = dir.join(format!("{k}.ts"));
+            std::fs::write(&p, packet.repeat(8)).unwrap();
+            assert!(crate::media::open(&p).is_err(), "{k}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A .m2ts with LPCM sound: TIEPHOID_LPCM_FILE=<file> and TIEPHOID_LPCM_REF=<the same

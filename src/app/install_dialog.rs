@@ -88,6 +88,7 @@ pub enum InstallUi {
     Minimize,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum Page {
     Welcome,
     /// Tiephoid is installed: keep it as it is (update / repair in place) or

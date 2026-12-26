@@ -257,8 +257,8 @@ mod tests {
     #[test]
     fn vad_trims_leading_silence() {
         let mut pcm = vec![0f32; RATE / 2]; // 0.5 s silence
-        pcm.extend(std::iter::repeat(0.5).take(RATE)); // 1 s tone
-        pcm.extend(std::iter::repeat(0.0).take(RATE / 2));
+        pcm.extend(std::iter::repeat_n(0.5, RATE)); // 1 s tone
+        pcm.extend(std::iter::repeat_n(0.0, RATE / 2));
         std::env::remove_var("TIEPHOID_STT_VAD");
         assert_eq!(vad_trim(&pcm).len(), pcm.len(), "default off");
         std::env::set_var("TIEPHOID_STT_VAD", "1");

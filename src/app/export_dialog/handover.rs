@@ -84,6 +84,7 @@ pub(super) const SITES: [Site; 4] = [
 ];
 
 /// A field's value.
+#[allow(clippy::large_enum_variant)]
 pub(super) enum Val {
     Pick(usize),
     Tick(bool),

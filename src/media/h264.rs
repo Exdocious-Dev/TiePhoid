@@ -4386,6 +4386,7 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
             }
         }
         MbKind::I16x16 => {
+            inside(px, py, mb.i16_mode == 1, mb.i16_mode == 0, mb.i16_mode > 2)?;
             pred16(&mut pic.y[yo..], ys, px, py, mb.i16_mode, has_l, has_t, has_tl);
             let mut dc = [0i32; 16];
             let c = &mb.luma_dc;
@@ -4496,6 +4497,7 @@ fn reconstruct_mb(pic: &mut Pic, sl: &Slice, addr: usize, mb: &MbData) -> HResul
         let qpc = chroma_qp(mb.qp, pic.cqo[pl]) + 6 * bd_shift();
         let dst = if pl == 0 { &mut pic.u[co..] } else { &mut pic.v[co..] };
         if mb.kind != MbKind::Inter {
+            inside(cx, cy, mb.chroma_pred == 1, mb.chroma_pred == 2, mb.chroma_pred > 2)?;
             pred_chroma(dst, cs, cx, cy, mb.chroma_pred, cmh, has_l_c, has_t, has_tl);
         }
         let c = &mb.chroma_dc[pl];
@@ -5207,6 +5209,15 @@ fn pred_nxn(dst: &mut [Px], stride: usize, x: usize, y: usize, n: usize, mode: u
     }
 }
 
+/// Intra prediction from the left, from above, or both: refused where there is
+/// no picture on that side (only a damaged stream asks for it).
+fn inside(x: usize, y: usize, left: bool, top: bool, both: bool) -> HResult<()> {
+    if (x == 0 && (left || both)) || (y == 0 && (top || both)) {
+        return Err("H.264: a block predicted from outside the picture (damaged?)".into());
+    }
+    Ok(())
+}
+
 fn pred16(dst: &mut [Px], stride: usize, x: usize, y: usize, mode: u8, has_l: bool, has_t: bool, has_tl: bool) {
     let mx = maxv();
     let t = |i: usize| dst[(y - 1) * stride + x + i] as i32;
@@ -5844,10 +5855,19 @@ mod tests {
         bits.push(false); // crop
         bits.push(false); // vui
         bits.push(true); // trailing
-        while bits.len() % 8 != 0 {
+        while !bits.len().is_multiple_of(8) {
             bits.push(false);
         }
         bits.chunks(8).map(|c| c.iter().fold(0u8, |a, &b| a << 1 | b as u8)).collect()
+    }
+
+    /// Prediction from beyond the picture's left or top edge is refused.
+    #[test]
+    fn prediction_from_outside_is_refused() {
+        assert!(inside(0, 0, false, false, false).is_ok());
+        assert!(inside(0, 16, false, true, false).is_ok() && inside(16, 0, true, false, false).is_ok() && inside(16, 16, false, false, true).is_ok());
+        assert!(inside(0, 16, true, false, false).is_err() && inside(16, 0, false, true, false).is_err());
+        assert!(inside(0, 16, false, false, true).is_err() && inside(16, 0, false, false, true).is_err());
     }
 
     /// Sizes and counts in a damaged sequence header are refused before they

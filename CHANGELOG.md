@@ -12,6 +12,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 
 ## [1.0.1]
 
+- **Fixed:** damaged H.264 and MPEG-TS (.ts, .m2ts) files no longer set off a fault inside Tiephoid: what is damaged is refused.
 - **Fixed:** a job in the background (tracking, stabilizing, syncing, reframing, scene cuts, loudness, quiet times, colour match, transcribing) that stops on a fault now says so and can be started again; the editor used to wait for it until it was closed.
 - **Changed:** the Export window plays the video as it will be written (without sound), and has two halves: Social uploading and Exporting. File name and folder come first.
 - **Added:** Social uploading in the Export window has a page for YouTube, TikTok, Instagram and Facebook: pick a platform with its button (the buttons then move to a strip at the side), and fill in its shape, title, description and tags. One button makes the video in each shape the ticked platforms need, and a post file beside it with everything to paste on each platform; buttons then open each platform's upload page.
