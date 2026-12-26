@@ -5,13 +5,10 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 Version numbers read **major.feature.fix**: the first steps for a major change, the second for new features and
 content, the third for fixes to what is already out (1.1.0 is a feature version, 1.1.1 would fix it).
 
-## [Unreleased]
+## [1.0.1]
 
 - **Added:** Whisper speech models for transcription: the speech model list in the Transcript panel offers each language with the sizes it can use (Tiny to Large and Turbo), downloaded only when picked and checked before use, or a ggml file already on the PC. They run on Tiephoid's own engine, on the graphics card where it can (Windows, OpenGL 4.3), else on the processor.
 - **Added:** the Whisper models' licences in the model list and in Help > About > Licence.
-
-## [1.0.1]
-
 - **Fixed:** damaged H.264 and MPEG-TS (.ts, .m2ts) files no longer set off a fault inside Tiephoid: what is damaged is refused.
 - **Fixed:** a job in the background (tracking, stabilizing, syncing, reframing, scene cuts, loudness, quiet times, colour match, transcribing) that stops on a fault now says so and can be started again; the editor used to wait for it until it was closed.
 - **Changed:** the Export window plays the video as it will be written (without sound), and has two halves: Social uploading and Exporting. File name and folder come first.

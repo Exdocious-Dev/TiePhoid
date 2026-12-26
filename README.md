@@ -55,7 +55,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
    - **Windows:** [`tiephoid.exe`](https://tiephoid.com/download/windows).
    - **Linux:** [`tiephoid-<version>-linux-x86_64.tar.gz`](https://tiephoid.com/download/linux), then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
 2. **Optional — install:** *Help > About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
-3. **Optional — captions from speech:** an early extra that needs a separately downloaded voice model; none comes with the program, and none is out yet. Models will be listed at [tiephoid.com/downloads](https://tiephoid.com/downloads/#voice-models): put one in `%APPDATA%\Tiephoid\models` (Linux: `~/.config/tiephoid/models`) or beside the program. Everything else works without it.
+3. **Optional — captions from speech:** an extra that needs a speech model; none comes with the program. In the Transcript panel pick your language and a Whisper size, and Tiephoid downloads it, checks it and keeps it on your PC; or use a ggml Whisper file you already have. Everything else works without it.
 4. **Stuck?** Every **?** in the editor opens a short how-to with examples. Found a problem, or have an idea? See [Problems and ideas](#problems-and-ideas).
 
 **Where things live**
@@ -97,7 +97,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 ### Titles, captions, review, export
 - Title designer (layers, keyframes, shadows, presets)  
 - Captions typed or imported (`.srt` / `.vtt`), shown on the preview (**CC**) · censor  
-- Optional and early: captions from speech, cut fillers and edit by text, with a separately downloaded voice model  
+- Optional: captions from speech, cut fillers and edit by text, with a speech model you pick and download in the Transcript panel  
 - Your own title categories · Quiet times profiles you name and keep  
 - Quiet times · cut areas · highlights · Finish · chapters for YouTube (a paste-ready CHAPTERS: list beside each export)  
 - Export MP4 (H.264 / HEVC / AV1) · own AAC + MP4 writer · platform presets · background queue  
@@ -284,7 +284,7 @@ We applied to [SignPath Foundation](https://signpath.org), which signs open sour
 
 The downloads are built by GitHub Actions from the source code in this repository ([release.yml](.github/workflows/release.yml)), and each release is published by hand. Changes from anyone else are reviewed before they go in.
 
-**Privacy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Tiephoid has no accounts of its own, no telemetry and no update checks; its buttons that open a web page use your own browser, and shared Offices only use the folder or shared drive you choose.
+**Privacy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Tiephoid has no accounts of its own, no telemetry and no update checks. It goes online itself only when you choose to download a Whisper speech model (from huggingface.co, which sees your internet address as any website does); your media and what is said in it are never sent. Its buttons that open a web page use your own browser, and shared Offices only use the folder or shared drive you choose.
 
 ---
 
