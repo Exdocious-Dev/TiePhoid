@@ -11,7 +11,9 @@
 //! sizes). Their licence texts are in `assets/licenses/` and shown in the app.
 
 use crate::media::speech::Word;
-use crate::media::whisper::{self, Engine};
+use crate::media::whisper;
+#[cfg(windows)]
+use crate::media::whisper::Engine;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;

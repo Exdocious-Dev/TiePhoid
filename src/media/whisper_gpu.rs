@@ -822,7 +822,7 @@ impl<'a> Gpu<'a> {
     pub fn new(m: &'a Model) -> Result<Gpu<'a>, String> {
         // (Every Whisper model has heads of 64.)
         let dh = m.d / m.heads;
-        if m.d % m.heads != 0 || dh % 4 != 0 || dh > 64 {
+        if !m.d.is_multiple_of(m.heads) || !dh.is_multiple_of(4) || dh > 64 {
             return Err("this model's shape is only read on the processor".into());
         }
         Self::with(m, true, true).or_else(|_| Self::with(m, false, false))
@@ -850,7 +850,7 @@ impl<'a> Gpu<'a> {
         let p_att1 = gl.program(&plain(ATT1), &["nk", "d", "dh", "wOff", "scale"])?;
         let p_mean = gl.program(&plain(MEANROWS), &["n", "slots", "rOff"])?;
         let p_mark = gl.program(&plain(MARK), &["at", "tag"])?;
-        let lanes = if unpack && lane && m.d % 64 == 0 && m.d / m.heads == 64 { Lanes::find(&gl, &p_matmul16) } else { None };
+        let lanes = if unpack && lane && m.d.is_multiple_of(64) && m.d / m.heads == 64 { Lanes::find(&gl, &p_matmul16) } else { None };
         let mut flat: Vec<f32> = Vec::new();
         let mut put = |v: &[f32]| -> i32 {
             let at = flat.len() as i32;
@@ -863,8 +863,8 @@ impl<'a> Gpu<'a> {
             let buf = gl.buffer_local(words.len());
             gl.upload(&buf, 0, &words);
             let mut g = GMat { buf, form: Form::Stored, kind: mt.kind.code(), row_bytes: mt.row_bytes() as i32, rows: mt.rows, cols: mt.cols };
-            if unpack && mt.cols % 4 == 0 {
-                let turn = many && mt.rows % 64 == 0 && lanes.as_ref().is_some_and(|l| mt.cols % l.lanes == 0);
+            if unpack && mt.cols.is_multiple_of(4) {
+                let turn = many && mt.rows.is_multiple_of(64) && lanes.as_ref().is_some_and(|l| mt.cols.is_multiple_of(l.lanes));
                 // (16 bit rows are stored just as the shaders want them.)
                 if g.kind != 1 || turn {
                     let n = mt.rows * mt.cols / 2;
@@ -1089,7 +1089,7 @@ impl Engine for Gpu<'_> {
             self.gl.run(&self.p_mark, &[&rb.buf], &[("at", m.n_vocab as i32)], &[("tag", self.steps as f32)], (1, 1, 1));
             let mut raw = vec![0u8; (m.n_vocab + 1) * 4];
             self.gl.read_mapped(rb, &mut raw);
-            let mut vals = raw.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+            let mut vals = raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
             for (o, v) in out.iter_mut().zip(&mut vals) {
                 *o = v;
             }

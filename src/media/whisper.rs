@@ -133,18 +133,18 @@ impl Mat {
 pub fn dequant(kind: Kind, src: &[u8], out: &mut [f32]) {
     match kind {
         Kind::F32 => {
-            for (o, c) in out.iter_mut().zip(src.chunks_exact(4)) {
+            for (o, c) in out.iter_mut().zip(src.as_chunks::<4>().0) {
                 *o = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
             }
         }
         Kind::F16 => {
-            for (o, c) in out.iter_mut().zip(src.chunks_exact(2)) {
+            for (o, c) in out.iter_mut().zip(src.as_chunks::<2>().0) {
                 *o = h2f(c);
             }
         }
         Kind::Q4_0 | Kind::Q4_1 => {
             let bb = if kind == Kind::Q4_0 { 18 } else { 20 };
-            for (o, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(bb)) {
+            for (o, b) in out.as_chunks_mut::<32>().0.iter_mut().zip(src.chunks_exact(bb)) {
                 let d = h2f(&b[0..2]);
                 let (m, qs, off) = if kind == Kind::Q4_0 { (0.0, &b[2..18], -8.0) } else { (h2f(&b[2..4]), &b[4..20], 0.0) };
                 for j in 0..16 {
@@ -155,7 +155,7 @@ pub fn dequant(kind: Kind, src: &[u8], out: &mut [f32]) {
         }
         Kind::Q5_0 | Kind::Q5_1 => {
             let bb = if kind == Kind::Q5_0 { 22 } else { 24 };
-            for (o, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(bb)) {
+            for (o, b) in out.as_chunks_mut::<32>().0.iter_mut().zip(src.chunks_exact(bb)) {
                 let d = h2f(&b[0..2]);
                 let (m, at, off) = if kind == Kind::Q5_0 { (0.0, 2, -16.0) } else { (h2f(&b[2..4]), 4, 0.0) };
                 let qh = u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
@@ -169,7 +169,7 @@ pub fn dequant(kind: Kind, src: &[u8], out: &mut [f32]) {
             }
         }
         Kind::Q8_0 => {
-            for (o, b) in out.chunks_exact_mut(32).zip(src.chunks_exact(34)) {
+            for (o, b) in out.as_chunks_mut::<32>().0.iter_mut().zip(src.as_chunks::<34>().0) {
                 let d = h2f(&b[0..2]);
                 for j in 0..32 {
                     o[j] = b[2 + j] as i8 as f32 * d;
@@ -342,7 +342,7 @@ impl Model {
         if fm != n_mels || ff != NFFT / 2 + 1 {
             return Err("the model's mel filters are not the expected size".into());
         }
-        let filters: Vec<f32> = r.bytes(fm * ff * 4)?.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let filters: Vec<f32> = r.bytes(fm * ff * 4)?.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
         let nw = r.i32()?.max(0) as usize;
         let mut vocab = Vec::with_capacity(nw.min(1 << 17));
         for _ in 0..nw {
@@ -686,7 +686,7 @@ fn attention(q: &[f32], nq: usize, k: &[f32], v: &[f32], nk: usize, d: usize, he
 /// silence are added at the end so the last window is whole.
 pub fn log_mel(model: &Model, pcm: &[f32]) -> (Vec<f32>, usize) {
     let mut a = pcm.to_vec();
-    a.extend(std::iter::repeat(0.0).take(30 * RATE));
+    a.extend(std::iter::repeat_n(0.0, 30 * RATE));
     // Centred frames: the sound reflected 200 samples at each end.
     let pad = NFFT / 2;
     let n = a.len();
@@ -1620,12 +1620,12 @@ mod tests {
         // and value 16 (bit 0 and bit 16 of qh): 3 + 16 - 16 = 3, else 3 - 16.
         let mut b = vec![0x00, 0x3c];
         b.extend(1u32.to_le_bytes().iter().zip((1u32 << 16).to_le_bytes()).map(|(a, c)| a | c));
-        b.extend(std::iter::repeat(0x33).take(16));
+        b.extend(std::iter::repeat_n(0x33, 16));
         dequant(Kind::Q5_0, &b, &mut o);
         assert_eq!((o[0], o[1], o[16], o[17]), (3.0, -13.0, 3.0, -13.0));
         // q4_0: scale 2, nibbles 9 (low) and 7 (high): (9 - 8) * 2, (7 - 8) * 2.
         let mut b = vec![0x00, 0x40];
-        b.extend(std::iter::repeat(0x79).take(16));
+        b.extend(std::iter::repeat_n(0x79, 16));
         dequant(Kind::Q4_0, &b, &mut o);
         assert_eq!((o[0], o[16]), (2.0, -2.0));
     }
