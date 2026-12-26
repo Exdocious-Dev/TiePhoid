@@ -20,7 +20,7 @@ impl Tiephoid {
     /// Shows panel `p`; with "Panels follow their work" on, the timeline lane
     /// that goes with it turns on and a panel that works on the picture opens
     /// beside the Timeline Preview rather than over it.
-    fn show_panel(&mut self, p: PanelId) {
+    pub(super) fn show_panel(&mut self, p: PanelId) {
         if !self.prefs.smart_panels {
             self.dock.show(p);
             return;
@@ -791,7 +791,7 @@ impl Tiephoid {
             }
             Action::CutFillers => {
                 let ed = &mut self.editor;
-                if ed.words.is_empty() && ed.captions.is_empty() && super::captions::model_path().is_none() {
+                if ed.words.is_empty() && ed.captions.is_empty() && !super::captions::can_hear() {
                     self.ask_for_voice_model();
                 } else {
                     self.status = ed.cut_fillers_msg();
@@ -802,7 +802,7 @@ impl Tiephoid {
                 if let Some(j) = &ed.speech {
                     j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.status = "Stopping the transcription".into();
-                } else if super::captions::model_path().is_none() && super::whisper_models::parse(&super::voice_fit::pick()).is_none() {
+                } else if !super::captions::can_hear() {
                     self.ask_for_voice_model();
                 } else {
                     self.status = match ed.start_speech() {

@@ -24,20 +24,21 @@ Bigger pieces for after 1.0. They take time and care, and will come step by step
 
 - **Blender for assets**: making titles, backgrounds, lower thirds and other assets in Blender, created and changed
   on the fly from inside Tiephoid and placed straight on the timeline.
-- **Speech, an optional extra**: captions from speech is early and gets better over time. Each step starts with the
-  data: base models made from well-recorded, accurately transcribed public speech with an open licence, then improved
-  with lines you have checked and confirmed yourself. A new model comes out only when it is clearly better on a fixed
-  test set. One language at a time, each a separate download. Everything stays on your PC unless you choose to share.
+- **Better captions from speech**: faster on the processor and on Linux. Tiephoid's own speech models may follow, one
+  language at a time, made from public speech with an open licence and only when they are clearly good enough. Speech
+  models stay optional, and everything is heard on your own PC.
 - **AI features, privacy first**: help with editing later on. Tiephoid is open source, so this has to be designed
   with care: your media, voices and keys stay yours, nothing leaves your PC unless you choose it, and no
   personal data is ever collected.
 
 ## Done
 
+- **Captions from speech, and ready to post** (v1.0.1): Whisper speech models picked in the Transcript panel and run by
+  Tiephoid's own engine, a post document for YouTube, TikTok, Instagram and Facebook, everything dragged to the timeline
+  showing where it will land, and tools that go back to Select.
 - **Version 1.0, the first stable release**: the common tools on the timeline bar beside the time, keys on the left
   hand (Q W E R T / A S D F G H / 1 2 3 4), a flat look, a how-to behind every **?**, clear red close boxes, every
   video's audio tracks set as it comes in, and a Linux download.
-
 - **Workspaces and smoother tracking** (v0.4.0): a workspace for each kind of work, fields in sections, a tracking
   range with a scrubber that keeps to it, framings that glide in and out, and the export format picked for each PC.
 - **Ready for Shorts, Reels and TikTok** (v0.3.0): captions and titles in a vertical export stay clear of what the apps

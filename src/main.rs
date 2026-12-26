@@ -1176,7 +1176,7 @@ fn build_lm(args: &[String]) -> i32 {
 fn eval_speech(args: &[String]) -> i32 {
     use media::speech::*;
     let (Some(m), Some(l)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: tiephoid --eval-speech <model.tiem> <words.tielm> <archive | list>... [--alpha 0.6] [--beta 1.5] [--out <wer-gate.txt>]\nVoice models (.tiem) are separate downloads: {}", app::VOICE_MODELS_URL);
+        eprintln!("usage: tiephoid --eval-speech <model.tiem> <words.tielm> <archive | list>... [--alpha 0.6] [--beta 1.5] [--out <wer-gate.txt>]\nA .tiem file is one of Tiephoid's own speech models. Whisper models are for the program (Transcript panel).");
         return 2;
     };
     let mut archives = Vec::new();
@@ -1612,7 +1612,7 @@ fn transcribe(args: &[String]) -> i32 {
         }
     }
     let (Some(m), Some(a)) = (paths.first(), paths.get(1)) else {
-        eprintln!("usage: tiephoid --transcribe <model.tiem> <audio or video file> [audio stream] [--words words.tielm] [--out words.txt]\nVoice models (.tiem) are separate downloads: {}", app::VOICE_MODELS_URL);
+        eprintln!("usage: tiephoid --transcribe <model.tiem> <audio or video file> [audio stream] [--words words.tielm] [--out words.txt]\nA .tiem file is one of Tiephoid's own speech models. Whisper models are for the program (Transcript panel).");
         return 2;
     };
     let model = match Model::load(std::path::Path::new(m)) {

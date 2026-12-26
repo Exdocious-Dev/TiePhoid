@@ -7,73 +7,60 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 
 ## [1.0.1]
 
-- **Added:** Whisper speech models for transcription: the speech model list in the Transcript panel offers each language with the sizes it can use (Tiny to Large and Turbo), downloaded only when picked and checked before use, or a ggml file already on the PC. They run on Tiephoid's own engine, on the graphics card where it can (Windows, OpenGL 4.3), else on the processor.
-- **Added:** the Whisper models' licences in the model list and in Help > About > Licence.
-- **Fixed:** damaged H.264 and MPEG-TS (.ts, .m2ts) files no longer set off a fault inside Tiephoid: what is damaged is refused.
-- **Fixed:** a job in the background (tracking, stabilizing, syncing, reframing, scene cuts, loudness, quiet times, colour match, transcribing) that stops on a fault now says so and can be started again; the editor used to wait for it until it was closed.
-- **Changed:** the Export window plays the video as it will be written (without sound), and has two halves: Social uploading and Exporting. File name and folder come first.
-- **Added:** Social uploading in the Export window has a page for YouTube, TikTok, Instagram and Facebook: pick a platform with its button (the buttons then move to a strip at the side), and fill in its shape, title, description and tags. One button makes the video in each shape the ticked platforms need, and a post file beside it with everything to paste on each platform; buttons then open each platform's upload page.
-- **Added:** Preferences > Socials: your own descriptions (as many as you like, each offered on every platform), and named lists of social and contribution links (Socials_YT, Support...), all of a list's links going where its code is (a different mix is another list). A description uses a list by its code, {Socials_YT}, and also {Title}, {Chapters}, {S#E#} and the other office codes; {Socials} and {Contributions} bring every list of that kind. Insert code (in Preferences and in the Export window) puts a list or code in where the caret is.
-- **Added:** Social uploading makes several videos at once: the main video (whole, or In to Out) and each Social on the timeline ticked under Videos, each a vertical Short with its own title. Files are named after the main video, a Short with its Social's name added ("All Cobble Finite E3 Bonk").
-- **Added:** each platform's own settings are set in the Export window (YouTube: visibility, schedule, audience, altered content, category, playlist, comments; TikTok: who can watch, comments, Duet, Stitch, disclosure, AI label; Instagram and Facebook likewise) and written into the post file, which has a part for every video on every platform.
-- **Added:** the Export window's post page picks which description to use, fills it from Preferences (lists, chapters, office codes of the episode), has a tick for each link of the lists it uses, and a Refresh button that fills it again after a change.
-- **Planned:** uploading straight from the Export window, in a later version. Until then the post document has everything to post by hand.
-- **Changed:** a tool goes back to Select after doing its job with the mouse (a cut, a marker, an area...); hold Alt while using it to keep it in hand. Preferences > Timeline > After using a tool turns this round (tools stay, Alt goes back). Crop stays in hand.
-- **Added:** a tool's key pressed twice does its job at the playhead and goes back to Select (S S splits, D D keys, G G a marker, Shift+G Shift+G a chapter, H H a highlight, R R a speed zone).
-- **Added:** Preferences > Keyboard lists each tool with two keys side by side: one picks the tool, the other does its job at once at the playhead (R for the Razor and S to split, if you like). "A tool's key again" can be set to Nothing for people who use the second keys.
-- **Added:** Shift variants of two tools, shown orange and kept until another tool or Select: Shift+A (or Shift+click its button) is Suggest cut, the Cut area tool that suggests; Shift+G is Chapter, the Marker tool whose clicks make chapters (each opens its name box).
-- **Changed:** Shift+M no longer adds a marker (G twice does). Key names in Preferences > Keyboard are shorter so none is cut off.
-- **Changed:** the Crop tool's box and handles show over the panels round the Timeline Preview and can be taken hold of there; a drag carries on wherever the mouse goes, and part of the box always stays over the picture so it can be grabbed again.
-- **Changed:** Ctrl + / Ctrl - only make the interface bigger where the window holds all of it (else the status line says what window it needs); a window made too small for the scale draws at the one that fits.
-- **Changed:** Preferences is half the window each way, whatever the interface scale (more only where its pages need it, never past the window), and nothing behind it is dimmed. Apply saves and stays open, OK saves and closes, both saying how many settings changed; Cancel, Esc and its x put back the settings as they were when it opened, even after Apply.
-- **Added:** the Crop tool snaps the picture's box to the preview's edges and middle when moving, sizing and cropping, with a line showing where (Shift: free).
-- **Changed:** sizing or cropping with the Crop tool carries on when the mouse reaches the edge of the screen.
-- **Changed:** a box snapped to an edge or corner sizes about it with the Crop tool, so it stays there; past the middle a corner no longer makes it grow again.
-- **Fixed:** the lists in Subject / tracking's settings could not be picked from while the settings were out over the picture.
-- **Changed:** a new transcript line (+) never goes on top of a line of the same voice: inside one, it starts where that ends, and the playhead moves to its end, ready for the next. A line whose speaker is changed to one it sits on moves to just after that line once it is typed (other speakers may overlap).
-- **Changed:** the Mixer has Master on the left, always in view, with the channels beside it in narrower, rounded strips; when they don't fit they scroll behind the Master.
-- **Changed:** Mixer strips restyled (grey rounded strips, tinted heads, rounded fader slots and meters); the scale has more marks below 0 dB and -∞ at the bottom.
-- **Added:** right-click the Master fader to go back to the playback level set in Preferences (80% unless changed).
-- **Fixed:** the Caption style close-up shows the whole caption, larger, in a rounded box (the ends of lines were cut off).
-- **Changed:** the platform buttons in Export use the program's button look, with the platform's colour on a small icon badge.
-- **Added:** the post document as a PDF (Preferences > Export: PDF, text or both; A4 or Letter; a contents page): a contents page and bookmarks to each platform's part, links to each upload page, and a copy box for each title, description, tags and file path (click in it, Ctrl+A, Ctrl+C).
-- **Changed:** while Social uploading makes the videos, each platform's words and settings can still be changed; the post document is written when the videos are done, and Update the post document writes later changes in.
-- **Added:** TikTok, Instagram and Facebook length rules checked on their pages and in the post document (as YouTube's were), from the edited length of the main video and each Social.
-- **Added:** with several sound tracks, each gets its own subtitle file ("Trip.English.srt") with the lines of the speakers whose channels are in it (and lines without a speaker); Burned picks whose captions are drawn into the picture.
-- **Changed:** the post document is named for the project (in an office: its export name, with season / episode and office), not the first platform's title; it lists YouTube's chapters (or what to add, or why the chapter markers give none), and has a link that opens the folder with the videos.
-- **Added:** a Codes hover lists every { } code and what it gives; {Date}, {Year} ... {Time} also work outside an office.
-- **Added:** Social uploading opens a window before making the videos when something is wrong for the platforms picked: what must be put right first, or what is worth a look (go back, or make them anyway).
-- **Changed:** the chapter note says which chapters break YouTube's rules ("test 2" is only 4 s after "test 1"); the Chapter tool goes back to Select after one chapter, and its name box no longer closes on the click that made it.
-- **Changed:** the description box holds the description with its codes ({Socials}, {Chapters}...); under it, "How it will show" shows each code's name with what it fills in, ghosted (or why it is empty).
-- **Changed:** chapters go in a description only where {Chapters} is. When the timeline has chapters YouTube won't take, or the description has no {Chapters}, a window says so before making or exporting the videos (the red count under the description is gone).
-- **Added:** every multi-line text box scrolls with the mouse wheel and has a scrollbar when its text is longer than the box.
-- **Added:** Show the folder when an export is done; the post document also has the folder's path in a copy box (a web browser opens the folder link as a tab).
-- **Changed:** Preferences > Export > Save to: the Videos folder or your own folder (the last one picked with Change...); next to the first clip and the last used folder are gone, and office exports no longer change where other exports go.
-- **Changed:** posting is by hand with the post document; uploading straight from Tiephoid is set aside (the platforms restrict it, and doing it safely needs servers with security checks).
-- **Fixed:** the Mixer's level marks were missing; the Master fader now shows its playback level in percent (80% sits at 80%).
-- **Fixed:** in the Title designer, words placed left and right on one line no longer overlap: the title widens so they sit side by side with a space between.
-- **Added:** the Title designer's text box wraps long lines and numbers each line (a line that goes on below has no number).
-- **Fixed:** Tiephoid closed when a subtitle on top of another of the same voice (several added at one place) was dragged; one over another no longer holds it, so it can be dragged off.
-- **Added:** Ctrl+V pastes from the system clipboard into the text box with the caret (one line in a one-line box, spaces at the ends taken off), and Ctrl+C / Ctrl+X copy and cut its selection to it (never a hidden pass phrase).
-- **Added:** Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) undo and redo in every text box, while it has the caret: each word typed is a step, and so is a paste, a cut or a deletion.
-- **Changed:** the pointer shows Suggest cut and Chapter with an orange ring, like their buttons.
-- **Changed:** Preferences is half the screen it is on, not half the main window.
-- **Added:** Subject / tracking's settings hide at the side so the picture has the room; the mouse at the strip there brings them out and they go when it leaves. Auto-hide at their top keeps them out.
-- **Added:** In and Out on the Media Preview (I and O while it is in use, an orange band on its bar); comma inserts that part at the timeline's playhead, full stop overwrites there (also in the Edit menu). In and Out on the timeline ruler drag by their edges.
-- **Changed:** the snap distance is twice what it was (16 px) and is picked from a list beside the magnet above the timeline (4 to 64 px), also in Preferences > Timeline.
-- **Changed:** Preferences no longer darkens the editor; Apply and OK show the settings changed and ask before saving (Back returns). Quiet times keeps Save as profile at the bottom, always in view. Offices can be picked with a folder browser.
-- **Changed:** working on the timeline brings the Timeline Preview in front of the Media Preview.
-- **Added:** Subject / tracking plays the timeline (Space, or its own play button) and keeps to its Range: a Social, an area, between two markers, or the clip.
+Captions from speech:
+
+- **Added:** Whisper speech models for transcription. The model list in the Transcript panel offers each language with the sizes it can use (Tiny to Large and Turbo); a model is downloaded only when picked and checked before use, or a ggml file already on the PC is used. They run on Tiephoid's own engine, on the graphics card where it can (Windows, OpenGL 4.3), else on the processor.
+- **Added:** the Whisper models' licences, in the model list and in Help > About > Licence.
+- **Added:** with several sound tracks, each gets its own subtitle file ("Trip.English.srt"); Burned picks whose captions are drawn into the picture.
+- **Changed:** a new transcript line (+) never goes on top of a line of the same voice: it starts where that ends. A line given to another speaker moves to after the line it sits on.
+- **Fixed:** the Caption style close-up shows the whole caption, larger (the ends of lines were cut off).
+- **Fixed:** Tiephoid closed when a subtitle on top of another of the same voice was dragged; it can now be dragged off.
+
+Export and posting:
+
+- **Changed:** the Export window plays the video as it will be written (without sound), with the file name and folder first and the progress bar at the bottom, always in view. It has two halves: Social uploading and Exporting.
+- **Added:** Social uploading has a page each for YouTube, TikTok, Instagram and Facebook: shape, title, description, tags and the platform's own settings. One button makes the videos (the main one and each Social ticked, as Shorts with their own titles) in each shape the platforms need, and a post document. Posting is by hand: buttons open each platform's upload page.
+- **Added:** the post document, as a PDF, text or both (Preferences > Export): a part for each video on each platform, with a copy box for each title, description, tags and file path, and links to the upload pages and the folder. Update the post document writes later changes in.
+- **Added:** Preferences > Socials keeps your own descriptions and named lists of links. A description uses them by code ({Socials_YT}, {Socials}, {Contributions}), and also {Title}, {Chapters}, {Date} and the office codes; Insert code puts one in, and "How it will show" under the box shows what each fills in.
+- **Added:** each platform's length and chapter rules are checked, and a window says what is wrong before the videos are made.
+- **Changed:** chapters go in a description only where {Chapters} is. The chapter note says which chapters break YouTube's rules.
+- **Changed:** Preferences > Export > Save to is the Videos folder or your own folder; the first clip's and the last used folder are gone. Show the folder is there when an export is done.
+- **Changed:** a hidden export keeps its whole window (Ctrl+E or the bar at the bottom brings it back), and closing Tiephoid while one runs asks first.
+
+Timeline and tools:
+
+- **Added:** anything dragged onto the timeline shows where it will land the whole time: each piece on its channel, new channels, what moves to make room, and when a locked channel is in the way.
+- **Changed:** a tool goes back to Select after doing its job with the mouse; hold Alt to keep it in hand. Preferences > Timeline > After using a tool turns this round. Crop stays in hand.
+- **Added:** a tool's key pressed twice does its job at the playhead (S S, D D, G G, Shift+G Shift+G, H H, R R). Preferences > Keyboard has two keys for each tool: one picks it, the other does its job at once.
+- **Added:** Shift+A is Suggest cut and Shift+G is Chapter, shown orange on their buttons and the pointer. Shift+M no longer adds a marker (G twice does).
+- **Added:** Preferences > Timeline > Hold a key to mark while playing (off at first): hold the Cut area, Highlight or Social key, and what plays until the release is marked.
+- **Added:** In and Out on the Media Preview (I and O while it is in use); comma inserts that part at the playhead, full stop overwrites there. In and Out on the timeline ruler drag by their edges.
+- **Changed:** the snap distance is twice what it was (16 px) and is picked from a list beside the magnet.
+- **Changed:** a new project starts with one video and one audio channel; files with more sounds make the others. Working on the timeline brings the Timeline Preview in front.
+- **Fixed:** a key held down no longer repeats its command; stepping, zooming, undo / redo and typing still carry on while held.
 - **Fixed:** while sound plays, Loop goes back to the start and +10 / -10 s jump as they should.
-- **Added:** anything dragged onto the timeline (media, library files, highlights, titles) shows where it will land the whole time: each piece on its channel, new channels, what moves to make room, and when a locked channel is in the way.
-- **Changed:** a new project starts with one video and one audio channel; importing files with more sounds makes the others.
+- **Fixed:** double-clicking a Social to rename it no longer plays it first.
+
+Picture, tracking, titles and sound:
+
+- **Added:** the Crop tool snaps to the preview's edges and middle, with a line showing where (Shift: free). Its handles show over the panels round the preview, a drag carries on past the edge of the screen, and a box snapped to an edge stays there while sized.
+- **Added:** Subject / tracking plays the timeline and keeps to its Range (a Social, an area, between two markers, or the clip). Its settings can hide at the side to give the picture the room.
+- **Fixed:** the lists in Subject / tracking's settings could not be picked from while the settings were out over the picture.
 - **Changed:** Effects has three fields: Video, Audio and Colour.
-- **Fixed:** a key held down no longer repeats its command (tools, split, highlight, play...): it works once a press. Stepping, zooming, undo / redo and typing still carry on while held.
-- **Added:** Preferences > Timeline > Hold a key to mark while playing (off at first): hold the Cut area, Highlight or Social key for a second or more and what plays from the press to the release is marked; Cut area suggests the cut.
-- **Changed:** the Export window's progress bar is at the bottom beside Hide and Cancel, always in view.
-- **Changed:** a hidden export keeps its whole window: Ctrl+E or the bar at the bottom brings it back. Closing Tiephoid while one runs asks first.
-- **Fixed:** with the playhead before the first picture of a video that starts late, the window kept redrawing for nothing.
-- **Fixed:** double-clicking a Social on the timeline to rename it no longer plays it first; one click still plays it.
+- **Added:** the Title designer's text box wraps long lines and numbers each line.
+- **Fixed:** in the Title designer, words placed left and right on one line no longer overlap.
+- **Changed:** the Mixer has Master on the left, always in view, with narrower, restyled strips that scroll beside it. Right-click the Master fader for the playback level set in Preferences.
+- **Fixed:** the Mixer's level marks were missing; the Master fader shows its playback level in percent.
+
+The rest:
+
+- **Added:** Ctrl+C / X / V use the system clipboard in text boxes (never a hidden pass phrase), Ctrl+Z / Ctrl+Y undo and redo there, and long boxes scroll with the mouse wheel.
+- **Changed:** Preferences is half the screen it is on and no longer darkens the editor. Apply and OK show what changed and ask before saving; Cancel puts back the settings as they were when it opened.
+- **Changed:** Ctrl + / Ctrl - only make the interface bigger where the window holds all of it.
+- **Changed:** offices can be picked with a folder browser, and Quiet times keeps Save as profile in view.
+- **Fixed:** a background job (tracking, stabilizing, syncing, reframing, scene cuts, loudness, quiet times, colour match, transcribing) that stops on a fault says so and can be started again.
+- **Fixed:** damaged H.264 and MPEG-TS (.ts, .m2ts) files are refused instead of setting off a fault inside Tiephoid.
+- **Fixed:** the window kept redrawing for nothing with the playhead before the first picture of a video that starts late.
 - **Fixed:** the preview quality button could be clicked through a dialog over it.
 
 ## [1.0.0]

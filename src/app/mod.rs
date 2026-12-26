@@ -3416,11 +3416,6 @@ pub fn support_page_html() -> String {
     format!("<!doctype html><html><head><meta charset=\"utf-8\"><title>Support Tiephoid</title><style>body{{font-family:sans-serif;max-width:720px;margin:40px auto;padding:0 16px;line-height:1.5;background:#101418;color:#e8ece8}}h1{{color:#5cff8a}}b{{color:#ffb050}}</style></head><body>{body}</body></html>")
 }
 
-/// Where voice models are downloaded (they never come with the program).
-pub const VOICE_MODELS_URL: &str = "https://tiephoid.com/downloads/#voice-models";
-/// The same, as written in messages.
-pub const VOICE_MODELS_SHOWN: &str = "tiephoid.com/downloads";
-
 impl Tiephoid {
     /// The Export window put away while it works.
     fn hide_export(&mut self) {
@@ -3438,15 +3433,6 @@ impl Tiephoid {
             self.export_dialog = Some(*d);
         }
     }
-}
-
-/// Opens a page of Tiephoid's website in the browser.
-fn open_page(url: &str) {
-    if cfg!(test) {
-        return; // (nothing opens on the desktop from a test)
-    }
-    let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
-    let _ = std::process::Command::new(prog).arg(url).spawn(); // a browser not opening leaves nothing to undo
 }
 
 /// Opens the support page: the website when there is one, else the page that

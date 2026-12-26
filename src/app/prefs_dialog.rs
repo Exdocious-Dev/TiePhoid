@@ -1468,7 +1468,7 @@ impl PrefsDialog {
         if list.is_empty() {
             let msg = match fit::model_in_use() {
                 Some(p) => format!("No models in the models folder yet. Until then: {}", p.display()),
-                None => format!("No voice model yet. Models are separate downloads ({}): put one in the models folder.", super::VOICE_MODELS_SHOWN),
+                None => "None here. Whisper models are picked and downloaded in the Transcript panel's model list.".to_string(),
             };
             ui.text_wrap(Rect::new(r.x, *y, tw, 2 * ui.m.text_h()), &msg, th.caution_text);
             *y += 2 * ui.m.text_h() + 10 * s;

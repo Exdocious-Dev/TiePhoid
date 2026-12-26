@@ -6,7 +6,7 @@
 
 One download. Nothing else to install. Every format read by Tiephoid’s own code.
 
-<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/release-v1.0-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Release v1.0"></a>
+<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.1-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Release v1.0.1"></a>
 <a href="https://tiephoid.com/downloads/"><img src="https://img.shields.io/badge/download-latest%20release-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Download the latest release"></a>
 <a href="#get-started"><img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-0969da?labelColor=24292f&logo=linux&logoColor=white" alt="Windows and Linux"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-f0962a?labelColor=24292f&logo=gnu&logoColor=white" alt="GPL-3.0 licence"></a>
@@ -44,7 +44,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 | **Reads what you shoot** | H.264 (incl. 10-bit and 4:2:2), HEVC, AV1, VP9, MKV/MP4/MOV, camcorder `.ts` / `.mts`, and common sound — decoded by Tiephoid itself, checked against official test streams. |
 | **Built for series work** | **Offices** keep episodes, media, sounds, backups and exports together. Shared drives: saves that merge instead of overwrite, who’s on which episode, work orders and notes. |
 | **Quick to a tight cut** | The common tools on the timeline bar with left-hand keys, Quiet times to find the silences, cut areas, speed ramps, and Finish when the cut list is ready. |
-| **Made for shorts too** | Subject tracking with Zoom / vertical 9:16 follow, reframe, compound clips, platform export presets (YouTube, Shorts / Reels / TikTok, Instagram, Podcast). |
+| **Made for shorts too** | Subject tracking with Zoom / vertical 9:16 follow, reframe, compound clips, platform export presets, and a post document with the words for YouTube, TikTok, Instagram and Facebook ready to paste. |
 | **Comfortable on any PC** | Neon Dark / Neon Light, the common tools right on the timeline bar, dockable panels split into sections, workspaces for each kind of work (editing, colour, subtitles, tracking, social clipping and more), proxies, OpenGL or CPU drawing. Every shortcut can be changed. |
 
 ---
@@ -55,7 +55,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
    - **Windows:** [`tiephoid.exe`](https://tiephoid.com/download/windows).
    - **Linux:** [`tiephoid-<version>-linux-x86_64.tar.gz`](https://tiephoid.com/download/linux), then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
 2. **Optional — install:** *Help > About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
-3. **Optional — captions from speech:** an extra that needs a speech model; none comes with the program. In the Transcript panel pick your language and a Whisper size, and Tiephoid downloads it, checks it and keeps it on your PC; or use a ggml Whisper file you already have. Everything else works without it.
+3. **Optional — captions from speech:** this needs a speech model, and none comes with the program. In the Transcript panel pick your language and a Whisper size: Tiephoid downloads it once, checks it and keeps it on your PC. A ggml Whisper file you already have works too.
 4. **Stuck?** Every **?** in the editor opens a short how-to with examples. Found a problem, or have an idea? See [Problems and ideas](#problems-and-ideas).
 
 **Where things live**
@@ -91,17 +91,17 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 
 ### Colour, effects, sound
 - Colour tab: levels, wheels, curve, qualifier, `.cube` LUTs, looks, Before  
-- Scopes · match colours · effects over part of a clip · 35 transitions + auto transitions per kind of cut  
+- Scopes · match colours · effects over part of a clip · 37 transitions + auto transitions per kind of cut  
 - Mixer (up to 128 channels) · volume zones · voice clean-up · music under voices · beat markers · LUFS  
 
 ### Titles, captions, review, export
 - Title designer (layers, keyframes, shadows, presets)  
 - Captions typed or imported (`.srt` / `.vtt`), shown on the preview (**CC**) · censor  
-- Optional: captions from speech, cut fillers and edit by text, with a speech model you pick and download in the Transcript panel  
+- Optional: captions from speech, cut fillers and edit by text, heard on your own PC with a Whisper speech model you pick and download in the Transcript panel  
 - Your own title categories · Quiet times profiles you name and keep  
 - Quiet times · cut areas · highlights · Finish · chapters for YouTube (a paste-ready CHAPTERS: list beside each export)  
 - Export MP4 (H.264 / HEVC / AV1) · own AAC + MP4 writer · platform presets · background queue  
-- The Export window plays the video as it will be written, and gets it ready for YouTube, TikTok, Instagram and Facebook: the video in each shape and a post document (PDF or text) with a link to each platform's upload page, each title, description and tags in a box to copy (your own text and links from Preferences > Socials) and each platform's rules checked. Posting is by hand: the platforms restrict posting from other programs, and doing it safely for you needs servers with security checks, so for now this is the simplest and safest way  
+- The Export window plays the video as it will be written, and gets it ready for YouTube, TikTok, Instagram and Facebook: the video in each shape and a post document (PDF or text) with a link to each platform's upload page, each title, description and tags in a box to copy (your own text and links from Preferences > Socials) and each platform's rules checked. You post by hand; Tiephoid does not upload  
 
 ### Look and feel
 - Neon Dark / Neon Light in a flat, quiet style · dockable panels in sections · **Workspaces** · usable at every window size  
@@ -159,16 +159,16 @@ Left hand on the keys, right hand on the mouse. Every shortcut is changeable in 
 | **E** | Social | Mark a stretch for Shorts / Reels / TikTok |
 | **R** | Speed | Speed ramp · **R R**: speed zone at the playhead |
 | **T** | Volume | Volume zone / level point |
-| **A** | Cut area | Flag a stretch to cut · **Ctrl**: suggest |
+| **A** | Cut area | Flag a stretch to cut · **Shift+A**: Suggest cut, which only suggests it |
 | **S** | Razor | Split at the pointer · **S S**: split at the playhead |
 | **D** | Keyframe | Picture keyframe · **D D**: at the playhead |
 | **F** | Crop / position | On the preview |
-| **G** | Marker | Click: marker · **Shift**+click: YouTube chapter · then **G**: marker at the playhead, **Shift+G**: chapter there (**Shift+G** picks the tool too) |
-| **H** | Highlight | Keep a stretch as a highlight |
+| **G** | Marker | Click: marker · **G G**: marker at the playhead · **Shift+G**: Chapter, each click a YouTube chapter (twice: at the playhead) |
+| **H** | Highlight | Keep a stretch as a highlight · **H H**: round the playhead |
 | **1** / **2** / **3** / **4** | Quiet times / Transcribe / Switch subject / Finish | |
 | **Esc** | | Back to Select |
 
-The common tools sit on the timeline bar beside the time; less used actions are in **View > Tools**. A tool stays in hand until **Esc** (or another tool). **Options > Preferences > Keyboard > Common key** turns a key (or a pen / macro-pad button) into a second Shift.
+The common tools sit on the timeline bar beside the time; less used actions are in **View > Tools**. A tool goes back to Select once it has done its job with the mouse; hold **Alt** to keep it in hand (**Preferences > Timeline > After using a tool** turns this round). Each tool can have a second key that does its job at the playhead at once. **Options > Preferences > Keyboard > Common key** turns a key (or a pen / macro-pad button) into a second Shift.
 
 | Do this | To |
 |---|---|
@@ -176,7 +176,8 @@ The common tools sit on the timeline bar beside the time; less used actions are 
 | Drag an edge | Trim · **Alt** ripple · **Ctrl** on a cut: roll |
 | **Del** / **Shift+Del** | Delete / ripple delete |
 | **Ctrl+C / X / V / D** | Copy / cut / paste / duplicate |
-| **I** / **O** | In / Out |
+| **I** / **O** | In / Out (on the Media Preview too) |
+| **,** / **.** | Insert / overwrite that part at the playhead |
 | **Ctrl+E** | Export |
 
 ---
@@ -200,7 +201,7 @@ tiephoid --av1-decode file.mkv NUL
 tiephoid --hw-decode file.mkv NUL
 tiephoid --loudness file.mkv 1
 tiephoid --export-test media out.mp4 10
-tiephoid --transcribe speech.tiem file     # the model brings its own word list
+tiephoid --transcribe speech.tiem file     # one of Tiephoid's own models, not Whisper
 ```
 
 | Switch | Does |
@@ -249,8 +250,6 @@ src/media/        containers + own decoders / encoders + speech
 ## Check it yourself
 
 You don't have to take anyone's word for what Tiephoid does. All of its source code is in this repository, with no outside packages to follow: read it, build it yourself, or run the repository through an AI or any audit tool you trust. The author has been auditing it this way throughout development, to keep it safe for everyone who uses it. Found something? Please [report it](https://tiephoid.com/report/) or [open an issue](https://github.com/Exdocious-Dev/TiePhoid/issues); security problems go [in private](SECURITY.md).
-
-Each release lists SHA-256 checksums (`SHA256SUMS.txt`), so you can check that a download is the file that was published: `certutil -hashfile tiephoid.exe SHA256` on Windows, `sha256sum -c SHA256SUMS.txt --ignore-missing` on Linux.
 
 ---
 

@@ -81,7 +81,7 @@ impl Tool {
     pub fn help(self) -> &'static str {
         match self {
             Tool::Select => "Select, move and trim clips\nDrag empty space to box-select\nCtrl adds to the selection · Alt+edge ripples",
-            Tool::Razor => "Split clip at mouse position (stays in hand)\nShift to ignore snapping\nDouble press: split at playhead, then Select",
+            Tool::Razor => "Split clip at mouse position\nShift to ignore snapping\nDouble press: split at playhead, then Select",
             Tool::Ripple => "Drag a clip's end: everything after it follows\nAlt picks the nearer edge",
             Tool::Slip => "Drag inside a clip to change which part plays\nThe clip stays where it is",
             Tool::Area => "Drag across the timeline to flag an area to cut\nCtrl: suggest a cut instead · Shift to ignore snapping\nShift+A or Shift+click: the Suggest cut variant (orange)",
@@ -90,7 +90,7 @@ impl Tool {
             Tool::Highlight => "Drag across the timeline to keep a highlight\nShift to ignore snapping\nDouble press for 1 s each side of the playhead",
             Tool::Shot => "Drag across the timeline to mark a Social\n(a range for Shorts / Reels / vertical export)\nShift to ignore snapping",
             Tool::Speed => "Drag across a clip for a speed ramp\nClick a ramp's line to add a point\nDouble press for a speed zone at the playhead",
-            Tool::Keyframe => "Click a clip to keyframe its picture there (stays in hand)\nClick a diamond to go there · Alt+click removes it\nDouble press: keyframe at the playhead, then Select",
+            Tool::Keyframe => "Click a clip to keyframe its picture there\nClick a diamond to go there · Alt+click removes it\nDouble press: keyframe at the playhead, then Select",
             Tool::Crop => "On the preview: drag to move, corner to resize\nSide to crop · Alt+drag to turn\nShift: free shape",
             Tool::Marker => "Click the timeline for a marker there\nShift+G or Shift+click: the Chapter variant (orange)\nPressed again: a marker / chapter at the playhead",
         }

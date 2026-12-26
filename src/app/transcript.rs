@@ -506,7 +506,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let list = Rect::new(r.x, y, r.w, (r.bottom() - y).max(rh * 2));
     ui.c.fill_rect(list, th.panel_alt);
     if n == 0 {
-        let msg = if listening { format!("Listening... {pct}%") } else if super::captions::model_path().is_none() { "No lines yet: + for a line, or Transcribe speech (needs a voice model)".to_string() } else { "No lines yet: Transcribe speech, or + for a line".to_string() };
+        let msg = if listening { format!("Listening... {pct}%") } else if !super::captions::can_hear() { "No lines yet: + for a line, or Transcribe speech (needs a speech model)".to_string() } else { "No lines yet: Transcribe speech, or + for a line".to_string() };
         ui.text_center(list, &msg, th.text_faint);
         return;
     }

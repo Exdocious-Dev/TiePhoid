@@ -55,7 +55,7 @@ pub enum Ask {
     /// "Delete <what>?" before something that can't be undone; `then` runs on Delete.
     /// Enter and Escape both cancel.
     Delete { what: String, then: Box<super::menu::Action> },
-    /// A speech feature was used with no voice model on this PC: where to get one.
+    /// A speech feature was used with no speech model on this PC: where to get one.
     VoiceModel,
     /// Tiephoid is being closed while an export or upload runs.
     StillWorking,
@@ -169,11 +169,8 @@ pub fn list_autosaves() -> Vec<AutoSave> {
 }
 
 impl Tiephoid {
-    /// No voice model on this PC: says so and where to get one.
+    /// No speech model on this PC: says so and where to get one.
     pub fn ask_for_voice_model(&mut self) {
-        if let Some(d) = super::voice_fit::models_dir() {
-            let _ = std::fs::create_dir_all(d); // there to put it in; when it can't be made, the message still helps
-        }
         self.status = super::captions::no_model();
         self.ask = Some(Ask::VoiceModel);
     }
@@ -666,7 +663,8 @@ impl Tiephoid {
             },
             Ask::VoiceModel => {
                 if choice == 0 {
-                    super::open_page(super::VOICE_MODELS_URL);
+                    self.show_panel(super::panels::PanelId::Transcript);
+                    self.status = "Transcript: click the model list to pick a language and a size".into();
                 }
             }
             Ask::StillWorking => {
@@ -904,14 +902,13 @@ fn ask_text(ask: &Ask, title: &str) -> (String, Vec<String>, Vec<&'static str>) 
             ("Someone else saved this".into(), lines, buttons)
         }
         Ask::VoiceModel => (
-            "A voice model is needed".into(),
+            "A speech model is needed".into(),
             vec![
-                "Speech features are an early, optional extra, and need a voice model.".into(),
-                format!("It is a separate download: {}", super::VOICE_MODELS_SHOWN),
-                "Put the model in this folder, then try again:".into(),
-                super::captions::models_where(),
+                "Captions from speech are an optional extra: no speech model comes with the program.".into(),
+                "In the Transcript panel, click the model list and pick your language and a size.".into(),
+                "The model is downloaded once and kept on this PC. Your sound is never sent anywhere.".into(),
             ],
-            vec!["Get a model", "Close"],
+            vec!["Open Transcript", "Close"],
         ),
         Ask::StillWorking => (
             "Still working".into(),

@@ -495,14 +495,14 @@ impl Editor {
     }
 }
 
-/// Where to put a speech model, in words (for the messages when there is none).
-pub fn models_where() -> String {
-    super::voice_fit::models_dir().map(|d| d.display().to_string()).unwrap_or_else(|| "the models folder in your settings".into())
+/// There is a speech model to transcribe with: a Whisper one picked, or one of Tiephoid's own.
+pub fn can_hear() -> bool {
+    model_path().is_some() || super::whisper_models::parse(&super::voice_fit::pick()).is_some()
 }
 
-/// The message when there is no voice model on this PC.
+/// The message when there is no speech model on this PC.
 pub fn no_model() -> String {
-    format!("Speech features (early) need a voice model, a separate download ({}). Put it in {}", super::VOICE_MODELS_SHOWN, models_where())
+    "Captions from speech need a speech model: pick one in the Transcript panel's model list (none comes with the program)".into()
 }
 
 /// The model picked in Preferences, read; when it can't be (gone, damaged), the
@@ -1671,7 +1671,7 @@ impl CaptionsWindow {
         yy += 6 * s;
         // Tiephoid's own recogniser (needs its trained model, speech.tiem).
         let auto = Rect::new(inner.x, yy, 200 * s, rh);
-        let have = model_path().is_some();
+        let have = can_hear();
         let clear = "Clear all";
         let cbw = ui.measure(clear) + 20 * s;
         let cr = Rect::new(inner.right() - cbw, yy, cbw, rh);
@@ -1686,7 +1686,7 @@ impl CaptionsWindow {
         } else if ui.button(id("cc-speech"), auto, "Captions from speech") {
             res = CaptionsUi::Transcribe;
         }
-        ui.tip(auto, if have { "Listens to the channels marked CC (or Voice, or named like a mic) with Tiephoid's own recogniser, and adds lines where there are none yet. It is early: check the lines." } else { "An early, optional extra. Needs a voice model, a separate download: click to see where to get one." });
+        ui.tip(auto, if have { "Listens to the channels marked CC (or Voice, or named like a mic) and adds lines where there are none yet. Everything is heard on this PC. Check the lines." } else { "An optional extra. Needs a speech model: click to see how to get one." });
         if ed.captions.is_empty() {
             ui.c.fill_round_rect(cr, 4 * s, with_alpha(th.button, 110));
             ui.text_center(cr, clear, th.text_faint);
@@ -1958,7 +1958,7 @@ mod tests {
         // Test config_dir has no speech.tiem.
         let _ = std::fs::remove_file(crate::app::prefs::config_dir().unwrap().join("speech.tiem"));
         let err = e.start_speech().unwrap_err();
-        assert!(err.contains("voice model") && err.contains("tiephoid.com/downloads"), "{err}");
+        assert!(err.contains("speech model") && err.contains("Transcript panel"), "{err}");
         assert!(e.speech.is_none());
     }
 
@@ -2009,7 +2009,7 @@ mod tests {
         assert!(e.words.windows(2).all(|w| w[0].start <= w[1].start));
     }
 
-    /// With no voice model on the PC, Transcribe and Cut fillers say one is needed
+    /// With no speech model on the PC, Transcribe and Cut fillers say one is needed
     /// and where to get it, and nothing starts. Captions that are there still work.
     #[test]
     fn speech_features_ask_for_a_voice_model() {
@@ -2021,7 +2021,7 @@ mod tests {
             let mut app = crate::app::Tiephoid::new(Vec::new());
             app.apply(a);
             assert!(matches!(app.ask, Some(crate::app::project_ops::Ask::VoiceModel)));
-            assert!(app.status.contains("voice model") && app.editor.speech.is_none(), "{}", app.status);
+            assert!(app.status.contains("speech model") && app.editor.speech.is_none(), "{}", app.status);
         }
         // Captions that are there (an .srt) work without a model.
         let mut app = crate::app::Tiephoid::new(Vec::new());
