@@ -528,14 +528,24 @@ pub fn model_path() -> Option<std::path::PathBuf> {
     super::voice_fit::model_in_use()
 }
 
+/// Letters of scripts written without spaces between words (Chinese,
+/// Japanese, Thai, Lao, Khmer, Burmese) and their full-width punctuation.
+pub fn no_spaces(c: char) -> bool {
+    matches!(c as u32, 0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF | 0x3000..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
+}
+
 /// Words into caption lines: a new line after a pause (0.7 s), at about 42
 /// characters, or after 5 s.
 pub fn lines_from_words(words: &[crate::media::speech::Word]) -> Vec<Caption> {
+    // Letters across (a Chinese or Japanese one is as wide as two).
+    let wide = |t: &str| t.chars().map(|c| if (c as u32) >= 0x3000 && no_spaces(c) { 2 } else { 1 }).sum::<usize>();
     let mut out: Vec<Caption> = Vec::new();
     for w in words {
         match out.last_mut() {
-            Some(c) if w.start - c.end < 0.7 && c.text.len() + w.text.len() < 42 && w.end - c.start < 5.0 => {
-                c.text.push(' ');
+            Some(c) if w.start - c.end < 0.7 && wide(&c.text) + wide(&w.text) < 42 && w.end - c.start < 5.0 => {
+                if !(c.text.chars().last().is_some_and(no_spaces) && w.text.chars().next().is_some_and(no_spaces)) {
+                    c.text.push(' ');
+                }
                 c.text.push_str(&w.text);
                 c.end = w.end;
                 c.check |= w.doubt;
@@ -703,8 +713,14 @@ impl Editor {
         if tracks.is_empty() {
             return Err(NO_CC.into());
         }
+        // Whisper picked: its file and language (checked here, read in the worker).
+        let whisper = match super::whisper_models::resolve(&super::voice_fit::pick()) {
+            Some(Ok(w)) => Some(w),
+            Some(Err(e)) => return Err(e),
+            None => None,
+        };
         // Cheap existence check only — do not `Model::load` / `load_model` here (C8).
-        if model_path().is_none() {
+        if whisper.is_none() && model_path().is_none() {
             return Err(no_model());
         }
         let mut clips = Vec::new();
@@ -728,7 +744,61 @@ impl Editor {
         let progress = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         let p2 = progress.clone();
         let total: f64 = clips.iter().map(|c| c.2.dur).sum::<f64>().max(1e-6);
+        let label = whisper.as_ref().map(|(p, l)| format!("Whisper ({}, {})", p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(), super::whisper_models::lang_name(l)));
         std::thread::spawn(move || {
+            if let Some((path, lang)) = whisper {
+                let m = match crate::media::whisper::Model::load(&path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("Could not load the Whisper model: {e}")));
+                        return;
+                    }
+                };
+                let mut run = super::whisper_models::Runner::new(&m);
+                let mut done = 0.0;
+                let mut words: Vec<(usize, crate::media::speech::Word)> = Vec::new();
+                // Clips of a channel heard together (many short ones cost no more than a long one).
+                let mut clips = clips;
+                clips.sort_by(|a, b| a.0.cmp(&b.0).then(a.2.start.total_cmp(&b.2.start)));
+                let lens: Vec<(usize, f64)> = clips.iter().map(|(t, _, c)| (*t, c.src_span(c.dur))).collect();
+                for group in super::speech_join::groups(&lens) {
+                    let part = &clips[group];
+                    let dur: f64 = part.iter().map(|c| c.2.dur).sum();
+                    let mut joined = super::speech_join::Joined::default();
+                    for (i, (_, pcm, clip)) in part.iter().enumerate() {
+                        let n = (clip.src_span(clip.dur) * 48_000.0) as usize;
+                        let mut buf = vec![0i16; n * 2];
+                        pcm.read((clip.in_point * 48_000.0) as i64, &mut buf);
+                        // Only split, nothing taken out: the sound carries straight on.
+                        let follows = i > 0 && {
+                            let p = &part[i - 1].2;
+                            (p.media, p.stream) == (clip.media, clip.stream) && (p.in_point + p.src_span(p.dur) - clip.in_point).abs() < 0.002 && (p.end() - clip.start).abs() < 0.002
+                        };
+                        joined.push(&crate::media::speech::from_48k_stereo(&buf), follows);
+                    }
+                    let report = |f: f64| p2.store((((done + f * dur) / total) * 1000.0) as u32, std::sync::atomic::Ordering::Relaxed);
+                    let got = run.words(&joined.pcm, &lang, &c2, &report);
+                    done += dur;
+                    for w in got {
+                        let Some((i, a, b)) = joined.place(&w) else { continue };
+                        let (track, _, clip) = &part[i];
+                        words.push((*track, crate::media::speech::Word { start: clip.t_at(clip.in_point + a), end: clip.t_at(clip.in_point + b), text: w.text, doubt: w.doubt }));
+                    }
+                    if c2.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                }
+                let mut all: Vec<crate::media::speech::Word> = words.iter().map(|w| w.1.clone()).collect();
+                all.sort_by(|a, b| a.start.total_cmp(&b.start));
+                let mut lines = Vec::new();
+                for &(t, _) in &names {
+                    let mut mine: Vec<crate::media::speech::Word> = words.iter().filter(|w| w.0 == t).map(|w| w.1.clone()).collect();
+                    mine.sort_by(|a, b| a.start.total_cmp(&b.start));
+                    lines.extend(lines_from_words(&mine).into_iter().map(|c| (t, c)));
+                }
+                let _ = tx.send(Ok((label_speakers(lines, &names), all, run.on_gpu())));
+                return;
+            }
             // 24 MB `.tiem` read happens here, not on the UI thread (C8).
             let model = match load_model() {
                 Ok(m) => m,
@@ -778,7 +848,10 @@ impl Editor {
             let _ = tx.send(Ok((label_speakers(lines, &names), all, used_gpu)));
         });
         self.speech = Some(SpeechJob { rx, progress, cancel });
-        Ok("Listening for speech (Tiephoid's own recogniser; GPU when available)...".into())
+        Ok(match label {
+            Some(l) => format!("Listening for speech with {l}; GPU when available..."),
+            None => "Listening for speech (Tiephoid's own recogniser; GPU when available)...".into(),
+        })
     }
 
     /// A finished recognition: its lines are added where there are no captions yet.
@@ -1860,6 +1933,16 @@ mod tests {
     /// The tests that make or remove the settings folder's speech.tiem take turns.
     static MODEL_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    #[test]
+    fn lines_without_spaces_stay_without() {
+        let w = |t: &str, s: f64| crate::media::speech::Word { start: s, end: s + 0.2, text: t.into(), doubt: false };
+        let l = lines_from_words(&[w("日", 0.0), w("本", 0.2), w("語。", 0.4), w("OK", 0.6), w("then", 0.8)]);
+        assert_eq!(l[0].text, "日本語。 OK then");
+        // Lines are as long in Greek as in English.
+        let l = lines_from_words(&[w("καλημέρα", 0.0), w("σε", 0.2), w("όλους", 0.4), w("τους", 0.6), w("φίλους", 0.8)]);
+        assert_eq!(l.len(), 1);
+    }
+
     /// C8: without a speech.tiem the UI path fails before spawning (cheap check).
     #[test]
     fn start_speech_needs_a_model_file() {
@@ -1877,6 +1960,53 @@ mod tests {
         let err = e.start_speech().unwrap_err();
         assert!(err.contains("voice model") && err.contains("tiephoid.com/downloads"), "{err}");
         assert!(e.speech.is_none());
+    }
+
+    /// Transcribe with Whisper on a cut-up timeline, as the editor does it: the
+    /// words come out at their new places. TIEPHOID_WHISPER_MODEL=<ggml>
+    /// TIEPHOID_WHISPER_AUDIO=<wav: three sentences, at 1.2, 8.9 and 13.5 s>.
+    #[test]
+    #[ignore]
+    fn whisper_on_a_cut_up_timeline() {
+        use crate::app::editor::{tests_support::add, Editor, TrackKind};
+        let (Ok(mp), Ok(ap)) = (std::env::var("TIEPHOID_WHISPER_MODEL"), std::env::var("TIEPHOID_WHISPER_AUDIO")) else { return };
+        let pcm = crate::media::audio::decode_stream(std::path::Path::new(&ap), 0, 48_000, &std::sync::atomic::AtomicU32::new(0), &std::sync::atomic::AtomicBool::new(false)).expect("audio");
+        let mut e = Editor::default();
+        let mid = add(&mut e, 1, 16.0);
+        e.insert_media(mid, 0.0, None);
+        let mic = e.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().clone();
+        e.tracks[mic.track].cc = true;
+        e.audio.insert_pcm(mic.media, mic.stream, std::sync::Arc::new(pcm));
+        e.clips.clear();
+        // (in, start, length, speed): split only at 3.0 (in "destroyed"); 7.2 - 8.5
+        // cut out; the last sentence twice as fast.
+        for (k, (inp, start, dur, speed)) in [(13.3, 11.7, 0.95, 2.0), (0.0, 0.0, 3.0, 1.0), (3.0, 3.0, 4.2, 1.0), (8.5, 7.2, 4.5, 1.0)].into_iter().enumerate() {
+            let mut c = mic.clone();
+            (c.id, c.in_point, c.start, c.dur, c.speed) = (900 + k as u64, inp, start, dur, speed);
+            e.clips.push(c);
+        }
+        let _turn = MODEL_FILE.lock().unwrap_or_else(|e| e.into_inner());
+        crate::app::voice_fit::set_pick(&crate::app::whisper_models::pick_file(std::path::Path::new(&mp), "en"));
+        let started = e.start_speech();
+        crate::app::voice_fit::set_pick("");
+        started.expect("starts");
+        let said = loop {
+            if let Some(s) = e.poll_speech() {
+                break s;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        eprintln!("{said}");
+        for w in e.words.iter() {
+            eprintln!("  {:6.2} - {:6.2}  {}", w.start, w.end, w.text);
+        }
+        for c in &e.captions {
+            eprintln!("  [{:6.2} - {:6.2}] {}", c.start, c.end, c.text);
+        }
+        let at = |t: &str| e.words.iter().find(|w| w.text.to_lowercase().starts_with(t)).unwrap_or_else(|| panic!("no {t}")).start;
+        assert!((at("company") - 1.7).abs() < 0.4 && (at("his") - 7.65).abs() < 0.4 && (at("dentist") - 12.05).abs() < 0.3);
+        assert!(e.words.iter().all(|w| w.end > w.start && w.end <= 12.66));
+        assert!(e.words.windows(2).all(|w| w[0].start <= w[1].start));
     }
 
     /// With no voice model on the PC, Transcribe and Cut fillers say one is needed

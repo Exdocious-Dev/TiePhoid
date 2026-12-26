@@ -666,7 +666,7 @@ impl Tiephoid {
                 if let Some(d) = self.prefs_dialog.as_mut() {
                     d.draft.speech_model = f.clone();
                 }
-                let name = super::voice_fit::display_name(&f);
+                let name = super::whisper_models::pick_label(&f).unwrap_or_else(|| super::voice_fit::display_name(&f));
                 self.status = match self.prefs.save() {
                     Ok(_) => format!("Transcribing with {name}"),
                     Err(e) => format!("Transcribing with {name} (could not save the choice: {e})"),
@@ -674,6 +674,28 @@ impl Tiephoid {
             }
             Action::ImportSrt => {
                 self.browser = Some(FileBrowser::open_with_ext(self.last_dir.clone(), "srt"));
+            }
+            Action::WhisperDownload(id, lang) => {
+                let ed = &mut self.editor;
+                self.status = match (super::whisper_models::size(&id), &ed.whisper_dl) {
+                    (_, Some(_)) => "A Whisper model is already downloading: one at a time".into(),
+                    (None, _) => "That Whisper size isn't known".into(),
+                    (Some(s), None) => {
+                        ed.whisper_dl = Some(super::whisper_models::start_download(s));
+                        ed.whisper_lang = lang;
+                        format!("Downloading Whisper {} ({} MB); it is checked before it is kept. Transcribe uses it when it is done", s.name, s.bytes / 1_000_000)
+                    }
+                };
+            }
+            Action::WhisperCancel => {
+                if let Some(d) = &self.editor.whisper_dl {
+                    d.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.status = "Stopping the download".into();
+                }
+            }
+            Action::PickWhisperFile(lang) => {
+                self.editor.whisper_lang = lang;
+                self.browser = Some(FileBrowser::open_with_ext(self.last_dir.clone(), "bin"));
             }
             Action::PickLut => {
                 self.browser = Some(FileBrowser::open_with_ext(self.last_dir.clone(), "cube"));
@@ -780,7 +802,7 @@ impl Tiephoid {
                 if let Some(j) = &ed.speech {
                     j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.status = "Stopping the transcription".into();
-                } else if super::captions::model_path().is_none() {
+                } else if super::captions::model_path().is_none() && super::whisper_models::parse(&super::voice_fit::pick()).is_none() {
                     self.ask_for_voice_model();
                 } else {
                     self.status = match ed.start_speech() {

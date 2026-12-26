@@ -59,6 +59,9 @@ pub mod opus_silk;
 pub mod opus_silk_tables;
 pub mod opus_tables;
 pub mod speech_gpu;
+pub mod whisper;
+#[cfg(windows)]
+pub mod whisper_gpu;
 pub mod video;
 pub mod vp9;
 pub mod vp9_source;

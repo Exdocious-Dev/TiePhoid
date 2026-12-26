@@ -67,7 +67,9 @@ gl_fns! {
     glDispatchCompute: fn(GLuint, GLuint, GLuint);
     glMemoryBarrier: fn(u32);
     glDeleteShader: fn(GLuint);
+    glDeleteProgram: fn(GLuint);
     glFinish: fn();
+    glGetError: fn() -> GLenum;
 }
 
 /// A storage buffer of f32 (or i32) values.
@@ -427,9 +429,29 @@ impl Gl {
         }
     }
 
+    /// Whether anything went wrong since the last call (out of the card's
+    /// memory, a driver reset). Clears it.
+    pub fn failed(&self) -> bool {
+        let mut bad = false;
+        // (A lost context can answer with an error for ever.)
+        for _ in 0..16 {
+            // SAFETY: an OpenGL context is current for this thread.
+            if unsafe { (self.f.glGetError)() } == 0 {
+                break;
+            }
+            bad = true;
+        }
+        bad
+    }
+
     pub fn finish(&self) {
         // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
         unsafe { (self.f.glFinish)() };
+    }
+
+    pub fn free_program(&self, p: Prog) {
+        // SAFETY: an OpenGL context is current for this thread; object ids were created on that context.
+        unsafe { (self.f.glDeleteProgram)(p.id) };
     }
 
     /// Frees a buffer.

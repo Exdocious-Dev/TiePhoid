@@ -901,6 +901,11 @@ pub struct Editor {
     pub lane_menu: Option<(i32, i32, usize, f64)>,
     /// A running "captions from speech".
     pub speech: Option<super::captions::SpeechJob>,
+    /// A Whisper model downloading (Transcript panel's model list).
+    pub whisper_dl: Option<super::whisper_models::Download>,
+    /// The language a downloading Whisper size will be used for, and the one a
+    /// picked Whisper file is for.
+    pub whisper_lang: String,
     /// The Transcript panel's own state (not part of undo).
     pub transcript: super::transcript::TranscriptView,
     /// Closed captions (by start time).
@@ -1283,6 +1288,8 @@ impl Default for Editor {
             shot_naming: None,
             hl_click: None,
             speech: None,
+            whisper_dl: None,
+            whisper_lang: String::new(),
             transcript: Default::default(),
             cap_show: true,
             voice_people: Vec::new(),

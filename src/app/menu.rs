@@ -176,8 +176,15 @@ pub enum Action {
     ImportSrt,
     /// Cut filler words (asks for a voice model first when there are no words and none is there).
     CutFillers,
-    /// Transcribe with this speech model (a file in the models folder; empty: Standard). Saved.
+    /// Transcribe with this speech model (a file in the models folder; empty: Standard;
+    /// "whisper:..." a Whisper model, see whisper_models). Saved.
     PickSpeechModel(String),
+    /// Download a Whisper size (its id), then use it for this language.
+    WhisperDownload(String, String),
+    /// Stop the Whisper download.
+    WhisperCancel,
+    /// Use a Whisper model file already on this PC, for this language (opens the file browser).
+    PickWhisperFile(String),
     /// Choose a .cube colour table for the selected video clips.
     PickLut,
     /// Conclude every flag (cut closed ones, dismiss open ones).

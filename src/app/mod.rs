@@ -77,6 +77,8 @@ pub mod voice_people;
 pub mod voice_train;
 pub mod voice_fit;
 pub mod job;
+pub mod speech_join;
+pub mod whisper_models;
 pub mod transitions;
 pub mod titles;
 pub mod video;
@@ -1026,6 +1028,22 @@ impl Tiephoid {
         }
         if let Some(m) = self.editor.poll_speech() {
             self.status = m;
+        }
+        // A Whisper download done: kept (checked) and picked, or why not.
+        let dl_done = self.editor.whisper_dl.as_ref().and_then(|d| job::finished(&d.rx).map(|r| (d.id, r.unwrap_or_else(|| Err(job::stopped("The download"))))));
+        if let Some((id, r)) = dl_done {
+            self.editor.whisper_dl = None;
+            let name = whisper_models::size(id).map_or("", |s| s.name);
+            match r {
+                Ok(()) => {
+                    let lang = if self.editor.whisper_lang.is_empty() { "en".to_string() } else { self.editor.whisper_lang.clone() };
+                    if let Some(s) = whisper_models::size(id) {
+                        self.apply(Action::PickSpeechModel(whisper_models::pick_size(s, &lang)));
+                    }
+                    self.status = format!("Whisper {name} downloaded and checked: Transcribe uses it now");
+                }
+                Err(e) => self.status = format!("Whisper {name} wasn't downloaded: {e}"),
+            }
         }
         if let Some(m) = self.editor.poll_proxies() {
             self.status = m;
@@ -2139,12 +2157,22 @@ impl Tiephoid {
             let for_relink = b.for_relink;
             let for_sound = b.save_ext == "sound";
             let for_cube = b.save_ext == "cube";
+            let for_whisper = b.save_ext == "bin";
             let for_training = b.for_training;
             match b.draw(&mut ui) {
                 BrowserResult::Open(p) if for_training.is_some() => {
                     self.browser = None;
                     if let Some(d) = self.prefs_dialog.as_mut() {
                         d.picked_for_training(for_training.unwrap_or(0), &p);
+                    }
+                }
+                BrowserResult::Open(p) if for_whisper => {
+                    self.browser = None;
+                    let lang = if self.editor.whisper_lang.is_empty() { "en".to_string() } else { self.editor.whisper_lang.clone() };
+                    match crate::media::whisper::probe(&p) {
+                        Ok((_, multi)) if !multi && lang != "en" => self.status = format!("{} knows English only: pick it under English, or a file for {}", p.display(), whisper_models::lang_name(&lang)),
+                        Ok(_) => actions.push(Action::PickSpeechModel(whisper_models::pick_file(&p, &lang))),
+                        Err(e) => self.status = format!("{}: {e}", p.display()),
                     }
                 }
                 BrowserResult::Open(p) if for_cube => {
@@ -2317,6 +2345,8 @@ impl Tiephoid {
                 answer = Some((q, i));
             }
         }
+        // The Transcript panel's speech model list, in front of the panels.
+        transcript::draw_picker(&mut ui, &mut self.editor, &mut actions);
         // Compact form selects in front of panels and dialogs (after their content).
         crate::ui::form::draw_select(&mut ui);
         // A long export done (in the Export window or hidden): a chime and the taskbar.
@@ -3539,6 +3569,7 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> ModalUi {
             ("", "GNU GPL version 3 or later, with the terms in NOTICE.md.".into()),
             ("", "No warranty (see LICENSE): use it at your own risk.".into()),
             ("", "If it helps you, please support it: Support Tiephoid.".into()),
+            ("", "Whisper speech models: OpenAI, MIT / Apache 2.0 (see Licence).".into()),
             ("", String::new()),
             ("Platform", std::env::consts::OS.to_string()),
             ("Architecture", std::env::consts::ARCH.to_string()),
@@ -5861,6 +5892,18 @@ mod tests {
                 if tool == Tool::Crop {
                     app.editor.selected = app.editor.clips.iter().filter(|c| c.kind == editor::TrackKind::Video).map(|c| c.id).take(1).collect();
                 }
+            }
+            // TIEPHOID_SHOT_WHISPER=<language code>|licences: the Transcript panel's speech
+            // model list open on that language (Turbo picked), or its Licences page.
+            if let Ok(v) = std::env::var("TIEPHOID_SHOT_WHISPER") {
+                app.dock.show(crate::app::panels::PanelId::Transcript);
+                let lang = if v == "licences" { "en" } else { v.as_str() };
+                let pick = format!("whisper:turbo:{lang}");
+                let mut p = crate::app::transcript::Picker::new(Rect::new(0, 0, 0, 0), &pick);
+                p.licences = v == "licences";
+                app.editor.transcript.picker = Some(p);
+                app.prefs.speech_model = pick.clone();
+                crate::app::voice_fit::set_pick(&pick);
             }
             // TIEPHOID_SHOT_AUTOTR=1: the Transitions panel with Auto transitions open and on.
             if std::env::var_os("TIEPHOID_SHOT_AUTOTR").is_some() {

@@ -25,7 +25,7 @@ fn same_dir(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 /// Lines of a text file joined into paragraphs (for wrapping to any width): a
 /// blank line, a numbered point or a list item starts a new one.
-fn paragraphs(t: &str) -> String {
+pub(super) fn paragraphs(t: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut open = false;
     for l in t.lines() {
@@ -65,7 +65,12 @@ fn licence_text() -> String {
         notice.push_str(&l);
         notice.push('\n');
     }
-    format!("{}\n\n\nThe licence in full:\n\n{}", paragraphs(&notice), paragraphs(include_str!("../../LICENSE")))
+    format!(
+        "{}\n\n\nThe licence in full:\n\n{}\n\n\nWhisper speech models (downloaded only when you pick one under Transcript):\n\n{}",
+        paragraphs(&notice),
+        paragraphs(include_str!("../../LICENSE")),
+        paragraphs(&super::whisper_models::licences())
+    )
 }
 
 /// What the app does when the window is done.
@@ -942,6 +947,7 @@ mod tests {
         assert!(!t.contains("](") && !t.contains("**"), "Markdown marks taken out");
         assert!(t.lines().any(|l| l.starts_with("1. Origin")));
         assert!(t.contains("not a condition of the licence"));
+        assert!(t.contains("Apache License") && t.contains("Copyright (c) 2022 OpenAI"), "the Whisper licences too");
     }
 
     /// Each choice starts from its own default; the desktop shortcut is on.

@@ -24,15 +24,67 @@ const K: [u32; 64] = [
 
 /// SHA-256 of `data` (FIPS 180-4, 6.2).
 pub fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    // Padding: a 1 bit, zeros, then the length in bits (64-bit big-endian).
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+    let mut s = Sha256::new();
+    s.update(data);
+    s.finish()
+}
+
+/// SHA-256 fed in pieces (for files too big to hold at once).
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: Vec<u8>,
+    len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Sha256::new()
     }
-    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in msg.as_chunks::<64>().0 {
+}
+
+impl Sha256 {
+    pub fn new() -> Sha256 {
+        Sha256 { h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19], buf: Vec::with_capacity(64), len: 0 }
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.len += data.len() as u64;
+        if !self.buf.is_empty() {
+            let take = (64 - self.buf.len()).min(data.len());
+            self.buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.buf.len() == 64 {
+                let b: [u8; 64] = self.buf[..].try_into().expect("64 bytes");
+                self.block(&b);
+                self.buf.clear();
+            }
+        }
+        let (blocks, rest) = data.as_chunks::<64>();
+        for b in blocks {
+            self.block(b);
+        }
+        self.buf.extend_from_slice(rest);
+    }
+
+    pub fn finish(mut self) -> [u8; 32] {
+        // Padding: a 1 bit, zeros, then the length in bits (64-bit big-endian).
+        let bits = self.len * 8;
+        let mut pad = vec![0x80u8];
+        while (self.buf.len() + pad.len()) % 64 != 56 {
+            pad.push(0);
+        }
+        pad.extend_from_slice(&bits.to_be_bytes());
+        let len = self.len;
+        self.update(&pad);
+        self.len = len;
+        let mut out = [0u8; 32];
+        for (i, v) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+
+    fn block(&mut self, block: &[u8; 64]) {
         let mut w = [0u32; 64];
         for (i, c) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
@@ -42,7 +94,7 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             let s1 = w[t - 2].rotate_right(17) ^ w[t - 2].rotate_right(19) ^ (w[t - 2] >> 10);
             w[t] = w[t - 16].wrapping_add(s0).wrapping_add(w[t - 7]).wrapping_add(s1);
         }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = self.h;
         for t in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ (!e & g);
@@ -59,15 +111,15 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
             b = a;
             a = t1.wrapping_add(t2);
         }
-        for (x, v) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+        for (x, v) in self.h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
             *x = x.wrapping_add(v);
         }
     }
-    let mut out = [0u8; 32];
-    for (i, v) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
-    }
-    out
+}
+
+/// A fingerprint as lowercase hex.
+pub fn hex_of(b: &[u8]) -> String {
+    hex(b)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -155,6 +207,12 @@ mod tests {
         assert_eq!(hex(&sha256(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
         // A message over one block (1,000 bytes of 'a').
         assert_eq!(hex(&sha256(&[b'a'; 1000])), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
+        // Fed in odd pieces: the same.
+        let mut s = Sha256::new();
+        for piece in [b'a'; 1000].chunks(37) {
+            s.update(piece);
+        }
+        assert_eq!(hex(&s.finish()), "41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3");
     }
 
     #[test]

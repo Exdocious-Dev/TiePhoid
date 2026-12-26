@@ -47,6 +47,32 @@ pub struct TranscriptView {
     /// The picked line (outlined), and a line to scroll into view next frame.
     selected: Option<usize>,
     want_scroll: Option<usize>,
+    /// The speech model list (open over everything; drawn by `draw_picker`).
+    pub picker: Option<Picker>,
+}
+
+/// The speech model list: languages on the left, the model sizes for the one
+/// picked on the right (Tiephoid's own models first), or the licences.
+#[derive(Clone, Debug)]
+pub struct Picker {
+    /// The face it opened from (clicks on it don't close the list).
+    pub anchor: Rect,
+    /// The language whose sizes are shown (an index into LANGS); None: Tiephoid's own models.
+    pub lang: Option<usize>,
+    scroll: i32,
+    pub licences: bool,
+    text_scroll: i32,
+    text_h: i32,
+}
+
+impl Picker {
+    pub fn new(anchor: Rect, pick: &str) -> Picker {
+        let lang = match super::whisper_models::parse(pick) {
+            Some(super::whisper_models::Pick::Size(_, l)) | Some(super::whisper_models::Pick::File(_, l)) => crate::media::whisper::LANGS.iter().position(|x| x.0 == l),
+            None => None,
+        };
+        Picker { anchor, lang, scroll: 0, licences: false, text_scroll: 0, text_h: 0 }
+    }
 }
 
 
@@ -286,17 +312,19 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let confirm_label = format!("Confirmed {confirmed_n} / {lines_n}");
     let confirm_tip = format!("{confirmed_n} of {lines_n} lines are confirmed. Click to confirm every line at once (for a whole import you trust, or after you have checked them all); one line at a time: the tick on each line. Only confirmed lines are used for voice training. One undo step");
     let speech_tip = "Listens only to the audio channels marked CC Captions (right-click a channel's name to mark it) with Tiephoid's own recogniser and adds lines where there are none. With no channel marked, it doesn't run. An early, optional extra: check the lines.";
-    // The models to transcribe with (beside the button).
+    // The model to transcribe with (beside the button): a face that opens the list.
     let models = super::voice_fit::models_now();
     let picked = super::voice_fit::pick();
     let picked_file = if picked.is_empty() { super::voice_fit::STANDARD.to_string() } else { picked.clone() };
-    let mut names: Vec<String> = models.iter().map(|m| m.name.clone()).collect();
-    let mut at = models.iter().position(|m| m.file.eq_ignore_ascii_case(&picked_file));
-    if at.is_none() && !models.is_empty() {
-        names.push(format!("{} (missing)", super::voice_fit::display_name(&picked_file)));
-        at = Some(names.len() - 1);
+    let mut face = super::whisper_models::pick_label(&picked).unwrap_or_else(|| {
+        let own = models.iter().find(|m| m.file.eq_ignore_ascii_case(&picked_file)).map(|m| m.name.clone());
+        own.unwrap_or_else(|| format!("{} (missing)", super::voice_fit::display_name(&picked_file)))
+    });
+    if let Some(d) = &ed.whisper_dl {
+        face = format!("Downloading {} ({}%)", super::whisper_models::size(d.id).map_or("", |s| s.name), d.percent());
     }
-    let pick_w = names.iter().map(|n| crate::ui::form::select_w(ui, n, 220 * s)).max().unwrap_or(0);
+    let face = format!("{face}  v");
+    let pick_w = crate::ui::form::select_w(ui, &face, 260 * s);
     let (hit, mut y, pick_r) = grouped_rows(
         ui,
         "tr-act",
@@ -316,19 +344,23 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                 ],
             ),
         ],
-        (!models.is_empty()).then_some((0, pick_w)),
+        Some((0, pick_w)),
     );
     if let Some(pr) = pick_r {
-        let opts: Vec<&str> = names.iter().map(|n| n.as_str()).collect();
-        if let Some(k) = crate::ui::form::select(ui, id("tr-model"), pr, &opts, at.unwrap_or(0)) {
-            if let Some(m) = models.get(k) {
-                let f = m.file.clone();
-                if f != picked_file {
-                    out.push(Action::PickSpeechModel(f));
-                }
-            }
+        let open = tv.picker.is_some();
+        // The list hangs from the face wherever the panel is now.
+        if let Some(p) = tv.picker.as_mut() {
+            p.anchor = pr;
         }
-        ui.tip(pr, if at.is_some_and(|a| a >= models.len()) { "The model picked is not in the models folder any more, so speech is used: pick another" } else { "The speech model Transcribe uses, by its file name in the models folder (train one on your voice: Preferences > Training). Kept for next time." });
+        let b = ui.behave(id("tr-model"), pr);
+        ui.button_face(pr, ui.radius(), &b, true);
+        ui.c.push_clip(pr.shrink_xy(6 * s, 0));
+        ui.text_left(pr.shrink_xy(8 * s, 0), &face, if open { th.accent_hover } else { th.text });
+        ui.c.pop_clip();
+        ui.tip(pr, "The speech model Transcribe uses: Tiephoid's own, or Whisper in your language (pick a language, then a size; a size not on this PC yet downloads first). Kept for next time.");
+        if b.clicked {
+            tv.picker = if open { None } else { Some(Picker::new(pr, &picked)) };
+        }
     }
     match hit {
         Some(0) => {
@@ -1277,4 +1309,185 @@ mod tests {
         assert!(join_caption(&mut caps, 0));
         assert_eq!(caps[0].who, "");
     }
+}
+
+/// The speech model list, in front of everything (call after the panels).
+pub fn draw_picker(ui: &mut Ui, ed: &mut Editor, out: &mut Vec<Action>) {
+    let Some(mut p) = ed.transcript.picker.take() else { return };
+    let (cur, stack) = ui.c.take_clips();
+    let was = ui.blocked;
+    ui.blocked = false;
+    let was_cover = ui.st.on_cover;
+    ui.st.on_cover = true;
+    let keep = picker_inner(ui, ed, &mut p, out);
+    ui.st.on_cover = was_cover;
+    ui.blocked = was;
+    ui.c.restore_clips(cur, stack);
+    if keep {
+        ed.transcript.picker = Some(p);
+    }
+}
+
+fn picker_inner(ui: &mut Ui, ed: &mut Editor, p: &mut Picker, out: &mut Vec<Action>) -> bool {
+    use super::whisper_models as wm;
+    use crate::media::whisper::LANGS;
+    let th = ui.th;
+    let s = ui.s();
+    let rh = ui.m.row_h;
+    let full = ui.c.bounds();
+    let w = (560 * s).min(full.w - 8 * s);
+    let h = (400 * s).min(full.h - 8 * s);
+    let x = p.anchor.x.clamp(full.x + 4 * s, (full.right() - w - 4 * s).max(full.x));
+    let below = p.anchor.bottom() + 2 * s;
+    let y = if below + h <= full.bottom() - 4 * s { below } else { (p.anchor.y - h - 2 * s).max(full.y + 4 * s) };
+    let b = Rect::new(x, y, w, h);
+    ui.popup_box_r(b, 4 * s, true);
+    let pad = 6 * s;
+    let inner = Rect::new(b.x + pad, b.y + pad, b.w - 2 * pad, b.h - 2 * pad);
+    let left_w = (170 * s).min(inner.w * 2 / 5);
+    // Languages: Tiephoid's own first, then Whisper's (in Whisper's order).
+    let left = Rect::new(inner.x, inner.y + rh, left_w, inner.h - rh);
+    ui.text_left(Rect::new(inner.x + 4 * s, inner.y, left_w, rh), "Language", th.text_faint);
+    let rows = 1 + LANGS.len() as i32;
+    let view = ui.vscroll(id("tr-pick-langs"), left, &mut p.scroll, rows * rh, rh * 3);
+    ui.c.push_clip(view);
+    for i in 0..rows {
+        let rr = Rect::new(view.x, view.y - p.scroll + i * rh, view.w, rh);
+        if rr.bottom() < view.y || rr.y > view.bottom() {
+            continue;
+        }
+        let lang = if i == 0 { None } else { Some(i as usize - 1) };
+        let bh = ui.behave(id_n("tr-pick-lang", i as usize), rr);
+        let on = p.lang == lang;
+        if on {
+            ui.c.fill_rect(rr, with_alpha(th.accent, if th.dark { 40 } else { 28 }));
+        } else if bh.hovered {
+            ui.c.fill_rect(rr, th.menu_hover);
+        }
+        let name = match lang {
+            None => "Tiephoid's own",
+            Some(k) => LANGS[k].1,
+        };
+        ui.text_left(rr.shrink_xy(6 * s, 0), name, if on { th.accent_hover } else { th.text });
+        ui.text_left(Rect::new(rr.right() - 14 * s, rr.y, 12 * s, rh), ">", th.text_faint);
+        if bh.clicked || (bh.hovered && ui.inp.down[0]) {
+            p.lang = lang;
+            p.licences = false;
+        }
+    }
+    ui.c.pop_clip();
+    ui.c.vline(left.right() + 4 * s, inner.y, inner.bottom(), 1, th.border);
+    // The right side: the sizes for the language, our own models, or the licences.
+    let right = Rect::new(left.right() + 10 * s, inner.y, inner.right() - left.right() - 10 * s, inner.h);
+    let pick = super::voice_fit::pick();
+    let foot_h = 2 * rh + 8 * s;
+    let body = Rect::new(right.x, right.y + rh, right.w, right.h - rh - foot_h);
+    let mut close = false;
+    if p.licences {
+        ui.text_left(Rect::new(right.x, right.y, right.w, rh), "Whisper licences", th.text_faint);
+        let view = ui.vscroll(id("tr-pick-lic"), body, &mut p.text_scroll, p.text_h.max(body.h), rh * 3);
+        ui.c.push_clip(view);
+        let used = ui.text_wrap(Rect::new(view.x, view.y - p.text_scroll, view.w - 4 * s, 100_000), &super::install_dialog::paragraphs(&wm::licences()), th.text_dim);
+        ui.c.pop_clip();
+        p.text_h = used;
+    } else if let Some(k) = p.lang {
+        let (code, name) = LANGS[k];
+        ui.text_left(Rect::new(right.x, right.y, right.w, rh), &format!("Whisper for {name}"), th.text_faint);
+        ui.c.push_clip(body);
+        let mut yy = body.y;
+        for (j, sz) in wm::sizes_for(code).into_iter().enumerate() {
+            let rr = Rect::new(body.x, yy, body.w, rh + 4 * s);
+            yy += rr.h;
+            let ready = wm::ready(sz);
+            let in_use = pick == wm::pick_size(sz, code);
+            let downloading = ed.whisper_dl.as_ref().filter(|d| d.id == sz.id);
+            let bh = ui.behave(id_n("tr-pick-size", j), rr);
+            if in_use {
+                ui.c.fill_rect(rr, with_alpha(th.accent, if th.dark { 40 } else { 28 }));
+            } else if bh.hovered {
+                ui.c.fill_rect(rr, th.menu_hover);
+            }
+            let mb = sz.bytes / 1_000_000;
+            let size_txt = if mb >= 1000 { format!("{:.1} GB", mb as f64 / 1000.0) } else { format!("{mb} MB") };
+            let title = if sz.english_only { format!("{} (English only)", sz.name) } else { sz.name.to_string() };
+            ui.text_left(Rect::new(rr.x + 6 * s, rr.y, rr.w / 2, rr.h), &title, if in_use { th.accent_hover } else { th.text });
+            let state = match downloading {
+                Some(d) => format!("{}%  (click: stop)", d.percent()),
+                None if in_use && ready => "In use".into(),
+                None if in_use => format!("Picked: download {size_txt}"),
+                None if ready => "Ready".into(),
+                None => format!("Download {size_txt}"),
+            };
+            let sw = ui.measure(&state) + 8 * s;
+            ui.text_left(Rect::new(rr.right() - sw, rr.y, sw, rr.h), &state, if ready || in_use { th.text_dim } else { th.accent_hover });
+            let about_x = rr.x + 6 * s + ui.measure(&title) + 10 * s;
+            if about_x + 40 * s < rr.right() - sw {
+                ui.c.push_clip(Rect::new(about_x, rr.y, rr.right() - sw - about_x - 6 * s, rr.h));
+                ui.text_left(Rect::new(about_x, rr.y, 400 * s, rr.h), sz.about, th.text_faint);
+                ui.c.pop_clip();
+            }
+            ui.tip(rr, &format!("Whisper {} ({}, {}): {}. {}", sz.name, size_txt, if sz.licence == wm::Licence::Mit { "MIT licence" } else { "Apache License 2.0" }, sz.about, if ready { "On this PC: click to use it" } else { "Click to download it (checked before it is kept)" }));
+            if bh.clicked {
+                if downloading.is_some() {
+                    out.push(Action::WhisperCancel);
+                } else if ready {
+                    out.push(Action::PickSpeechModel(wm::pick_size(sz, code)));
+                    close = true;
+                } else {
+                    out.push(Action::WhisperDownload(sz.id.to_string(), code.to_string()));
+                }
+            }
+        }
+        ui.c.pop_clip();
+    } else {
+        ui.text_left(Rect::new(right.x, right.y, right.w, rh), "Tiephoid's own models", th.text_faint);
+        ui.c.push_clip(body);
+        let models = super::voice_fit::models_now();
+        let cur = if pick.is_empty() { super::voice_fit::STANDARD.to_string() } else { pick.clone() };
+        if models.is_empty() {
+            ui.text_wrap(Rect::new(body.x + 6 * s, body.y, body.w - 12 * s, body.h), "None on this PC yet (Preferences > Training makes one from your voice). Whisper: pick a language on the left.", th.text_faint);
+        }
+        for (j, m) in models.iter().enumerate() {
+            let rr = Rect::new(body.x, body.y + j as i32 * (rh + 4 * s), body.w, rh + 4 * s);
+            let bh = ui.behave(id_n("tr-pick-own", j), rr);
+            let on = m.file.eq_ignore_ascii_case(&cur);
+            if on {
+                ui.c.fill_rect(rr, with_alpha(th.accent, if th.dark { 40 } else { 28 }));
+            } else if bh.hovered {
+                ui.c.fill_rect(rr, th.menu_hover);
+            }
+            ui.text_left(rr.shrink_xy(6 * s, 0), &m.name, if on { th.accent_hover } else { th.text });
+            if bh.clicked {
+                out.push(Action::PickSpeechModel(m.file.clone()));
+                close = true;
+            }
+        }
+        ui.c.pop_clip();
+    }
+    // Foot: a file of your own, the licences, the notice.
+    let fy = right.bottom() - foot_h + 4 * s;
+    let bw = (ui.measure("Use a Whisper file I have...") + 20 * s).min(right.w / 2 - 4 * s);
+    if let Some(k) = p.lang.filter(|_| !p.licences) {
+        if ui.button(id("tr-pick-file"), Rect::new(right.x, fy, bw, rh), "Use a Whisper file I have...") {
+            out.push(Action::PickWhisperFile(LANGS[k].0.to_string()));
+            close = true;
+        }
+    }
+    let lw = ui.measure("Licences").max(ui.measure("Back")) + 20 * s;
+    if ui.button(id("tr-pick-lic-btn"), Rect::new(right.right() - lw, fy, lw, rh), if p.licences { "Back" } else { "Licences" }) {
+        p.licences = !p.licences;
+        p.text_scroll = 0;
+    }
+    ui.c.push_clip(Rect::new(right.x, fy + rh + 2 * s, right.w, rh));
+    ui.text_left(Rect::new(right.x, fy + rh + 2 * s, right.w * 4, rh), "Whisper by OpenAI, free: MIT / Apache 2.0.", th.text_faint);
+    ui.c.pop_clip();
+    // Escape or a press outside (not on its face) closes it.
+    let (mx, my) = ui.mouse();
+    if ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape) {
+        close = true;
+    }
+    if ui.inp.pressed[0] && !b.contains(mx, my) && !p.anchor.contains(mx, my) {
+        close = true;
+    }
+    !close
 }

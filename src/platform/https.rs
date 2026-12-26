@@ -1,7 +1,7 @@
 // Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
 // SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
-//! Encrypted web requests (HTTPS), used only for what the user asks to send
-//! (linking a channel, uploading a video). The encryption and the check that
+//! Encrypted web requests (HTTPS), used only for what the user asks for
+//! (linking a channel, uploading a video, downloading a speech model). The encryption and the check that
 //! the other end really is who it says are the system's own: WinHTTP on
 //! Windows, the OpenSSL that comes with the system on Linux. (The one
 //! exception to "no system services for features", agreed 2026-12-21:
@@ -66,6 +66,120 @@ fn check(r: &Request) -> Result<(), String> {
         return Err("a request header isn't valid".into());
     }
     Ok(())
+}
+
+/// Servers model files may be downloaded from (nothing is sent to them but
+/// the file's address): Hugging Face and its file servers, GitHub releases.
+pub fn download_host_ok(h: &str) -> bool {
+    let name_ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    matches!(h, "huggingface.co" | "github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com") || h.strip_suffix(".hf.co").is_some_and(name_ok)
+}
+
+/// "https://host/path" as (host, path); https only, no user names or ports.
+pub fn split_url(u: &str) -> Option<(String, String)> {
+    let rest = u.strip_prefix("https://")?;
+    let (host, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    if host.is_empty() || host.contains(['@', ':']) || !path.bytes().all(|b| (0x21..0x7f).contains(&b)) {
+        return None;
+    }
+    Some((host.to_ascii_lowercase(), path.to_string()))
+}
+
+/// Downloads `url` to `to`, checked: at most 5 redirects, each to a server in
+/// `download_host_ok`; the file must be `size` bytes with SHA-256 `sha` (hex).
+/// It is written as "<to>.part" and renamed only when it checks out (a bad
+/// one is deleted). `progress` hears the bytes so far; false stops it.
+pub fn download(url: &str, to: &std::path::Path, size: u64, sha: &str, progress: &mut dyn FnMut(u64) -> bool) -> Result<(), String> {
+    use std::io::Write;
+    if cfg!(test) {
+        return Err("tests don't use the network".into());
+    }
+    let part = to.with_extension("part");
+    let mut url = url.to_string();
+    for _ in 0..6 {
+        let (host, path) = split_url(&url).ok_or("the download address isn't valid")?;
+        if !download_host_ok(&host) {
+            return Err("that server isn't one Tiephoid downloads from".into());
+        }
+        struct St {
+            next: Option<String>,
+            file: Option<std::fs::File>,
+            hash: crate::app::passphrase::Sha256,
+            got: u64,
+            failed: Option<String>,
+        }
+        let st = std::cell::RefCell::new(St { next: None, file: None, hash: crate::app::passphrase::Sha256::new(), got: 0, failed: None });
+        let r = imp::get(
+            &host,
+            &path,
+            &mut |status, headers| {
+                let mut s = st.borrow_mut();
+                if (300..400).contains(&status) {
+                    s.next = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("location")).map(|(_, v)| v.clone());
+                    return false;
+                }
+                if status != 200 {
+                    s.failed = Some(format!("the server answered {status}"));
+                    return false;
+                }
+                match std::fs::File::create(&part) {
+                    Ok(f) => s.file = Some(f),
+                    Err(e) => s.failed = Some(format!("couldn't write {}: {e}", part.display())),
+                }
+                s.file.is_some()
+            },
+            &mut |chunk| {
+                let mut s = st.borrow_mut();
+                s.got += chunk.len() as u64;
+                if s.got > size {
+                    s.failed = Some("the file is bigger than it should be".into());
+                    return false;
+                }
+                s.hash.update(chunk);
+                if let Some(f) = s.file.as_mut() {
+                    if let Err(e) = f.write_all(chunk) {
+                        s.failed = Some(format!("couldn't write the file: {e}"));
+                        return false;
+                    }
+                }
+                let got = s.got;
+                drop(s);
+                if !progress(got) {
+                    st.borrow_mut().failed = Some("cancelled".into());
+                    return false;
+                }
+                true
+            },
+        );
+        let St { next, file, hash, got, failed } = st.into_inner();
+        let wrote = file.is_some();
+        drop(file);
+        let bad = |e: String| {
+            if wrote {
+                let _ = std::fs::remove_file(&part);
+            }
+            Err(e)
+        };
+        if let Some(e) = failed {
+            return bad(e);
+        }
+        if let Err(e) = r {
+            return bad(e);
+        }
+        if let Some(n) = next {
+            // (A relative redirect stays on the same server.)
+            url = if n.starts_with('/') { format!("https://{host}{n}") } else { n };
+            continue;
+        }
+        if got != size || crate::app::passphrase::hex_of(&hash.finish()) != sha.to_ascii_lowercase() {
+            return bad("the downloaded file didn't check out (damaged or not the right file), so it was deleted".into());
+        }
+        return std::fs::rename(&part, to).map_err(|e| format!("couldn't keep the file: {e}"));
+    }
+    Err("too many redirects".into())
 }
 
 /// The status, and the "Name: value" lines after it.
@@ -221,6 +335,70 @@ mod imp {
                 }
             }
             Ok(Response { status, headers, body })
+        }
+    }
+
+    /// A GET whose answer is handed on in pieces (downloads); `head` hears the
+    /// status and headers and says whether to read the body.
+    pub fn get(host: &str, path: &str, head: &mut dyn FnMut(u16, &[(String, String)]) -> bool, data: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), String> {
+        const AUTOMATIC_PROXY: u32 = 4;
+        const SECURE: u32 = 0x0080_0000;
+        const OPT_SECURE_PROTOCOLS: u32 = 84;
+        const OPT_DISABLE_FEATURE: u32 = 63;
+        const TLS12: u32 = 0x800;
+        const TLS13: u32 = 0x2000;
+        const NO_COOKIES_REDIRECTS_LOGINS: u32 = 1 | 2 | 4;
+        const RAW_HEADERS_CRLF: u32 = 22;
+        let set = |h: &Handle, opt: u32, v: u32| -> bool {
+            // SAFETY: a valid handle; the option takes one u32, read during the call.
+            unsafe { WinHttpSetOption(h.0, opt, (&v as *const u32).cast(), 4) != 0 }
+        };
+        // SAFETY: every string is nul-terminated and outlives its call; handles are checked for null.
+        unsafe {
+            let ses = own(WinHttpOpen(w("Tiephoid").as_ptr(), AUTOMATIC_PROXY, null(), null(), 0), "starting the connection")?;
+            if !set(&ses, OPT_SECURE_PROTOCOLS, TLS12 | TLS13) && !set(&ses, OPT_SECURE_PROTOCOLS, TLS12) {
+                return Err(fail("setting up encryption"));
+            }
+            if WinHttpSetTimeouts(ses.0, 20_000, 20_000, 60_000, 60_000) == 0 {
+                return Err(fail("setting up the connection"));
+            }
+            let con = own(WinHttpConnect(ses.0, w(host).as_ptr(), 443, 0), "connecting")?;
+            let req = own(WinHttpOpenRequest(con.0, w("GET").as_ptr(), w(path).as_ptr(), null(), null(), null(), SECURE), "preparing the request")?;
+            if !set(&req, OPT_DISABLE_FEATURE, NO_COOKIES_REDIRECTS_LOGINS) {
+                return Err(fail("preparing the request"));
+            }
+            if WinHttpSendRequest(req.0, null(), 0, null(), 0, 0, 0) == 0 {
+                return Err(fail("sending"));
+            }
+            if WinHttpReceiveResponse(req.0, null_mut()) == 0 {
+                return Err(fail("waiting for the answer"));
+            }
+            let mut len = 0u32;
+            WinHttpQueryHeaders(req.0, RAW_HEADERS_CRLF, null(), null_mut(), &mut len, null_mut());
+            if len == 0 || len > 1 << 18 {
+                return Err("the server's answer couldn't be read".into());
+            }
+            let mut buf = vec![0u16; len as usize / 2 + 1];
+            if WinHttpQueryHeaders(req.0, RAW_HEADERS_CRLF, null(), buf.as_mut_ptr().cast(), &mut len, null_mut()) == 0 {
+                return Err(fail("reading the answer"));
+            }
+            let (status, headers) = parse_head(&String::from_utf16_lossy(&buf[..len as usize / 2])).ok_or("the server's answer couldn't be read")?;
+            if !head(status, &headers) {
+                return Ok(());
+            }
+            let mut part = vec![0u8; 256 << 10];
+            loop {
+                let mut n = 0u32;
+                if WinHttpReadData(req.0, part.as_mut_ptr().cast(), part.len() as u32, &mut n) == 0 {
+                    return Err(fail("reading the answer"));
+                }
+                if n == 0 {
+                    return Ok(());
+                }
+                if !data(&part[..n as usize]) {
+                    return Ok(());
+                }
+            }
         }
     }
 }
@@ -413,6 +591,98 @@ mod imp {
             parse_answer(&raw)
         }
     }
+
+    /// A GET whose answer is handed on in pieces (downloads); `head` hears the
+    /// status and headers and says whether to read the body.
+    pub fn get(host: &str, path: &str, head: &mut dyn FnMut(u16, &[(String, String)]) -> bool, data: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), String> {
+        let f = Ssl::load()?;
+        let offline = |_| "no connection to the server (is this PC online?)".to_string();
+        let limit = Some(Duration::from_secs(60));
+        let mut tcp = Err("no connection to the server (is this PC online?)".to_string());
+        for a in (host, 443).to_socket_addrs().map_err(offline)? {
+            tcp = TcpStream::connect_timeout(&a, Duration::from_secs(20)).map_err(offline);
+            if tcp.is_ok() {
+                break;
+            }
+        }
+        let tcp = tcp?;
+        tcp.set_read_timeout(limit).and_then(|_| tcp.set_write_timeout(limit)).map_err(|e| e.to_string())?;
+        let chost = CString::new(host).map_err(|_| "the server's name isn't valid")?;
+        let setup = || "setting up encryption failed".to_string();
+        const MIN_PROTO: c_int = 123;
+        const TLS12: c_long = 0x0303;
+        const SNI: c_int = 55;
+        // SAFETY: OpenSSL's documented calls on objects made here; buffers outlive each call; `tcp` outlives `con`.
+        unsafe {
+            let ctx = (f.SSL_CTX_new)((f.TLS_client_method)());
+            let mut con = Con(&f, ctx, std::ptr::null_mut());
+            if ctx.is_null() || (f.SSL_CTX_ctrl)(ctx, MIN_PROTO, TLS12, std::ptr::null_mut()) != 1 || (f.SSL_CTX_set_default_verify_paths)(ctx) != 1 {
+                return Err(setup());
+            }
+            (f.SSL_CTX_set_verify)(ctx, 1, std::ptr::null_mut());
+            let ssl = (f.SSL_new)(ctx);
+            con.2 = ssl;
+            if ssl.is_null() || (f.SSL_ctrl)(ssl, SNI, 0, chost.as_ptr() as P) != 1 || (f.SSL_set1_host)(ssl, chost.as_ptr()) != 1 || (f.SSL_set_fd)(ssl, tcp.as_raw_fd()) != 1 {
+                return Err(setup());
+            }
+            let ok = (f.SSL_connect)(ssl);
+            if (f.SSL_get_verify_result)(ssl) != 0 {
+                return Err("the server's identity couldn't be confirmed, so nothing was sent".into());
+            }
+            if ok != 1 {
+                return Err("no encrypted connection to the server".into());
+            }
+            let req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Tiephoid\r\nConnection: close\r\n\r\n");
+            if (f.SSL_write)(ssl, req.as_ptr().cast(), req.len() as c_int) != req.len() as c_int {
+                return Err("the connection was lost while sending".into());
+            }
+            let mut buf = Vec::new();
+            let mut part = vec![0u8; 256 << 10];
+            // The head (interim 1xx answers skipped), then the body as it comes.
+            let (status, len, rest) = loop {
+                let n = (f.SSL_read)(ssl, part.as_mut_ptr().cast(), part.len() as c_int);
+                if n <= 0 {
+                    return Err("the server's answer was cut short".into());
+                }
+                buf.extend_from_slice(&part[..n as usize]);
+                if buf.len() > 1 << 18 {
+                    return Err("the server's answer couldn't be read".into());
+                }
+                let Some(end) = buf.windows(4).position(|x| x == b"\r\n\r\n") else { continue };
+                let (status, headers) = parse_head(&String::from_utf8_lossy(&buf[..end])).ok_or("the server's answer couldn't be read")?;
+                if status / 100 == 1 {
+                    buf.drain(..end + 4);
+                    continue;
+                }
+                if !head(status, &headers) {
+                    return Ok(());
+                }
+                if headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked")) {
+                    return Err("the server sent the file in a way Tiephoid can't read".into());
+                }
+                let len: Option<u64> = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("content-length")).and_then(|(_, v)| v.parse().ok());
+                break (status, len, buf[end + 4..].to_vec());
+            };
+            let _ = status;
+            let mut got = rest.len() as u64;
+            if !rest.is_empty() && !data(&rest) {
+                return Ok(());
+            }
+            loop {
+                if len.is_some_and(|l| got >= l) {
+                    return Ok(());
+                }
+                let n = (f.SSL_read)(ssl, part.as_mut_ptr().cast(), part.len() as c_int);
+                if n <= 0 {
+                    return if len.is_none() { Ok(()) } else { Err("the download was cut short".into()) };
+                }
+                got += n as u64;
+                if !data(&part[..n as usize]) {
+                    return Ok(());
+                }
+            }
+        }
+    }
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -420,11 +690,29 @@ mod imp {
     pub fn send(_: &super::Request, _: &mut dyn FnMut(usize) -> bool) -> Result<super::Response, String> {
         Err("uploading isn't available on this system yet".into())
     }
+    pub fn get(_: &str, _: &str, _: &mut dyn FnMut(u16, &[(String, String)]) -> bool, _: &mut dyn FnMut(&[u8]) -> bool) -> Result<(), String> {
+        Err("downloading isn't available on this system yet".into())
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downloads_only_from_the_model_servers() {
+        for h in ["huggingface.co", "us.aws.cdn.hf.co", "cas-bridge.xethub.hf.co", "github.com", "objects.githubusercontent.com"] {
+            assert!(download_host_ok(h), "{h}");
+        }
+        for h in ["hf.co", ".hf.co", "evil.com", "hf.co.evil.com", "huggingface.co.evil.com", "raw.githubusercontent.com", "a b.hf.co", "www.googleapis.com"] {
+            assert!(!download_host_ok(h), "{h}");
+        }
+        assert_eq!(split_url("https://huggingface.co/a/b.bin?x=1"), Some(("huggingface.co".into(), "/a/b.bin?x=1".into())));
+        assert_eq!(split_url("http://huggingface.co/a"), None, "https only");
+        assert_eq!(split_url("https://user@huggingface.co/a"), None);
+        assert_eq!(split_url("https://huggingface.co:8443/a"), None);
+        assert!(download("https://huggingface.co/x", std::path::Path::new("x"), 1, "00", &mut |_| true).is_err(), "tests stay offline");
+    }
 
     #[test]
     fn only_the_listed_servers_and_clean_requests() {
