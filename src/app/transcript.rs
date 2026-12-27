@@ -477,6 +477,18 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         }
         cx += w + 6 * s;
     }
+    // Always there (the button on the list shows only with the flag out of view).
+    let mut to_playhead = false;
+    if !ed.captions.is_empty() {
+        let w = ui.measure("Go to playhead") + 20 * s;
+        if cx + w > r.right() && cx > r.x {
+            cx = r.x;
+            y += rh + 4 * s;
+        }
+        let br = Rect::new(cx, y, w.min(r.w), rh);
+        ui.tip(br, "Scroll the lines to where the playhead is (the playhead stays)");
+        to_playhead = ui.button(id("tr-go-playhead"), br, "Go to playhead");
+    }
     y += rh + 6 * s;
     // Above the list's scroll bar: + (a new line), left of "Line 3 of 40".
     let now = ed.program.position;
@@ -552,6 +564,9 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         tv.scroll = i as i32 * row_h - list.h / 3;
     }
     let whole = list;
+    if to_playhead {
+        tv.scroll = flag_place(&ed.captions, now, row_h) - list.h / 3;
+    }
     let list = ui.vscroll(id("tr-bar"), list, &mut tv.scroll, n as i32 * row_h, row_h * 3 / 2);
     // Where the playhead is among the lines: a flag in the strip on the left, a mark on the
     // scroll bar, and with the flag out of view a button that goes to it.

@@ -814,6 +814,13 @@ fn the_transcript_shows_where_the_playhead_is() {
     let said = crate::ui::id_n("tr-time", 30);
     assert!(find(&mut app, &mut c, said).is_some(), "the line at the playhead shows");
     assert_eq!(app.editor.program.position, 91.0, "the playhead itself stays");
+    // The fixed button does the same from anywhere.
+    app.editor.program.position = 1.0;
+    assert!(find(&mut app, &mut c, button).is_some(), "out of view again");
+    let go = find(&mut app, &mut c, crate::ui::id("tr-go-playhead")).expect("Go to playhead");
+    press(&mut app, &mut c, (go.cx(), go.cy()), 0);
+    assert!(find(&mut app, &mut c, button).is_none() && find(&mut app, &mut c, crate::ui::id_n("tr-time", 0)).is_some());
+    assert_eq!(app.editor.program.position, 1.0);
 }
 
 /// New folder in the file window: named, Enter makes it and goes in (Enter doesn't also save
