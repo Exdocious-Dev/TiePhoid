@@ -9,7 +9,10 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 
 - **Fixed:** clicks on the speech model list in the Transcript panel no longer reach the preview or timeline behind it.
 - **Fixed:** transcript lines keep the channel they were heard on, so renaming a channel renames its lines. Lines given a name of their own keep it.
-- **Added:** a transcript line can be given any name (Name this line), or every line of a speaker at once, so several people on one channel each get theirs.
+- **Added:** a transcript line can be given any name (Name this line), so several people on one channel each get theirs. A name given once is in the list for other lines.
+- **Added:** the Transcript shows where the playhead is: a flag beside the lines, a mark on the scroll bar, and a button that goes to it when it is out of view.
+- **Changed:** while playing, the Transcript no longer jumps back when you have scrolled away to read elsewhere.
+- **Added:** New folder in the file window: makes a folder in the one open and goes into it.
 - **Fixed:** transcribing again no longer doubles lines whose speaker was renamed.
 - **Changed:** who says a line shows in a narrow Transcript panel too, in front of its text.
 - **Fixed:** a project file with a damaged title size no longer closes Tiephoid.

@@ -748,32 +748,18 @@ impl Editor {
         self.captions.iter().position(|x| *x == moved)
     }
 
-    /// The lines with the same speaker as line `i`, itself included.
-    pub fn lines_like(&self, i: usize) -> Vec<usize> {
-        let Some(c) = self.captions.get(i) else { return Vec::new() };
-        (0..self.captions.len()).filter(|&j| self.captions[j].chan == c.chan && same_speaker(&self.captions[j].who, &c.who)).collect()
-    }
-
-    /// These lines are said by `who`: a channel's name follows that channel from
-    /// then on, any other name is their own. Where they were heard stays. One undo step.
-    pub fn name_lines(&mut self, lines: &[usize], who: &str) {
+    /// Line `i` is said by `who` (empty = nobody): a channel's name follows that channel from
+    /// then on, any other name is the line's own. Where it was heard stays. One undo step.
+    pub fn name_line(&mut self, i: usize, who: &str) {
         let who = super::voice_people::clean_name(who);
-        let new: Vec<(usize, u32)> = lines
-            .iter()
-            .filter_map(|&i| {
-                let c = self.captions.get(i)?;
-                let chan = self.channel_called(&who, c.heard);
-                (c.who != who || c.chan != chan).then_some((i, chan))
-            })
-            .collect();
-        if new.is_empty() {
+        let Some(c) = self.captions.get(i) else { return };
+        let chan = self.channel_called(&who, c.heard);
+        if c.who == who && c.chan == chan {
             return;
         }
         self.record_edit("Who says the line");
-        for (i, chan) in new {
-            self.captions[i].rename_who(&who);
-            self.captions[i].chan = chan;
-        }
+        self.captions[i].rename_who(&who);
+        self.captions[i].chan = chan;
     }
 
     /// With exactly one channel to speak on, unset lines are that channel's (no undo).
@@ -2417,10 +2403,10 @@ mod tests {
         e.add_caption(1.0, "hello there");
         assert_eq!(e.captions[0].who, "", "several speakers: leave unset until picked");
         for want in ["Ann", "Ben", ""] {
-            e.name_lines(&[0], want);
+            e.name_line(0, want);
             assert_eq!(e.captions[0].who, want);
         }
-        e.name_lines(&[0], "Ben");
+        e.name_line(0, "Ben");
         assert_eq!(e.captions[0].who, "Ben");
         let mut again = Editor::default();
         again.load_project_text(&e.project_text(None, true), None).unwrap();
@@ -2455,8 +2441,8 @@ mod tests {
         assert_eq!(who(&e), ["Exdocious", "Coms", "Coms", "Coms"]);
         assert_eq!(e.captions[0].text, "Exdocious: hello", "the name in the text too");
         // Two people on one channel get their own names; the third line stays the channel's.
-        e.name_lines(&[1], "Sam");
-        e.name_lines(&[2], "Jo");
+        e.name_line(1, "Sam");
+        e.name_line(2, "Jo");
         assert_eq!((e.captions[1].text.as_str(), e.captions[1].heard, e.captions[1].chan), ("Sam: go left", coms, 0));
         assert!(["Sam", "Jo", "Coms", "Exdocious"].iter().all(|n| e.speaker_names().iter().any(|x| x == n)), "names given are offered on");
         // Even through a moment where the channel is called the same as a person on it.
@@ -2477,13 +2463,11 @@ mod tests {
         back.tracks[t].label = "Squad".into();
         back.follow_channel_names();
         assert_eq!(who(&back), ["Exdocious", "Sam", "Jo", "Squad"]);
-        // Given back to the channel, it follows again; every line of a speaker at once; one undo.
-        back.name_lines(&[1], "Squad");
+        // Given back to the channel, it follows again; one undo per name.
+        back.name_line(1, "Squad");
         assert_eq!(back.captions[1].chan, coms);
-        let all = back.lines_like(1);
-        assert_eq!(all, [1, 3]);
-        back.name_lines(&all, " Alex ");
-        assert_eq!(who(&back), ["Exdocious", "Alex", "Jo", "Alex"]);
+        back.name_line(1, " Alex ");
+        assert_eq!(who(&back), ["Exdocious", "Alex", "Jo", "Squad"]);
         back.undo();
         assert_eq!(who(&back), ["Exdocious", "Squad", "Jo", "Squad"]);
         // The channel deleted: a new one with its number again doesn't take the lines.

@@ -1261,8 +1261,9 @@ impl Tiephoid {
             if designer_here && self.browser.is_none() && m.ctrl && matches!(k, Key::Char('z' | 'Z' | 'y' | 'Y')) {
                 continue; // the designer's own undo / redo
             }
-            if self.browser.is_some() {
-                if k == Key::Escape {
+            if let Some(b) = self.browser.as_mut() {
+                // (Esc while naming a new folder ends only the naming.)
+                if k == Key::Escape && !b.stop_naming() {
                     self.browser = None;
                     self.after_save = None;
                 }

@@ -76,6 +76,8 @@ pub struct FileBrowser {
     reveal: bool,
     last_click: Option<(usize, Instant)>,
     error: Option<String>,
+    /// New folder: the name being typed, and why the last one could not be made.
+    new_folder: Option<(TextField, String)>,
     /// Quick access: the OS user folders, and recently used folders.
     places: Vec<(String, PathBuf)>,
     pub recent: Vec<PathBuf>,
@@ -146,6 +148,7 @@ impl FileBrowser {
             reveal: false,
             last_click: None,
             error: None,
+            new_folder: None,
             places,
             recent: Vec::new(),
             save_ext: EXTENSION,
@@ -340,6 +343,70 @@ impl FileBrowser {
         }
     }
 
+    /// Esc while a new folder is being named ends only that. False: nothing to end.
+    pub fn stop_naming(&mut self) -> bool {
+        self.new_folder.take().is_some()
+    }
+
+    /// Makes the folder `name` in the one open and goes into it, or says why not.
+    fn make_folder(&mut self, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("Type a name for the folder".into());
+        }
+        if let Some(c) = name.chars().find(|c| BAD_CHARS.contains(c) || c.is_control()) {
+            return Err(format!("A folder name can't contain {c}"));
+        }
+        // Windows keeps some names for itself, and drops a dot at the end.
+        let stem = name.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+        let port = (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.len() == 4 && stem.ends_with(|c: char| c.is_ascii_digit());
+        if port || ["CON", "PRN", "AUX", "NUL"].contains(&stem.as_str()) {
+            return Err(format!("Windows keeps the name {name} for itself"));
+        }
+        if name.starts_with(['.', '$']) || name.ends_with('.') {
+            return Err("A folder name can't start with . or $, or end with .".into());
+        }
+        let p = self.dir.clone().ok_or("Open a drive or folder first")?.join(name);
+        if p.exists() {
+            return Err(format!("There is already a {name} here"));
+        }
+        std::fs::create_dir(&p).map_err(|e| format!("Could not make the folder: {e}"))?;
+        self.open_dir(p);
+        Ok(())
+    }
+
+    /// The row a new folder is named in, at the top of `r`; the rest is the list's.
+    fn new_folder_row(&mut self, ui: &mut Ui, r: Rect) -> Rect {
+        let Some((mut field, mut why)) = self.new_folder.take() else { return r };
+        let (th, s) = (ui.th, ui.s());
+        let rh = 24 * s;
+        let (row, rest) = r.take_top(if why.is_empty() { rh + 6 * s } else { 2 * rh });
+        let cw = ui.measure("Cancel") + 20 * s;
+        let mw = ui.measure("Create") + 20 * s;
+        let can = Rect::new(row.right() - cw, row.y, cw, rh);
+        let make = Rect::new(can.x - 6 * s - mw, row.y, mw, rh);
+        field.focused = true;
+        let ev = field.ui(ui, Rect::new(row.x, row.y, (make.x - 6 * s - row.x).max(40 * s), rh), "Name of the new folder");
+        if ev.changed {
+            why.clear();
+        }
+        let made = ui.accent_button(id("fb-mk"), make, "Create") || ev.enter;
+        if ui.button(id("fb-mk-x"), can, "Cancel") {
+            return rest;
+        }
+        if made {
+            match self.make_folder(&field.text) {
+                Ok(()) => return rest,
+                Err(e) => why = e,
+            }
+        }
+        if !why.is_empty() {
+            ui.text_left(Rect::new(row.x + 4 * s, row.y + rh, row.w - 4 * s, rh - 2 * s), &why, th.caution_text);
+        }
+        self.new_folder = Some((field, why));
+        rest
+    }
+
     fn open_dir(&mut self, p: PathBuf) {
         self.dir = Some(p);
         self.load();
@@ -459,7 +526,17 @@ impl FileBrowser {
         if ui.button(id("fb-up"), up_r, "Up") {
             self.up();
         }
-        let path_r = Rect::new(up_r.right() + 8 * s, bar.y, bar.w - up_r.w - 8 * s, rh);
+        // (Not among the drives: a folder needs one to be in.)
+        let nw = if self.dir.is_some() { ui.measure("New folder") + 20 * s } else { -8 * s };
+        let new_r = Rect::new(bar.right() - nw, bar.y, nw, rh);
+        let naming = self.new_folder.is_some();
+        if self.dir.is_some() {
+            if ui.button(id("fb-new"), new_r, "New folder") {
+                self.new_folder = if naming { None } else { Some(Default::default()) };
+            }
+            ui.tip(new_r, "Make a new folder in this one and go into it");
+        }
+        let path_r = Rect::new(up_r.right() + 8 * s, bar.y, new_r.x - up_r.right() - 16 * s, rh);
         ui.c.fill_round_rect(path_r, 3 * s, th.panel_alt);
         let path_txt = match &self.dir {
             Some(d) => d.display().to_string(),
@@ -487,6 +564,7 @@ impl FileBrowser {
         let side_w = (170 * s).min(middle.w / 3);
         let (side, list_area) = middle.take_left(side_w);
         let list = Rect::new(list_area.x + 8 * s, list_area.y, list_area.w - 8 * s, list_area.h - 8 * s);
+        let list = self.new_folder_row(ui, list);
         if let Some(p) = self.sidebar(ui, Rect::new(side.x, side.y, side.w, side.h - 8 * s)) {
             self.open_dir(p);
             self.focus = Focus::List;
@@ -494,12 +572,14 @@ impl FileBrowser {
 
         // Keyboard: the list or the name box.
         let mut key_open = None;
-        if self.focus == Focus::List || !save {
+        if naming || self.new_folder.is_some() {
+            // The new folder's name has it.
+        } else if self.focus == Focus::List || !save {
             key_open = self.list_keys(ui);
         } else {
             self.edit_name(ui);
         }
-        let enter = ui.inp.keys.iter().any(|(k, _)| *k == Key::Enter);
+        let enter = !naming && ui.inp.keys.iter().any(|(k, _)| *k == Key::Enter);
 
         // Import takes folders too (everything inside them); the others want files.
         let import = self.mode == BrowseMode::Import;
@@ -556,7 +636,7 @@ impl FileBrowser {
                 if ui.inp.pressed[0] && fr.contains(ui.inp.mx, ui.inp.my) {
                     self.focus = Focus::Name;
                 }
-                let focused = self.focus == Focus::Name;
+                let focused = self.focus == Focus::Name && self.new_folder.is_none();
                 ui.text_left(Rect::new(footer.x, fr.y, lw, rh), name_lbl, th.text_dim);
                 ui.c.fill_round_rect(fr, 3 * s, th.panel_alt);
                 if focused || !crate::ui::FLAT {
@@ -704,6 +784,26 @@ mod tests {
         assert!(b.save_target().is_err());
         b.name.set("   ");
         assert!(b.save_target().is_err());
+    }
+
+    /// New folder: made in the open one and gone into; a name that can't be says why and
+    /// makes nothing.
+    #[test]
+    fn a_new_folder_is_made_where_you_are() {
+        let d = std::env::temp_dir().join(format!("tiephoid-newfolder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("Here")).unwrap();
+        let mut b = FileBrowser::with_mode(d.clone(), BrowseMode::Save, "My edit");
+        for bad in ["", "  ", "a/b", "..", "..\\up", "a:b", "nul", "COM1.txt", "end.", ".hidden", "Here"] {
+            assert!(b.make_folder(bad).is_err(), "{bad:?}");
+        }
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "nothing made");
+        b.make_folder(" Episode 1 ").unwrap();
+        assert!(d.join("Episode 1").is_dir());
+        assert_eq!(b.save_target().unwrap(), d.join("Episode 1").join("My edit.tieproj"), "saves into it");
+        b.dir = None;
+        assert!(b.make_folder("x").is_err(), "not among the drives");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     /// Picking a picture lists PNG and JPEG files, picking a sound lists sound

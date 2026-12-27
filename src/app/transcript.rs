@@ -41,14 +41,17 @@ pub struct TranscriptView {
     editing: Option<usize>,
     field: TextField,
     followed: Option<usize>,
+    /// The playhead's flag was in view, and it was playing, the last time this was drawn.
+    flag_seen: bool,
+    was_playing: bool,
     quiet_scroll: i32,
     /// Last click on a line (line, when): a second click soon after edits it.
     last_click: Option<(usize, std::time::Instant)>,
     /// The picked line (outlined), and a line to scroll into view next frame.
     selected: Option<usize>,
     want_scroll: Option<usize>,
-    /// Typing who says a line: (the line, every line of that speaker too).
-    naming: Option<(usize, bool)>,
+    /// Typing who says this line.
+    naming: Option<usize>,
     name_field: TextField,
     /// The speech model list (open over everything; drawn by `draw_picker`).
     pub picker: Option<Picker>,
@@ -171,6 +174,15 @@ pub fn join_caption(caps: &mut Vec<Caption>, i: usize) -> bool {
 }
 
 /// The next text size up or down (in tenths: 10, 13, 16, 20, 25, 30).
+/// How far down the lines (`row_h` each) the playhead is: within the line being said by the
+/// share of it said, else on the divider after the last one said.
+fn flag_place(caps: &[Caption], now: f64, row_h: i32) -> i32 {
+    match caps.iter().position(|c| now >= c.start && now < c.end) {
+        Some(i) => i as i32 * row_h + ((now - caps[i].start) / (caps[i].end - caps[i].start).max(1e-6) * row_h as f64) as i32,
+        None => caps.iter().take_while(|c| c.start <= now).count() as i32 * row_h,
+    }
+}
+
 fn step_zoom(z: u8, d: i32) -> u8 {
     const STEPS: [u8; 6] = [10, 13, 16, 20, 25, 30];
     let i = STEPS.iter().position(|v| *v >= z).unwrap_or(0) as i32;
@@ -528,7 +540,10 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         tv.zoom = step_zoom(tv.zoom, if ui.inp.wheel > 0.0 { 1 } else { -1 });
     }
     let current = ed.captions.iter().position(|c| now >= c.start && now < c.end);
-    if ed.program.playing && current.is_some() && current != tv.followed && tv.editing.is_none() {
+    // Playing: the list goes along, unless it was scrolled away from the playhead to read elsewhere.
+    let along = tv.flag_seen || !tv.was_playing;
+    tv.was_playing = ed.program.playing;
+    if ed.program.playing && along && current.is_some() && current != tv.followed && !tv.typing() {
         let i = current.unwrap_or(0) as i32;
         tv.scroll = i * row_h - list.h / 3;
     }
@@ -536,12 +551,35 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     if let Some(i) = tv.want_scroll.take() {
         tv.scroll = i as i32 * row_h - list.h / 3;
     }
+    let whole = list;
     let list = ui.vscroll(id("tr-bar"), list, &mut tv.scroll, n as i32 * row_h, row_h * 3 / 2);
+    // Where the playhead is among the lines: a flag in the strip on the left, a mark on the
+    // scroll bar, and with the flag out of view a button that goes to it.
+    let flag = flag_place(&ed.captions, now, row_h);
+    if whole.right() - list.right() > 2 * s {
+        let my = whole.y + (whole.h as i64 * flag as i64 / (n as i64 * row_h as i64).max(1)) as i32;
+        ui.c.fill_rect(Rect::new(list.right() + 2 * s, (my - s).clamp(whole.y, whole.bottom() - 2 * s), whole.right() - list.right() - 2 * s, 2 * s), th.playhead);
+    }
+    let fy = list.y + flag - tv.scroll;
+    tv.flag_seen = fy >= list.y && fy <= list.bottom();
+    let strip = Rect::new(list.x, list.y, 12 * s, list.h);
+    let to_flag = (!tv.flag_seen).then(|| {
+        let label = format!("{} Playhead {}", if fy < list.y { "^" } else { "v" }, super::editor::timecode(now, ed.fps));
+        let w = (ui.measure(&label) + 20 * s).min(list.w);
+        let b = Rect::new(list.cx() - w / 2, if fy < list.y { list.y + 4 * s } else { list.bottom() - rh - 4 * s }, w, rh);
+        // (Before the lines, so a press on it is not theirs; drawn after them.)
+        let bh = ui.behave(id("tr-to-flag"), b);
+        if bh.clicked {
+            tv.scroll = flag - list.h / 3;
+        }
+        (b, bh, label)
+    });
+    let list = Rect::new(strip.right(), list.y, list.w - strip.w, list.h);
     ui.c.push_clip(list);
     let fps = ed.fps;
     let mut action: Option<(usize, u8)> = None;
     let mut commit: Option<(usize, String, bool)> = None;
-    let mut named: Option<(usize, String, bool)> = None;
+    let mut named: Option<(usize, String)> = None;
     let speakers = ed.speaker_names();
     for i in 0..n {
         let ry = list.y + i as i32 * row_h - tv.scroll;
@@ -630,29 +668,24 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             let b = Rect::new(wx, wy, form::select_w(ui, if c.who.is_empty() { "Who?" } else { &c.who }, room.min(160 * s)).min(room), rh - 2 * s);
             let field = Rect::new(wx, b.y, room.min(180 * s), b.h);
             if low {
-                text_x = if tv.naming.is_some_and(|n| n.0 == i) { field.right() } else { b.right() } + 4 * s;
+                text_x = if tv.naming == Some(i) { field.right() } else { b.right() } + 4 * s;
             }
-            if let Some((_, all)) = tv.naming.filter(|n| n.0 == i) {
+            if tv.naming == Some(i) {
                 // Typing the name: Enter keeps it, Escape (or an empty name) leaves it as it was.
                 tv.name_field.focused = true;
                 let ev = tv.name_field.ui(ui, field, "Name...");
                 let esc = ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape);
                 if ev.enter || ev.tab.is_some() || esc || !tv.name_field.focused {
                     if !esc && !tv.name_field.text.trim().is_empty() {
-                        named = Some((i, tv.name_field.text.clone(), all));
+                        named = Some((i, tv.name_field.text.clone()));
                     }
                     tv.naming = None;
                 }
             } else {
-                let like = if c.who.is_empty() { 0 } else { ed.lines_like(i).len() };
-                let every = format!("Name all {like} lines of {}...", c.who);
                 let mut opts: Vec<&str> = vec!["Who?"];
                 opts.extend(speakers.iter().map(String::as_str));
                 let new_at = opts.len();
                 opts.push("Name this line...");
-                if like > 1 {
-                    opts.push(&every);
-                }
                 let cur = if c.who.is_empty() { 0 } else { speakers.iter().position(|n| super::captions::same_speaker(n, &c.who)).map_or(0, |k| k + 1) };
                 let heard = ed.channel_by_id(c.heard).map(|t| format!(" Heard on {} ({}).", ed.tracks[t].name, ed.speaker_name(t))).unwrap_or_default();
                 let how = if c.who.is_empty() {
@@ -666,14 +699,14 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                 ui.tip(b, &format!("{how}{heard}{trains}"));
                 let face = if c.who.is_empty() { "Who?" } else { c.who.as_str() };
                 if let Some(pick) = form::select_face(ui, id_n("tr-who", i), b, Some(face), &opts, &[], cur, &[]) {
-                    if pick >= new_at {
-                        tv.naming = Some((i, pick > new_at));
+                    if pick == new_at {
+                        tv.naming = Some(i);
                         tv.editing = None;
                         tv.name_field.set(&c.who);
                         tv.name_field.select_all();
                         tv.name_field.focused = true;
                     } else {
-                        named = Some((i, if pick == 0 { String::new() } else { speakers[pick - 1].clone() }, false));
+                        named = Some((i, if pick == 0 { String::new() } else { speakers[pick - 1].clone() }));
                     }
                 }
             }
@@ -717,9 +750,28 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         }
     }
     ui.c.pop_clip();
-    if let Some((i, who, all)) = named {
-        let lines = if all { ed.lines_like(i) } else { vec![i] };
-        ed.name_lines(&lines, &who);
+    // The flag: beside the line being said, as far down it as it has been said; between two
+    // lines on their divider, with a line across.
+    ui.c.push_clip(Rect::new(strip.x, strip.y, strip.w + list.w, strip.h));
+    ui.c.fill_rect(strip, th.panel);
+    if tv.flag_seen {
+        if current.is_none() {
+            ui.c.hline(strip.x, list.right(), fy - s, 2 * s, th.playhead);
+        }
+        let half = 5 * s;
+        let at = fy.clamp(strip.y + half, (strip.bottom() - half).max(strip.y + half)) as f32;
+        let (x0, x1, x2, h) = (strip.x as f32, (strip.x + 5 * s) as f32, (strip.right() - s) as f32, half as f32);
+        ui.c.fill_polys(&[vec![(x0, at - h), (x1, at - h), (x2, at), (x1, at + h), (x0, at + h)]], th.playhead);
+    }
+    ui.tip(strip, &format!("The playhead among the lines: {}", super::editor::timecode(now, fps)));
+    if let Some((b, bh, label)) = to_flag {
+        ui.button_face(b, ui.radius(), &bh, true);
+        ui.text_center(b, &label, if bh.hovered { th.accent_hover } else { th.text });
+        ui.tip(b, "Show the lines at the playhead");
+    }
+    ui.c.pop_clip();
+    if let Some((i, who)) = named {
+        ed.name_line(i, &who);
     }
     if let Some((i, text, next)) = commit {
         let cut = if ed.edit_by_text { super::captions::cut_removed_words(ed, i, text.clone()) } else { None };
@@ -1321,6 +1373,41 @@ fn style_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_flag_is_on_the_line_said_or_between_two() {
+        let c = |a: f64, b: f64| Caption { start: a, end: b, text: "x".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() };
+        let caps = [c(1.0, 3.0), c(5.0, 7.0)];
+        for (now, want) in [(0.0, 0), (1.0, 0), (2.0, 20), (4.0, 40), (6.0, 60), (9.0, 80)] {
+            assert_eq!(flag_place(&caps, now, 40), want, "at {now} s");
+        }
+    }
+
+    #[test]
+    fn playing_goes_along_unless_scrolled_away() {
+        let mut ed = Editor::default();
+        ed.captions = (0..60).map(|i| Caption { start: i as f64, end: i as f64 + 1.0, text: "x".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }).collect();
+        let (mut c, inp, mut st) = (crate::gfx::Canvas::new(400, 600), crate::ui::Input::default(), crate::ui::UiState::default());
+        let mut at = |ed: &mut Editor, now: f64| {
+            ed.program.playing = true;
+            ed.program.position = now;
+            let mut ui = Ui { c: &mut c, inp: &inp, st: &mut st, th: &crate::ui::theme::NEON_DARK, m: crate::ui::Metrics::new(1), blocked: false };
+            panel(&mut ui, ed, Rect::new(0, 0, 400, 600), &mut Vec::new());
+            ed.transcript.scroll
+        };
+        at(&mut ed, 20.5);
+        let there = at(&mut ed, 20.6);
+        assert!(there > 0, "starts at the playhead");
+        assert!(at(&mut ed, 21.5) > there, "and goes along");
+        // Scrolled away to read the start: it stays there.
+        ed.transcript.scroll = 0;
+        at(&mut ed, 21.6);
+        assert_eq!((at(&mut ed, 22.5), at(&mut ed, 23.5)), (0, 0));
+        // Back at the playhead: it goes along again.
+        ed.transcript.scroll = there;
+        at(&mut ed, 23.6);
+        assert!(at(&mut ed, 24.5) > there);
+    }
 
     #[test]
     fn split_and_join_lines() {

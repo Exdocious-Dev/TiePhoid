@@ -719,15 +719,15 @@ fn the_speech_model_list_takes_its_own_clicks() {
     assert!(app.editor.transcript.picker.is_none() && state(&app) == before);
 }
 
-/// Who says a line, by hand: the name on it, Name this line (or all of them), typed, Enter.
+/// Who says a line, by hand: the name on it, Name this line, typed, Enter.
 /// Esc leaves it. TIEPHOID_SHOT_NAMING=<file.rgba>: a picture of the list and one of the typing.
 #[test]
 fn a_transcript_line_is_named_by_hand() {
     use crate::platform::{Key, Mods};
+    let mut app = editor_app();
     if let Ok(t) = std::env::var("TIEPHOID_SHOT_THEME") {
         crate::ui::theme::set(&t);
     }
-    let mut app = editor_app();
     app.dock.show(super::panels::PanelId::Transcript);
     let t = app.editor.tracks_of(super::editor::TrackKind::Audio)[0];
     app.editor.tracks[t].label = "Coms".into();
@@ -768,10 +768,98 @@ fn a_transcript_line_is_named_by_hand() {
         assert!(!app.editor.transcript.typing(), "done typing");
         app.editor.captions.iter().map(|c| c.who.clone()).collect::<Vec<_>>()
     };
-    assert_eq!(name(&mut app, 1, 2, "Sam", Key::Enter), ["Coms", "Sam", "Coms"]);
-    assert_eq!(name(&mut app, 0, 2, "Nobody", Key::Escape), ["Coms", "Sam", "Coms"]);
-    assert_eq!(name(&mut app, 0, 1, "Jo", Key::Enter), ["Jo", "Sam", "Jo"]);
-    assert!(app.editor.captions.iter().all(|c| c.heard == cid && c.chan == 0));
+    assert_eq!(name(&mut app, 1, 1, "Sam", Key::Enter), ["Coms", "Sam", "Coms"]);
+    assert_eq!(name(&mut app, 0, 1, "Nobody", Key::Escape), ["Coms", "Sam", "Coms"]);
+    assert_eq!(name(&mut app, 0, 1, "Jo", Key::Enter), ["Jo", "Sam", "Coms"]);
+    assert!(app.editor.captions.iter().all(|c| c.heard == cid));
+    assert_eq!(app.editor.captions.iter().map(|c| c.chan).collect::<Vec<_>>(), [0, 0, cid]);
+}
+
+/// The playhead among the transcript's lines: with its flag scrolled out of view a button
+/// goes back to it, and playing doesn't pull the list away from what is being read.
+/// TIEPHOID_SHOT_FLAG=<file.rgba>: pictures (on a line, between two, out of view).
+#[test]
+fn the_transcript_shows_where_the_playhead_is() {
+    let mut app = editor_app();
+    if let Ok(t) = std::env::var("TIEPHOID_SHOT_THEME") {
+        crate::ui::theme::set(&t);
+    }
+    app.dock.show(super::panels::PanelId::Transcript);
+    app.editor.captions.clear();
+    for i in 0..40 {
+        app.editor.add_caption(i as f64 * 3.0, &format!("Line {} of the talk", i + 1));
+    }
+    let mut c = Canvas::new(W, H);
+    let shot = |c: &Canvas, end: &str| {
+        if let Ok(p) = std::env::var("TIEPHOID_SHOT_FLAG") {
+            let b: Vec<u8> = c.pixels().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(format!("{p}{end}"), b).unwrap();
+        }
+    };
+    let find = |app: &mut Tiephoid, c: &mut Canvas, id: u64| widgets(app, c).into_iter().find(|w| w.0 == id).map(|w| w.1);
+    let button = crate::ui::id("tr-to-flag");
+    app.editor.program.position = 4.0; // line 2, part way
+    app.frame(&mut c);
+    assert!(find(&mut app, &mut c, button).is_none(), "in view: no button");
+    shot(&c, "0");
+    app.editor.program.position = 5.8; // between 2 and 3
+    app.frame(&mut c);
+    shot(&c, "1");
+    // Far off: the button, and it goes there.
+    app.editor.program.position = 91.0; // line 31
+    let b = find(&mut app, &mut c, button).expect("the way to the playhead");
+    shot(&c, "2");
+    press(&mut app, &mut c, (b.cx(), b.cy()), 0);
+    assert!(find(&mut app, &mut c, button).is_none());
+    let said = crate::ui::id_n("tr-time", 30);
+    assert!(find(&mut app, &mut c, said).is_some(), "the line at the playhead shows");
+    assert_eq!(app.editor.program.position, 91.0, "the playhead itself stays");
+}
+
+/// New folder in the file window: named, Enter makes it and goes in (Enter doesn't also save
+/// or open); Esc while naming leaves the window open. TIEPHOID_SHOT_FOLDER_ROW=<file.rgba>.
+#[test]
+fn a_new_folder_from_the_file_window() {
+    use crate::platform::{Key, Mods};
+    let d = std::env::temp_dir().join(format!("tiephoid-fbnew-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(d.join("Raw")).unwrap();
+    for mode in [super::browser::BrowseMode::Save, super::browser::BrowseMode::Import] {
+        let mut app = editor_app();
+        if let Ok(t) = std::env::var("TIEPHOID_SHOT_THEME") {
+            crate::ui::theme::set(&t);
+        }
+        app.browser = Some(FileBrowser::with_mode(d.clone(), mode, "My edit"));
+        let mut c = Canvas::new(W, H);
+        let name = format!("Episode {mode:?}");
+        let key = |app: &mut Tiephoid, c: &mut Canvas, k: Key| {
+            app.input.keys = vec![(k, Mods::default())];
+            app.frame(c);
+            app.input.keys.clear();
+            app.frame(c);
+        };
+        for (typed, k) in [("Nothing", Key::Escape), ("Raw", Key::Enter), (name.as_str(), Key::Enter)] {
+            let new = widgets(&mut app, &mut c).into_iter().find(|w| w.0 == crate::ui::id("fb-new")).expect("New folder").1;
+            press(&mut app, &mut c, (new.cx(), new.cy()), 0);
+            app.input.text = typed.into();
+            app.frame(&mut c);
+            app.input.text.clear();
+            key(&mut app, &mut c, k);
+            let b = app.browser.as_mut().expect("the file window stays open");
+            if typed == "Raw" {
+                if let Ok(p) = std::env::var("TIEPHOID_SHOT_FOLDER_ROW") {
+                    let px: Vec<u8> = c.pixels().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+                    std::fs::write(p, px).unwrap();
+                }
+                assert!(b.stop_naming(), "there is one already: still naming");
+            } else {
+                assert!(!b.stop_naming(), "done naming");
+            }
+        }
+        assert_eq!(app.browser.as_ref().and_then(|b| b.dir.clone()), Some(d.join(&name)), "made, and gone into");
+        assert!(d.join(&name).is_dir() && !d.join("Nothing").exists() && app.project_path.is_none());
+    }
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 fn widgets(app: &mut Tiephoid, c: &mut Canvas) -> Vec<(u64, Rect, String)> {
