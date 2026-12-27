@@ -688,6 +688,92 @@ fn look(app: &mut Tiephoid, c: &mut Canvas) -> (u64, String, String) {
     (h, app.editor.project_text(None, true), app.status.clone())
 }
 
+/// The speech model list hangs over the preview and the timeline: clicks, drags and the
+/// wheel on it (and the click beside it that closes it) reach nothing underneath.
+#[test]
+fn the_speech_model_list_takes_its_own_clicks() {
+    let mut app = editor_app();
+    let mut c = Canvas::new(W, H);
+    app.frame(&mut c);
+    app.editor.program.position = 7.0;
+    let state = |app: &Tiephoid| (app.editor.project_text(None, false), app.editor.program.position, app.editor.program.playing, app.editor.selected.clone());
+    let before = state(&app);
+    for (x, y) in (0..W).step_by(200).flat_map(|x| (60..H - 40).step_by(130).map(move |y| (x, y))) {
+        // The list with its corner above and left of the place clicked, on English.
+        let open = |app: &mut Tiephoid| app.editor.transcript.picker = Some(super::transcript::Picker::new(Rect::new(x - 60, y - 90, 40, 20), "whisper:turbo:en"));
+        open(&mut app);
+        press(&mut app, &mut c, (x, y), 0);
+        assert!(state(&app) == before, "a click on the list at {x}, {y} went through");
+        open(&mut app);
+        press(&mut app, &mut c, (x, y), 1);
+        assert!(!app.editor.menu_open() && state(&app) == before, "a right click at {x}, {y} went through");
+    }
+    // It still works itself: another language picked.
+    app.editor.transcript.picker = Some(super::transcript::Picker::new(Rect::new(300, 100, 40, 20), "whisper:turbo:en"));
+    app.frame(&mut c);
+    let row = widgets(&mut app, &mut c).into_iter().find(|w| w.0 == crate::ui::id_n("tr-pick-lang", 4)).expect("a language row").1;
+    press(&mut app, &mut c, (row.cx(), row.cy()), 0);
+    assert_eq!(app.editor.transcript.picker.as_ref().and_then(|p| p.lang), Some(3));
+    // A click beside it closes it, and does nothing else.
+    press(&mut app, &mut c, (W - 40, H - 120), 0);
+    assert!(app.editor.transcript.picker.is_none() && state(&app) == before);
+}
+
+/// Who says a line, by hand: the name on it, Name this line (or all of them), typed, Enter.
+/// Esc leaves it. TIEPHOID_SHOT_NAMING=<file.rgba>: a picture of the list and one of the typing.
+#[test]
+fn a_transcript_line_is_named_by_hand() {
+    use crate::platform::{Key, Mods};
+    if let Ok(t) = std::env::var("TIEPHOID_SHOT_THEME") {
+        crate::ui::theme::set(&t);
+    }
+    let mut app = editor_app();
+    app.dock.show(super::panels::PanelId::Transcript);
+    let t = app.editor.tracks_of(super::editor::TrackKind::Audio)[0];
+    app.editor.tracks[t].label = "Coms".into();
+    app.editor.tracks[t].cc = true;
+    app.editor.captions.clear();
+    for i in 0..3 {
+        app.editor.add_caption(i as f64 * 3.0, "Go left, I have them");
+    }
+    let cid = app.editor.tracks[t].cid;
+    let mut c = Canvas::new(W, H);
+    app.frame(&mut c);
+    let shot = |c: &Canvas, end: &str| {
+        if let Ok(p) = std::env::var("TIEPHOID_SHOT_NAMING") {
+            let b: Vec<u8> = c.pixels().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(format!("{p}{end}"), b).unwrap();
+        }
+    };
+    shot(&c, "0");
+    // Row `from_end` from the end of line `i`'s list, then the name and a key.
+    let mut name = |app: &mut Tiephoid, i: usize, from_end: usize, text: &str, key: Key| {
+        let face = widgets(app, &mut c).into_iter().find(|w| w.0 == crate::ui::id_n("tr-who", i)).expect("the name on the line").1;
+        press(app, &mut c, (face.cx(), face.cy()), 0);
+        app.frame(&mut c);
+        shot(&c, "1");
+        let sel = app.ui.select.as_ref().expect("its list").clone();
+        let row = sel.labels.len() - from_end;
+        let r = widgets(app, &mut c).into_iter().find(|w| w.0 == crate::ui::id_n("form-sel-row", sel.wid as usize ^ (row * 9973))).expect("the row").1;
+        press(app, &mut c, (r.cx(), r.cy()), 0);
+        assert!(app.editor.transcript.typing(), "typing the name");
+        app.input.text = text.into();
+        app.frame(&mut c);
+        app.input.text.clear();
+        shot(&c, "2");
+        app.input.keys = vec![(key, Mods::default())];
+        app.frame(&mut c);
+        app.input.keys.clear();
+        app.frame(&mut c);
+        assert!(!app.editor.transcript.typing(), "done typing");
+        app.editor.captions.iter().map(|c| c.who.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(name(&mut app, 1, 2, "Sam", Key::Enter), ["Coms", "Sam", "Coms"]);
+    assert_eq!(name(&mut app, 0, 2, "Nobody", Key::Escape), ["Coms", "Sam", "Coms"]);
+    assert_eq!(name(&mut app, 0, 1, "Jo", Key::Enter), ["Jo", "Sam", "Jo"]);
+    assert!(app.editor.captions.iter().all(|c| c.heard == cid && c.chan == 0));
+}
+
 fn widgets(app: &mut Tiephoid, c: &mut Canvas) -> Vec<(u64, Rect, String)> {
     crate::ui::audit::start();
     app.frame(c);

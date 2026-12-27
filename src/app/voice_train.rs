@@ -119,6 +119,9 @@ fn clip_at(ed: &Editor, t: f64, tr: usize) -> Option<&Clip> {
 /// Preferences; with nobody named (or nothing matching) the speech channel, if there is only one.
 fn track_for(ed: &Editor, cap: &Caption) -> Option<usize> {
     let audio = |t: &usize| ed.tracks[*t].kind == TrackKind::Audio;
+    if let Some(t) = ed.channel_by_id(cap.chan).or_else(|| ed.channel_by_id(cap.heard)) {
+        return Some(t);
+    }
     if !cap.who.is_empty() {
         let id = ed.voice_people.iter().find(|p| p.name.eq_ignore_ascii_case(&cap.who)).map(|p| p.id.as_str());
         let named = (0..ed.tracks.len()).filter(audio).find(|&t| ed.speaker_name(t).eq_ignore_ascii_case(&cap.who));
@@ -602,7 +605,7 @@ mod tests {
             color: 0,
             check: false,
             confirmed: true,
-            who: String::new(),
+            heard: 0, chan: 0, who: String::new(),
         });
         add_wav(&mut ed, 1, "C:/voices/alice.wav");
         if let Some(c) = ed.clips.last_mut() {
@@ -638,7 +641,7 @@ mod tests {
             color: 0,
             check: false,
             confirmed: true,
-            who: String::new(),
+            heard: 0, chan: 0, who: String::new(),
         });
         ed.captions.push(Caption {
             start: 2.5,
@@ -648,7 +651,7 @@ mod tests {
             color: 0,
             check: false,
             confirmed: true,
-            who: String::new(),
+            heard: 0, chan: 0, who: String::new(),
         });
         let (pieces, skips) = pieces_from_timeline(&ed);
         assert!(skips.is_empty(), "{skips:?}");
@@ -674,7 +677,7 @@ mod tests {
             color: 0,
             check: false,
             confirmed: true,
-            who: String::new(),
+            heard: 0, chan: 0, who: String::new(),
         });
         ed.captions.push(Caption {
             start: 0.5,
@@ -684,7 +687,7 @@ mod tests {
             color: 0,
             check: false,
             confirmed: false,
-            who: String::new(),
+            heard: 0, chan: 0, who: String::new(),
         });
         let (pieces, skips) = pieces_from_timeline(&ed);
         assert!(pieces.is_empty());
@@ -714,7 +717,7 @@ mod tests {
         audio_clip(&mut ed, t, 0.0, 8.0, 0.0, 1.0);
         add_wav(&mut ed, 1, "mic.wav");
         ed.clips[0].media = 1;
-        let cap = |a: f64, text: &str| Caption { start: a, end: a + 1.5, text: text.into(), top: false, color: 0, check: false, confirmed: true, who: String::new() };
+        let cap = |a: f64, text: &str| Caption { start: a, end: a + 1.5, text: text.into(), top: false, color: 0, check: false, confirmed: true, heard: 0, chan: 0, who: String::new() };
         ed.captions = vec![cap(0.5, "first line"), cap(4.0, "second line")];
         // An older list from "Add to training list": the same stretch goes, another stays.
         std::fs::create_dir_all(&dir).unwrap();
@@ -742,7 +745,7 @@ mod tests {
 
     #[test]
     fn a_long_line_is_left_out_not_taught_twice() {
-        let cap = |a: f64, b: f64| Caption { start: a, end: b, text: "one two three".into(), top: false, color: 0, check: false, confirmed: true, who: String::new() };
+        let cap = |a: f64, b: f64| Caption { start: a, end: b, text: "one two three".into(), top: false, color: 0, check: false, confirmed: true, heard: 0, chan: 0, who: String::new() };
         let (pieces, skips) = pieces_from_file(Path::new("a.wav"), -1, &[cap(0.0, 20.0), cap(21.0, 24.0)], "Al", &[]);
         assert_eq!((pieces.len(), skips.len()), (1, 1));
     }
@@ -774,9 +777,9 @@ mod tests {
             }
         }
         let caps = vec![
-            Caption { start: 1.5, end: 2.2, text: "one".into(), top: false, color: 0, check: false, confirmed: true, who: String::new() },
-            Caption { start: 3.5, end: 4.2, text: "two".into(), top: false, color: 0, check: false, confirmed: true, who: String::new() },
-            Caption { start: 5.5, end: 6.2, text: "three".into(), top: false, color: 0, check: false, confirmed: true, who: String::new() },
+            Caption { start: 1.5, end: 2.2, text: "one".into(), top: false, color: 0, check: false, confirmed: true, heard: 0, chan: 0, who: String::new() },
+            Caption { start: 3.5, end: 4.2, text: "two".into(), top: false, color: 0, check: false, confirmed: true, heard: 0, chan: 0, who: String::new() },
+            Caption { start: 5.5, end: 6.2, text: "three".into(), top: false, color: 0, check: false, confirmed: true, heard: 0, chan: 0, who: String::new() },
         ];
         let (off, note) = estimate_caption_offset(&pcm, &caps).expect("offset");
         assert!(off < -0.25 && off > -0.75, "off={off} note={note}");

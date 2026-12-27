@@ -147,6 +147,8 @@ pub enum TrackKind {
 
 #[derive(Clone, Debug)]
 pub struct Track {
+    /// A lasting number (1 up): stays with the channel when it is renamed or moved.
+    pub cid: u32,
     /// Short id shown in the header: "V1", "A3".
     pub name: String,
     /// Optional descriptive label, e.g. the source stream name "Microphone".
@@ -2300,6 +2302,7 @@ impl Editor {
             TrackKind::Audio => AUDIO_COLORS[(n - 1) % AUDIO_COLORS.len()],
         };
         let t = Track {
+            cid: self.next_channel_id(),
             color,
             name: format!("{}{}", if kind == TrackKind::Video { "V" } else { "A" }, n),
             label: label.into(),
@@ -2714,7 +2717,16 @@ impl Editor {
                 c.track -= 1;
             }
         }
-        self.tracks.remove(track);
+        let gone = self.tracks.remove(track).cid;
+        // Its lines that stay keep their name; the number may be given out again.
+        for c in &mut self.captions {
+            if c.heard == gone {
+                c.heard = 0;
+            }
+            if c.chan == gone {
+                c.chan = 0;
+            }
+        }
         // Names follow the order again: V1.., A1..
         let mut nv = 0;
         let mut na = 0;
@@ -4060,7 +4072,7 @@ mod hold_tests {
             color: 0,
             check: false,
             confirmed: false,
-            who: String::new(),
+            heard: 0, chan: 0, who: String::new(),
         });
         assert_eq!(Arc::as_ptr(&ed.words), ptr0, "caption edit must share the word Arc");
         assert_eq!(Arc::as_ptr(&ed.undo.last().unwrap().words), ptr0);

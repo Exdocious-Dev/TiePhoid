@@ -6,7 +6,7 @@
 
 One download. Nothing else to install. Every format read by Tiephoid’s own code.
 
-<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.1-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Release v1.0.1"></a>
+<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.2-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Release v1.0.2"></a>
 <a href="https://tiephoid.com/downloads/"><img src="https://img.shields.io/badge/download-latest%20release-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Download the latest release"></a>
 <a href="#get-started"><img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-0969da?labelColor=24292f&logo=linux&logoColor=white" alt="Windows and Linux"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-f0962a?labelColor=24292f&logo=gnu&logoColor=white" alt="GPL-3.0 licence"></a>

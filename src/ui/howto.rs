@@ -101,7 +101,7 @@ How captions look when they are burned into an export: font, size, colour, outli
 How to:
 - Pick a preset (Default style, Karaoke, ...) or change the font, size, colour and outline.
 - Save as preset keeps your look for other projects.
-- In the Transcript, each line's (v) puts it at the top and (o) gives it a speaker's colour.
+- In the Transcript, click the name on a line to say who speaks, or to type a new name; (v) puts the line at the top and (o) gives it a speaker's colour.
 
 Examples:
 - A short for phones: large bold captions in the middle, with a thick outline.

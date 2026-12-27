@@ -90,7 +90,7 @@ pub(super) fn showcase_edit(ed: &mut Editor) {
     ed.add_title(worded(preset("Lower third"), &["Weekend trip", "Four stops, one day"]));
     ed.program.position = 36.0;
     ed.add_title(worded(preset("Fade"), &["Until next weekend"]));
-    let line = |a: f64, b: f64, t: &str| crate::app::captions::Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, confirmed: true, who: String::new() };
+    let line = |a: f64, b: f64, t: &str| crate::app::captions::Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, confirmed: true, heard: 0, chan: 0, who: String::new() };
     ed.captions = vec![line(6.5, 9.0, "Wind's up on the beach today"), line(9.2, 12.0, "Kites everywhere you look"), line(15.5, 18.5, "Then off to the city in the snow"), line(24.0, 27.0, "And the trees light up at night")];
     ed.add_area(11.0, 12.5, MarkKind::Cut, "", true);
     ed.add_area(32.0, 33.5, MarkKind::Quiet, "", true);

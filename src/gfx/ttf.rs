@@ -769,6 +769,11 @@ impl Font {
                 y1 = y1.max(-y * sc);
             }
         }
+        // A size out of a damaged file (not a number, or larger than any picture): nothing to draw.
+        let fits = |a: f32, b: f32| a.abs() < 100_000.0 && b.abs() < 100_000.0 && b - a < 16_384.0;
+        if !px.is_finite() || !fits(x0, x1) || !fits(y0, y1) {
+            return Bitmap { adv: if adv.is_finite() { adv } else { 0.0 }, ..Default::default() };
+        }
         let pad = embolden.ceil() as i32 + 1;
         let (bx, by) = (x0.floor() as i32 - pad, y0.floor() as i32 - pad);
         let w = (x1.ceil() as i32 + pad - bx).max(1);
@@ -995,6 +1000,9 @@ mod tests {
         assert!(g.w > 4 && g.h > 6, "{}x{}", g.w, g.h);
         assert!(g.a.iter().filter(|v| **v > 200).count() > 10);
         assert!(f.render(' ', 16.0, 0.0).adv > 2.0);
+        for px in [f32::NAN, f32::INFINITY, 1e30, -1e30, 1e7] {
+            assert!(f.render('H', px, 0.0).a.is_empty(), "a size from a damaged file draws nothing");
+        }
     }
 
     #[test]

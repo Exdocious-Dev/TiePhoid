@@ -525,6 +525,7 @@ impl Editor {
         }
         for t in &self.tracks {
             Rec::new(&mut o, "track")
+                .f("cid", t.cid)
                 .s("name", &t.name)
                 .s("label", &t.label)
                 .f("kind", kind_name(t.kind))
@@ -673,7 +674,10 @@ impl Editor {
                 r = r.s("confirmed", "1");
             }
             if !c.who.is_empty() {
-                r = r.s("who", &c.who);
+                r = r.s("who", &c.who).f("chan", c.chan);
+            }
+            if c.heard != 0 {
+                r = r.f("heard", c.heard);
             }
             r.end();
         }
@@ -864,6 +868,7 @@ impl Editor {
                 "track" => {
                     let kind = if f.s("kind") == "video" { TrackKind::Video } else { TrackKind::Audio };
                     fresh.tracks.push(Track {
+                        cid: f.u64("cid", 0) as u32,
                         name: f.s("name"),
                         label: f.s("label"),
                         kind,
@@ -1012,7 +1017,10 @@ impl Editor {
                 "caption" => {
                     let (a, b) = (f.f64("start", 0.0).max(0.0), f.f64("end", 0.0));
                     if b > a {
-                        fresh.captions.push(crate::app::captions::Caption { start: a, end: b, text: f.s("text"), top: f.s("top") == "1", color: u32::from_str_radix(&f.s("color"), 16).unwrap_or(0), check: f.s("check") == "1", confirmed: f.s("confirmed") == "1", who: f.s("who") });
+                        let who = f.s("who");
+                        // Saved before lines knew their channel: found by its name, below.
+                        let chan = if f.get("chan").is_none() && !who.is_empty() { u32::MAX } else { f.u64("chan", 0) as u32 };
+                        fresh.captions.push(crate::app::captions::Caption { start: a, end: b, text: f.s("text"), top: f.s("top") == "1", color: u32::from_str_radix(&f.s("color"), 16).unwrap_or(0), check: f.s("check") == "1", confirmed: f.s("confirmed") == "1", heard: f.u64("heard", 0) as u32, chan, who });
                     }
                 }
                 "title" => {
@@ -1117,6 +1125,25 @@ impl Editor {
             fresh.add_track(TrackKind::Video, "Main");
             fresh.add_track(TrackKind::Audio, "Main");
         }
+        // Every channel has its own number; lines point only at channels that are there.
+        for i in 0..fresh.tracks.len() {
+            let cid = fresh.tracks[i].cid;
+            if cid == 0 || fresh.tracks[..i].iter().any(|t| t.cid == cid) {
+                fresh.tracks[i].cid = fresh.next_channel_id();
+            }
+        }
+        let mut caps = std::mem::take(&mut fresh.captions);
+        for c in &mut caps {
+            if fresh.channel_by_id(c.heard).is_none() {
+                c.heard = 0;
+            }
+            if c.chan == u32::MAX {
+                c.chan = 0;
+                fresh.link_lines(std::slice::from_mut(c));
+            }
+        }
+        fresh.captions = caps;
+        fresh.follow_channel_names();
         fresh.markers.sort_by(|a, b| a.t.total_cmp(&b.t));
         max_id = fresh.markers.iter().map(|m| m.id).chain(fresh.areas.iter().chain(&fresh.invalid).map(|a| a.id)).fold(max_id, u64::max);
         fresh.next_id = max_id; // the last id handed out; new_id() goes above it

@@ -47,6 +47,9 @@ pub struct TranscriptView {
     /// The picked line (outlined), and a line to scroll into view next frame.
     selected: Option<usize>,
     want_scroll: Option<usize>,
+    /// Typing who says a line: (the line, every line of that speaker too).
+    naming: Option<(usize, bool)>,
+    name_field: TextField,
     /// The speech model list (open over everything; drawn by `draw_picker`).
     pub picker: Option<Picker>,
 }
@@ -79,12 +82,13 @@ impl Picker {
 impl TranscriptView {
     /// Typing into a line (keys belong to the panel).
     pub fn typing(&self) -> bool {
-        self.editing.is_some()
+        self.editing.is_some() || self.naming.is_some()
     }
     /// Drop selection / edit / scroll state when every line is cleared.
     pub fn clear_lines_ui(&mut self) {
         self.selected = None;
         self.editing = None;
+        self.naming = None;
         self.followed = None;
         self.scroll = 0;
         self.last_click = None;
@@ -139,8 +143,8 @@ pub fn split_caption(caps: &mut Vec<Caption>, i: usize, t: f64) -> bool {
     let k = (((t - c.start) / (c.end - c.start)) * words.len() as f64).round() as usize;
     let k = k.clamp(usize::from(words.len() > 1), words.len().saturating_sub(usize::from(words.len() > 1)));
     let conf = c.confirmed;
-    caps[i] = Caption { start: c.start, end: t, text: words[..k].join(" "), top: false, color: 0, check: false, confirmed: conf, who: c.who.clone() };
-    caps.insert(i + 1, Caption { start: t, end: c.end, text: words[k..].join(" "), top: false, color: 0, check: false, confirmed: conf, who: c.who });
+    caps[i] = Caption { start: c.start, end: t, text: words[..k].join(" "), top: false, color: 0, check: false, confirmed: conf, heard: c.heard, chan: c.chan, who: c.who.clone() };
+    caps.insert(i + 1, Caption { start: t, end: c.end, text: words[k..].join(" "), top: false, color: 0, check: false, confirmed: conf, heard: c.heard, chan: c.chan, who: c.who });
     true
 }
 
@@ -154,6 +158,10 @@ pub fn join_caption(caps: &mut Vec<Caption>, i: usize) -> bool {
     // Two people's lines as one: nobody's in particular.
     if c.who != next.who {
         c.who.clear();
+        c.chan = 0;
+        if c.heard != next.heard {
+            c.heard = 0;
+        }
     }
     c.confirmed = c.confirmed && next.confirmed;
     c.check = c.check || next.check;
@@ -187,6 +195,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<Action>) {
         if chip(ui, id_n("tr-tab", k), Rect::new(x, y, w, rh), label, tv.tab == k) {
             tv.tab = k;
             tv.editing = None;
+            tv.naming = None;
         }
         x += w + 6 * s;
     }
@@ -532,6 +541,8 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
     let fps = ed.fps;
     let mut action: Option<(usize, u8)> = None;
     let mut commit: Option<(usize, String, bool)> = None;
+    let mut named: Option<(usize, String, bool)> = None;
+    let speakers = ed.speaker_names();
     for i in 0..n {
         let ry = list.y + i as i32 * row_h - tv.scroll;
         if ry + row_h < list.y || ry > list.bottom() {
@@ -607,50 +618,68 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             }
             bx -= bw + 3 * s;
         }
-        // Who says it: one speaker → that name (auto); several → compact dropdown (like Caption style font).
+        // Who says it: a compact dropdown of the channels, people and names, or a new name typed here.
         let wx = tr.right() + 60 * s;
         let room = bx + bw - 3 * s - wx;
-        if room >= 48 * s {
-            let speakers = ed.speaker_names();
+        // (A narrow panel has no room up there: in front of the text.)
+        let low = room < 48 * s;
+        let (wx, wy, room) = if low { (rr.x + 6 * s, ry + rh + s, (rr.w * 2 / 5).min(140 * s)) } else { (wx, top.y + s, room) };
+        let mut text_x = rr.x + 6 * s;
+        {
             let trains_as = ed.training_person_for(&c);
-            if speakers.len() == 1 {
-                let name = if !c.who.is_empty() {
-                    c.who.as_str()
-                } else if !trains_as.is_empty() {
-                    trains_as.as_str()
-                } else {
-                    speakers[0].as_str()
-                };
-                let b = Rect::new(wx, top.y + s, (ui.measure(name).max(ui.measure("Who?")) + 14 * s).min(room), rh - 2 * s);
-                ui.text_left(b.shrink_xy(4 * s, 0), name, th.text_dim);
-                ui.tip(b, &format!("Who says this line — trains as {trains_as}"));
-            } else if !speakers.is_empty() {
-                let mut opts: Vec<&str> = vec!["Who?"];
-                for n in &speakers {
-                    opts.push(n.as_str());
+            let b = Rect::new(wx, wy, form::select_w(ui, if c.who.is_empty() { "Who?" } else { &c.who }, room.min(160 * s)).min(room), rh - 2 * s);
+            let field = Rect::new(wx, b.y, room.min(180 * s), b.h);
+            if low {
+                text_x = if tv.naming.is_some_and(|n| n.0 == i) { field.right() } else { b.right() } + 4 * s;
+            }
+            if let Some((_, all)) = tv.naming.filter(|n| n.0 == i) {
+                // Typing the name: Enter keeps it, Escape (or an empty name) leaves it as it was.
+                tv.name_field.focused = true;
+                let ev = tv.name_field.ui(ui, field, "Name...");
+                let esc = ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape);
+                if ev.enter || ev.tab.is_some() || esc || !tv.name_field.focused {
+                    if !esc && !tv.name_field.text.trim().is_empty() {
+                        named = Some((i, tv.name_field.text.clone(), all));
+                    }
+                    tv.naming = None;
                 }
-                let cur = if c.who.is_empty() {
-                    0
+            } else {
+                let like = if c.who.is_empty() { 0 } else { ed.lines_like(i).len() };
+                let every = format!("Name all {like} lines of {}...", c.who);
+                let mut opts: Vec<&str> = vec!["Who?"];
+                opts.extend(speakers.iter().map(String::as_str));
+                let new_at = opts.len();
+                opts.push("Name this line...");
+                if like > 1 {
+                    opts.push(&every);
+                }
+                let cur = if c.who.is_empty() { 0 } else { speakers.iter().position(|n| super::captions::same_speaker(n, &c.who)).map_or(0, |k| k + 1) };
+                let heard = ed.channel_by_id(c.heard).map(|t| format!(" Heard on {} ({}).", ed.tracks[t].name, ed.speaker_name(t))).unwrap_or_default();
+                let how = if c.who.is_empty() {
+                    "Who says this line."
+                } else if c.chan != 0 {
+                    "Who says this line: the channel's name, and it follows when the channel is renamed."
                 } else {
-                    speakers.iter().position(|n| *n == c.who).map(|k| k + 1).unwrap_or(0)
+                    "Who says this line: a name of its own, which stays when a channel is renamed."
                 };
-                let face = if cur == 0 { "Who?" } else { opts[cur] };
-                let sw = form::select_w(ui, face, room.min(160 * s));
-                let b = Rect::new(wx, top.y + s, sw.min(room), rh - 2 * s);
-                let tip = if trains_as.is_empty() {
-                    "Who says this line (Preferences people and speech channels)".to_string()
-                } else {
-                    format!("Who says this line — trains as {trains_as}")
-                };
-                ui.tip(b, &tip);
-                if let Some(pick) = form::select(ui, id_n("tr-who", i), b, &opts, cur) {
-                    let who = if pick == 0 { String::new() } else { speakers[pick - 1].clone() };
-                    ed.set_speaker(i, who);
+                let trains = if trains_as.is_empty() { String::new() } else { format!(" Trains as {trains_as}.") };
+                ui.tip(b, &format!("{how}{heard}{trains}"));
+                let face = if c.who.is_empty() { "Who?" } else { c.who.as_str() };
+                if let Some(pick) = form::select_face(ui, id_n("tr-who", i), b, Some(face), &opts, &[], cur, &[]) {
+                    if pick >= new_at {
+                        tv.naming = Some((i, pick > new_at));
+                        tv.editing = None;
+                        tv.name_field.set(&c.who);
+                        tv.name_field.select_all();
+                        tv.name_field.focused = true;
+                    } else {
+                        named = Some((i, if pick == 0 { String::new() } else { speakers[pick - 1].clone() }, false));
+                    }
                 }
             }
         }
         // Bottom row: the text.
-        let text_r = Rect::new(rr.x + 6 * s, ry + rh + s, rr.w - 12 * s, text_h - 2 * s);
+        let text_r = Rect::new(text_x, ry + rh + s, rr.right() - 6 * s - text_x, text_h - 2 * s);
         if tv.editing == Some(i) {
             tv.field.focused = true;
             let ev = tv.field.ui(ui, text_r, "Type the line...");
@@ -688,6 +717,10 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         }
     }
     ui.c.pop_clip();
+    if let Some((i, who, all)) = named {
+        let lines = if all { ed.lines_like(i) } else { vec![i] };
+        ed.name_lines(&lines, &who);
+    }
     if let Some((i, text, next)) = commit {
         let cut = if ed.edit_by_text { super::captions::cut_removed_words(ed, i, text.clone()) } else { None };
         match cut {
@@ -1066,7 +1099,7 @@ use super::captions::CaptionStyle;
 const SAMPLE_TEXT: &str = "This is how your captions look on the video, and a second line";
 
 fn sample_caption() -> super::captions::Caption {
-    super::captions::Caption { start: 0.0, end: 2.0, text: SAMPLE_TEXT.into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }
+    super::captions::Caption { start: 0.0, end: 2.0, text: SAMPLE_TEXT.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }
 }
 
 /// The sample frame's dusk colours: rows `y0..` of a frame `h` tall.
@@ -1291,7 +1324,7 @@ mod tests {
 
     #[test]
     fn split_and_join_lines() {
-        let mut caps = vec![Caption { start: 0.0, end: 4.0, text: "one two three four".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }, Caption { start: 5.0, end: 6.0, text: "five".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
+        let mut caps = vec![Caption { start: 0.0, end: 4.0, text: "one two three four".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }, Caption { start: 5.0, end: 6.0, text: "five".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }];
         assert!(split_caption(&mut caps, 0, 2.0));
         assert_eq!(caps.len(), 3);
         assert_eq!((caps[0].text.as_str(), caps[0].end), ("one two", 2.0));
@@ -1481,12 +1514,12 @@ fn picker_inner(ui: &mut Ui, ed: &mut Editor, p: &mut Picker, out: &mut Vec<Acti
     ui.c.push_clip(Rect::new(right.x, fy + rh + 2 * s, right.w, rh));
     ui.text_left(Rect::new(right.x, fy + rh + 2 * s, right.w * 4, rh), "Whisper by OpenAI, free: MIT / Apache 2.0.", th.text_faint);
     ui.c.pop_clip();
-    // Escape or a press outside (not on its face) closes it.
+    // Escape or a press outside closes it (the rest is blocked while it is open).
     let (mx, my) = ui.mouse();
     if ui.inp.keys.iter().any(|(k, _)| *k == crate::platform::Key::Escape) {
         close = true;
     }
-    if ui.inp.pressed[0] && !b.contains(mx, my) && !p.anchor.contains(mx, my) {
+    if ui.inp.pressed[0] && !b.contains(mx, my) {
         close = true;
     }
     !close

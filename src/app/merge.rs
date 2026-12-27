@@ -179,7 +179,8 @@ pub fn merge(base: &str, theirs: &str, mine: &str) -> Result<String, String> {
     if head.is_empty() {
         return Err("your version is empty".into());
     }
-    let tracks = |v: &[String]| v.iter().filter(|l| l.starts_with("track\t")).cloned().collect::<Vec<_>>();
+    // (A channel's own number, `cid`, is added to older projects as they open: not a change.)
+    let tracks = |v: &[String]| v.iter().filter(|l| l.starts_with("track\t")).map(|l| l.split('\t').filter(|f| !f.starts_with("cid=")).collect::<Vec<_>>().join("\t")).collect::<Vec<_>>();
     if tracks(&b) != tracks(&t) || tracks(&b) != tracks(&m) {
         return Err("the channels were changed".into());
     }

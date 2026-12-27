@@ -35,8 +35,25 @@ pub struct Caption {
     /// count as training material. `check == false` alone only means the
     /// recogniser was sure — not that a person agreed.
     pub confirmed: bool,
-    /// Who says it: the name of their channel (empty = not known).
+    /// The channel it was heard on (`Track::cid`; 0 = not known). Stays when the line is given a name.
+    pub heard: u32,
+    /// The channel whose name it carries (`Track::cid`): `who` follows that name.
+    /// 0 with a `who` = a name of its own (a person), which no channel changes.
+    pub chan: u32,
+    /// Who says it, as shown: their channel's name or their own (empty = not known).
     pub who: String,
+}
+
+impl Caption {
+    /// A new name for who says it; a "Name: " the text starts with follows.
+    fn rename_who(&mut self, who: &str) {
+        if !self.who.is_empty() && !who.is_empty() {
+            if let Some(rest) = self.text.strip_prefix(self.who.as_str()).and_then(|r| r.strip_prefix(':')) {
+                self.text = format!("{who}:{rest}");
+            }
+        }
+        self.who = who.to_string();
+    }
 }
 
 /// Trimmed speaker key for row / overlap grouping (empty = unassigned).
@@ -327,7 +344,7 @@ pub fn from_srt(text: &str) -> Vec<Caption> {
         let (Some(a), Some(b)) = (parse_srt_time(a), parse_srt_time(b.split_whitespace().next().unwrap_or(""))) else { continue };
         let body = lines[ti + 1..].join("\n");
         if b > a && !body.trim().is_empty() {
-            out.push(Caption { start: a, end: b, text: body.trim().to_string(), top: false, color: 0, check: false, confirmed: false, who: String::new() });
+            out.push(Caption { start: a, end: b, text: body.trim().to_string(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() });
         }
     }
     out.sort_by(|x, y| x.start.total_cmp(&y.start));
@@ -461,10 +478,8 @@ impl Editor {
     /// Returns its index.
     pub fn add_caption(&mut self, t: f64, text: &str) -> usize {
         let mut t = self.snap_frame(t.max(0.0));
-        let who = {
-            let names = self.speaker_names();
-            if names.len() == 1 { names[0].clone() } else { String::new() }
-        };
+        // One channel with speech: it is theirs.
+        let (chan, who) = self.only_channel().map_or((0, String::new()), |t| (self.tracks[t].cid, self.speaker_name(t)));
         while let Some(e) = self.captions.iter().filter(|c| same_speaker(&c.who, &who) && c.start <= t + 1e-9 && c.end > t + 1e-9).map(|c| c.end).reduce(f64::max) {
             t = e;
         }
@@ -477,7 +492,7 @@ impl Editor {
             .fold(f64::MAX, f64::min);
         let end = (t + 2.5).min(next);
         self.record_edit("Add caption");
-        self.captions.push(Caption { start: t, end: end.max(t + MIN_LEN), text: text.to_string(), top: false, color: 0, check: false, confirmed: false, who });
+        self.captions.push(Caption { start: t, end: end.max(t + MIN_LEN), text: text.to_string(), top: false, color: 0, check: false, confirmed: false, heard: chan, chan, who });
         self.captions.sort_by(|a, b| a.start.total_cmp(&b.start));
         self.captions.iter().position(|c| c.start == t).unwrap_or(0)
     }
@@ -489,7 +504,7 @@ impl Editor {
             .iter()
             .filter_map(|c| {
                 let (a, b) = (super::editor::areas::map_to_play(&cuts, c.start), super::editor::areas::map_to_play(&cuts, c.end));
-                (b - a >= MIN_LEN * 0.5).then(|| Caption { start: a, end: b, text: c.text.clone(), top: false, color: 0, check: false, confirmed: false, who: c.who.clone() })
+                (b - a >= MIN_LEN * 0.5).then(|| Caption { start: a, end: b, text: c.text.clone(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: c.who.clone() })
             })
             .collect()
     }
@@ -550,7 +565,7 @@ pub fn lines_from_words(words: &[crate::media::speech::Word]) -> Vec<Caption> {
                 c.end = w.end;
                 c.check |= w.doubt;
             }
-            _ => out.push(Caption { start: w.start, end: w.end.max(w.start + MIN_LEN), text: w.text.clone(), top: false, color: 0, check: w.doubt, confirmed: false, who: String::new() }),
+            _ => out.push(Caption { start: w.start, end: w.end.max(w.start + MIN_LEN), text: w.text.clone(), top: false, color: 0, check: w.doubt, confirmed: false, heard: 0, chan: 0, who: String::new() }),
         }
     }
     for c in &mut out {
@@ -622,28 +637,84 @@ impl Editor {
         if l.is_empty() { tr.name.clone() } else { l.to_string() }
     }
 
-    /// The speakers a line can be given to: Preferences people first, then speech
-    /// channels (else every audio channel) not already covered by a person name.
-    pub fn speaker_names(&self) -> Vec<String> {
-        let mut tracks = self.speech_tracks();
-        if tracks.is_empty() {
-            tracks = (0..self.tracks.len()).filter(|&t| self.tracks[t].kind == super::editor::TrackKind::Audio).collect();
+    /// The channels someone may speak on: the speech channels, else every audio channel.
+    fn speaker_channels(&self) -> Vec<usize> {
+        let tracks = self.speech_tracks();
+        if tracks.is_empty() { self.tracks_of(super::editor::TrackKind::Audio) } else { tracks }
+    }
+
+    fn only_channel(&self) -> Option<usize> {
+        match self.speaker_channels()[..] {
+            [t] => Some(t),
+            _ => None,
         }
-        let mut channels: Vec<String> = Vec::new();
-        for t in tracks {
-            let n = self.speaker_name(t);
-            if !channels.iter().any(|c| c == &n) {
-                channels.push(n);
+    }
+
+    /// The speakers a line can be given to: Preferences people first, then the
+    /// channels, then the names given to lines of this project.
+    pub fn speaker_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.speaker_channels().into_iter().map(|t| self.speaker_name(t)).collect();
+        for c in self.captions.iter().filter(|c| c.chan == 0) {
+            if !c.who.trim().is_empty() && !names.iter().any(|n| same_speaker(n, &c.who)) {
+                names.push(c.who.clone());
             }
         }
-        super::voice_people::speaker_choices(&self.voice_people, &channels)
+        super::voice_people::speaker_choices(&self.voice_people, &names)
+    }
+
+    /// The audio channel with this lasting number.
+    pub fn channel_by_id(&self, cid: u32) -> Option<usize> {
+        self.tracks.iter().position(|t| cid != 0 && t.cid == cid && t.kind == super::editor::TrackKind::Audio)
+    }
+
+    /// A lasting number for a new channel, above every one in use.
+    pub fn next_channel_id(&self) -> u32 {
+        self.tracks.iter().map(|t| t.cid).max().unwrap_or(0) + 1
+    }
+
+    /// The channel called `who`: the one numbered `first` when it is, else the first that is.
+    fn channel_called(&self, who: &str, first: u32) -> u32 {
+        let called = |t: &usize| self.tracks[*t].kind == super::editor::TrackKind::Audio && !speaker_key(who).is_empty() && same_speaker(&self.speaker_name(*t), who);
+        self.channel_by_id(first).filter(called).or_else(|| (0..self.tracks.len()).find(called)).map_or(0, |t| self.tracks[t].cid)
+    }
+
+    /// Lines that only have a name (an import, a project from before lines knew
+    /// their channel) linked to the channel of that name.
+    pub fn link_lines(&self, lines: &mut [Caption]) {
+        for c in lines {
+            if c.chan == 0 {
+                c.chan = self.channel_called(&c.who, c.heard);
+                if c.heard == 0 {
+                    c.heard = c.chan;
+                }
+            }
+        }
+    }
+
+    /// Lines that carry a channel's name get the name it has now (called every
+    /// frame: a rename, however it came about, reaches its lines). Names given to
+    /// a line stay.
+    pub fn follow_channel_names(&mut self) {
+        if self.captions.iter().all(|c| c.chan == 0) {
+            return;
+        }
+        let names: Vec<(u32, String)> = self.tracks_of(super::editor::TrackKind::Audio).into_iter().map(|t| (self.tracks[t].cid, self.speaker_name(t))).collect();
+        for c in self.captions.iter_mut().filter(|c| c.chan != 0) {
+            match names.iter().find(|n| n.0 == c.chan) {
+                Some((_, n)) if *n != c.who => c.rename_who(n),
+                Some(_) => {}
+                None => c.chan = 0, // the channel is gone: the name stays
+            }
+        }
     }
 
     /// Who a confirmed line belongs to for training: person name when linked,
     /// else the line's `who` / channel label.
     pub fn training_person_for(&self, cap: &Caption) -> String {
         let audio = |t: usize| self.tracks[t].kind == super::editor::TrackKind::Audio;
-        let t = if !cap.who.is_empty() {
+        let t = if let Some(t) = self.channel_by_id(cap.chan) {
+            Some(t)
+        } else if !cap.who.is_empty() {
             (0..self.tracks.len()).find(|&t| audio(t) && self.speaker_name(t).eq_ignore_ascii_case(&cap.who))
         } else {
             self.speech_tracks().into_iter().next()
@@ -677,26 +748,43 @@ impl Editor {
         self.captions.iter().position(|x| *x == moved)
     }
 
-    /// Set who says line `i` (empty = nobody). One undo step when it changes.
-    pub fn set_speaker(&mut self, i: usize, who: String) {
-        let Some(c) = self.captions.get(i) else { return };
-        if c.who == who {
+    /// The lines with the same speaker as line `i`, itself included.
+    pub fn lines_like(&self, i: usize) -> Vec<usize> {
+        let Some(c) = self.captions.get(i) else { return Vec::new() };
+        (0..self.captions.len()).filter(|&j| self.captions[j].chan == c.chan && same_speaker(&self.captions[j].who, &c.who)).collect()
+    }
+
+    /// These lines are said by `who`: a channel's name follows that channel from
+    /// then on, any other name is their own. Where they were heard stays. One undo step.
+    pub fn name_lines(&mut self, lines: &[usize], who: &str) {
+        let who = super::voice_people::clean_name(who);
+        let new: Vec<(usize, u32)> = lines
+            .iter()
+            .filter_map(|&i| {
+                let c = self.captions.get(i)?;
+                let chan = self.channel_called(&who, c.heard);
+                (c.who != who || c.chan != chan).then_some((i, chan))
+            })
+            .collect();
+        if new.is_empty() {
             return;
         }
         self.record_edit("Who says the line");
-        self.captions[i].who = who;
+        for (i, chan) in new {
+            self.captions[i].rename_who(&who);
+            self.captions[i].chan = chan;
+        }
     }
 
-    /// With exactly one speaker available, give unset lines that speaker (no undo).
+    /// With exactly one channel to speak on, unset lines are that channel's (no undo).
     pub fn default_speaker_when_alone(&mut self) {
-        let names = self.speaker_names();
-        if names.len() != 1 {
-            return;
-        }
-        let only = names[0].clone();
-        for c in &mut self.captions {
-            if c.who.is_empty() {
-                c.who = only.clone();
+        let Some(t) = self.only_channel() else { return };
+        let (cid, name) = (self.tracks[t].cid, self.speaker_name(t));
+        for c in self.captions.iter_mut().filter(|c| c.who.is_empty()) {
+            c.who = name.clone();
+            c.chan = cid;
+            if c.heard == 0 {
+                c.heard = cid;
             }
         }
     }
@@ -735,6 +823,12 @@ impl Editor {
             .iter()
             .map(|&t| (t, self.speaker_name(t)))
             .collect();
+        // Each line keeps the channel it was heard on.
+        let cids: Vec<(usize, u32)> = tracks.iter().map(|&t| (t, self.tracks[t].cid)).collect();
+        let heard_on = move |t: usize, c: Caption| {
+            let cid = cids.iter().find(|x| x.0 == t).map_or(0, |x| x.1);
+            (t, Caption { heard: cid, chan: cid, ..c })
+        };
         if clips.is_empty() {
             return Err("No audio to listen to on the CC channels".into());
         }
@@ -794,7 +888,7 @@ impl Editor {
                 for &(t, _) in &names {
                     let mut mine: Vec<crate::media::speech::Word> = words.iter().filter(|w| w.0 == t).map(|w| w.1.clone()).collect();
                     mine.sort_by(|a, b| a.start.total_cmp(&b.start));
-                    lines.extend(lines_from_words(&mine).into_iter().map(|c| (t, c)));
+                    lines.extend(lines_from_words(&mine).into_iter().map(|c| heard_on(t, c)));
                 }
                 let _ = tx.send(Ok((label_speakers(lines, &names), all, run.on_gpu())));
                 return;
@@ -843,7 +937,7 @@ impl Editor {
             for &(t, _) in &names {
                 let mut mine: Vec<crate::media::speech::Word> = words.iter().filter(|w| w.0 == t).map(|w| w.1.clone()).collect();
                 mine.sort_by(|a, b| a.start.total_cmp(&b.start));
-                lines.extend(lines_from_words(&mine).into_iter().map(|c| (t, c)));
+                lines.extend(lines_from_words(&mine).into_iter().map(|c| heard_on(t, c)));
             }
             let _ = tx.send(Ok((label_speakers(lines, &names), all, used_gpu)));
         });
@@ -863,11 +957,12 @@ impl Editor {
         self.speech = None;
         Some(match r {
             Ok((lines, words, on_gpu)) => {
+                self.follow_channel_names();
                 // Keep overlapping lines when they are different speakers; same-speaker overlap still drops.
                 let new: Vec<Caption> = lines
                     .into_iter()
                     .filter(|l| {
-                        !self.captions.iter().any(|c| c.start < l.end && l.start < c.end && same_speaker(&c.who, &l.who))
+                        !self.captions.iter().any(|c| c.start < l.end && l.start < c.end && (same_speaker(&c.who, &l.who) || (c.heard != 0 && c.heard == l.heard)))
                     })
                     .collect();
                 let n = new.len();
@@ -1720,7 +1815,7 @@ mod tests {
     use super::{active_caption_indices, caption_row_of, caption_speaker_rows, same_speaker, same_speaker_neighbors, Caption};
 
     fn cap(a: f64, b: f64, text: &str, who: &str) -> Caption {
-        Caption { start: a, end: b, text: text.into(), top: false, color: 0, check: false, confirmed: false, who: who.into() }
+        Caption { start: a, end: b, text: text.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: who.into() }
     }
 
     #[test]
@@ -1810,7 +1905,7 @@ mod tests {
             color: 0,
             check: false,
             confirmed: conf,
-            who: String::new(),
+            heard: 0, chan: 0, who: String::new(),
         };
         assert!(!is_training_material(&cap("hello", false)));
         assert!(is_training_material(&cap("hello", true)));
@@ -1856,7 +1951,7 @@ mod tests {
             color: 0,
             check: true,
             confirmed: false,
-            who: String::new(),
+            heard: 0, chan: 0, who: String::new(),
         }];
         // Enter as-is: person agrees the line is right.
         commit_line(&mut ed, 0, "from speech".into());
@@ -1885,7 +1980,7 @@ mod tests {
                 color: 0,
                 check: false,
                 confirmed: true,
-                who: "Mic".into(),
+                heard: 0, chan: 0, who: "Mic".into(),
             },
             Caption {
                 start: 3.0,
@@ -1895,7 +1990,7 @@ mod tests {
                 color: 0,
                 check: true,
                 confirmed: false,
-                who: String::new(),
+                heard: 0, chan: 0, who: String::new(),
             },
         ];
         let text = ed.project_text(None, false);
@@ -2080,7 +2175,7 @@ mod tests {
         assert!(is_foul_in(&l, "fricking"), "a * entry matches word starts");
         assert!(!is_foul_in(&l, "damn"), "removed");
         assert!(!is_foul_in(&l, "shitty") && is_foul_in(&l, "shit"), "never foul wins");
-        let cap = |t: f64, s: &str| Caption { start: t, end: t + 1.5, text: s.into(), top: false, color: 0, check: false, confirmed: false, who: String::new() };
+        let cap = |t: f64, s: &str| Caption { start: t, end: t + 1.5, text: s.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() };
         let caps = vec![cap(0.0, "So the plan for today is"), cap(2.0, "Sorry, let me try that again."), cap(4.0, "Today we build a house")];
         assert_eq!(find_retakes_with(&caps, &d.retake), vec![(0, 1)], "the line before the phrase is the retake");
         assert_eq!(retake_phrase_lines(&caps, &d.retake), vec![1]);
@@ -2092,7 +2187,7 @@ mod tests {
     /// and karaoke colouring only the spoken part.
     #[test]
     fn caption_styles_shape_the_burned_caption() {
-        let cap = Caption { start: 0.0, end: 2.0, text: "one two three four five six seven eight nine ten".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() };
+        let cap = Caption { start: 0.0, end: 2.0, text: "one two three four five six seven eight nine ten".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() };
         let st = CaptionStyle::default();
         let (w, h) = (640usize, 360usize);
         let base = caption_patches(w, h, &cap, 1.0, &st, false);
@@ -2120,7 +2215,7 @@ mod tests {
         e.insert_media(a, 0.0, None);
         let mic = e.clips.iter().find(|c| c.kind == TrackKind::Audio).unwrap().track;
         e.tracks[mic].cc = true;
-        e.captions = vec![Caption { start: 2.0, end: 3.0, text: "spoken".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }, Caption { start: 30.0, end: 31.0, text: "typed after the clips".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
+        e.captions = vec![Caption { start: 2.0, end: 3.0, text: "spoken".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }, Caption { start: 30.0, end: 31.0, text: "typed after the clips".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }];
         // A second audio track, so the mic track can be deleted.
         e.add_track(TrackKind::Audio, "");
         assert!(e.delete_track(mic));
@@ -2139,8 +2234,8 @@ mod tests {
         e.insert_media(a, 0.0, None);
         e.insert_media(b, 10.0, None);
         e.captions = vec![
-            Caption { start: 2.0, end: 3.0, text: "first clip".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
-            Caption { start: 12.0, end: 13.0, text: "second clip".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            Caption { start: 2.0, end: 3.0, text: "first clip".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() },
+            Caption { start: 12.0, end: 13.0, text: "second clip".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() },
         ];
         let group_b: Vec<_> = e.clips.iter().filter(|c| c.media == b).cloned().collect();
         // Move the second clip 5 s later: its caption goes along.
@@ -2228,7 +2323,7 @@ mod tests {
         if !e.tracks.iter().any(|t| t.kind == super::super::editor::TrackKind::Audio) {
             e.add_track(super::super::editor::TrackKind::Audio, "A");
         }
-        e.captions = vec![Caption { start: 1.0, end: 3.0, text: "oh shit that hurt".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }, Caption { start: 4.0, end: 5.0, text: "all fine".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
+        e.captions = vec![Caption { start: 1.0, end: 3.0, text: "oh shit that hurt".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }, Caption { start: 4.0, end: 5.0, text: "all fine".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }];
         // Muted only on tracks marked CC Captions.
         let a = e.tracks.iter().position(|t| t.kind == super::super::editor::TrackKind::Audio).unwrap();
         e.tracks[a].cc = true;
@@ -2248,7 +2343,7 @@ mod tests {
 
     #[test]
     fn speakers_are_named_when_they_change() {
-        let c = |a: f64, t: &str| Caption { start: a, end: a + 1.0, text: t.into(), top: false, color: 0, check: false, confirmed: false, who: String::new() };
+        let c = |a: f64, t: &str| Caption { start: a, end: a + 1.0, text: t.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() };
         let names = vec![(2, "Microphone".to_string()), (3, "Brother".to_string())];
         let out = label_speakers(vec![(2, c(0.0, "Hi")), (3, c(1.5, "Hey")), (3, c(3.0, "how are you")), (2, c(5.0, "Good"))], &names);
         let t: Vec<&str> = out.iter().map(|c| c.text.as_str()).collect();
@@ -2322,16 +2417,103 @@ mod tests {
         e.add_caption(1.0, "hello there");
         assert_eq!(e.captions[0].who, "", "several speakers: leave unset until picked");
         for want in ["Ann", "Ben", ""] {
-            e.set_speaker(0, want.into());
+            e.name_lines(&[0], want);
             assert_eq!(e.captions[0].who, want);
         }
-        e.set_speaker(0, "Ben".into());
+        e.name_lines(&[0], "Ben");
         assert_eq!(e.captions[0].who, "Ben");
         let mut again = Editor::default();
         again.load_project_text(&e.project_text(None, true), None).unwrap();
         assert_eq!(again.captions, e.captions, "saved with the project");
         e.undo();
         assert_eq!(e.captions[0].who, "");
+    }
+
+    /// A line keeps to the channel it was heard on: a channel's rename reaches the
+    /// lines that carry its name, and leaves the names given to lines alone.
+    #[test]
+    fn lines_follow_their_channel_and_own_names_stay() {
+        use crate::app::editor::TrackKind;
+        let mut e = Editor::default();
+        e.add_track(TrackKind::Audio, "");
+        e.add_track(TrackKind::Audio, "");
+        let a = e.tracks_of(TrackKind::Audio);
+        for (&t, n) in a.iter().zip(["Main", "Game", "Coms"]) {
+            e.tracks[t].label = n.into();
+            e.tracks[t].cc = n != "Game";
+        }
+        let (main, coms) = (e.tracks[a[0]].cid, e.tracks[a[2]].cid);
+        assert!(main != coms && main != 0 && coms != 0);
+        let line = |t: f64, text: &str, cid: u32, who: &str| Caption { start: t, end: t + 1.0, text: text.into(), top: false, color: 0, check: false, confirmed: false, heard: cid, chan: cid, who: who.into() };
+        e.captions = vec![line(0.0, "Main: hello", main, "Main"), line(2.0, "Coms: go left", coms, "Coms"), line(4.0, "on my way", coms, "Coms"), line(6.0, "nice", coms, "Coms")];
+        let who = |e: &Editor| e.captions.iter().map(|c| c.who.clone()).collect::<Vec<_>>();
+        // Typed letter by letter, through nothing at all.
+        for l in ["", "E", "Exdocious"] {
+            e.tracks[a[0]].label = l.into();
+            e.follow_channel_names();
+        }
+        assert_eq!(who(&e), ["Exdocious", "Coms", "Coms", "Coms"]);
+        assert_eq!(e.captions[0].text, "Exdocious: hello", "the name in the text too");
+        // Two people on one channel get their own names; the third line stays the channel's.
+        e.name_lines(&[1], "Sam");
+        e.name_lines(&[2], "Jo");
+        assert_eq!((e.captions[1].text.as_str(), e.captions[1].heard, e.captions[1].chan), ("Sam: go left", coms, 0));
+        assert!(["Sam", "Jo", "Coms", "Exdocious"].iter().all(|n| e.speaker_names().iter().any(|x| x == n)), "names given are offered on");
+        // Even through a moment where the channel is called the same as a person on it.
+        for l in ["Sam", "Samples", "Discord"] {
+            e.tracks[a[2]].label = l.into();
+            e.follow_channel_names();
+        }
+        assert_eq!(who(&e), ["Exdocious", "Sam", "Jo", "Discord"]);
+        // Moved channels keep their lines.
+        assert!(e.move_track(a[2], true));
+        e.follow_channel_names();
+        assert_eq!(who(&e), ["Exdocious", "Sam", "Jo", "Discord"]);
+        // Saved and opened: still linked, still own names (one the same as a channel's too).
+        let mut back = Editor::default();
+        back.load_project_text(&e.project_text(None, true), None).unwrap();
+        assert_eq!(back.captions, e.captions);
+        let t = back.channel_by_id(coms).unwrap();
+        back.tracks[t].label = "Squad".into();
+        back.follow_channel_names();
+        assert_eq!(who(&back), ["Exdocious", "Sam", "Jo", "Squad"]);
+        // Given back to the channel, it follows again; every line of a speaker at once; one undo.
+        back.name_lines(&[1], "Squad");
+        assert_eq!(back.captions[1].chan, coms);
+        let all = back.lines_like(1);
+        assert_eq!(all, [1, 3]);
+        back.name_lines(&all, " Alex ");
+        assert_eq!(who(&back), ["Exdocious", "Alex", "Jo", "Alex"]);
+        back.undo();
+        assert_eq!(who(&back), ["Exdocious", "Squad", "Jo", "Squad"]);
+        // The channel deleted: a new one with its number again doesn't take the lines.
+        let t = back.channel_by_id(coms).unwrap();
+        back.delete_track(t);
+        assert!(back.captions.iter().all(|c| c.chan != coms && c.heard != coms));
+    }
+
+    /// Projects saved before lines knew their channel: found by its name as they open.
+    #[test]
+    fn older_lines_find_their_channel_by_name() {
+        use crate::app::editor::TrackKind;
+        let mut e = Editor::default();
+        let t = e.tracks_of(TrackKind::Audio)[0];
+        e.tracks[t].label = "Mic".into();
+        for (at, who) in [(0.0, "Mic"), (3.0, "Old name"), (6.0, "")] {
+            e.captions.push(Caption { start: at, end: at + 1.0, text: "x".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: who.into() });
+        }
+        let old: String = e.project_text(None, true).lines().map(|l| l.split('\t').filter(|f| !["cid=", "chan=", "heard="].iter().any(|k| f.starts_with(k))).collect::<Vec<_>>().join("\t") + "\n").collect();
+        let mut b = Editor::default();
+        b.load_project_text(&old, None).unwrap();
+        let cid = b.tracks[t].cid;
+        assert!(cid != 0);
+        assert_eq!(b.captions.iter().map(|c| (c.chan, c.heard)).collect::<Vec<_>>(), [(cid, cid), (0, 0), (0, 0)]);
+        b.tracks[t].label = "Exdocious".into();
+        b.follow_channel_names();
+        assert_eq!(b.captions.iter().map(|c| c.who.as_str()).collect::<Vec<_>>(), ["Exdocious", "Old name", ""]);
+        // Opened by two people from an older save: the new numbers are no change of channels.
+        let mine = b.project_text(None, true).replace("Exdocious", "Mic");
+        assert!(crate::app::merge::merge(&old, &old, &mine).is_ok());
     }
 
     #[test]
@@ -2376,7 +2558,7 @@ mod tests {
     #[test]
     fn fillers_from_caption_lines_are_only_suggested() {
         let mut ed = Editor::default();
-        ed.captions = vec![Caption { start: 0.0, end: 2.0, text: "well uh okay".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
+        ed.captions = vec![Caption { start: 0.0, end: 2.0, text: "well uh okay".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }];
         let (f, exact) = ed.cut_fillers();
         assert_eq!((f, exact), (1, false));
         let a = &ed.areas[0];
@@ -2392,7 +2574,7 @@ mod tests {
         ed.insert_media(m, 0.0, None);
         let end = |e: &Editor| e.clips.iter().map(|c| c.end()).fold(0.0, f64::max);
         let len0 = end(&ed);
-        ed.captions = vec![Caption { start: 1.0, end: 4.0, text: "so I went to teh shop yesterday".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
+        ed.captions = vec![Caption { start: 1.0, end: 4.0, text: "so I went to teh shop yesterday".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }];
         ed.words = std::sync::Arc::new(vec![w(1.0, 1.2, "so"), w(1.3, 1.4, "I"), w(1.5, 1.8, "went"), w(1.9, 2.0, "to"), w(2.1, 2.3, "teh"), w(2.4, 2.8, "shop"), w(3.0, 3.8, "yesterday")]);
         // "teh" fixed (not cut); "so I" and "yesterday" taken out: cut from the timeline at once.
         let r = cut_removed_words(&mut ed, 0, "went to the shop".into());
@@ -2427,7 +2609,7 @@ mod tests {
     #[test]
     fn retakes_and_foul_words_become_flags_once() {
         use super::Caption;
-        let cap = |a: f64, b: f64, t: &str| Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, confirmed: false, who: String::new() };
+        let cap = |a: f64, b: f64, t: &str| Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() };
         let mut ed = super::Editor::default();
         ed.captions = vec![
             cap(0.0, 2.0, "So today we are going"),
@@ -2468,8 +2650,8 @@ Second <00:05.000>line
     #[test]
     fn srt_round_trips() {
         let caps = vec![
-            Caption { start: 1.5, end: 3.25, text: "Hello and welcome".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
-            Caption { start: 3661.001, end: 3662.5, text: "Two\nlines".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            Caption { start: 1.5, end: 3.25, text: "Hello and welcome".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() },
+            Caption { start: 3661.001, end: 3662.5, text: "Two\nlines".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() },
         ];
         let s = to_srt(&caps);
         assert!(s.starts_with("1\r\n00:00:01,500 --> 00:00:03,250\r\nHello and welcome"), "{s}");
@@ -2484,9 +2666,9 @@ Second <00:05.000>line
     fn captions_follow_closed_flags() {
         let mut e = Editor::default();
         e.captions = vec![
-            Caption { start: 1.0, end: 2.0, text: "a".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
-            Caption { start: 3.0, end: 3.5, text: "inside the cut".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
-            Caption { start: 6.0, end: 7.0, text: "b".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+            Caption { start: 1.0, end: 2.0, text: "a".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() },
+            Caption { start: 3.0, end: 3.5, text: "inside the cut".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() },
+            Caption { start: 6.0, end: 7.0, text: "b".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() },
         ];
         e.areas.push(super::super::editor::areas::Area { id: 0, start: 2.5, end: 4.5, remove: true, kind: super::super::editor::areas::MarkKind::Cut, label: String::new(), edited: true, tr: None });
         let p = e.played_captions();

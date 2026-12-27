@@ -1150,8 +1150,8 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32, size: Option<(f32, f32)>) 
             let ph = (size * h as f32 * st.scale).max(1.0);
             let pw = ph * img.w as f32 / img.h.max(1) as f32;
             let (x0, y0) = ((cx - pw / 2.0) as i32, (cy - ph / 2.0) as i32);
-            let (bw, bh) = (pw.ceil() as i32 + 1, ph.ceil() as i32 + 1);
-            if bw * bh > 40_000_000 {
+            let (bw, bh) = ((pw.ceil() as i32).saturating_add(1), (ph.ceil() as i32).saturating_add(1));
+            if bw as i64 * bh as i64 > 40_000_000 {
                 return None;
             }
             let mut px = vec![0u32; (bw * bh) as usize];
@@ -1191,6 +1191,9 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32, size: Option<(f32, f32)>) 
             let color = if keyed != 0 { &keyed } else { color };
             let f = font(fp)?;
             let em = (size * h as f32 * st.scale).max(1.0);
+            if em > 16_384.0 {
+                return None; // larger than any picture (a damaged file)
+            }
             let sc = em / f.em().max(1.0);
             let asc = f.ascender * sc;
             let line_h = (f.ascender - f.descender) * sc * 1.1;
@@ -1271,7 +1274,7 @@ fn render_upright(l: &Layer, st: Key, w: i32, h: i32, size: Option<(f32, f32)>) 
             // Room around the letters for the outline, the box and the drop shadow.
             let margin = (ow + pad + em * 0.12).max(shadow.reach(em)).ceil() as i32 + 2;
             let (bw, bh) = (tw.ceil() as i32 + 2 * margin, th.ceil() as i32 + 2 * margin);
-            if bw * bh > 40_000_000 {
+            if bw as i64 * bh as i64 > 40_000_000 {
                 return None;
             }
             // Letters as coverage.

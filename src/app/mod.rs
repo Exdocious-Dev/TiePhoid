@@ -1494,7 +1494,11 @@ impl Tiephoid {
         let form_sel_open = self.ui.select.is_some();
         let preview_menu_open = self.editor.preview_menu;
         let help_open = self.ui.help.is_some();
-        let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet || form_sel_open || preview_menu_open || help_open };
+        // So does the Transcript panel's speech model list.
+        let model_list_open = self.editor.transcript.picker.is_some();
+        // Transcript lines carry their channel's name as it is now.
+        self.editor.follow_channel_names();
+        let mut ui = Ui { c: canvas, inp: &self.input, st: &mut self.ui, th, m, blocked: overlay || tab_dragging || over_quiet || form_sel_open || preview_menu_open || help_open || model_list_open };
 
         // --- splitters (none while the home screen covers the fields) ----------
         if self.home.is_some() {
@@ -2214,6 +2218,7 @@ impl Tiephoid {
                     let vtt = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("vtt"));
                     let mut caps = std::fs::read_to_string(&p).map(|t| if vtt { captions::from_vtt(&t) } else { captions::from_srt(&t) }).unwrap_or_default();
                     captions::speakers_from_text(&mut caps, &self.editor.speaker_names());
+                    self.editor.link_lines(&mut caps);
                     if caps.is_empty() {
                         self.status = format!("No captions found in {}", p.display());
                     } else {
@@ -6030,7 +6035,7 @@ mod tests {
                     d.shot_sound(&mut app.editor, v == "ask");
                     if v == "several" {
                         d.shot_settings();
-                        app.editor.captions.push(captions::Caption { start: 1.0, end: 3.0, text: "Hello".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() });
+                        app.editor.captions.push(captions::Caption { start: 1.0, end: 3.0, text: "Hello".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() });
                     }
                 }
                 app.export_dialog = Some(d);

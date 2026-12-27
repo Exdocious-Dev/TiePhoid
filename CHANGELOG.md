@@ -5,6 +5,15 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 Version numbers read **major.feature.fix**: the first steps for a major change, the second for new features and
 content, the third for fixes to what is already out (1.1.0 is a feature version, 1.1.1 would fix it).
 
+## [1.0.2]
+
+- **Fixed:** clicks on the speech model list in the Transcript panel no longer reach the preview or timeline behind it.
+- **Fixed:** transcript lines keep the channel they were heard on, so renaming a channel renames its lines. Lines given a name of their own keep it.
+- **Added:** a transcript line can be given any name (Name this line), or every line of a speaker at once, so several people on one channel each get theirs.
+- **Fixed:** transcribing again no longer doubles lines whose speaker was renamed.
+- **Changed:** who says a line shows in a narrow Transcript panel too, in front of its text.
+- **Fixed:** a project file with a damaged title size no longer closes Tiephoid.
+
 ## [1.0.1]
 
 Captions from speech:

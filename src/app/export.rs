@@ -645,7 +645,9 @@ impl ExportJob {
     pub fn caption_in(&self, c: &super::captions::Caption, k: usize) -> bool {
         let who = super::captions::speaker_key(&c.who);
         let Some(set) = self.sound_sets.get(k) else { return true };
-        let ch = self.tracks.iter().position(|t| !who.is_empty() && t.kind == super::editor::TrackKind::Audio && (t.name.trim().eq_ignore_ascii_case(who) || t.label.trim().eq_ignore_ascii_case(who)));
+        let cid = if c.chan != 0 { c.chan } else { c.heard };
+        let linked = self.tracks.iter().position(|t| cid != 0 && t.cid == cid);
+        let ch = linked.or_else(|| self.tracks.iter().position(|t| !who.is_empty() && t.kind == super::editor::TrackKind::Audio && (t.name.trim().eq_ignore_ascii_case(who) || t.label.trim().eq_ignore_ascii_case(who))));
         ch.is_none_or(|i| set.1.get(i).copied().unwrap_or(true))
     }
 
@@ -668,7 +670,7 @@ impl ExportJob {
             self.subtitles
                 .iter()
                 .filter(|c| c.end > a && c.start < b && keep(c))
-                .map(|c| super::captions::Caption { start: (c.start - a).max(0.0), end: c.end.min(b) - a, text: c.text.clone(), top: false, color: 0, check: false, confirmed: false, who: String::new() })
+                .map(|c| super::captions::Caption { start: (c.start - a).max(0.0), end: c.end.min(b) - a, text: c.text.clone(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() })
                 .collect()
         };
         if self.subtitles.is_empty() {
@@ -1654,7 +1656,7 @@ mod tests {
         for who in ["Jimmy", "Austin", "Tommy", "Gabe"] {
             ed.add_track(TrackKind::Audio, who);
         }
-        let line = |t: f64, text: &str, who: &str| Caption { start: t, end: t + 2.0, text: text.into(), top: false, color: 0, check: false, confirmed: false, who: who.into() };
+        let line = |t: f64, text: &str, who: &str| Caption { start: t, end: t + 2.0, text: text.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: who.into() };
         ed.captions = vec![line(1.0, "Hello", "Jimmy"), line(4.0, "Howzit", "Tommy"), line(7.0, "Music", ""), line(10.0, "Hi", "Austin"), line(13.0, "Lekker", "Gabe")];
         let dir = std::env::temp_dir().join(format!("tie-subs-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -1714,7 +1716,7 @@ mod tests {
         assert_eq!(job.compose, Some((1280, 720)));
         // A long burned caption fits the vertical frame: nothing at its sides.
         job.burn = true;
-        job.captions = vec![super::super::captions::Caption { start: 0.0, end: 1.0, text: "Okay, see with that, what are we going to do now then?".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() }];
+        job.captions = vec![super::super::captions::Caption { start: 0.0, end: 1.0, text: "Okay, see with that, what are we going to do now then?".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() }];
         let pic = job.compose_i420_at(0.05).unwrap();
         // It stays clear of what the apps draw over it, in the middle of what is left.
         let clear = |pic: &[u8], what: &str| {
@@ -2336,8 +2338,8 @@ mod tests {
         // TIEPHOID_CC=1: two captions, burned in (and an .srt next to the video).
         if std::env::var("TIEPHOID_CC").is_ok() {
             ed.captions = vec![
-                super::super::captions::Caption { start: 0.5, end: 1.8, text: "Scene four, take one.".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
-                super::super::captions::Caption { start: 4.5, end: 7.0, text: "A longer caption that wraps onto a second line when the frame is narrow.".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() },
+                super::super::captions::Caption { start: 0.5, end: 1.8, text: "Scene four, take one.".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() },
+                super::super::captions::Caption { start: 4.5, end: 7.0, text: "A longer caption that wraps onto a second line when the frame is narrow.".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() },
             ];
             ed.cap_burn = true;
         }
@@ -2449,7 +2451,7 @@ mod tests {
         pip.xf.mask = Some(super::super::compose::Mask { feather: 0.1, ..super::super::compose::Mask::new(true) });
         pip.xf.blend = 1;
         ed.clips.push(pip);
-        ed.captions.push(super::super::captions::Caption { start: 0.3, end: 3.5, text: "Scene four, take one.".into(), top: false, color: 0, check: false, confirmed: false, who: String::new() });
+        ed.captions.push(super::super::captions::Caption { start: 0.3, end: 3.5, text: "Scene four, take one.".into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() });
         ed.cap_burn = true;
         let dir = std::env::temp_dir().join(format!("tie-gpuexp-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
