@@ -4545,10 +4545,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The tests that empty and fill the (tests' own) global library take turns.
+    static GLOBAL_LIBRARY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Files added to the global library: music copied in, video referenced;
     /// the Library view then shows that library.
     #[test]
     fn files_go_into_the_library() {
+        let _turn = GLOBAL_LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("lib-add");
         let song = dir.join("Theme.mp3");
         let video = dir.join("Show.mp4");
@@ -4597,6 +4601,7 @@ mod tests {
     /// only drawn while a project media menu was open), and Delete asks first.
     #[test]
     fn a_library_tile_has_a_right_click_menu() {
+        let _turn = GLOBAL_LIBRARY.lock().unwrap_or_else(|e| e.into_inner());
         let dir = scratch("lib-menu");
         let wav = dir.join("Bell.wav");
         crate::app::speech_prep::write_wav_mono_16k(&wav, &vec![0.1; 1600]).unwrap();
