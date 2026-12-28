@@ -1338,4 +1338,9 @@ fn a_newer_version_is_said_once_in_the_status_strip() {
     press(&mut app, &mut c, (x.cx(), x.cy()), 0);
     app.frame(&mut c);
     assert!(app.modal.is_none() && find(&mut app, &mut c, "status-update").is_none(), "said once");
+    // The check at start is off: the About row still checks, with one click.
+    app.updates = Default::default();
+    assert!(!app.prefs.update_check && app.updates.menu_label() == "Check for Updates...");
+    app.apply(Action::CheckUpdates);
+    assert!(app.updates.waiting() && app.modal == Some(Modal::Updates));
 }

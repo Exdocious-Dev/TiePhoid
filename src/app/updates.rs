@@ -158,9 +158,14 @@ impl Updates {
         self.newer().filter(|_| !self.seen).map(|l| format!("Version {} is out", text(l.version)))
     }
 
-    /// The row in the About menu.
+    /// The row in the About menu: what is known, or the way to find out (the check at
+    /// start is off, still under way, or got no answer). A click always works.
     pub fn menu_label(&self) -> String {
-        self.newer().map_or("Check for Updates...".into(), |l| format!("Version {} is out...", text(l.version)))
+        match (&self.answer, self.newer()) {
+            (_, Some(l)) => format!("v{} is available...", text(l.version)),
+            (Some(Ok(_)), None) => format!("v{VERSION} is up to date"),
+            _ => "Check for Updates...".into(),
+        }
     }
 
     /// Opened from the menu or the label: asks now unless a newer one is known.
@@ -277,10 +282,14 @@ mod tests {
         assert_eq!((l.date.as_str(), l.news.clone()), ("5 January 2027", vec!["Fast: one more x".to_string(), "Two".into()]));
         let u = Updates::answered(Ok(l));
         assert_eq!(u.label().as_deref(), Some("Version 99.0.0 is out"));
+        assert_eq!(u.menu_label(), "v99.0.0 is available...");
+        // Not checked (turned off), or no answer: the way to check by hand.
+        assert_eq!(Updates::default().menu_label(), "Check for Updates...");
+        assert_eq!(Updates::answered(Err("offline".into())).menu_label(), "Check for Updates...");
         for tag in [format!("v{VERSION}"), "v0.4.1".into()] {
             let u = Updates::answered(read(200, body(&tag).as_bytes()));
             assert!(u.newer().is_none() && u.label().is_none(), "{tag}");
-            assert_eq!(u.menu_label(), "Check for Updates...");
+            assert_eq!(u.menu_label(), format!("v{VERSION} is up to date"));
         }
         assert!(read(403, b"").is_err() && read(200, b"{}").is_err() && read(200, b"<html>").is_err());
         assert!(Updates::answered(Err("offline".into())).label().is_none(), "no internet is not worth a word");
