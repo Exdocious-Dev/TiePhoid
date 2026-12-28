@@ -1,7 +1,8 @@
 // Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
 // SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
 //! Encrypted web requests (HTTPS), used only for what the user asks for
-//! (linking a channel, uploading a video, downloading a speech model). The encryption and the check that
+//! (linking a channel, uploading a video, downloading a speech model) and to see
+//! whether a newer version is out (`updates`, can be turned off). The encryption and the check that
 //! the other end really is who it says are the system's own: WinHTTP on
 //! Windows, the OpenSSL that comes with the system on Linux. (The one
 //! exception to "no system services for features", agreed 2026-12-21:
@@ -17,7 +18,7 @@
 //! - error texts never hold request headers or contents (keys are in them).
 
 /// The only servers Tiephoid talks to.
-pub const HOSTS: [&str; 2] = ["oauth2.googleapis.com", "www.googleapis.com"];
+pub const HOSTS: [&str; 3] = ["oauth2.googleapis.com", "www.googleapis.com", "api.github.com"];
 /// Longest answer read.
 const MAX_ANSWER: usize = 1 << 20;
 

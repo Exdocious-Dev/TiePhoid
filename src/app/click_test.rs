@@ -7,7 +7,7 @@ use super::*;
 type Setup = Box<dyn Fn(&mut Tiephoid)>;
 
 /// Every state of the window the UI tests look at.
-pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "audio-effects", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "export-social", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "finish", "about", "voice-model", "help", "recent-list", "workspace-name"];
+pub(super) const STATES: &[&str] = &["editor", "panels", "colour-tab", "audio-effects", "chroma-key", "keyframes", "hl-menu", "proxy", "floater", "sound-region", "fx-menu", "areas-quiet", "picker-128", "inspector-linked", "zone-menu", "area-note", "home", "quiet", "captions", "export", "export-queue", "export-social", "prefs", "designer", "cuts-dropdown", "clip-menu", "track-menu", "browser", "area-inspector", "marker-menu", "marker-naming", "browser-picture", "caption-style", "first-start", "install", "install-licence", "install-browse", "install-existing", "install-others", "install-others-existing", "library-view", "library-prompt", "team", "save-conflict", "tracking", "shots", "finish", "about", "updates", "voice-model", "help", "recent-list", "workspace-name"];
 
 /// Closes whatever an earlier state opened.
 pub(super) fn clear(app: &mut Tiephoid) {
@@ -288,6 +288,11 @@ pub(super) fn variants(state: &str) -> Vec<Setup> {
         })),
         "finish" => variants.push(Box::new(|app: &mut Tiephoid| app.finish_dlg = Some([true, true]))),
         "about" => variants.push(Box::new(|app: &mut Tiephoid| app.modal = Some(Modal::About))),
+        "updates" => variants.push(Box::new(|app: &mut Tiephoid| {
+            let news = ["Transcript lines keep the channel they were heard on, and can have a name of their own.", "The Transcript shows where the playhead is.", "Smoother playback: videos of 60 pictures a second show every picture."];
+            app.updates = updates::Updates::answered(Ok(updates::Latest { version: (99, 0, 0), date: "5 January 2027".into(), news: news.map(String::from).to_vec() }));
+            app.modal = Some(Modal::Updates);
+        })),
         "voice-model" => variants.push(Box::new(|app: &mut Tiephoid| app.ask_for_voice_model())),
         "help" => variants.push(Box::new(|app: &mut Tiephoid| app.ui.help = Some("Auto transitions".into()))),
         "recent-list" => variants.push(Box::new(|app: &mut Tiephoid| app.list_window = Some(ListWindow { kind: project_ops::ListKind::Recent, scroll: 0 }))),
@@ -329,9 +334,10 @@ const H: i32 = 860;
 fn every_dialog_closes_with_its_x() {
     SEALED.set(true);
     type Open = fn(&Tiephoid) -> bool;
-    let cases: [(&str, &str, Open); 17] = [
+    let cases: [(&str, &str, Open); 18] = [
         ("finish", "fin-x", |a| a.finish_dlg.is_some()),
         ("about", "modal-x", |a| a.modal.is_some()),
+        ("updates", "upd-x", |a| a.modal.is_some()),
         ("help", "help-x", |a| a.ui.help.is_some()),
         ("recent-list", "list-x", |a| a.list_window.is_some()),
         ("workspace-name", "ws-x", |a| a.ws_prompt.is_some()),
@@ -1292,4 +1298,44 @@ fn bench_project() {
         println!("{} ({} lines, {:.0} s)", app.status, app.editor.captions.len(), t.elapsed().as_secs_f64());
         play(&mut app, "after listening", 0.0, 10.0);
     }
+}
+
+/// A newer version: a label in the status strip, nothing else; a click opens the window,
+/// and then the label is gone. The tick in it is the setting. TIEPHOID_SHOT_UPDATE=<file.rgba>: pictures.
+#[test]
+fn a_newer_version_is_said_once_in_the_status_strip() {
+    let mut app = editor_app();
+    if let Ok(t) = std::env::var("TIEPHOID_SHOT_THEME") {
+        crate::ui::theme::set(&t);
+    }
+    let news = ["Transcript lines keep the channel they were heard on, and each can have a name of its own.", "The Transcript shows where the playhead is, and takes you back to it.", "Smoother playback: videos of 60 pictures a second show every picture."];
+    app.updates = updates::Updates::answered(Ok(updates::Latest { version: (99, 0, 0), date: "5 January 2027".into(), news: news.map(String::from).to_vec() }));
+    let mut c = Canvas::new(W, H);
+    let shot = |c: &Canvas, end: &str| {
+        if let Ok(p) = std::env::var("TIEPHOID_SHOT_UPDATE") {
+            let b: Vec<u8> = c.pixels().iter().flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8, 255]).collect();
+            std::fs::write(format!("{p}{end}"), b).unwrap();
+        }
+    };
+    let find = |app: &mut Tiephoid, c: &mut Canvas, name: &str| widgets(app, c).into_iter().find(|w| w.0 == crate::ui::id(name)).map(|w| w.1);
+    let label = find(&mut app, &mut c, "status-update").expect("the label");
+    assert!(app.modal.is_none(), "no window by itself");
+    app.home = Some(home::Home::default());
+    let on_home = find(&mut app, &mut c, "status-update");
+    shot(&c, "h");
+    assert!(on_home.is_some(), "on the home screen too");
+    app.home = None;
+    shot(&c, "0");
+    press(&mut app, &mut c, (label.cx(), label.cy()), 0);
+    app.frame(&mut c);
+    shot(&c, "1");
+    assert!(app.modal == Some(Modal::Updates));
+    let tick = find(&mut app, &mut c, "upd-start").expect("the tick");
+    press(&mut app, &mut c, (tick.x + 6, tick.cy()), 0);
+    app.frame(&mut c);
+    assert!(!app.prefs.update_check && app.modal.is_some());
+    let x = find(&mut app, &mut c, "upd-close").expect("Close");
+    press(&mut app, &mut c, (x.cx(), x.cy()), 0);
+    app.frame(&mut c);
+    assert!(app.modal.is_none() && find(&mut app, &mut c, "status-update").is_none(), "said once");
 }

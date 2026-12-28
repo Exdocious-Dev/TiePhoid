@@ -521,6 +521,8 @@ pub struct Prefs {
     /// picture (tracking, effects, captions, areas) gets a section of its own
     /// beside the Timeline Preview instead of covering it as a tab.
     pub smart_panels: bool,
+    /// Ask GitHub once at each start whether a newer version is out (only tells).
+    pub update_check: bool,
     /// The tools moved onto the timeline bar (2026-12-18): the Tools panel was
     /// hidden once in the layout from before (View brings it back).
     pub tools_on_bar: bool,
@@ -680,6 +682,7 @@ impl Default for Prefs {
             ui_scale: 0,
             smooth_text: true,
             smart_panels: true,
+            update_check: true,
             tools_on_bar: false,
             common_key: None,
             undo_steps: 200,
@@ -906,6 +909,7 @@ impl Prefs {
                 "general.status_bar" => {}
                 "general.smooth_text" => p.smooth_text = b(v),
                 "general.smart_panels" => p.smart_panels = b(v),
+                "general.update_check" => p.update_check = b(v),
                 "general.tools_on_bar" => p.tools_on_bar = b(v),
                 "keys.common" => p.common_key = key_from(v).filter(|k| COMMON_KEYS.contains(k)),
                 "general.undo_steps" => p.undo_steps = num(10_000).map(|n| (n as usize).max(10)).unwrap_or(p.undo_steps),
@@ -1056,6 +1060,7 @@ impl Prefs {
         kv("general.ui_scale", self.ui_scale.to_string());
         kv("general.smooth_text", self.smooth_text.to_string());
         kv("general.smart_panels", self.smart_panels.to_string());
+        kv("general.update_check", self.update_check.to_string());
         kv("general.tools_on_bar", self.tools_on_bar.to_string());
         kv("general.undo_steps", self.undo_steps.to_string());
         kv("general.autosave_min", self.autosave_min.to_string());

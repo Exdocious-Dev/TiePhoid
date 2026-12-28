@@ -1857,6 +1857,21 @@ fn main() {
         print!("{}", app::encpick::report(args.get(1).is_some_and(|a| a == "--run")));
         std::process::exit(0);
     }
+    if args.first().map(|a| a == "--check-update").unwrap_or(false) {
+        attach_console();
+        // --check-update: the latest release, as About > Check for Updates reads it.
+        std::process::exit(match app::updates::ask() {
+            Ok(l) => {
+                println!("this is {}, the latest release is {}.{}.{} ({})", app::VERSION, l.version.0, l.version.1, l.version.2, l.date);
+                l.news.iter().for_each(|n| println!("- {n}"));
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        });
+    }
     if args.first().map(|a| a == "--probe").unwrap_or(false) {
         attach_console();
         std::process::exit(probe(&args[1..]));

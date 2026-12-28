@@ -649,6 +649,10 @@ impl Tiephoid {
                 };
             }
             Action::About => self.modal = Some(Modal::About),
+            Action::CheckUpdates => {
+                self.updates.opened();
+                self.modal = Some(Modal::Updates);
+            }
             Action::Shortcuts => {
                 // The key map lives in Preferences > Keyboard.
                 self.menu.close();

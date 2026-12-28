@@ -186,6 +186,9 @@ impl Tiephoid {
             return;
         }
         self.session = true;
+        if self.prefs.update_check && !cfg!(test) {
+            self.updates.start();
+        }
         self.last_autosave = Instant::now();
         self.session_id = format!("{}-{}", std::process::id(), now_secs());
         // A marker left behind = the last session did not close properly.

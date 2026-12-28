@@ -283,7 +283,7 @@ We applied to [SignPath Foundation](https://signpath.org), which signs open sour
 
 The downloads are built by GitHub Actions from the source code in this repository ([release.yml](.github/workflows/release.yml)), and each release is published by hand. Changes from anyone else are reviewed before they go in.
 
-**Privacy:** This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Tiephoid has no accounts of its own, no telemetry and no update checks. It goes online itself only when you choose to download a Whisper speech model (from huggingface.co, which sees your internet address as any website does); your media and what is said in it are never sent. Its buttons that open a web page use your own browser, and shared Offices only use the folder or shared drive you choose.
+**Privacy:** Apart from the version check below, this program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it. Tiephoid has no accounts of its own and no telemetry. It goes online itself only for two things: once at each start it asks GitHub whether a newer version is out (it only tells you, never updates by itself; turn it off in Preferences > General), and when you choose to download a Whisper speech model, from huggingface.co. Those sites see your internet address, as any website does; nothing about you or your projects is sent, and your media and what is said in it never leave your computer. Its buttons that open a web page use your own browser, and shared Offices only use the folder or shared drive you choose.
 
 ---
 

@@ -81,6 +81,7 @@ pub mod speech_join;
 pub mod whisper_models;
 pub mod transitions;
 pub mod titles;
+pub mod updates;
 pub mod video;
 pub mod videofx;
 pub mod wavefx;
@@ -104,6 +105,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Modal {
     About,
+    /// About > Check for Updates.
+    Updates,
 }
 
 /// The least room (in 1x pixels) the whole interface needs: a bigger scale is
@@ -122,6 +125,7 @@ pub struct Tiephoid {
     menu: MenuState,
     editor: Editor,
     modal: Option<Modal>,
+    updates: updates::Updates,
     browser: Option<FileBrowser>,
     export_dialog: Option<ExportDialog>,
     /// The Quiet times window (doesn't block the rest).
@@ -264,6 +268,7 @@ impl Tiephoid {
             menu: MenuState::default(),
             editor: Editor::default(),
             modal: None,
+            updates: Default::default(),
             browser: None,
             export_dialog: None,
             quiet_win: None,
@@ -1014,6 +1019,7 @@ impl Tiephoid {
                 self.status = job.line();
             }
         }
+        self.updates.poll();
         if let Some(m) = self.editor.poll_color_match() {
             self.status = m;
         }
@@ -1975,6 +1981,18 @@ impl Tiephoid {
                     left.w -= cw + 12 * s;
                 }
             }
+            // A newer version is out: said once, here, until it is clicked.
+            if let Some(label) = self.updates.label() {
+                let cw = timeline_popups::chip_w(&ui, &label);
+                if left.w > cw + 200 * s {
+                    let cr = Rect::new(left.right() - cw, left.y + (left.h - m.row_h) / 2, cw, m.row_h);
+                    ui.tip(cr, "What's new, and where to get it. Nothing updates by itself");
+                    if timeline_popups::chip(&mut ui, id("status-update"), cr, &label, false) {
+                        actions.push(Action::CheckUpdates);
+                    }
+                    left.w -= cw + 12 * s;
+                }
+            }
             let status_line = if let Some(busy) = self.editor.proxy_busy_label() {
                 // Keep animating while proxies generate / buffer after a quality switch.
                 ui.st.animating = true;
@@ -2010,6 +2028,7 @@ impl Tiephoid {
                 recent: &self.prefs.recent,
                 has_project: self.project_path.is_some() || !self.editor.clips.is_empty(),
                 smart_panels: self.prefs.smart_panels,
+                updates: self.updates.menu_label(),
             };
             ui.blocked = false;
             if let Some(a) = menu::popup(&mut ui, &mut self.menu, menu_r, &cx) {
@@ -2087,7 +2106,18 @@ impl Tiephoid {
             }
         }
         // --- modal dialogs -------------------------------------------------------
-        if let Some(md) = self.modal {
+        if self.modal == Some(Modal::Updates) {
+            ui.blocked = false;
+            match self.updates.draw(&mut ui, self.prefs.update_check) {
+                updates::UpdatesUi::None => {}
+                updates::UpdatesUi::Close => self.modal = None,
+                updates::UpdatesUi::Open(page) => open_page(page),
+                updates::UpdatesUi::AtStart(on) => {
+                    self.prefs.update_check = on;
+                    save_prefs_into(&self.prefs, &mut self.status);
+                }
+            }
+        } else if let Some(md) = self.modal {
             ui.blocked = false;
             match draw_modal(&mut ui, md) {
                 ModalUi::None => {}
@@ -2507,7 +2537,8 @@ impl Tiephoid {
             // The caret's blink, and the support reminder's next glow.
             wake_ms: {
                 let support = (!self.support_hidden).then(|| support_wake_ms(crate::ui::anim_time()));
-                let waits = [crate::ui::textfield::caret_wake(&self.ui), support, self.editor.shot_play_wait()];
+                let update = self.updates.waiting().then_some(300);
+                let waits = [crate::ui::textfield::caret_wake(&self.ui), support, self.editor.shot_play_wait(), update];
                 waits.into_iter().flatten().min()
             },
             popups: self.popup_specs(full, &m),
@@ -3447,7 +3478,6 @@ fn open_support() {
     if cfg!(test) {
         return; // (nothing opens on the desktop from a test)
     }
-    let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
     let target = if SUPPORT_URL.is_empty() {
         let Some(p) = prefs::config_dir().map(|d| d.join("support.html")) else { return };
         if let Some(d) = p.parent() {
@@ -3460,6 +3490,15 @@ fn open_support() {
     } else {
         SUPPORT_URL.to_string()
     };
+    open_page(&target);
+}
+
+/// Opens a page in the user's own browser.
+fn open_page(target: &str) {
+    if cfg!(test) {
+        return; // (nothing opens on the desktop from a test)
+    }
+    let prog = if cfg!(windows) { "explorer" } else { "xdg-open" };
     let _ = std::process::Command::new(prog).arg(target).spawn(); // a browser not opening leaves nothing to undo
 }
 
@@ -3567,9 +3606,10 @@ fn draw_modal(ui: &mut Ui, md: Modal) -> ModalUi {
             ("Architecture", std::env::consts::ARCH.to_string()),
             ("Renderer", "Tiephoid software rasteriser".into()),
         ],
+        Modal::Updates => return ModalUi::None, // (draws itself)
     };
     let title = match md {
-        Modal::About => "Tiephoid",
+        Modal::About | Modal::Updates => "Tiephoid",
     };
     let rh = ui.m.row_h;
     let key_w = lines.iter().map(|(k, _)| font::measure(k, s)).max().unwrap_or(0);

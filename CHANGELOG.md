@@ -14,6 +14,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Added:** a transcript line can be given any name (Name this line), so several people on one channel each get theirs. A name given once is in the list for other lines.
 - **Added:** the Transcript shows where the playhead is: a flag beside the lines, a mark on the scroll bar, and Go to playhead, which scrolls the lines to it.
 - **Changed:** while playing, the Transcript no longer jumps back when you have scrolled away to read elsewhere.
+- **Added:** Tiephoid tells you when a newer version is out: it asks GitHub once at each start, and a small label at the bottom opens what's new and a link to tiephoid.com. Also in About > Check for Updates. It never downloads or installs by itself, and Preferences > General turns the check off.
 - **Added:** New folder in the file window: makes a folder in the one open and goes into it.
 - **Fixed:** transcribing again no longer doubles lines whose speaker was renamed.
 - **Changed:** who says a line shows in a narrow Transcript panel too, in front of its text.

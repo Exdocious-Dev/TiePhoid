@@ -141,6 +141,7 @@ pub enum Action {
     /// Deletes these media files' proxies.
     DeleteProxies(Vec<u64>),
     About,
+    CheckUpdates,
     Shortcuts,
     /// The Quiet times window.
     OpenQuiet,
@@ -230,6 +231,8 @@ pub struct MenuCtx<'a> {
     pub has_project: bool,
     /// Panels follow their work (Workspace menu).
     pub smart_panels: bool,
+    /// The Check for Updates row (says so when a newer version is known).
+    pub updates: String,
 }
 
 fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
@@ -374,7 +377,7 @@ fn entries(menu: usize, cx: &MenuCtx) -> Vec<Entry> {
             v
         }
         _ => {
-            let mut v = vec![item("About Tiephoid", k(Cmd::About), Action::About), item("Keyboard Shortcuts...", k(Cmd::Shortcuts), Action::Shortcuts), Entry::Separator];
+            let mut v = vec![item("About Tiephoid", k(Cmd::About), Action::About), item("Keyboard Shortcuts...", k(Cmd::Shortcuts), Action::Shortcuts), item(&cx.updates, "", Action::CheckUpdates), Entry::Separator];
             if crate::platform::install::is_installed() {
                 v.push(item("Uninstall Tiephoid...", "", Action::Uninstall));
             } else {
@@ -745,7 +748,7 @@ mod tests {
         let dock = Dock::default();
         let editor = Editor::default();
         let keys = super::super::prefs::Keymap::default();
-        let cx = MenuCtx { dock: &dock, editor: &editor, scale: 1, auto_scale: false, keys: &keys, recent: &[], has_project: false, smart_panels: true };
+        let cx = MenuCtx { dock: &dock, editor: &editor, scale: 1, auto_scale: false, keys: &keys, recent: &[], has_project: false, smart_panels: true, updates: "Check for Updates...".into() };
         let list = entries(3, &cx);
         let groups: Vec<(&str, &str)> = list.iter().filter_map(|e| if let Entry::Sub { label, note, .. } = e { Some((label.as_str(), note.as_str())) } else { None }).collect();
         assert_eq!(groups.len(), super::super::panels::PANEL_GROUPS.len() + 1, "{groups:?}");
