@@ -1435,3 +1435,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
+
+/// Tests: a hidden window with the real compositor; draws a frame as `paint` does.
+#[cfg(test)]
+pub(crate) fn hidden_compositor(w: i32, h: i32) -> Result<impl FnMut(&Canvas, &[super::VideoOverlay]), String> {
+    // SAFETY: a plain hidden STATIC window, its context current on this thread only.
+    unsafe {
+        let (class, title) = (wide("STATIC"), wide("tiephoid-test"));
+        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), 0x8000_0000, 0, 0, w, h, null_mut(), null_mut(), null_mut(), null_mut());
+        let mut g = init_gpu(hwnd)?;
+        Ok(move |c: &Canvas, v: &[super::VideoOverlay]| {
+            g.renderer.render(c, v);
+            SwapBuffers(g.dc);
+        })
+    }
+}

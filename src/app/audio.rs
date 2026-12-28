@@ -573,7 +573,7 @@ impl Engine {
         let mut sources = sources;
         let thread = std::thread::spawn(move || {
             // (Tests make no sound.)
-            let mut out = match if cfg!(test) { Err("no sound in tests".into()) } else { AudioOut::open(RATE) } {
+            let mut out = match if cfg!(test) && std::env::var_os("TIEPHOID_BENCH_PROJECT").is_none() { Err("no sound in tests".into()) } else { AudioOut::open(RATE) } {
                 Ok(o) => o,
                 Err(e) => {
                     *sh.failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(e);
@@ -644,7 +644,8 @@ impl Engine {
                         tpeaks[s.track][1] = tpeaks[s.track][1].max(pr);
                     }
                 }
-                let g = f32::from_bits(sh.gain.load(Ordering::Relaxed));
+                // (A benchmark uses the device for its clock: silent.)
+                let g = if cfg!(test) { 0.0 } else { f32::from_bits(sh.gain.load(Ordering::Relaxed)) };
                 let (mut pl, mut pr) = (0f32, 0f32);
                 for i in 0..BLOCK {
                     // A scrub grain fades in and out over ~5 ms (no clicks).

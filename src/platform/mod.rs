@@ -27,7 +27,7 @@ mod mfcom;
 mod mfstream;
 
 #[cfg(windows)]
-mod win32;
+pub(crate) mod win32;
 #[cfg(windows)]
 pub use win32::run;
 

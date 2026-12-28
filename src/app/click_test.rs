@@ -1218,3 +1218,78 @@ fn snap_distance_default_and_choice() {
     app.frame(&mut c);
     assert_eq!(app.prefs.snap_px, 32);
 }
+
+/// A saved project played in real time as the window does it: frames, how long they take
+/// (the slowest too), and how many different pictures were shown each second.
+/// TIEPHOID_BENCH_PROJECT=copy.tieproj [TIEPHOID_BENCH_WHISPER=model.bin: transcribed first]
+/// cargo test --release bench_project -- --ignored --nocapture
+#[test]
+#[ignore]
+#[cfg(windows)]
+fn bench_project() {
+    use crate::app::panels::PanelId;
+    use std::time::{Duration, Instant};
+    let Ok(path) = std::env::var("TIEPHOID_BENCH_PROJECT") else { return };
+    let (w, h) = (1920, 1080);
+    let mut app = Tiephoid::new(Vec::new());
+    let mut show = crate::platform::win32::hidden_compositor(w, h).unwrap();
+    app.on_gpu(Some("test".into()));
+    app.home = None;
+    app.open_path(std::path::Path::new(&path));
+    app.home = None;
+    app.ask = None;
+    println!("{} | {} lines, {} clips", app.status, app.editor.captions.len(), app.editor.clips.len());
+    app.on_event(Event::Resize);
+    let mut c = Canvas::new(w, h);
+    let mut play = |app: &mut Tiephoid, what: &str, from: f64, secs: f64| {
+        app.editor.program.playing = false;
+        app.editor.program.position = from;
+        let t0 = Instant::now();
+        while t0.elapsed().as_secs_f64() < 2.0 {
+            let o = app.frame(&mut c);
+            show(&c, &o.video);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        app.editor.program.playing = true;
+        let (t0, mut sec) = (Instant::now(), 0);
+        let (mut n, mut ui, mut gl, mut worst, mut pics) = (0, 0.0f64, 0.0f64, 0.0f64, std::collections::HashSet::new());
+        while t0.elapsed().as_secs_f64() < secs {
+            let a = Instant::now();
+            let o = app.frame(&mut c);
+            let b = a.elapsed().as_secs_f64() * 1000.0;
+            show(&c, &o.video);
+            let all = a.elapsed().as_secs_f64() * 1000.0;
+            pics.extend(o.video.iter().map(|v| v.frame.id));
+            (n, ui, gl, worst) = (n + 1, ui + b, gl + all - b, worst.max(all));
+            std::thread::sleep(Duration::from_secs_f64((0.0156 - all / 1000.0).max(0.0)));
+            if t0.elapsed().as_secs() > sec {
+                sec += 1;
+                println!("{what}: sound {} at {:5.2} s, {n:3} frames, {:3} pictures, ui {:5.2} ms, card {:5.2} ms, worst {worst:5.1} ms", app.engine.as_ref().is_some_and(|e| e.0.position().is_some()), app.editor.program.position, pics.len(), ui / n as f64, gl / n as f64);
+                (n, ui, gl, worst) = (0, 0.0, 0.0, 0.0);
+                pics.clear();
+            }
+        }
+    };
+    app.dock.show(PanelId::Inspector);
+    play(&mut app, "no transcript", 0.0, 5.0);
+    app.dock.show(PanelId::Transcript);
+    app.session = true;
+    play(&mut app, "transcript", 0.0, 12.0);
+    // Back to a line in what was just played (after the run's first key frame).
+    app.editor.go_to_caption(2);
+    let t = app.editor.program.position;
+    play(&mut app, "back to line 3", t, 10.0);
+    if let Ok(m) = std::env::var("TIEPHOID_BENCH_WHISPER") {
+        app.editor.clear_captions();
+        voice_fit::set_pick(&whisper_models::pick_file(std::path::Path::new(&m), "en"));
+        println!("{:?}", app.editor.start_speech());
+        let t = Instant::now();
+        play(&mut app, "while listening", 0.0, 8.0);
+        while app.editor.speech.is_some() && t.elapsed().as_secs() < 120 {
+            app.update_audio();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        println!("{} ({} lines, {:.0} s)", app.status, app.editor.captions.len(), t.elapsed().as_secs_f64());
+        play(&mut app, "after listening", 0.0, 10.0);
+    }
+}

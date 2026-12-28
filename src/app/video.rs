@@ -204,6 +204,25 @@ impl PlayerState {
         }
     }
 
+    /// Whether the run can't show `t` by decoding on: it has to seek there.
+    fn must_seek(&self, idx: &KeyIndex, t: f64) -> bool {
+        let k = idx.key_at(t).unwrap_or(0);
+        if k < self.seg_key || (k > self.seg_key && t < self.seg_start) {
+            return true;
+        }
+        if k > self.seg_key && self.back {
+            return self.frame_for(idx, t).is_none() && !self.refilling();
+        }
+        let t = if k == self.seg_key { t.max(self.seg_start) } else { t };
+        if t < self.complete_until {
+            // Decoded already: only a seek brings it back once it was dropped (a jump
+            // back to anywhere in what was played, not just the run's first key frame).
+            return self.frames.front().is_none_or(|f| t < f.0 - 1e-6);
+        }
+        // Still to come: decode through to it from the key frame before, else jump.
+        k > self.seg_key && k > idx.key_at(self.complete_until.max(0.0)).unwrap_or(0) + 1
+    }
+
     fn refilling(&self) -> bool {
         self.back_aim.is_finite()
     }
@@ -410,23 +429,7 @@ fn player_worker(path: &std::path::Path, stream: usize, idx: &KeyIndex, sh: &(Mu
                     return Ok(());
                 }
                 let t = s.target;
-                let k_target = idx.key_at(t).unwrap_or(0);
-                let restart = if !running {
-                    true
-                } else if k_target == s.seg_key {
-                    // Same run: restart only if the frame for t was already
-                    // dropped/skipped (the request moved backwards).
-                    let t = t.max(s.seg_start);
-                    t < s.complete_until && s.frames.front().map(|f| t < f.0 - 1e-6).unwrap_or(true)
-                } else if k_target < s.seg_key || t < s.seg_start {
-                    true
-                } else if s.back {
-                    s.frame_for(idx, t).is_none() && !s.refilling()
-                } else {
-                    // Later GOP: decode through to it if it is the next one, else jump.
-                    let k_pos = idx.key_at(s.complete_until.max(0.0)).unwrap_or(0);
-                    s.complete_until.is_finite() && k_target > k_pos + 1
-                };
+                let restart = !running || s.must_seek(idx, t);
                 if restart {
                     break (t, true, None);
                 }
@@ -659,20 +662,7 @@ fn hw_worker(
                     return Ok(());
                 }
                 let t = s.target;
-                let k_target = idx.key_at(t).unwrap_or(0);
-                let restart = if !running {
-                    true
-                } else if k_target == s.seg_key {
-                    let t = t.max(s.seg_start);
-                    t < s.complete_until && s.frames.front().map(|f| t < f.0 - 1e-6).unwrap_or(true)
-                } else if k_target < s.seg_key || t < s.seg_start {
-                    true
-                } else if s.back {
-                    s.frame_for(idx, t).is_none() && !s.refilling()
-                } else {
-                    let k_pos = idx.key_at(s.complete_until.max(0.0)).unwrap_or(0);
-                    s.complete_until.is_finite() && k_target > k_pos + 1
-                };
+                let restart = !running || s.must_seek(idx, t);
                 if restart {
                     break (t, true, None);
                 }
@@ -1403,6 +1393,50 @@ mod tests {
         // Nothing decoded yet: wait.
         (s.seg_start, s.complete_until) = (f64::INFINITY, f64::NEG_INFINITY);
         assert!(!s.covers(0.0, true));
+    }
+
+    /// Jumping back into what was already played (a transcript line, Check words): those
+    /// pictures were dropped, so the player seeks there. It used to only when the jump
+    /// landed at or before the run's first key frame, else the picture stood still until
+    /// playing was back where it had been.
+    #[test]
+    fn a_jump_back_into_what_was_played_seeks_there() {
+        let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codecs/av_aac.mp4");
+        let stream = media::probe(&file).unwrap().video().unwrap().index;
+        let mut idx = build_key_index(&file, stream).unwrap();
+        idx.times = (0..10).map(|i| i as f64 * 2.0).collect();
+        idx.fps = 10.0;
+        let pic = decode_key(&idx, 0).map(Arc::new).unwrap();
+        // Played from 0 to 12 s: only the pictures round the playhead are left.
+        let mut s = PlayerState {
+            target: 12.0,
+            frames: (120..128).map(|i| (i as f64 / 10.0, pic.clone())).collect(),
+            seg_key: 0,
+            seg_start: 0.0,
+            complete_until: 12.75,
+            error: None,
+            pic_error: None,
+            stop: false,
+            back: false,
+            back_aim: f64::INFINITY,
+            last_aim: f64::NAN,
+            sought: false,
+            dec_time: 0.0,
+        };
+        let must = |s: &mut PlayerState, t: f64| {
+            (s.target, s.back) = (12.0, false);
+            s.set_target(t);
+            s.must_seek(&idx, t)
+        };
+        assert!(must(&mut s, 6.46), "a later key frame than the run's first");
+        assert!(must(&mut s, 0.5), "the run's first");
+        for t in [12.05, 12.7, 13.0, 15.0] {
+            assert!(!must(&mut s, t), "{t}: here, or decoded on the way");
+        }
+        assert!(must(&mut s, 18.5), "far ahead: jump");
+        // The same after the end of the file was read.
+        s.complete_until = f64::INFINITY;
+        assert!(must(&mut s, 6.46) && !must(&mut s, 12.7));
     }
 
     /// Headless check of the H.264 player on the sample (skipped if absent):

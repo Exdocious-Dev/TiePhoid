@@ -7,6 +7,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 
 ## [1.0.2]
 
+- **Fixed:** after going back to a part already played (a transcript line, Check words, the timeline), the picture could almost stand still until playing was back where it had been.
 - **Fixed:** clicks on the speech model list in the Transcript panel no longer reach the preview or timeline behind it.
 - **Fixed:** transcript lines keep the channel they were heard on, so renaming a channel renames its lines. Lines given a name of their own keep it.
 - **Added:** a transcript line can be given any name (Name this line), so several people on one channel each get theirs. A name given once is in the list for other lines.
