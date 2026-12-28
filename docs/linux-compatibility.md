@@ -31,7 +31,7 @@ writes it into the launcher and the readme.
 `start-tiephoid.sh` checks what Linux itself checks before a program starts (NixOS, musl, glibc too old, no desktop),
 where Tiephoid can't show a message, and says what to do in one short line or dialog.
 
-*Help > About > Install* adds a menu entry, an icon and the `.tieproj` file type for the current user, without a password.
+*About > Install Tiephoid* adds a menu entry, an icon and the `.tieproj` file type for the current user, without a password.
 
 ## Different from Windows
 

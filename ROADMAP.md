@@ -13,7 +13,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 
 ## Later
 
-- **Creator art packs**: transparent ProRes 4444 video, glowing and outlined text, a 9:16 safe-zone guide.
+- **Creator art packs**: transparent ProRes 4444 video, glowing and outlined text.
 - **A faster own encoder**, then HEVC and AV1 ones.
 - **Faster 4K without a graphics card**, and frames straight from the graphics card's decoder to its encoder.
 - E-AC-3 enhanced coupling if people ask for it.
@@ -33,6 +33,9 @@ Bigger pieces for after 1.0. They take time and care, and will come step by step
 
 ## Done
 
+- **Smoother playback, and transcript lines that keep their speaker** (v1.0.2): every picture of a 60 fps video is shown,
+  a line can have a name of its own, the Transcript shows where the playhead is, and Tiephoid says when a newer version
+  is out without ever updating by itself.
 - **Captions from speech, and ready to post** (v1.0.1): Whisper speech models picked in the Transcript panel and run by
   Tiephoid's own engine, a post document for YouTube, TikTok, Instagram and Facebook, everything dragged to the timeline
   showing where it will land, and tools that go back to Select.

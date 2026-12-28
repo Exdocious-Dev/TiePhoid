@@ -2,12 +2,16 @@
 
 # Tiephoid
 
-### A video editor for creators — written from scratch
+### Free, open-source video editor for Windows and Linux
 
-One download. Nothing else to install. Every format read by Tiephoid’s own code.
+Edit YouTube videos, Shorts, Reels, TikToks and podcasts. Captions from speech, silence removal, subject tracking,
+multicam and colour, all on your own PC. No account and no watermark.
 
-<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/badge/release-v1.0.2-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Release v1.0.2"></a>
+One download. Nothing else to install. Written from scratch in Rust, with every format read by Tiephoid’s own code.
+
+<a href="https://github.com/Exdocious-Dev/TiePhoid/releases/latest"><img src="https://img.shields.io/github/v/release/Exdocious-Dev/TiePhoid?label=release&color=2ea043&labelColor=24292f&logo=github&logoColor=white" alt="Latest release"></a>
 <a href="https://tiephoid.com/downloads/"><img src="https://img.shields.io/badge/download-latest%20release-2ea043?labelColor=24292f&logo=github&logoColor=white" alt="Download the latest release"></a>
+<a href="https://github.com/Exdocious-Dev/TiePhoid/releases"><img src="https://img.shields.io/github/downloads/Exdocious-Dev/TiePhoid/total?label=total%20downloads&color=2ea043&labelColor=24292f&logo=github&logoColor=white" alt="Total downloads"></a>
 <a href="#get-started"><img src="https://img.shields.io/badge/platform-Windows%20%C2%B7%20Linux-0969da?labelColor=24292f&logo=linux&logoColor=white" alt="Windows and Linux"></a>
 <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-f0962a?labelColor=24292f&logo=gnu&logoColor=white" alt="GPL-3.0 licence"></a>
 <br>
@@ -28,10 +32,28 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 [What you can do](#what-you-can-do) ·
 [Formats](#formats) ·
 [Keys](#tools-and-keys) ·
+[Questions](#questions-and-answers) ·
 [Roadmap](ROADMAP.md) ·
 [Support](#license-and-support)
 
 </div>
+
+---
+
+## What is Tiephoid?
+
+Tiephoid is a desktop video editor (a non-linear editor, or NLE). You put your clips on a timeline with several video
+and audio channels, cut them, add titles, captions, transitions, effects and music, and export an MP4.
+
+It is made for people who edit often:
+
+- **YouTube creators:** long videos, chapters, captions, and the title, description and tags ready to paste
+- **Shorts, Reels and TikTok:** vertical 9:16 video that follows the subject
+- **Podcasts, interviews and streams:** several cameras and microphones, silences and filler words cut out, a transcript
+- **Series and small teams:** episodes kept together, on one PC or a shared drive
+
+**New in [1.0.2](changelogs/v1.0.2.md):** smoother playback, transcript lines that keep their speaker's name, and a note
+when a newer version is out (it never updates by itself).
 
 ---
 
@@ -54,7 +76,7 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 1. **Download** from [tiephoid.com/downloads](https://tiephoid.com/downloads/) (or the [latest release](https://github.com/Exdocious-Dev/TiePhoid/releases/latest) on GitHub) and run it:
    - **Windows:** [`tiephoid.exe`](https://tiephoid.com/download/windows).
    - **Linux:** [`tiephoid-<version>-linux-x86_64.tar.gz`](https://tiephoid.com/download/linux), then `tar xzf` it and run `./start-tiephoid.sh` (64-bit desktop Linux from about 2020 on, X11 or Wayland; README-LINUX.txt inside gives the exact glibc it needs).
-2. **Optional — install:** *Help > About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
+2. **Optional — install:** *About > Install Tiephoid* (Start menu, file type, update / repair). Uninstall asks first and keeps your projects.
 3. **Optional — captions from speech:** this needs a speech model, and none comes with the program. In the Transcript panel pick your language and a Whisper size: Tiephoid downloads it once, checks it and keeps it on your PC. A ggml Whisper file you already have works too.
 4. **Stuck?** Every **?** in the editor opens a short how-to with examples. Found a problem, or have an idea? See [Problems and ideas](#problems-and-ideas).
 
@@ -62,7 +84,8 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 
 | What | Where |
 |------|--------|
-| Settings | `%APPDATA%\Tiephoid` |
+| Settings, installed | Windows: `%APPDATA%\Tiephoid` · Linux: `~/.config/tiephoid` |
+| Settings, run portable | A `Data` folder beside the program |
 | Offices (episodes) | `Documents\Tiephoid\Offices` (or any folder / shared drive you choose) |
 | Projects | `.tieproj` files you save — plain text, never encrypted |
 
@@ -125,6 +148,17 @@ One download. Nothing else to install. Every format read by Tiephoid’s own cod
 </tr>
 </table>
 
+<table>
+<tr>
+<td width="50%"><img src="docs/images/subject-tracking.png" alt="Subject tracking: a box follows a kite while a vertical 9:16 frame moves with it"><br><sub><b>Subject tracking</b>: the vertical frame follows the subject</sub></td>
+<td width="50%"><img src="docs/images/vertical-video.png" alt="The finished vertical 1080x1920 video in the editor"><br><sub><b>Vertical video</b> for Shorts, Reels and TikTok, 1080x1920</sub></td>
+</tr>
+<tr>
+<td width="50%"><img src="docs/images/colour-wheels.png" alt="Colour grading with a tone curve and wheels for shadows, mids and highlights"><br><sub><b>Colour grading</b>: curve, qualifier and wheels</sub></td>
+<td width="50%"><img src="docs/images/multicam.png" alt="Multicam editing: two camera angles side by side above the timeline"><br><sub><b>Multicam</b>: see every angle and cut between them</sub></td>
+</tr>
+</table>
+
 <sub>Example footage and music: CC0 (public domain) clips from Wikimedia Commons.</sub>
 
 ---
@@ -182,6 +216,28 @@ The common tools sit on the timeline bar beside the time; less used actions are 
 
 ---
 
+## Questions and answers
+
+**Is it really free?** Yes. It is open source under the GNU GPL v3 or later, exports have no watermark, and you can use it for paid work. Supporting it is voluntary.
+
+**Which systems does it run on?** 64-bit Windows, and 64-bit desktop Linux from about 2020 on. There is no Mac version.
+
+**Do I need an account or the internet?** No account. Editing works offline. Tiephoid goes online only to check for a newer version (you can turn that off) and to download a speech model if you pick one.
+
+**Can it make subtitles from speech?** Yes. Pick a language and a Whisper speech model in the Transcript panel; it is downloaded once. The speech is then turned into text on your own PC, and your recordings are not sent anywhere. You can save the captions as `.srt` or burn them into the video.
+
+**Can it cut silences and filler words?** Yes. *Quiet times* finds the silences. With a transcript you can also cut fillers and edit the video by its text.
+
+**Can it turn a wide video into a vertical one?** Yes. Tiephoid can track a subject and keep it inside a 9:16 frame.
+
+**Does it upload my videos?** No. It gets the video, title, description and tags ready, and you post them yourself.
+
+**Does it update itself?** No. It tells you when a newer version is out and links to the download page.
+
+**Why does Windows warn me?** The download is not code-signed yet. See [Code signing policy](#code-signing-policy) for what to click and how to check the file.
+
+---
+
 ## For developers
 
 ```sh
@@ -218,7 +274,7 @@ tiephoid --transcribe speech.tiem file     # one of Tiephoid's own models, not W
 <details>
 <summary><b>Linux</b></summary>
 
-Runs on X11 or Wayland (XWayland); libX11 and ALSA are loaded when needed, so a missing one is reported instead of stopping the start. *Help > About > Install* adds it to your menu (current user, no password). Make the download with `packaging/linux/make-tarball.sh` (run on Linux from the repository root; built on Ubuntu 20.04 it runs on glibc 2.30 and newer). See [`docs/linux-compatibility.md`](docs/linux-compatibility.md).
+Runs on X11 or Wayland (XWayland); libX11 and ALSA are loaded when needed, so a missing one is reported instead of stopping the start. *About > Install Tiephoid* adds it to your menu (current user, no password). Make the download with `packaging/linux/make-tarball.sh` (run on Linux from the repository root; built on Ubuntu 20.04 it runs on glibc 2.30 and newer). See [`docs/linux-compatibility.md`](docs/linux-compatibility.md).
 
 </details>
 
@@ -293,7 +349,7 @@ Tiephoid is **free and open source** under the **GNU GPL v3 or later** ([LICENSE
 
 ### Please support Tiephoid
 
-Every decoder, effect and tool is written for Tiephoid. If it helps you make videos, please support it: **Help > About > Support Tiephoid**, or the reminder at the bottom right of the window — details in [SUPPORT.md](SUPPORT.md).
+Every decoder, effect and tool is written for Tiephoid. If it helps you make videos, please support it: **About > About Tiephoid > Support Tiephoid**, or the reminder at the bottom right of the window — details in [SUPPORT.md](SUPPORT.md).
 
 **[tiephoid.com/support](https://tiephoid.com/support/)** · **[Ko-fi](https://www.ko-fi.com/exdocious_dev)** · **[PayPal](https://www.paypal.biz/exdocious0)**
 

@@ -11,7 +11,7 @@ start-tiephoid.sh checks that this Linux can run Tiephoid and says what to do
 if not; ./tiephoid starts the program directly.
 
 To add it to your applications menu (for you only, no password needed): in
-Tiephoid, Help > About > Install. That puts it in ~/.local/bin with a menu
+Tiephoid, About > Install Tiephoid. That puts it in ~/.local/bin with a menu
 entry, an icon and the .tieproj file type. Uninstall is in the same place and
 keeps your projects.
 
@@ -36,7 +36,7 @@ Not yet supported out of the box: musl-based systems (Alpine) and NixOS
 Where things are kept
 ---------------------
 
-  Settings      ~/.config/tiephoid
+  Settings      ~/.config/tiephoid (run portable: a Data folder beside the program)
   Projects      .tieproj files you save (plain text, never encrypted)
   Speech model  optional, for captions from speech; none comes with Tiephoid.
                 Pick a language and a Whisper size in the Transcript panel:

@@ -9,7 +9,7 @@ playback, more tools and fixes for the problems people report.
 - Website: https://tiephoid.com/support/
 - Ko-fi: https://www.ko-fi.com/exdocious_dev
 - PayPal: https://www.paypal.biz/exdocious0
-- In the program: **Help > About > Support Tiephoid**, or the **support Tiephoid** reminder at the bottom
+- In the program: **About > About Tiephoid > Support Tiephoid**, or the **support Tiephoid** reminder at the bottom
   right of the window.
   Both open the website's support page.
 

@@ -33,7 +33,7 @@ reported are looked into and fixed as and when they can be.
 ## Supporting the project
 
 Tiephoid is free and open source under the GNU GPL v3 or later. It is made by its author in their own time.
-Supporting it is voluntary: **Help > About > Support Tiephoid** (see [SUPPORT.md](SUPPORT.md)).
+Supporting it is voluntary: **About > About Tiephoid > Support Tiephoid** (see [SUPPORT.md](SUPPORT.md)).
 
 **A request, not a condition of the licence:** if you share a modified version, please keep a link back to the
 original Tiephoid and its support page (https://tiephoid.com/support/), as a courtesy to where the project
