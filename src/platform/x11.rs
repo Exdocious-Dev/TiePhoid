@@ -898,6 +898,7 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
         let mut cur_cursor = Cursor::Arrow;
         let mut need_redraw = true;
         let mut animating = false;
+        let mut redraw_at = std::time::Instant::now();
         let mut wake: Option<std::time::Instant> = None;
         let mut quit = false;
         let fd = XConnectionNumber(d);
@@ -1342,7 +1343,11 @@ pub fn run(title: &str, width: i32, height: i32, mut app: Box<dyn App>) {
                 }
                 if animating {
                     let mut pfd = PollFd { fd, events: 1 /* POLLIN */, revents: 0 };
-                    poll(&mut pfd, 1, 15);
+                    // 14 ms from redraw to redraw, however long the drawing took.
+                    let now = std::time::Instant::now();
+                    let gap = std::time::Duration::from_millis(14);
+                    redraw_at = (redraw_at + gap).clamp(now, now + gap);
+                    poll(&mut pfd, 1, (redraw_at - now).as_secs_f64().mul_add(1000.0, 0.5) as c_int);
                 }
                 continue;
             }

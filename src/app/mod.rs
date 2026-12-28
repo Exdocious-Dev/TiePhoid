@@ -193,7 +193,7 @@ pub struct Tiephoid {
     audio_error_shown: bool,
     /// The sound clock between its steps: (last reported position, when it
     /// changed, last position given out), all in played time.
-    audio_smooth: Option<(f64, std::time::Instant, f64)>,
+    audio_smooth: Option<SoundClock>,
     /// The position the sound last gave its transport (played time): when the
     /// transport is somewhere else, it jumped (a loop, +10 s) and the sound follows.
     audio_gave: Option<f64>,
@@ -1145,7 +1145,7 @@ impl Tiephoid {
             e.set_track_mix(ed.track_mixes(true));
             match e.position() {
                 Some(pos) => {
-                    let pos = smooth_clock(&mut self.audio_smooth, pos);
+                    let pos = smooth_clock(&mut self.audio_smooth, pos, std::time::Instant::now());
                     self.audio_gave = Some(pos);
                     let pos = if *program { ed.to_edit(pos) } else { pos };
                     let tr = if *program { &mut ed.program } else { &mut ed.source };
@@ -6187,20 +6187,37 @@ fn jumped(gave: Option<f64>, at: f64) -> bool {
     gave.is_some_and(|g| (g - at).abs() > 2e-3)
 }
 
-/// The sound device's position moves in steps of a block (about 21 ms), and
-/// several at once after a hitch. Between steps the picture follows the wall
-/// clock (up to 40 ms past the last step), and it never goes back by less
-/// than 80 ms (bigger jumps are seeks and loops, followed at once).
-fn smooth_clock(st: &mut Option<(f64, std::time::Instant, f64)>, pos: f64) -> f64 {
-    let now = std::time::Instant::now();
-    let (last, at, shown) = match *st {
-        Some((l, a, s)) if l == pos => (l, a, s),
-        Some((_, _, s)) => (pos, now, s),
-        None => (pos, now, pos),
+/// The clock the picture goes by while sound plays: the device's position moves in steps
+/// of a block (about 21 ms, each some milliseconds early or late).
+#[derive(Clone, Copy)]
+struct SoundClock {
+    /// The device's last step: where to, and when it was seen.
+    step: (f64, std::time::Instant),
+    /// What was last given out, and when.
+    shown: (f64, std::time::Instant),
+}
+
+/// Runs evenly (every picture gets its turn) and leans towards the device's position by at
+/// most a twentieth of its speed. It waits when the device does, never goes back by less than
+/// 80 ms, and follows bigger jumps (seeks, loops) at once.
+fn smooth_clock(st: &mut Option<SoundClock>, pos: f64, now: std::time::Instant) -> f64 {
+    let Some(c) = st else {
+        *st = Some(SoundClock { step: (pos, now), shown: (pos, now) });
+        return pos;
     };
-    let est = last + now.duration_since(at).as_secs_f64().min(0.04);
-    let out = if est < shown && shown - est < 0.08 { shown } else { est };
-    *st = Some((last, at, out));
+    if c.step.0 != pos {
+        c.step = (pos, now);
+    }
+    let est = pos + now.duration_since(c.step.1).as_secs_f64().min(0.04);
+    let dt = now.duration_since(c.shown.1).as_secs_f64();
+    let off = est - (c.shown.0 + dt);
+    let out = if off.abs() >= 0.08 && (est > c.shown.0 || c.shown.0 - est >= 0.08) {
+        est
+    } else {
+        let even = c.shown.0 + dt + (off * dt).clamp(-0.05 * dt, 0.05 * dt);
+        even.min(pos + 0.06).max(c.shown.0)
+    };
+    c.shown = (out, now);
     out
 }
 
@@ -6208,17 +6225,35 @@ fn smooth_clock(st: &mut Option<(f64, std::time::Instant, f64)>, pos: f64) -> f6
 mod clock_tests {
     #[test]
     fn the_sound_clock_is_smooth_and_never_steps_back() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let at = |ms: f64| t0 + Duration::from_secs_f64(ms / 1000.0);
         let mut st = None;
-        let a = super::smooth_clock(&mut st, 1.0);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let b = super::smooth_clock(&mut st, 1.0);
-        // A busy PC may sleep far longer than asked: the cap is 40 ms.
-        assert!(b > a && b - a < 0.041, "{a} {b}");
-        // A small step back is held, a seek is followed.
-        let c = super::smooth_clock(&mut st, b - 0.02);
+        let a = super::smooth_clock(&mut st, 1.0, at(0.0));
+        let b = super::smooth_clock(&mut st, 1.0, at(10.0));
+        assert!((b - a - 0.01).abs() < 0.001, "{a} {b}");
+        // A small step back is held, the device standing still is waited for, a seek is followed.
+        let c = super::smooth_clock(&mut st, b - 0.02, at(11.0));
         assert!(c >= b, "{b} {c}");
-        let d = super::smooth_clock(&mut st, 0.2);
-        assert!((d - 0.2).abs() < 0.01, "{d}");
+        let waits: Vec<f64> = (1..40).map(|i| super::smooth_clock(&mut st, 1.0, at(11.0 + i as f64 * 16.0))).collect();
+        assert!(waits.windows(2).all(|w| w[1] >= w[0]) && waits[38] <= 1.0601, "{waits:?}");
+        assert_eq!(super::smooth_clock(&mut st, 0.2, at(700.0)), 0.2);
+        assert_eq!(super::smooth_clock(&mut st, 9.0, at(716.0)), 9.0);
+        // Blocks of 1024 seen up to 14 ms late, drawn every 15.6 ms: each picture of a 60 a
+        // second video is shown, in step with the sound.
+        let (mut st, mut shown, mut n) = (None, Vec::new(), 0u64);
+        for i in 0..640 {
+            let ms = i as f64 * 15.625;
+            while (n + 1) as f64 * 1024.0 / 48.0 + ((n + 1) * 7919 % 15) as f64 <= ms {
+                n += 1;
+            }
+            let t = super::smooth_clock(&mut st, n as f64 * 1024.0 / 48_000.0, at(ms));
+            assert!(i < 128 || (t - ms / 1000.0).abs() < 0.03, "{t} at {ms} ms");
+            shown.push((t * 60.0) as i64);
+        }
+        assert!(shown.windows(2).all(|w| w[1] >= w[0]));
+        let skipped = shown[128..].windows(2).filter(|w| w[1] > w[0] + 1).count();
+        assert!(skipped <= 2, "{skipped} pictures skipped in 8 s");
         // A transport moved since the sound placed it (a loop, +10 s) takes the sound along.
         assert!(super::jumped(Some(5.0), 2.0) && super::jumped(Some(5.0), 15.0));
         assert!(!super::jumped(Some(5.0), 5.0) && !super::jumped(None, 2.0));

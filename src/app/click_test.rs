@@ -1253,7 +1253,7 @@ fn bench_project() {
         app.editor.program.playing = true;
         let (t0, mut sec) = (Instant::now(), 0);
         let (mut n, mut ui, mut gl, mut worst, mut pics) = (0, 0.0f64, 0.0f64, 0.0f64, std::collections::HashSet::new());
-        while t0.elapsed().as_secs_f64() < secs {
+        crate::platform::win32::on_redraw_timer(|| {
             let a = Instant::now();
             let o = app.frame(&mut c);
             let b = a.elapsed().as_secs_f64() * 1000.0;
@@ -1261,14 +1261,14 @@ fn bench_project() {
             let all = a.elapsed().as_secs_f64() * 1000.0;
             pics.extend(o.video.iter().map(|v| v.frame.id));
             (n, ui, gl, worst) = (n + 1, ui + b, gl + all - b, worst.max(all));
-            std::thread::sleep(Duration::from_secs_f64((0.0156 - all / 1000.0).max(0.0)));
             if t0.elapsed().as_secs() > sec {
                 sec += 1;
                 println!("{what}: sound {} at {:5.2} s, {n:3} frames, {:3} pictures, ui {:5.2} ms, card {:5.2} ms, worst {worst:5.1} ms", app.engine.as_ref().is_some_and(|e| e.0.position().is_some()), app.editor.program.position, pics.len(), ui / n as f64, gl / n as f64);
                 (n, ui, gl, worst) = (0, 0.0, 0.0, 0.0);
                 pics.clear();
             }
-        }
+            t0.elapsed().as_secs_f64() < secs
+        });
     };
     app.dock.show(PanelId::Inspector);
     play(&mut app, "no transcript", 0.0, 5.0);

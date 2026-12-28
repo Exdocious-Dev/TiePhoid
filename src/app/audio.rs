@@ -533,6 +533,8 @@ struct Shared {
     jump: std::sync::atomic::AtomicI64,
     /// Scrubbing: silence from this frame on (i64::MAX: no limit).
     until: std::sync::atomic::AtomicI64,
+    /// The next frame to be mixed (`read_ahead` keeps in front of it).
+    next: std::sync::atomic::AtomicI64,
 }
 
 pub struct Engine {
@@ -543,6 +545,42 @@ pub struct Engine {
 }
 
 const BLOCK: usize = 1024;
+/// How far ahead of the mixer footage is decoded (0.7 s).
+const AHEAD: i64 = 32 * BLOCK as i64;
+
+/// Decodes the footage the mixer comes to next into the streams' caches, on a thread of its
+/// own: sound is decoded over a second at a time, for every track at the same moment, and the
+/// device would run dry if the mixer did that itself. Ends by itself when the engine stops.
+fn read_ahead(mut sources: Vec<Source>, start: i64, sh: Arc<Shared>) {
+    for s in &mut sources {
+        // (Only the footage matters: no time-stretching.)
+        s.keep_pitch = false;
+    }
+    std::thread::spawn(move || {
+        let (mut tmp, mut out) = (vec![0i16; BLOCK * 2], vec![0f32; BLOCK * 2]);
+        let step = 4 * BLOCK as i64;
+        let mut done = start;
+        while !sh.stop.load(Ordering::Relaxed) && sh.failed.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            let at = sh.next.load(Ordering::Relaxed);
+            // (Scrubbing plays short grains here and there: nothing to read ahead.)
+            if sh.until.load(Ordering::Relaxed) != i64::MAX || done >= at + AHEAD {
+                if done > at + AHEAD + step {
+                    done = at; // jumped back
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            }
+            done = done.max(at) + step;
+            for s in sources.iter_mut().filter(|s| done + BLOCK as i64 > s.start && done < s.start + s.len) {
+                if sh.stop.load(Ordering::Relaxed) {
+                    return;
+                }
+                let lo = done.max(s.start);
+                s.read_raw(lo, &mut tmp, &mut out);
+            }
+        }
+    });
+}
 
 /// Level of frame `f` in a scrub grain from `start` to `until` (fades of 256
 /// frames, about 5 ms, so grains don't click); 1 when not scrubbing.
@@ -567,10 +605,12 @@ impl Engine {
             track_peaks: Mutex::new(Vec::new()),
             jump: std::sync::atomic::AtomicI64::new(i64::MIN),
             until: std::sync::atomic::AtomicI64::new(i64::MAX),
+            next: std::sync::atomic::AtomicI64::new((start_time * RATE as f64).round() as i64),
         });
         let start_frame = (start_time * RATE as f64).round() as i64;
         let sh = shared.clone();
         let mut sources = sources;
+        read_ahead(sources.clone(), start_frame, shared.clone());
         let thread = std::thread::spawn(move || {
             // (Tests make no sound.)
             let mut out = match if cfg!(test) && std::env::var_os("TIEPHOID_BENCH_PROJECT").is_none() { Err("no sound in tests".into()) } else { AudioOut::open(RATE) } {
@@ -674,6 +714,7 @@ impl Engine {
                     return;
                 }
                 pos += BLOCK as i64;
+                sh.next.store(pos, Ordering::Relaxed);
                 sh.latency.store(out.latency_frames() as u64, Ordering::Relaxed);
                 sh.written.fetch_add(BLOCK as u64, Ordering::Relaxed);
             }

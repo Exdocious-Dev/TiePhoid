@@ -124,6 +124,8 @@ extern "system" {
     fn GetForegroundWindow() -> HWND;
     fn IsIconic(h: HWND) -> i32;
     fn GetMessageW(msg: *mut MSG, h: HWND, min: u32, max: u32) -> i32;
+    fn PeekMessageW(msg: *mut MSG, h: HWND, min: u32, max: u32, remove: u32) -> i32;
+    fn MsgWaitForMultipleObjectsEx(n: u32, handles: *const HANDLE, ms: u32, wake: u32, flags: u32) -> u32;
     fn TranslateMessage(msg: *const MSG) -> i32;
     fn DispatchMessageW(msg: *const MSG) -> LRESULT;
     fn PostQuitMessage(code: i32);
@@ -497,6 +499,79 @@ const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const TME_LEAVE: u32 = 0x2;
 const HTCLIENT: isize = 1;
 const ANIM_TIMER: usize = 1;
+
+/// Time between redraws while something moves (a 60 a second video needs under 16.7 ms).
+const REDRAW: std::time::Duration = std::time::Duration::from_millis(14);
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CloseHandle(h: HANDLE) -> i32;
+    fn CreateWaitableTimerExW(attr: *const c_void, name: *const u16, flags: u32, access: u32) -> HANDLE;
+    fn SetWaitableTimer(h: HANDLE, due: *const i64, period: i32, f: *const c_void, arg: *const c_void, resume: i32) -> i32;
+}
+
+/// What the event loop does next.
+enum Next {
+    Message,
+    /// Time to redraw.
+    Tick,
+    Quit,
+}
+
+/// Redraws at even times. (`SetTimer` comes anywhere from 6 to 29 ms apart, which loses
+/// pictures of a 60 a second video.) Without a fine timer (before Windows 10 1803) the
+/// window's `ANIM_TIMER` does it alone.
+struct Pacer {
+    timer: HANDLE,
+    due: Option<std::time::Instant>,
+}
+
+impl Pacer {
+    fn new() -> Pacer {
+        // SAFETY: no name or attributes; null when it isn't available.
+        let timer = unsafe { CreateWaitableTimerExW(null(), null(), 0x2 /* HIGH_RESOLUTION */, 0x1F_0003 /* ALL_ACCESS */) };
+        Pacer { timer, due: None }
+    }
+
+    fn on(&self) -> bool {
+        !self.timer.is_null()
+    }
+
+    /// Waits for the next message or, while `animating`, the next redraw time. Messages
+    /// go first (a waiting WM_PAINT too).
+    // SAFETY: called on the thread that owns the windows.
+    unsafe fn next(&mut self, msg: &mut MSG, animating: bool) -> Next {
+        if !animating || !self.on() {
+            self.due = None;
+            return if GetMessageW(msg, null_mut(), 0, 0) > 0 { Next::Message } else { Next::Quit };
+        }
+        loop {
+            if PeekMessageW(msg, null_mut(), 0, 0, 1 /* PM_REMOVE */) != 0 {
+                return if msg.message == 0x0012 /* WM_QUIT */ { Next::Quit } else { Next::Message };
+            }
+            let now = std::time::Instant::now();
+            let due = *self.due.get_or_insert(now + REDRAW);
+            if now >= due {
+                // The next one keeps to the beat, unless this one is late by more than that.
+                self.due = Some((due + REDRAW).max(now));
+                return Next::Tick;
+            }
+            let wait = -((due - now).as_nanos() as i64 / 100).max(1);
+            SetWaitableTimer(self.timer, &wait, 0, null(), null(), 0);
+            // QS_ALLINPUT, MWMO_INPUTAVAILABLE; the 50 ms only if the timer fails.
+            MsgWaitForMultipleObjectsEx(1, &self.timer, 50, 0x04FF, 0x4);
+        }
+    }
+}
+
+impl Drop for Pacer {
+    fn drop(&mut self) {
+        if self.on() {
+            // SAFETY: this pacer's own timer.
+            unsafe { CloseHandle(self.timer) };
+        }
+    }
+}
 const WAKE_TIMER: usize = 2;
 
 struct State {
@@ -748,9 +823,20 @@ pub fn run(title: &str, width: i32, height: i32, app: Box<dyn App>) {
         ShowWindow(hwnd, 5 /* SW_SHOW */);
 
         let mut msg: MSG = std::mem::zeroed();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        let mut pacer = Pacer::new();
+        loop {
+            match pacer.next(&mut msg, (*state_ptr).animating) {
+                Next::Quit => break,
+                Next::Tick => {
+                    InvalidateRect((*state_ptr).hwnd, null(), 0);
+                }
+                // (The pacer's work; Windows' own loops, as while the window is dragged, use it.)
+                Next::Message if pacer.on() && msg.message == WM_TIMER && msg.wParam == ANIM_TIMER && msg.hwnd == (*state_ptr).hwnd => {}
+                Next::Message => {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
         }
 
         STATE.with(|s| s.set(null_mut()));
@@ -1448,5 +1534,22 @@ pub(crate) fn hidden_compositor(w: i32, h: i32) -> Result<impl FnMut(&Canvas, &[
             g.renderer.render(c, v);
             SwapBuffers(g.dc);
         })
+    }
+}
+
+/// Tests: calls `f` whenever the window would redraw while animating, until it says stop.
+#[cfg(test)]
+pub(crate) fn on_redraw_timer(mut f: impl FnMut() -> bool) {
+    // SAFETY: a timer of this thread, its messages read here.
+    unsafe {
+        let mut pacer = Pacer::new();
+        let mut msg: MSG = std::mem::zeroed();
+        loop {
+            match pacer.next(&mut msg, true) {
+                Next::Tick if !f() => break,
+                Next::Quit => break,
+                _ => {}
+            }
+        }
     }
 }
