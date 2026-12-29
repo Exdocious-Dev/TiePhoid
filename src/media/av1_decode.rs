@@ -5543,6 +5543,10 @@ impl Av1Decoder {
                 _ => {}
             }
         }
+        // Each quality layer comes as a shown picture: only the best, the last one, counts.
+        if self.hp.seq.spatial_layers() && out.len() > 1 {
+            out.drain(..out.len() - 1);
+        }
         Ok(out)
     }
 

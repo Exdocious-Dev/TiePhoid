@@ -23,6 +23,7 @@ pub struct Tile {
 pub struct PicPlan {
     pub id: i32,
     pub h: Box<FrameHeader>,
+    pub show: bool,
     pub seq: Box<SequenceHeader>,
     /// The frame's tile groups, one after the other.
     pub data: Vec<u8>,
@@ -57,6 +58,15 @@ pub enum Step {
     Decode(Box<PicPlan>),
     /// Only show a picture decoded before.
     Show(i32, Option<Grain>),
+}
+
+impl Step {
+    pub fn shown(&self) -> bool {
+        match self {
+            Step::Decode(p) => p.show,
+            Step::Show(..) => true,
+        }
+    }
 }
 
 pub struct Planner {
@@ -111,6 +121,18 @@ impl Planner {
                 _ => {}
             }
         }
+        // Each quality layer comes as a shown picture: only the best, the last one, counts.
+        if self.hp.seq.spatial_layers() {
+            let mut left = out.iter().filter(|s| s.shown()).count();
+            out.retain_mut(|s| {
+                left -= s.shown() as usize;
+                match s {
+                    Step::Decode(p) => p.show &= left == 0,
+                    Step::Show(..) => return left == 0,
+                }
+                true
+            });
+        }
         Ok(out)
     }
 
@@ -129,6 +151,7 @@ impl Planner {
             id,
             grain: Grain::of(&h, seq),
             gm_valid: std::array::from_fn(|i| h.gm_type[i] < 2 || setup_shear(&h.gm_params[i]).0),
+            show: h.show_frame,
             seq: Box::new(seq.clone()),
             h: Box::new(h),
             data: Vec::new(),
@@ -183,7 +206,7 @@ mod tests {
         let (mut n, mut inter) = (0, 0);
         for data in &packets {
             let steps = plan.packet(data).unwrap();
-            let shown = steps.iter().filter(|s| !matches!(s, Step::Decode(p) if !p.h.show_frame)).count();
+            let shown = steps.iter().filter(|s| s.shown()).count();
             assert_eq!(shown, own.decode_tu(data).unwrap().len());
             for s in steps {
                 let Step::Decode(p) = s else { continue };
@@ -199,6 +222,27 @@ mod tests {
         assert!(n > 5 && inter > 0);
         plan.reset();
         assert!(plan.packet(&packets[1]).is_err(), "needs what came before");
+    }
+
+    /// A stream with two quality layers: one picture a packet, the last one.
+    #[test]
+    fn only_the_best_layer_is_shown() {
+        let (seq, packets) = packets();
+        let (mut own, mut whole, mut plan) = (Av1Decoder::new(seq.clone()), Av1Decoder::new(seq.clone()), Planner::new(seq));
+        own.decode_tu(&packets[0]).unwrap();
+        plan.packet(&packets[0]).unwrap();
+        let all: Vec<_> = packets[..4].iter().flat_map(|p| whole.decode_tu(p).unwrap()).collect();
+        let layers = packets[1..4].concat();
+        assert!(packets[1..4].iter().all(|p| obus(p).iter().all(|o| o.kind != ObuType::SequenceHeader)));
+        for hp in [&mut own.hp, &mut plan.hp] {
+            hp.seq.operating_points[0].idc = 0x301;
+        }
+        let shown = own.decode_tu(&layers).unwrap();
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].to_yuv8() == all[all.len() - 1].to_yuv8());
+        let steps = plan.packet(&layers).unwrap();
+        assert_eq!(steps.iter().filter(|s| s.shown()).count(), 1);
+        assert!(steps.iter().rposition(|s| s.shown()) >= steps.iter().rposition(|s| matches!(s, Step::Decode(p) if p.h.show_frame)));
     }
 
     #[test]

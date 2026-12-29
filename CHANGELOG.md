@@ -12,6 +12,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Fixed:** an export carries on with Tiephoid's own decoder when the graphics card's decoder stops on the way; it used to end with an error.
 - **Fixed:** HEVC videos with a second layer (such as the other eye's view of spatial videos) play their main picture only.
 - **Fixed:** AV1 videos whose pictures come in several groups of tiles showed wrong pictures.
+- **Fixed:** AV1 videos with several quality layers (some recorded video calls) showed the lower-quality pictures between the good ones.
 - **Changed:** AV1 film grain is put on using all processor cores (a 1080p picture with grain decodes in about half the time).
 - **Added:** Linux: H.264, HEVC, VP9 and AV1 (the last three also in 10-bit) decoding on the graphics card (VA-API), still being tested and off unless Tiephoid is started with `TIEPHOID_VA=1`.
 

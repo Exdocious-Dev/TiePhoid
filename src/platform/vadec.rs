@@ -286,7 +286,7 @@ impl Step {
         match self {
             Step::Decode(c) => match &**c {
                 Coded::Vp9(p) => p.h.show_frame,
-                Coded::Av1(p) => p.h.show_frame,
+                Coded::Av1(p) => p.show,
             },
             Step::Show(..) => true,
         }

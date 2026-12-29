@@ -255,6 +255,11 @@ impl SequenceHeader {
         Some(s)
     }
 
+    /// The stream holds the same pictures in several qualities (sizes).
+    pub fn spatial_layers(&self) -> bool {
+        self.operating_points.first().is_some_and(|o| (o.idc >> 8 & 0xF).count_ones() > 1)
+    }
+
     pub fn chroma_name(&self) -> &'static str {
         let c = &self.color;
         if c.mono_chrome {
