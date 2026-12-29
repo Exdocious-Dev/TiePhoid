@@ -28,14 +28,16 @@ extern "C" {
 pub const H264_CONSTRAINED_BASELINE: i32 = 13;
 pub const H264_MAIN: i32 = 6;
 pub const H264_HIGH: i32 = 7;
+pub const HEVC_MAIN: i32 = 17;
+pub const HEVC_MAIN10: i32 = 18;
 
 /// VAProfile values (va.h) of the formats Tiephoid reads, with the name shown.
 const PROFILES: [(i32, &str); 8] = [
     (H264_CONSTRAINED_BASELINE, "H.264 decoder"),
     (H264_MAIN, "H.264 decoder"),
     (H264_HIGH, "H.264 decoder"),
-    (17, "HEVC decoder"), // VAProfileHEVCMain
-    (18, "HEVC decoder"), // VAProfileHEVCMain10 (10-bit)
+    (HEVC_MAIN, "HEVC decoder"),
+    (HEVC_MAIN10, "HEVC decoder"),
     (19, "VP9 decoder"),  // VAProfileVP9Profile0
     (21, "VP9 decoder"),  // VAProfileVP9Profile2 (10-bit)
     (32, "AV1 decoder"),  // VAProfileAV1Profile0
@@ -43,7 +45,10 @@ const PROFILES: [(i32, &str); 8] = [
 /// VAEntrypointVLD: full decoding (bitstream in, pictures out).
 const ENTRYPOINT_VLD: i32 = 1;
 const RT_FORMAT_YUV420: u32 = 1;
+const RT_FORMAT_YUV420_10: u32 = 0x100;
 const FOURCC_NV12: u32 = 0x3231_564E;
+/// NV12's layout with 16 bits a sample, the 10 used at the top.
+const FOURCC_P010: u32 = 0x3031_3050;
 const INVALID_ID: u32 = u32::MAX;
 
 /// VABufferType: what a buffer handed to the card holds.
@@ -262,8 +267,9 @@ pub struct Session {
     config: u32,
     context: u32,
     surfaces: Vec<u32>,
-    /// The size decoded (whole macroblocks).
+    /// The size decoded (whole blocks).
     size: (usize, usize),
+    ten_bit: bool,
     /// Where pictures are copied to be read, made at the first one.
     image: Option<Image>,
     /// Copying failed on this driver: its pictures are read where they are.
@@ -275,20 +281,21 @@ pub struct Session {
 
 impl Session {
     /// The first card that decodes one of `profiles` (in order of preference).
-    pub fn new(profiles: &[i32], width: usize, height: usize, pictures: usize) -> Result<Session, String> {
+    pub fn new(profiles: &[i32], width: usize, height: usize, ten_bit: bool, pictures: usize) -> Result<Session, String> {
         let (card, profile) = profiles
             .iter()
             .find_map(|p| cards().iter().find(|c| c.profiles.contains(p)).map(|c| (c, *p)))
             .ok_or("no graphics card decodes this format")?;
-        let mut s = Session { card, config: INVALID_ID, context: INVALID_ID, surfaces: Vec::new(), size: (width, height), image: None, derive: false, spent: Default::default() };
+        let mut s = Session { card, config: INVALID_ID, context: INVALID_ID, surfaces: Vec::new(), size: (width, height), ten_bit, image: None, derive: false, spent: Default::default() };
         let l = &card.lib;
-        let mut attrib = ConfigAttrib { kind: 0 /* VAConfigAttribRTFormat */, value: RT_FORMAT_YUV420 };
+        let format = if ten_bit { RT_FORMAT_YUV420_10 } else { RT_FORMAT_YUV420 };
+        let mut attrib = ConfigAttrib { kind: 0 /* VAConfigAttribRTFormat */, value: format };
         let mut surfaces = vec![INVALID_ID; pictures];
         // SAFETY: every pointer is a live local of the size given; what is made
         // is kept in `s` and destroyed on drop (also when a later step fails).
         unsafe {
             card.check((l.create_config)(card.dpy, profile, ENTRYPOINT_VLD, &mut attrib, 1, &mut s.config), "opening it")?;
-            card.check((l.create_surfaces)(card.dpy, RT_FORMAT_YUV420, width as c_uint, height as c_uint, surfaces.as_mut_ptr(), pictures as c_uint, std::ptr::null_mut(), 0), "making its pictures")?;
+            card.check((l.create_surfaces)(card.dpy, format, width as c_uint, height as c_uint, surfaces.as_mut_ptr(), pictures as c_uint, std::ptr::null_mut(), 0), "making its pictures")?;
             s.surfaces = surfaces;
             let r = (l.create_context)(card.dpy, s.config, width as c_int, height as c_int, 1 /* VA_PROGRESSIVE */, s.surfaces.as_mut_ptr(), pictures as c_int, &mut s.context);
             card.check(r, "starting it")?;
@@ -379,6 +386,11 @@ impl Session {
         f
     }
 
+    /// The layout its pictures are read in.
+    fn fourcc(&self) -> u32 {
+        if self.ten_bit { FOURCC_P010 } else { FOURCC_NV12 }
+    }
+
     /// The picture copied to memory the processor reads fast.
     fn copied(&mut self, surface: u32) -> Result<Image, String> {
         let (card, l) = (self.card, &self.card.lib);
@@ -392,8 +404,8 @@ impl Session {
                     let mut formats = vec![ImageFormat::default(); (l.max_formats)(card.dpy).clamp(1, 512) as usize];
                     let mut n = 0;
                     card.check((l.query_formats)(card.dpy, formats.as_mut_ptr(), &mut n), "listing picture formats")?;
-                    let mut nv12 = *formats.iter().take(n.max(0) as usize).find(|f| f.fourcc == FOURCC_NV12).ok_or("the graphics card doesn't give NV12 pictures")?;
-                    card.check((l.create_image)(card.dpy, &mut nv12, self.size.0 as c_int, self.size.1 as c_int, &mut i), "making a picture to read")?;
+                    let mut format = *formats.iter().take(n.max(0) as usize).find(|f| f.fourcc == self.fourcc()).ok_or("the graphics card doesn't give NV12 / P010 pictures")?;
+                    card.check((l.create_image)(card.dpy, &mut format, self.size.0 as c_int, self.size.1 as c_int, &mut i), "making a picture to read")?;
                 }
                 *self.image.insert(i)
             }
@@ -406,16 +418,18 @@ impl Session {
     fn image_to_frame(&self, image: &Image, x: usize, y: usize, w: usize, h: usize) -> Result<Frame, String> {
         let t0 = std::time::Instant::now();
         let (card, l) = (self.card, &self.card.lib);
-        if image.format.fourcc != FOURCC_NV12 || image.num_planes < 2 || image.pitches[0] != image.pitches[1] {
-            return Err("the graphics card's picture isn't NV12".into());
+        if image.format.fourcc != self.fourcc() || image.num_planes < 2 || image.pitches[0] != image.pitches[1] {
+            return Err("the graphics card's picture isn't NV12 / P010".into());
         }
         let pitch = image.pitches[0] as usize;
-        let luma = image.offsets[0] as usize + y * pitch + x;
-        let chroma = image.offsets[1] as usize + y / 2 * pitch + x;
+        let bytes = 1 + self.ten_bit as usize;
+        let luma = image.offsets[0] as usize + y * pitch + x * bytes;
+        let chroma = image.offsets[1] as usize + y / 2 * pitch + x * bytes;
         let size = image.data_size as usize;
         // The last row of each plane has to be inside the buffer.
         let (rows, crows) = (h.max(1) - 1, h.div_ceil(2).max(1) - 1);
-        if x + w > pitch || x + 2 * w.div_ceil(2) > pitch || luma + rows * pitch + w > size || chroma + crows * pitch + 2 * w.div_ceil(2) > size {
+        let row = 2 * w.div_ceil(2) * bytes;
+        if x * bytes + row > pitch || luma + rows * pitch + w * bytes > size || chroma + crows * pitch + row > size {
             return Err("the graphics card's picture is smaller than the video".into());
         }
         let mut p = std::ptr::null_mut();
@@ -426,7 +440,8 @@ impl Session {
         } else {
             // SAFETY: libva maps `data_size` bytes, readable until unmapped.
             let data = unsafe { std::slice::from_raw_parts(p as *const u8, size) };
-            Ok(super::hwdec::nv12_to_frame(&data[luma..], &data[chroma..], pitch, w, h))
+            let to_frame = if self.ten_bit { super::hwdec::p010_to_frame } else { super::hwdec::nv12_to_frame };
+            Ok(to_frame(&data[luma..], &data[chroma..], pitch, w, h))
         };
         // SAFETY: mapped just above; `data` is no longer used.
         unsafe { (l.unmap)(card.dpy, image.buf) };

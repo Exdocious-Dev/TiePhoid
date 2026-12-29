@@ -1459,7 +1459,7 @@ mod tests {
     }
 
     /// A graphics card that stops decoding halfway: our own decoder carries on.
-    /// Linux with a card: TIEPHOID_VA=1 TIEPHOID_VA_FILES=<H.264 file of 4 s or more>, on its own.
+    /// Linux with a card: TIEPHOID_VA=1 TIEPHOID_VA_FILES=<H.264 / HEVC file of 4 s or more>, on its own.
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore]

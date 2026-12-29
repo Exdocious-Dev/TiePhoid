@@ -4,15 +4,20 @@
 //! headers understood by Tiephoid's own code, the card decodes the pictures,
 //! and they come out in display order.
 //!
-//! H.264 for now (8-bit 4:2:0, progressive). For everything else `open` gives
+//! H.264 (8-bit 4:2:0, progressive) and HEVC (Main, Main 10). For everything else `open` gives
 //! an error and Tiephoid's own decoder is used.
 
 use super::vaapi::{self, bytes_of, Session, SliceBuffers};
 use crate::media::av1_decode::Frame;
-use crate::media::h264::plan::{PicPlan, Planner, Ref};
+use crate::media::h264::plan as h264;
+use crate::media::h264::plan::{PicPlan, Ref};
+use crate::media::hevc_dec::plan as hevc;
 use crate::media::{Codec, Demuxer, Packet};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
+
+#[path = "vadec_hevc.rs"]
+mod hevc_card;
 
 /// Packets looked at ahead: a picture may be shown once no packet still to
 /// come has an earlier time. H.264 and HEVC reorder at most 16 pictures.
@@ -138,6 +143,93 @@ const _: () = {
 
 // ---------------------------------------------------------------------------
 
+/// Tiephoid's own decoder reading a stream's headers.
+enum Planner {
+    H264(Box<h264::Planner>),
+    Hevc(Box<hevc::Planner>),
+}
+
+/// What it says about one picture.
+enum Plan {
+    H264(Box<PicPlan>),
+    Hevc(Box<hevc::PicPlan>),
+}
+
+impl Planner {
+    fn new(codec: Codec, extra: &[u8]) -> Result<Planner, String> {
+        match codec {
+            Codec::H264 => Ok(Planner::H264(Box::new(h264::Planner::new(extra)?))),
+            Codec::Hevc => Ok(Planner::Hevc(Box::new(hevc::Planner::new(extra)?))),
+            _ => Err(format!("{} isn't decoded on the graphics card on Linux yet", codec.name())),
+        }
+    }
+
+    fn reset(&mut self) -> Result<(), String> {
+        match self {
+            Planner::H264(p) => p.reset(),
+            Planner::Hevc(p) => p.reset()?,
+        }
+        Ok(())
+    }
+
+    fn picture(&mut self, data: &[u8]) -> Result<Option<Plan>, String> {
+        Ok(match self {
+            Planner::H264(p) => p.picture(data)?.map(|p| Plan::H264(Box::new(p))),
+            Planner::Hevc(p) => p.picture(data)?.map(|p| Plan::Hevc(Box::new(p))),
+        })
+    }
+}
+
+/// What a session is made for.
+#[derive(Clone, PartialEq)]
+struct Format {
+    size: (usize, usize),
+    ten_bit: bool,
+    /// The card's profiles that decode it, the closest first.
+    profiles: &'static [i32],
+    /// Cut off at the left, right, top and bottom.
+    crop: (usize, usize, usize, usize),
+}
+
+impl Plan {
+    fn id(&self) -> i32 {
+        match self {
+            Plan::H264(p) => p.id,
+            Plan::Hevc(p) => p.id,
+        }
+    }
+
+    fn format(&self) -> Format {
+        match self {
+            Plan::H264(p) => Format {
+                size: (p.sps.width_mbs * 16, p.sps.height_mbs * 16),
+                ten_bit: false,
+                // (Each profile here also decodes the ones before it.)
+                profiles: match p.sps.profile_idc {
+                    66 => &[vaapi::H264_CONSTRAINED_BASELINE, vaapi::H264_MAIN, vaapi::H264_HIGH],
+                    77 => &[vaapi::H264_MAIN, vaapi::H264_HIGH],
+                    _ => &[vaapi::H264_HIGH],
+                },
+                crop: p.sps.crop,
+            },
+            Plan::Hevc(p) => {
+                let c = p.sps.crop.map(|v| v as usize);
+                let ten_bit = p.sps.bit_depth > 8;
+                let profiles: &[i32] = if ten_bit { &[vaapi::HEVC_MAIN10] } else { &[vaapi::HEVC_MAIN] };
+                Format { size: (p.sps.width as usize, p.sps.height as usize), ten_bit, profiles, crop: (c[0], c[1], c[2], c[3]) }
+            }
+        }
+    }
+
+    /// Pictures the stream keeps as references at most.
+    fn references(&self) -> usize {
+        match self {
+            Plan::H264(p) => p.sps.max_num_ref_frames.clamp(1, 16) as usize,
+            Plan::Hevc(p) => p.sps.max_dec_pic_buffering.clamp(1, 16) as usize,
+        }
+    }
+}
+
 /// A decoded picture not shown yet: on the card, or already read into memory.
 struct Ready {
     pts: f64,
@@ -153,8 +245,8 @@ pub struct Reader {
     dmx: Box<dyn Demuxer>,
     stream: usize,
     plan: Planner,
-    /// The size and profile the session was made for.
-    made_for: (usize, usize, u8),
+    /// What the session was made for.
+    made_for: Option<Format>,
     session: Option<Session>,
     /// What part of the decoded picture is shown: left, top, width, height.
     crop: (usize, usize, usize, usize),
@@ -181,15 +273,12 @@ impl Reader {
         }
         let dmx = crate::media::open(path).map_err(|e| e.to_string())?;
         let v = dmx.info().video().ok_or("no video stream")?;
-        if v.codec != Codec::H264 {
-            return Err(format!("{} isn't decoded on the graphics card on Linux yet", v.codec.name()));
-        }
-        let (stream, plan) = (v.index, Planner::new(&v.extradata)?);
+        let (stream, plan) = (v.index, Planner::new(v.codec, &v.extradata)?);
         let mut r = Reader {
             dmx,
             stream,
             plan,
-            made_for: (0, 0, 0),
+            made_for: None,
             session: None,
             crop: (0, 0, 0, 0),
             refs: HashMap::new(),
@@ -207,7 +296,7 @@ impl Reader {
     /// Go to the key frame at or before `t`.
     pub fn seek(&mut self, t: f64) -> Result<(), String> {
         self.dmx.seek(t).map_err(|e| e.to_string())?;
-        self.plan.reset();
+        self.plan.reset()?;
         self.refs.clear();
         self.queue.clear();
         // (Pictures nobody will read are finished before they are used again.)
@@ -276,8 +365,8 @@ impl Reader {
         };
         // Pictures shown before the key frame may need ones from before it,
         // which aren't here. They are followed (later pictures count on their
-        // numbers) but not decoded or shown.
-        let leading = p.pts < start - 1e-6;
+        // numbers) but not decoded or shown. HEVC says itself which those are.
+        let leading = p.pts < start - 1e-6 && matches!(self.plan, Planner::H264(_));
         let pic = match self.plan.picture(&p.data) {
             Ok(Some(pic)) => pic,
             Ok(None) => return Ok(()),
@@ -288,21 +377,38 @@ impl Reader {
             return Ok(());
         }
         self.prepare(&pic)?;
+        // (HEVC says before each picture what is still needed, H.264 after it.)
+        if let Plan::Hevc(pic) = &pic {
+            self.refs.retain(|id, _| pic.refs.iter().any(|r| r.id == *id));
+        }
         let k = self.free_picture()?;
-        self.submit(&pic, k)?;
+        match &pic {
+            Plan::H264(pic) => self.submit(pic, k)?,
+            Plan::Hevc(pic) => {
+                let s = self.session.as_ref().ok_or("no decoder")?;
+                hevc_card::submit(s, pic, k, &|id| self.refs.get(&id).map(|k| s.surface(*k)), s.surface(self.latest))?;
+            }
+        }
         self.latest = k;
-        self.refs.insert(pic.id, k);
-        self.refs.retain(|id, _| pic.keep.contains(id));
-        self.ready.push(Ready { pts: p.pts, at: Place::Card(k) });
+        self.refs.insert(pic.id(), k);
+        let shown = match &pic {
+            Plan::H264(pic) => {
+                self.refs.retain(|id, _| pic.keep.contains(id));
+                true
+            }
+            Plan::Hevc(pic) => pic.shown,
+        };
+        if shown {
+            self.ready.push(Ready { pts: p.pts, at: Place::Card(k) });
+        }
         Ok(())
     }
 
     /// A session for this picture's size and profile: the one there is, or a new one.
-    fn prepare(&mut self, pic: &PicPlan) -> Result<(), String> {
-        let sps = &pic.sps;
-        let want = (sps.width_mbs * 16, sps.height_mbs * 16, sps.profile_idc);
-        let need = sps.max_num_ref_frames.clamp(1, 16) as usize + SPARE;
-        if self.made_for == want && self.session.as_ref().is_some_and(|s| s.pictures() >= need) {
+    fn prepare(&mut self, pic: &Plan) -> Result<(), String> {
+        let want = pic.format();
+        let need = pic.references() + SPARE;
+        if self.made_for.as_ref() == Some(&want) && self.session.as_ref().is_some_and(|s| s.pictures() >= need) {
             return Ok(());
         }
         // What is still to be shown is read before its session goes.
@@ -311,19 +417,13 @@ impl Reader {
         }
         self.refs.clear();
         self.session = None;
-        // (Each profile here also decodes the ones before it.)
-        let profiles: &[i32] = match sps.profile_idc {
-            66 => &[vaapi::H264_CONSTRAINED_BASELINE, vaapi::H264_MAIN, vaapi::H264_HIGH],
-            77 => &[vaapi::H264_MAIN, vaapi::H264_HIGH],
-            _ => &[vaapi::H264_HIGH],
-        };
-        let (l, r, t, b) = sps.crop;
-        if l + r >= want.0 || t + b >= want.1 {
-            return Err("H.264 cropping out of range (damaged?)".into());
+        let ((w, h), (l, r, t, b)) = (want.size, want.crop);
+        if l + r >= w || t + b >= h {
+            return Err("cropping out of range (damaged video?)".into());
         }
-        self.crop = (l, t, want.0 - l - r, want.1 - t - b);
-        self.session = Some(Session::new(profiles, want.0, want.1, need)?);
-        self.made_for = want;
+        self.crop = (l, t, w - l - r, h - t - b);
+        self.session = Some(Session::new(want.profiles, w, h, want.ten_bit, need)?);
+        self.made_for = Some(want);
         self.latest = 0;
         Ok(())
     }

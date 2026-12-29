@@ -153,7 +153,10 @@ struct Ahead {
 #[cfg(target_os = "linux")]
 impl Drop for Ahead {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::SeqCst);
+        // Hanging up ends the thread, wherever it waits. (Not `cancel`: that is
+        // the player's own, which may carry on with another reader.)
+        self.seek = std::sync::mpsc::channel().0;
+        self.rx = std::sync::mpsc::channel().1;
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -371,7 +374,9 @@ impl Drop for HwReader {
         // Drop any held frame before the MF reader closer thread runs (null-call
         // AV on proxy switch coincided with compositor still holding last frame).
         self.pending = None;
-        self.cancel.store(true, Ordering::SeqCst);
+        // (`cancel` is left alone: it is the player's, which may be opening
+        // another reader in this one's place. This one's thread ends by itself
+        // once nobody listens to it.)
     }
 }
 
@@ -432,6 +437,31 @@ fn split_uv_row(u: &mut [u16], v: &mut [u16], src: &[u8]) {
 /// NV12 (the Y plane and the interleaved UV plane, rows `pitch` bytes apart)
 /// to Tiephoid's 3-plane frame of w x h.
 pub(super) fn nv12_to_frame(luma: &[u8], chroma: &[u8], pitch: usize, w: usize, h: usize) -> Frame {
+    semi_planar_to_frame(luma, chroma, pitch, w, h, 8, &widen_y_row, &split_uv_row)
+}
+
+/// P010 (NV12's layout, 16-bit samples with the 10 used at the top) to a 10-bit frame.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn p010_to_frame(luma: &[u8], chroma: &[u8], pitch: usize, w: usize, h: usize) -> Frame {
+    let y_row = |d: &mut [u16], s: &[u8]| {
+        for (d, s) in d.iter_mut().zip(s.as_chunks::<2>().0) {
+            *d = u16::from_le_bytes(*s) >> 6;
+        }
+    };
+    let uv_row = |du: &mut [u16], dv: &mut [u16], s: &[u8]| {
+        for ((u, v), s) in du.iter_mut().zip(dv).zip(s.as_chunks::<4>().0) {
+            (*u, *v) = (u16::from_le_bytes([s[0], s[1]]) >> 6, u16::from_le_bytes([s[2], s[3]]) >> 6);
+        }
+    };
+    semi_planar_to_frame(luma, chroma, pitch, w, h, 10, &y_row, &uv_row)
+}
+
+type YRow = dyn Fn(&mut [u16], &[u8]) + Sync;
+type UvRow = dyn Fn(&mut [u16], &mut [u16], &[u8]) + Sync;
+
+#[allow(clippy::too_many_arguments)]
+fn semi_planar_to_frame(luma: &[u8], chroma: &[u8], pitch: usize, w: usize, h: usize, bit_depth: u8, y_row: &YRow, uv_row: &UvRow) -> Frame {
+    let bytes = if bit_depth > 8 { 2 } else { 1 };
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let mut y = vec![0u16; w * h];
     let (mut u, mut v) = (vec![0u16; cw * ch], vec![0u16; cw * ch]);
@@ -449,11 +479,11 @@ pub(super) fn nv12_to_frame(luma: &[u8], chroma: &[u8], pitch: usize, w: usize, 
         let (r0, yy, uu, vv) = &mut *g;
         for (i, d) in yy.chunks_mut(w).enumerate() {
             let r = 2 * *r0 + i;
-            widen_y_row(d, &luma[r * pitch..r * pitch + w]);
+            y_row(d, &luma[r * pitch..r * pitch + w * bytes]);
         }
         for (i, (du, dv)) in uu.chunks_mut(cw).zip(vv.chunks_mut(cw)).enumerate() {
-            let s = &chroma[(*r0 + i) * pitch..(*r0 + i) * pitch + 2 * cw];
-            split_uv_row(du, dv, s);
+            let s = &chroma[(*r0 + i) * pitch..(*r0 + i) * pitch + 2 * cw * bytes];
+            uv_row(du, dv, s);
         }
     });
     drop(jobs);
@@ -465,7 +495,7 @@ pub(super) fn nv12_to_frame(luma: &[u8], chroma: &[u8], pitch: usize, w: usize, 
         ],
         width: w,
         height: h,
-        bit_depth: 8,
+        bit_depth,
         sub_x: true,
         sub_y: true,
     }
@@ -922,6 +952,33 @@ mod tests {
         let hi422 = hex("017a0028ffe10051677a0028b6d9464763b8ac4444a323b1dc5622225191d8ee2b11114222b373669a844566e6cd35088acdcd9a69444cd1b9bc57c9f93f9bf27c9e4e4cd251a4689c9ebe4fd7f27ebe4f5c9a9390078044c801004c68f98c38e5191d8ee2b111128c8ec771588889464763b8ac4445088acdcd9a6a11159b9b34d4222b373669a5113346e6f15f27e4fe6fc9f2793933494691a2727af93f5fc9faf93d726a4c00fefafa00");
         assert!(super::h264_hw_supported(&h10).unwrap_err().contains("10-bit"));
         assert!(super::h264_hw_supported(&hi422).unwrap_err().contains("4:2:0"));
+    }
+
+    /// Closing a reader must not stop the player it belongs to (one that
+    /// failed is replaced by another).
+    #[test]
+    fn closing_a_reader_leaves_the_player_running() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codecs/h264.mp4");
+        let v = crate::media::probe(&path).unwrap().video().unwrap().clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // (Nothing to close on a PC without a decoder.)
+        for _ in 0..2 {
+            if let Ok(mut r) = super::HwReader::open_cancel(&path, v.width as usize, v.height as usize, cancel.clone()) {
+                assert!(r.next().unwrap().is_some());
+            }
+            assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn p010_is_unpacked_to_ten_bits() {
+        // 4 x 2, rows 12 bytes apart; samples 0.. shifted up as P010 holds them.
+        let row = |v: [u16; 4]| [v.map(|x| (x << 6).to_le_bytes()).concat(), vec![0xFF; 4]].concat();
+        let luma = [row([0, 1, 512, 1023]), row([4, 5, 6, 7])].concat();
+        let f = super::p010_to_frame(&luma, &row([10, 900, 11, 901]), 12, 4, 2);
+        assert_eq!((f.width, f.height, f.bit_depth), (4, 2, 10));
+        assert_eq!(f.planes[0].data, [0, 1, 512, 1023, 4, 5, 6, 7]);
+        assert_eq!((&f.planes[1].data[..], &f.planes[2].data[..]), (&[10, 11][..], &[900, 901][..]));
     }
 
     #[test]

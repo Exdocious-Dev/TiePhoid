@@ -10,6 +10,11 @@ use super::hevc_ctu::{decode_slice_segment, InterSlice, PicState, Picture};
 use super::hevc_inter::{PicSlot, RefPic, Stored};
 use std::sync::Arc;
 
+/// Pictures for a graphics card to decode (this decoder reads their headers).
+#[cfg(any(target_os = "linux", test))]
+#[path = "hevc_plan.rs"]
+pub mod plan;
+
 /// TIEPHOID_HEVC_PROF: time spent decoding slices / filtering (profiling).
 pub static PROF: [std::sync::atomic::AtomicU64; 3] = [std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0), std::sync::atomic::AtomicU64::new(0)];
 
@@ -39,14 +44,20 @@ struct Cur {
     st: PicState,
     sps: Sps,
     pps: Pps,
-    poc: i32,
     id: u32,
     /// PicOutputFlag (pic_output_flag of its slices).
     output: bool,
-    /// Reference sets of this picture (for the slices' lists).
-    st_before: Vec<usize>,
-    st_after: Vec<usize>,
-    lt_curr: Vec<usize>,
+    sets: Sets,
+}
+
+/// A picture's order count and its reference sets (places in the picture
+/// buffer), for the slices' lists.
+#[derive(Default)]
+struct Sets {
+    poc: i32,
+    before: Vec<usize>,
+    after: Vec<usize>,
+    long: Vec<usize>,
 }
 
 /// A finished picture in decoding order: sort by (cvs, poc) for display order
@@ -151,13 +162,19 @@ pub struct HevcDecoder {
     fate: std::collections::HashMap<u32, bool>,
     limits: (usize, u32, usize),
     held: std::collections::VecDeque<Decoded>,
+    /// Only headers are read (see `plan`): the pictures have no samples.
+    headers_only: bool,
 }
 
 impl HevcDecoder {
     /// Feeds one NAL unit (without start code / length). Returns a picture when
     /// one finishes (the previous picture, once the next one starts).
     pub fn decode_nal(&mut self, nal: &[u8]) -> HResult<Option<Decoded>> {
-        let Some((t, _, tid)) = nal_header(nal) else { return Ok(self.pop_ready(false)) };
+        let Some((t, layer, tid)) = nal_header(nal) else { return Ok(self.pop_ready(false)) };
+        // (Other layers, such as a second eye's view, are no part of the main picture.)
+        if layer != 0 {
+            return Ok(self.pop_ready(false));
+        }
         if t >= 32 {
             if t == nut::VPS || t == nut::SPS || t == nut::PPS {
                 self.ps.add(nal)?;
@@ -185,7 +202,7 @@ impl HevcDecoder {
             let cur = self.cur.as_mut().ok_or("slice without a picture")?;
             let pps = self.ps.pps.get(&sh.pps_id).ok_or("missing PPS")?.clone();
             let sps = self.ps.sps.get(&pps.sps_id).ok_or("missing SPS")?.clone();
-            let inter = if sh.slice_type != SliceType::I { Some(Self::lists(&self.dpb, cur, &sh)?) } else { None };
+            let inter = if sh.slice_type != SliceType::I { Some(Self::lists(&self.dpb, &cur.sets, &sh)?) } else { None };
             let t0 = std::time::Instant::now();
             decode_slice_segment(&sps, &pps, &sh, &d, &ep, &mut cur.st, inter.as_ref())?;
             prof_add(0, t0);
@@ -262,18 +279,18 @@ impl HevcDecoder {
             let motion = Arc::new(std::mem::take(&mut c.st.motion));
             c.st.motion_shared = Some(motion.clone());
             let slot = Arc::new(PicSlot::default());
-            self.dpb.push(DpbPic { pic: slot.clone(), motion, poc: c.poc, id: c.id, mark: Mark::Short, w4 });
+            self.dpb.push(DpbPic { pic: slot.clone(), motion, poc: c.sets.poc, id: c.id, mark: Mark::Short, w4 });
             // Additional bumping (C.5.2.3): the picture waits for output, or not.
             let id = c.id;
             if c.output {
-                for p in self.pending.iter_mut().filter(|p| p.1 > c.poc) {
+                for p in self.pending.iter_mut().filter(|p| p.1 > c.sets.poc) {
                     p.2 += 1;
                 }
-                self.pending.push((id, c.poc, 0));
+                self.pending.push((id, c.sets.poc, 0));
             } else {
                 self.fate.insert(id, false);
             }
-            if fin.tx.send((fin.sent, Job { st: c.st, sps: c.sps, pps: c.pps, slot, poc: c.poc, cvs: self.cvs, id })).is_ok() {
+            if fin.tx.send((fin.sent, Job { st: c.st, sps: c.sps, pps: c.pps, slot, poc: c.sets.poc, cvs: self.cvs, id })).is_ok() {
                 fin.sent += 1;
             }
         }
@@ -306,93 +323,7 @@ impl HevcDecoder {
     fn start_picture(&mut self, sh: &SliceHeader, t: u8, tid: u8) -> HResult<()> {
         let pps = self.ps.pps.get(&sh.pps_id).ok_or("missing PPS")?.clone();
         let sps = self.ps.sps.get(&pps.sps_id).ok_or("missing SPS")?.clone();
-        let irap = sh.is_irap();
-        let no_rasl_output = irap && (sh.is_idr() || (nut::BLA_W_LP..=18).contains(&t) || !self.started);
-        if no_rasl_output {
-            self.cvs += 1;
-            self.skip_rasl = !sh.is_idr();
-            for p in &mut self.dpb {
-                p.mark = Mark::Unused;
-            }
-        } else if irap {
-            self.skip_rasl = false;
-        }
-        self.started = true;
-        // RASL pictures of a CRA we started at can't be decoded (their references are missing).
-        self.skipping = (t == 8 || t == nut::RASL_R) && self.skip_rasl;
-        if self.skipping {
-            return Ok(());
-        }
-        let max_lsb = 1i32 << sps.log2_max_poc_lsb;
-        let poc = if no_rasl_output { if sh.is_idr() { 0 } else { sh.poc_lsb as i32 } } else { pic_order_cnt(sh, sps.log2_max_poc_lsb, self.prev_tid0_poc) };
-        // Sub-layer non-reference, RASL and RADL pictures don't anchor the next POC.
-        if tid == 0 && !(t <= 14 && t.is_multiple_of(2)) && !(6..=9).contains(&t) {
-            self.prev_tid0_poc = poc;
-        }
-        // Reference picture set (8.3.2): what stays, as short- or long-term.
-        let find = |dpb: &[DpbPic], want: i32, lsb_only: bool| dpb.iter().position(|p| p.mark != Mark::Unused && if lsb_only { (p.poc & (max_lsb - 1)) == want } else { p.poc == want });
-        let mut keep = vec![Mark::Unused; self.dpb.len()];
-        let (mut st_before, mut st_after, mut lt_curr) = (Vec::new(), Vec::new(), Vec::new());
-        if !sh.is_idr() {
-            for &(lsb_or_poc, used, msb) in &sh.long_term {
-                let target = if msb { poc - sh.poc_lsb as i32 + lsb_or_poc } else { lsb_or_poc };
-                let i = match find(&self.dpb, target, !msb) {
-                    Some(i) => i,
-                    None => self.missing(&sps, if msb { target } else { poc - 1000 }),
-                };
-                keep.resize(self.dpb.len(), Mark::Unused);
-                keep[i] = Mark::Long;
-                if used {
-                    lt_curr.push(i);
-                }
-            }
-            for (list, out) in [(&sh.rps.s0, &mut st_before), (&sh.rps.s1, &mut st_after)] {
-                for &(delta, used) in list.iter() {
-                    let i = match self.dpb.iter().position(|p| p.mark == Mark::Short && p.poc == poc + delta) {
-                        Some(i) => i,
-                        None => self.missing(&sps, poc + delta),
-                    };
-                    keep.resize(self.dpb.len(), Mark::Unused);
-                    if keep[i] == Mark::Unused {
-                        keep[i] = Mark::Short;
-                    }
-                    if used {
-                        out.push(i);
-                    }
-                }
-            }
-        }
-        keep.resize(self.dpb.len(), Mark::Unused);
-        for (p, k) in self.dpb.iter_mut().zip(&keep) {
-            p.mark = *k;
-        }
-        // Drop what isn't referenced any more (indices of the sets are re-mapped).
-        let mut remap = vec![usize::MAX; self.dpb.len()];
-        let mut kept = Vec::new();
-        for (i, p) in std::mem::take(&mut self.dpb).into_iter().enumerate() {
-            if p.mark != Mark::Unused {
-                remap[i] = kept.len();
-                kept.push(p);
-            } else if self.limbo.len() < 12 {
-                // Its memory serves a later picture once nothing else holds it.
-                self.limbo.push((p.pic, p.motion));
-            }
-        }
-        self.dpb = kept;
-        // Output before this picture (C.5.2.2): an IRAP that starts afresh shows
-        // (or, with NoOutputOfPriorPicsFlag, drops) every waiting picture; else
-        // bumping while there are too many or the buffer is full.
-        self.limits = (sps.max_num_reorder as usize, sps.max_latency_increase_plus1, sps.max_dec_pic_buffering as usize);
-        if irap && no_rasl_output && self.started_count > 0 {
-            // (CRA: NAL type 21, which always drops them.)
-            let drop = t == 21 || sh.no_output_of_prior_pics;
-            self.bump_all(!drop);
-        } else {
-            self.bump_while_over(true);
-        }
-        let map = |v: Vec<usize>| v.into_iter().map(|i| remap[i]).collect::<Vec<_>>();
-        self.next_id += 1;
-        self.started_count += 1;
+        let Some(sets) = self.begin_picture(sh, t, tid, &sps) else { return Ok(()) };
         // Pictures nothing holds any more give their memory back.
         let mut k = 0;
         while k < self.limbo.len() {
@@ -416,53 +347,155 @@ impl HevcDecoder {
             None => (None, None),
         };
         let st = self.spare.take().and_then(|st| st.recycle(&sps, &pps, planes, motion)).unwrap_or_else(|| PicState::new(&sps, &pps));
-        self.cur = Some(Cur { st, sps, pps, poc, id: self.next_id, output: sh.pic_output, st_before: map(st_before), st_after: map(st_after), lt_curr: map(lt_curr) });
+        self.cur = Some(Cur { st, sps, pps, id: self.next_id, output: sh.pic_output, sets });
         Ok(())
+    }
+
+    /// The picture's order count and references (8.3.1, 8.3.2), and what
+    /// leaves the picture buffer. None for one that is skipped.
+    fn begin_picture(&mut self, sh: &SliceHeader, t: u8, tid: u8, sps: &Sps) -> Option<Sets> {
+        let irap = sh.is_irap();
+        let no_rasl_output = irap && (sh.is_idr() || (nut::BLA_W_LP..=18).contains(&t) || !self.started);
+        if no_rasl_output {
+            self.cvs += 1;
+            self.skip_rasl = !sh.is_idr();
+            for p in &mut self.dpb {
+                p.mark = Mark::Unused;
+            }
+        } else if irap {
+            self.skip_rasl = false;
+        }
+        self.started = true;
+        // RASL pictures of a CRA we started at can't be decoded (their references are missing).
+        self.skipping = (t == 8 || t == nut::RASL_R) && self.skip_rasl;
+        if self.skipping {
+            return None;
+        }
+        let max_lsb = 1i32 << sps.log2_max_poc_lsb;
+        let poc = if no_rasl_output { if sh.is_idr() { 0 } else { sh.poc_lsb as i32 } } else { pic_order_cnt(sh, sps.log2_max_poc_lsb, self.prev_tid0_poc) };
+        // Sub-layer non-reference, RASL and RADL pictures don't anchor the next POC.
+        if tid == 0 && !(t <= 14 && t.is_multiple_of(2)) && !(6..=9).contains(&t) {
+            self.prev_tid0_poc = poc;
+        }
+        // Reference picture set (8.3.2): what stays, as short- or long-term.
+        let find = |dpb: &[DpbPic], want: i32, lsb_only: bool| dpb.iter().position(|p| p.mark != Mark::Unused && if lsb_only { (p.poc & (max_lsb - 1)) == want } else { p.poc == want });
+        let mut keep = vec![Mark::Unused; self.dpb.len()];
+        let (mut st_before, mut st_after, mut lt_curr) = (Vec::new(), Vec::new(), Vec::new());
+        if !sh.is_idr() {
+            for &(lsb_or_poc, used, msb) in &sh.long_term {
+                let target = if msb { poc - sh.poc_lsb as i32 + lsb_or_poc } else { lsb_or_poc };
+                let i = match find(&self.dpb, target, !msb) {
+                    Some(i) => i,
+                    None => self.missing(sps, if msb { target } else { poc - 1000 }),
+                };
+                keep.resize(self.dpb.len(), Mark::Unused);
+                keep[i] = Mark::Long;
+                if used {
+                    lt_curr.push(i);
+                }
+            }
+            for (list, out) in [(&sh.rps.s0, &mut st_before), (&sh.rps.s1, &mut st_after)] {
+                for &(delta, used) in list.iter() {
+                    let i = match self.dpb.iter().position(|p| p.mark == Mark::Short && p.poc == poc + delta) {
+                        Some(i) => i,
+                        None => self.missing(sps, poc + delta),
+                    };
+                    keep.resize(self.dpb.len(), Mark::Unused);
+                    if keep[i] == Mark::Unused {
+                        keep[i] = Mark::Short;
+                    }
+                    if used {
+                        out.push(i);
+                    }
+                }
+            }
+        }
+        keep.resize(self.dpb.len(), Mark::Unused);
+        for (p, k) in self.dpb.iter_mut().zip(&keep) {
+            p.mark = *k;
+        }
+        // Drop what isn't referenced any more (indices of the sets are re-mapped).
+        let mut remap = vec![usize::MAX; self.dpb.len()];
+        let mut kept = Vec::new();
+        for (i, p) in std::mem::take(&mut self.dpb).into_iter().enumerate() {
+            if p.mark != Mark::Unused {
+                remap[i] = kept.len();
+                kept.push(p);
+            } else if self.limbo.len() < 12 && !self.headers_only {
+                // Its memory serves a later picture once nothing else holds it.
+                self.limbo.push((p.pic, p.motion));
+            }
+        }
+        self.dpb = kept;
+        // Output before this picture (C.5.2.2): an IRAP that starts afresh shows
+        // (or, with NoOutputOfPriorPicsFlag, drops) every waiting picture; else
+        // bumping while there are too many or the buffer is full.
+        self.limits = (sps.max_num_reorder as usize, sps.max_latency_increase_plus1, sps.max_dec_pic_buffering as usize);
+        if irap && no_rasl_output && self.started_count > 0 {
+            // (CRA: NAL type 21, which always drops them.)
+            let drop = t == 21 || sh.no_output_of_prior_pics;
+            self.bump_all(!drop);
+        } else {
+            self.bump_while_over(true);
+        }
+        let map = |v: Vec<usize>| v.into_iter().map(|i| remap[i]).collect::<Vec<_>>();
+        self.next_id += 1;
+        self.started_count += 1;
+        Some(Sets { poc, before: map(st_before), after: map(st_after), long: map(lt_curr) })
     }
 
     /// A grey stand-in for a reference picture the stream lost (8.3.3).
     fn missing(&mut self, sps: &Sps, poc: i32) -> usize {
         let (w, h) = (sps.width as usize, sps.height as usize);
+        self.next_id += 1;
+        if self.headers_only {
+            self.dpb.push(DpbPic { pic: Default::default(), motion: Default::default(), poc, id: self.next_id, mark: Mark::Short, w4: 0 });
+            return self.dpb.len() - 1;
+        }
         let pic = Picture::blank(sps, 1u16 << (sps.bit_depth - 1));
         let w4 = w.div_ceil(4);
-        self.next_id += 1;
         self.dpb.push(DpbPic { pic: Arc::new(PicSlot::ready(Arc::new(pic))), motion: Arc::new(vec![Stored::default(); w4 * h.div_ceil(4)]), poc, id: self.next_id, mark: Mark::Short, w4 });
         self.dpb.len() - 1
     }
 
     /// Reference picture lists of a slice (8.3.4).
-    fn lists(dpb: &[DpbPic], cur: &Cur, sh: &SliceHeader) -> HResult<InterSlice> {
-        let rp = |i: usize, lt: bool| -> RefPic {
+    fn lists(dpb: &[DpbPic], sets: &Sets, sh: &SliceHeader) -> HResult<InterSlice> {
+        let rp = |(i, lt): (usize, bool)| -> RefPic {
             let p = &dpb[i];
             RefPic { pic: p.pic.clone(), poc: p.poc, id: p.id, long_term: lt || p.mark == Mark::Long, motion: p.motion.clone(), w4: p.w4 }
         };
-        let total = cur.st_before.len() + cur.st_after.len() + cur.lt_curr.len();
+        Ok(InterSlice { poc: sets.poc, lists: sets.lists(sh)?.map(|l| l.into_iter().map(rp).collect()) })
+    }
+}
+
+impl Sets {
+    /// A slice's lists (8.3.4): (place in the picture buffer, from the long-term set).
+    fn lists(&self, sh: &SliceHeader) -> HResult<[Vec<(usize, bool)>; 2]> {
+        let total = self.before.len() + self.after.len() + self.long.len();
         if total == 0 {
             return Err("P / B slice with no reference pictures".into());
         }
-        let mut lists: [Vec<RefPic>; 2] = [Vec::new(), Vec::new()];
+        let mut lists = [Vec::new(), Vec::new()];
         for (l, list) in lists.iter_mut().enumerate() {
             let n = sh.num_ref_idx[l] as usize;
             if n == 0 {
                 continue;
             }
-            let order: Vec<(usize, bool)> = if l == 0 {
-                cur.st_before.iter().map(|&i| (i, false)).chain(cur.st_after.iter().map(|&i| (i, false))).chain(cur.lt_curr.iter().map(|&i| (i, true))).collect()
-            } else {
-                cur.st_after.iter().map(|&i| (i, false)).chain(cur.st_before.iter().map(|&i| (i, false))).chain(cur.lt_curr.iter().map(|&i| (i, true))).collect()
-            };
+            let (first, second) = if l == 0 { (&self.before, &self.after) } else { (&self.after, &self.before) };
+            let order: Vec<(usize, bool)> = first.iter().chain(second).map(|&i| (i, false)).chain(self.long.iter().map(|&i| (i, true))).collect();
             let len = n.max(total);
-            let temp: Vec<(usize, bool)> = (0..len).map(|k| order[k % order.len()]).collect();
             for k in 0..n {
                 let e = match &sh.list_entry[l] {
                     Some(v) => *v.get(k).ok_or("bad list entry")? as usize,
                     None => k,
                 };
-                let (i, lt) = *temp.get(e).ok_or("list entry past the reference set")?;
-                list.push(rp(i, lt));
+                if e >= len {
+                    return Err("list entry past the reference set".into());
+                }
+                list.push(order[e % order.len()]);
             }
         }
-        Ok(InterSlice { poc: cur.poc, lists })
+        Ok(lists)
     }
 }
 

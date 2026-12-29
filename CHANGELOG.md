@@ -8,8 +8,9 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 ## Unreleased
 
 - **Fixed:** after a jump, some H.264 videos (open GOP, common in recordings made for small file size) showed wrong pictures for a while.
-- **Changed:** if the graphics card's decoder stops for good while playing, Tiephoid's own decoder carries on instead of the video stopping.
-- **Added:** Linux: H.264 decoding on the graphics card (VA-API), still being tested and off unless Tiephoid is started with `TIEPHOID_VA=1`.
+- **Fixed:** if the graphics card's decoder fails while playing, it is opened again, and if that doesn't help Tiephoid's own decoder carries on. The picture used to stand still.
+- **Fixed:** HEVC videos with a second layer (such as the other eye's view of spatial videos) play their main picture only.
+- **Added:** Linux: H.264 and HEVC (8 and 10-bit) decoding on the graphics card (VA-API), still being tested and off unless Tiephoid is started with `TIEPHOID_VA=1`.
 
 ## [1.0.2]
 

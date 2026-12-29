@@ -1833,10 +1833,11 @@ mod tests {
         }
     }
 
-    /// TIEPHOID_VA_FILES=<H.264 files, ':' between them>, on Linux with a
+    /// TIEPHOID_VA_FILES=<H.264 / HEVC files, ':' between them>, on Linux with a
     /// graphics card (and TIEPHOID_VA=1): from the start and after seeks to
     /// and fro, the card's pictures and our own decoder's are, to the last
-    /// sample, those of the whole file decoded in one go.
+    /// sample, those of the whole file decoded in one go. TIEPHOID_VA_WHOLE=1:
+    /// only the whole file, once each (conformance streams).
     #[cfg(target_os = "linux")]
     #[test]
     fn the_cards_pictures_are_exactly_ours() {
@@ -1848,7 +1849,8 @@ mod tests {
             while out.len() < n {
                 let Some((t, f)) = r.next().unwrap() else { break };
                 let mut h = std::collections::hash_map::DefaultHasher::new();
-                f.to_yuv8().hash(&mut h);
+                f.bit_depth.hash(&mut h);
+                f.planes.iter().for_each(|p| p.data.chunks(p.stride).for_each(|r| r[..p.width].hash(&mut h)));
                 out.push(((t * 1000.0).round() as i64, h.finish()));
             }
             out
@@ -1861,12 +1863,28 @@ mod tests {
             let after_seeks = |r: &mut dyn FrameSource| -> Vec<Seen> {
                 parts.iter().map(|t| { r.seek(*t).unwrap(); take(r, 25) }).collect()
             };
+            let own = || -> Box<dyn FrameSource> {
+                match v.codec {
+                    Codec::Hevc => Box::new(media::hevc_source::HevcSource::open(p, v.index).unwrap()),
+                    _ => Box::new(H264Source::open(p, v.index).unwrap()),
+                }
+            };
             // (The card first, on its own: WSL's driver crashes under load, with ffmpeg too.)
             let mut hw = HwReader::open(p, v.width as usize, v.height as usize).unwrap();
+            if std::env::var_os("TIEPHOID_VA_WHOLE").is_some() {
+                let (card, ours) = (take(&mut hw, usize::MAX), take(&mut *own(), usize::MAX));
+                drop(hw);
+                // (Pictures an HEVC stream has dropped before they are shown still come from the card.)
+                let wrong: Vec<i64> = ours.iter().filter(|p| !card.contains(p)).map(|p| p.0).collect();
+                eprintln!("whole: {} pictures, {} only from the card, wrong {} {:?}", ours.len(), card.len() - ours.len().min(card.len()), wrong.len(), &wrong[..wrong.len().min(5)]);
+                assert!(wrong.is_empty() && !ours.is_empty() && card.len() >= ours.len());
+                assert!(card.windows(2).all(|w| w[0].0 < w[1].0), "times rise");
+                continue;
+            }
             let card = after_seeks(&mut hw);
             drop(hw);
-            let ours = after_seeks(&mut H264Source::open(p, v.index).unwrap());
-            let whole = take(&mut H264Source::open(p, v.index).unwrap(), usize::MAX);
+            let ours = after_seeks(&mut *own());
+            let whole = take(&mut *own(), usize::MAX);
             for (who, seen) in [("the card", card), ("ours", ours)] {
                 let mut wrong = Vec::new();
                 for (t, s) in parts.iter().zip(&seen) {

@@ -876,6 +876,8 @@ pub struct SliceHeader {
     pub no_output_of_prior_pics: bool,
     pub poc_lsb: u32,
     pub rps: StRps,
+    /// Bits its short-term reference set takes in the header (0: one of the SPS's).
+    pub st_rps_bits: usize,
     /// Long-term pictures: (poc lsb or full POC when msb present, used, msb present).
     pub long_term: Vec<(i32, bool, bool)>,
     pub temporal_mvp: bool,
@@ -1002,6 +1004,7 @@ pub fn parse_slice_header(d: &[u8], nal_type: u8, spss: &HashMap<u32, Sps>, ppss
             no_output_of_prior_pics,
             poc_lsb: 0,
             rps: StRps::default(),
+            st_rps_bits: 0,
             long_term: Vec::new(),
             temporal_mvp: false,
             sao_luma: false,
@@ -1042,7 +1045,9 @@ pub fn parse_slice_header(d: &[u8], nal_type: u8, spss: &HashMap<u32, Sps>, ppss
             s.poc_lsb = r.f(sps.log2_max_poc_lsb);
             if !r.flag() {
                 let n = sps.st_rps.len();
+                let at = r.bit_pos();
                 s.rps = parse_st_rps(&mut r, n, &sps.st_rps, true)?;
+                s.st_rps_bits = r.bit_pos() - at;
             } else {
                 let n = sps.st_rps.len() as u32;
                 let idx = if n > 1 { r.f(ceil_log2(n)) } else { 0 };
