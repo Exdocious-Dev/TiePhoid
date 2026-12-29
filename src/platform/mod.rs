@@ -35,6 +35,8 @@ pub use win32::run;
 mod x11;
 #[cfg(target_os = "linux")]
 mod vaapi;
+#[cfg(target_os = "linux")]
+pub(crate) mod vadec;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use x11::run;
 
@@ -484,8 +486,8 @@ pub fn hardware_codecs() -> Vec<(String, String)> {
         })
         .clone()
     }
-    // Linux: the graphics card's VA-API decoders (listed; decoding through them
-    // is the next stage, Tiephoid's own decoders play everything meanwhile).
+    // Linux: the graphics card's VA-API decoders (`vadec` says which formats
+    // are decoded through them; Tiephoid's own decoders do the rest).
     #[cfg(target_os = "linux")]
     {
         static LIST: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();

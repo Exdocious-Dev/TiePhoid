@@ -5,6 +5,12 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 Version numbers read **major.feature.fix**: the first steps for a major change, the second for new features and
 content, the third for fixes to what is already out (1.1.0 is a feature version, 1.1.1 would fix it).
 
+## Unreleased
+
+- **Fixed:** after a jump, some H.264 videos (open GOP, common in recordings made for small file size) showed wrong pictures for a while.
+- **Changed:** if the graphics card's decoder stops for good while playing, Tiephoid's own decoder carries on instead of the video stopping.
+- **Added:** Linux: H.264 decoding on the graphics card (VA-API), still being tested and off unless Tiephoid is started with `TIEPHOID_VA=1`.
+
 ## [1.0.2]
 
 - **Fixed:** after going back to a part already played (a transcript line, Check words, the timeline), the picture could almost stand still until playing was back where it had been.

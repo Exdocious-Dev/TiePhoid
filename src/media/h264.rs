@@ -16,6 +16,10 @@ use std::sync::Arc;
 
 #[path = "h264_field.rs"]
 mod field;
+/// Pictures described for a graphics card's decoder (Linux, VA-API).
+#[cfg(any(target_os = "linux", test))]
+#[path = "h264_plan.rs"]
+pub mod plan;
 
 pub type HResult<T> = Result<T, String>;
 
@@ -178,6 +182,11 @@ fn rbsp_stop_bit(d: &[u8]) -> usize {
 #[derive(Clone, Debug, Default)]
 pub struct Sps {
     pub profile_idc: u8,
+    /// The constraint_set flags, as sent (0x40: constraint_set1).
+    pub constraints: u8,
+    pub level_idc: u8,
+    /// gaps_in_frame_num_value_allowed_flag
+    pub gaps_allowed: bool,
     pub chroma_format_idc: u32,
     /// separate_colour_plane_flag (only when chroma_format_idc == 3).
     pub separate_colour_plane: bool,
@@ -218,6 +227,7 @@ pub struct Pps {
     pub weighted_pred: bool,
     pub weighted_bipred_idc: u32,
     pub pic_init_qp: i32,
+    pub pic_init_qs: i32,
     pub chroma_qp_offset: [i32; 2],
     pub deblocking_control_present: bool,
     pub constrained_intra_pred: bool,
@@ -230,7 +240,8 @@ pub struct Pps {
 fn parse_sps(d: &[u8]) -> HResult<(u32, Sps)> {
     let mut r = BitReader::new(d);
     let mut s = Sps { profile_idc: r.f(8) as u8, chroma_format_idc: 1, bit_depth: 8, scale4: [FLAT4; 6], ..Default::default() };
-    r.f(16); // constraint flags + level
+    s.constraints = r.f(8) as u8;
+    s.level_idc = r.f(8) as u8;
     let id = r.ue();
     if matches!(s.profile_idc, 100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135) {
         s.chroma_format_idc = r.ue();
@@ -278,7 +289,7 @@ fn parse_sps(d: &[u8]) -> HResult<(u32, Sps)> {
     if s.log2_max_frame_num > 16 || (s.poc_type == 0 && s.log2_max_poc_lsb > 16) || s.max_num_ref_frames > 16 || s.bit_depth > 14 {
         return Err("H.264 sequence header out of range (damaged?)".into());
     }
-    r.flag(); // gaps_in_frame_num_allowed
+    s.gaps_allowed = r.flag();
     s.width_mbs = r.ue() as usize + 1;
     let height_map_units = r.ue() as usize + 1;
     s.frame_mbs_only = r.flag();
@@ -351,7 +362,7 @@ fn parse_pps(d: &[u8], spss: &HashMap<u32, Sps>) -> HResult<(u32, Pps)> {
     p.weighted_pred = r.flag();
     p.weighted_bipred_idc = r.f(2);
     p.pic_init_qp = 26 + se(&mut r);
-    se(&mut r); // pic_init_qs
+    p.pic_init_qs = 26 + se(&mut r);
     let cqo = se(&mut r);
     p.chroma_qp_offset = [cqo, cqo];
     p.deblocking_control_present = r.flag();
@@ -962,6 +973,15 @@ pub struct H264Decoder {
     jobs: Vec<SliceJob>,
     /// Pictures still decoding on their own threads (oldest first).
     active: std::collections::VecDeque<Arc<RefPic>>,
+    /// Headers only (see `plan`): the pictures get no samples or motion, a
+    /// graphics card decodes them.
+    headers_only: bool,
+    /// No picture yet since the start or a seek.
+    fresh: bool,
+    /// Decoding began in the middle: the ids standing in for the references
+    /// from before it, and the order count of the first picture.
+    stand_ins: Vec<i32>,
+    start_poc: i32,
 }
 
 impl H264Decoder {
@@ -985,6 +1005,10 @@ impl H264Decoder {
             next_id: 1,
             jobs: Vec::new(),
             active: Default::default(),
+            headers_only: false,
+            fresh: true,
+            stand_ins: Vec::new(),
+            start_poc: 0,
         };
         for s in spss {
             d.handle_nal(&s, &mut None)?;
@@ -1012,6 +1036,8 @@ impl H264Decoder {
         self.prev_frame_num = 0;
         self.prev_frame_num_offset = 0;
         self.prev_ref_frame_num = 0;
+        self.fresh = true;
+        self.stand_ins.clear();
     }
 
     /// Decode one access unit (an MP4/MKV sample) in decoding order.
@@ -1034,19 +1060,7 @@ impl H264Decoder {
         self.cur = None;
         self.jobs.clear();
         let t0 = std::time::Instant::now();
-        let mut p = 0;
-        while p + self.nal_len <= data.len() {
-            let mut len = 0usize;
-            for i in 0..self.nal_len {
-                len = (len << 8) | data[p + i] as usize;
-            }
-            p += self.nal_len;
-            if p + len > data.len() || len == 0 {
-                break;
-            }
-            self.handle_nal(&data[p..p + len], &mut pic)?;
-            p += len;
-        }
+        self.read_nals(data, &mut pic)?;
         let Some(mut pic) = pic else { return Ok(None) };
         let cur = self.cur.take().ok_or("picture without slice header")?;
         let jobs = std::mem::take(&mut self.jobs);
@@ -1132,6 +1146,24 @@ impl H264Decoder {
         self.decode(data)?.map(|f| f.0).ok_or_else(|| "access unit contains no picture".to_string())
     }
 
+    /// Every NAL unit of an access unit (each with its length in front).
+    fn read_nals(&mut self, data: &[u8], pic: &mut Option<Pic>) -> HResult<()> {
+        let mut p = 0;
+        while p + self.nal_len <= data.len() {
+            let mut len = 0usize;
+            for i in 0..self.nal_len {
+                len = (len << 8) | data[p + i] as usize;
+            }
+            p += self.nal_len;
+            if p + len > data.len() || len == 0 {
+                break;
+            }
+            self.handle_nal(&data[p..p + len], pic)?;
+            p += len;
+        }
+        Ok(())
+    }
+
     fn handle_nal(&mut self, nal: &[u8], pic: &mut Option<Pic>) -> HResult<()> {
         if nal.is_empty() {
             return Ok(());
@@ -1182,7 +1214,7 @@ impl H264Decoder {
                 let (i, _) = self.dpb.iter().enumerate().min_by_key(|(_, r)| fnw(r)).unwrap();
                 self.dpb.remove(i);
             }
-            let (w, h) = (sps.width_mbs, sps.height_mbs);
+            let (w, h) = (sps.width_mbs, if self.headers_only { 0 } else { sps.height_mbs });
             let n4 = w * h * 16;
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
@@ -1210,6 +1242,9 @@ impl H264Decoder {
             };
             p.decoded.set(usize::MAX);
             p.ready.set(usize::MAX);
+            if self.fresh {
+                self.stand_ins.push(id);
+            }
             self.dpb.push(Arc::new(p));
             if f < self.prev_frame_num {
                 self.prev_frame_num_offset += max_fn as i32;
@@ -1218,6 +1253,15 @@ impl H264Decoder {
             f = (f + 1) % max_fn;
         }
         self.prev_ref_frame_num = (frame_num + max_fn - 1) % max_fn;
+    }
+
+    /// Whether the stand-ins left (frame numbers before and after a marking) go:
+    /// after an open-GOP start the encoder drops every picture from before it
+    /// by name, so stand-ins older than all those it named are for pictures it
+    /// had already let go. Kept, they would shift the reference lists.
+    fn stand_ins_let_go(&self, poc: i32, before: &[i32], left: &[i32]) -> bool {
+        let named = before.iter().filter(|n| !left.contains(n)).min();
+        poc > self.start_poc && named.is_some_and(|n| left.iter().all(|l| l < n))
     }
 
     /// Decoded reference picture marking (8.2.5) and POC state update.
@@ -1243,6 +1287,8 @@ impl H264Decoder {
                 self.max_lt = 0;
             }
         } else if !cur.mmco.is_empty() {
+            let held = |d: &Self| -> Vec<i32> { d.dpb.iter().filter(|r| d.stand_ins.contains(&r.id)).map(|r| fnw(r)).collect() };
+            let before = held(self);
             for &(op, a, b) in &cur.mmco {
                 match op {
                     1 => {
@@ -1274,6 +1320,10 @@ impl H264Decoder {
                     }
                     _ => {}
                 }
+            }
+            if self.stand_ins_let_go(cur.poc, &before, &held(self)) {
+                let gone = std::mem::take(&mut self.stand_ins);
+                self.dpb.retain(|r| !gone.contains(&r.id));
             }
         } else {
             // Sliding window: the oldest short-term picture goes when the buffer is full.
@@ -1430,7 +1480,8 @@ impl H264Decoder {
     fn decode_slice(&mut self, nal: &[u8], pic: &mut Option<Pic>) -> HResult<()> {
         let nal_ref_idc = (nal[0] >> 5) & 3;
         let idr = nal[0] & 0x1F == 5;
-        let d = rbsp(&nal[1..]);
+        // (Headers only: they end long before this; the rest stays as it came.)
+        let d = rbsp(&nal[1..if self.headers_only { nal.len().min(8192) } else { nal.len() }]);
         let mut r = BitReader::new(&d);
         let first_mb = r.ue() as usize;
         let slice_type = match r.ue() % 5 {
@@ -1597,10 +1648,24 @@ impl H264Decoder {
                 let (poc, msb, lsb, off) = self.picture_order(&sps, idr, nal_ref_idc, frame_num, poc_lsb, delta_bottom, delta_poc);
                 (poc, msb, lsb, off, poc, poc)
             };
+            if std::mem::take(&mut self.fresh) {
+                self.start_poc = poc;
+                // The stand-ins are for pictures shown long before this one.
+                let long_ago = poc.saturating_sub(1 << 16);
+                for p in self.dpb.iter_mut().filter_map(Arc::get_mut) {
+                    p.poc = long_ago;
+                }
+                for s in self.stores.iter_mut() {
+                    s.poc = [long_ago; 2];
+                    if let Some(p) = s.frame.as_mut().and_then(Arc::get_mut) {
+                        (p.poc, p.pocs) = (long_ago, [long_ago; 2]);
+                    }
+                }
+            }
             let id = self.next_id;
             self.next_id = self.next_id.wrapping_add(1).max(1);
             self.cur = Some(CurPic { nal_ref_idc, idr, frame_num, frame_num_offset, poc, poc_msb, poc_lsb, mmco, idr_long, field, second, top_poc, bot_poc, sps: sps.clone() });
-            let mut p = if field != 0 { Pic::with_height(&sps, &pps, id, sps.height_mbs / 2) } else { Pic::new(&sps, &pps, id) };
+            let mut p = if self.headers_only { Pic::with_height(&sps, &pps, id, 0) } else if field != 0 { Pic::with_height(&sps, &pps, id, sps.height_mbs / 2) } else { Pic::new(&sps, &pps, id) };
             p.field = field != 0;
             p.mbaff = sps.mbaff && field == 0;
             if p.mbaff {
@@ -1656,7 +1721,17 @@ impl H264Decoder {
         };
         let bitpos = r.bit_pos();
         let model = if slice_type == 2 { 0 } else { cabac_init_idc as usize + 1 };
-        self.jobs.push(SliceJob { d, bitpos, model, slice, pps });
+        #[cfg(any(target_os = "linux", test))]
+        let pps_id = (pps_id, if self.headers_only { nal.to_vec() } else { Vec::new() });
+        self.jobs.push(SliceJob {
+            d,
+            bitpos,
+            model,
+            slice,
+            pps,
+            #[cfg(any(target_os = "linux", test))]
+            sent: pps_id,
+        });
         Ok(())
     }
 }
@@ -1670,6 +1745,9 @@ struct SliceJob {
     model: usize,
     slice: Slice,
     pps: Pps,
+    /// The picture header's id, and with `headers_only` the slice as it came.
+    #[cfg(any(target_os = "linux", test))]
+    sent: (u32, Vec<u8>),
 }
 
 /// Decodes a picture: its slices on this thread, deblocking on another one
@@ -5831,6 +5909,42 @@ fn filter_samples(dst: &mut [Px], q0i: usize, step: isize, bs: i32, index_a: usi
 
 #[cfg(test)]
 mod tests {
+    /// TIEPHOID_OPEN_GOP=<files, ';' between them>: decoded from each key frame, the
+    /// pictures shown from it on are those of the whole file (pictures shown
+    /// before it need the group before, and can't be).
+    #[test]
+    fn starting_at_an_open_gop_gives_the_same_pictures() {
+        let Ok(files) = std::env::var("TIEPHOID_OPEN_GOP") else { return };
+        for file in files.split(';') {
+            let mut d = crate::media::open(std::path::Path::new(file)).unwrap();
+            let v = d.info().video().unwrap();
+            let (extra, stream) = (v.extradata.clone(), v.index);
+            let mut packets = Vec::new();
+            while let Some(p) = d.next_packet().unwrap() {
+                if p.stream == stream {
+                    packets.push(p);
+                }
+            }
+            let run = |from: usize, to: usize| -> Vec<Option<Vec<u8>>> {
+                let mut dec = super::H264Decoder::new(&extra).unwrap();
+                packets[from..to].iter().map(|p| dec.decode(&p.data).ok().flatten().map(|(f, _)| f.to_yuv8())).collect()
+            };
+            let n = packets.len();
+            let whole = run(0, n);
+            let mut wrong = Vec::new();
+            for k in (1..n).filter(|&k| packets[k].key) {
+                let to = n.min(k + 70);
+                for (i, got) in (k..to).zip(run(k, to)) {
+                    if packets[i].pts >= packets[k].pts && got != whole[i] {
+                        wrong.push((packets[k].pts, packets[i].pts));
+                    }
+                }
+            }
+            eprintln!("{file}: {n} pictures, wrong (key frame, picture): {} {:.2?}", wrong.len(), &wrong[..wrong.len().min(6)]);
+            assert!(wrong.is_empty() || std::env::var_os("TIEPHOID_OPEN_GOP_LIST").is_some());
+        }
+    }
+
     /// A Baseline sequence header: (width_mbs, height_mbs, log2_max_frame_num - 4, refs).
     fn sps_bytes(wm: u32, hm: u32, fnum: u32, refs: u32) -> Vec<u8> {
         let mut bits: Vec<bool> = Vec::new();

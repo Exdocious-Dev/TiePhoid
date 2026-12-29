@@ -331,6 +331,9 @@ impl H264Decoder {
                 self.max_lt = 0;
             }
         } else if !cur.mmco.is_empty() {
+            let stands_in = |d: &Self, s: &Store| s.frame.as_ref().is_some_and(|p| d.stand_ins.contains(&p.id));
+            let held = |d: &Self| -> Vec<i32> { d.stores.iter().filter(|s| s.mark != [0, 0] && stands_in(d, s)).map(|s| d.wrap(s, cur.frame_num, max_fn)).collect() };
+            let before = held(self);
             for &(op, a, b) in &cur.mmco {
                 match op {
                     1 => {
@@ -390,6 +393,12 @@ impl H264Decoder {
                         cur_long = Some(a);
                     }
                     _ => {}
+                }
+            }
+            if self.stand_ins_let_go(cur.poc, &before, &held(self)) {
+                let gone = std::mem::take(&mut self.stand_ins);
+                for s in self.stores.iter_mut().filter(|s| s.frame.as_ref().is_some_and(|p| gone.contains(&p.id))) {
+                    s.mark = [0, 0];
                 }
             }
         } else if pair.is_none() || self.stores[pair.unwrap_or(0)].mark == [0, 0] {
@@ -489,6 +498,9 @@ impl H264Decoder {
             let p = new_ref(id, sps.width_mbs, sps.height_mbs, sps.chroma_format_idc as usize, 0, f, 0);
             p.decoded.set(usize::MAX);
             p.ready.set(usize::MAX);
+            if self.fresh {
+                self.stand_ins.push(id);
+            }
             self.stores.push(Store { frame_num: f, frame: Some(Arc::new(p)), fields: [None, None], mark: [1, 1], lt: 0, poc: [0, 0] });
             if f < self.prev_frame_num {
                 self.prev_frame_num_offset += max_fn as i32;

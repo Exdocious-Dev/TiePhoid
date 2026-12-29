@@ -1833,8 +1833,56 @@ mod tests {
         }
     }
 
-    /// A real edit: trimmed H.264 clip, a gap, then 1080p AV1 (from 10:00)
-    /// scaled into the 720p sequence. TIEPHOID_EXPORT_OUT=file.mp4 runs it.
+    /// TIEPHOID_VA_FILES=<H.264 files, ':' between them>, on Linux with a
+    /// graphics card (and TIEPHOID_VA=1): from the start and after seeks to
+    /// and fro, the card's pictures and our own decoder's are, to the last
+    /// sample, those of the whole file decoded in one go.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_cards_pictures_are_exactly_ours() {
+        use std::hash::{Hash, Hasher};
+        type Seen = Vec<(i64, u64)>;
+        let Ok(files) = std::env::var("TIEPHOID_VA_FILES") else { return };
+        fn take(r: &mut dyn FrameSource, n: usize) -> Seen {
+            let mut out = Vec::new();
+            while out.len() < n {
+                let Some((t, f)) = r.next().unwrap() else { break };
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                f.to_yuv8().hash(&mut h);
+                out.push(((t * 1000.0).round() as i64, h.finish()));
+            }
+            out
+        }
+        for file in files.split(':') {
+            let p = std::path::Path::new(file);
+            let info = media::probe(p).unwrap();
+            let v = info.video().unwrap().clone();
+            let parts = [0.0, 0.8, 0.1, 0.5, 0.45, 0.99, 0.0].map(|x| x * info.duration);
+            let after_seeks = |r: &mut dyn FrameSource| -> Vec<Seen> {
+                parts.iter().map(|t| { r.seek(*t).unwrap(); take(r, 25) }).collect()
+            };
+            // (The card first, on its own: WSL's driver crashes under load, with ffmpeg too.)
+            let mut hw = HwReader::open(p, v.width as usize, v.height as usize).unwrap();
+            let card = after_seeks(&mut hw);
+            drop(hw);
+            let ours = after_seeks(&mut H264Source::open(p, v.index).unwrap());
+            let whole = take(&mut H264Source::open(p, v.index).unwrap(), usize::MAX);
+            for (who, seen) in [("the card", card), ("ours", ours)] {
+                let mut wrong = Vec::new();
+                for (t, s) in parts.iter().zip(&seen) {
+                    let Some(at) = s.first().and_then(|f| whole.iter().position(|w| w.0 == f.0)) else { panic!("{file}: {who}, from {t:.2} s: nothing") };
+                    // In order without a gap, each the right picture. (Ours also gives
+                    // those shown before an open-GOP key frame, which can't be right.)
+                    let early = if who == "ours" { s.iter().zip(&whole[at..]).take_while(|(a, b)| a != b).count().min(8) } else { 0 };
+                    wrong.extend(s.iter().zip(&whole[at..]).skip(early).filter(|(a, b)| a != b).map(|(a, _)| (format!("{t:.2}"), a.0)));
+                    assert!(s.len() == 25.min(whole.len() - at), "{file}: {who}, from {t:.2} s: {} pictures", s.len());
+                }
+                eprintln!("{file}: {who}: {} pictures, wrong (from s, at ms): {wrong:?}", seen.iter().map(Vec::len).sum::<usize>());
+                assert!(wrong.is_empty());
+            }
+        }
+    }
+
     /// The graphics card's H.264 decoder gives the same pictures at the same
     /// times as ours (the preview now prefers it). Skipped without the sample.
     #[test]
@@ -2250,6 +2298,8 @@ mod tests {
         assert!(low_part > 0.05, "the lower third covers its part");
     }
 
+    /// A real edit: trimmed H.264 clip, a gap, then 1080p AV1 (from 10:00)
+    /// scaled into the 720p sequence. TIEPHOID_EXPORT_OUT=file.mp4 runs it.
     #[test]
     fn exports_a_multi_clip_edit() {
         let Ok(out) = std::env::var("TIEPHOID_EXPORT_OUT") else { return };

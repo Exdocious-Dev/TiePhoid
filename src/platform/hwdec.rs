@@ -12,8 +12,11 @@
 //! (observed on Hi422FREXT17 and x264 High 10 / 4:4:4 clips). Callers then use
 //! Tiephoid's own decoder.
 //!
-//! Elsewhere `HwReader::open` reports "not available" and callers fall back to
-//! Tiephoid's own decoders.
+//! Linux: VA-API (`vaapi`, `vadec`), with Tiephoid's own demuxers and header
+//! reading; the card only turns the slice data into pictures.
+//!
+//! Elsewhere, and wherever the card doesn't take a stream, `HwReader::open`
+//! gives an error and callers fall back to Tiephoid's own decoders.
 
 use crate::media::av1_decode::{Frame, Plane};
 use crate::media::h264::H264Decoder;
@@ -86,8 +89,14 @@ pub type Share = crate::platform::dxgl::Nv12Token;
 #[cfg(not(windows))]
 pub type Share = ();
 
+/// The system's reader, driven by `Ahead` on its own thread.
+#[cfg(target_os = "linux")]
+use super::vadec as sys;
+#[cfg(windows)]
+use win as sys;
+
 pub struct HwReader {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     inner: Ahead,
     /// Windows' time minus Tiephoid's for the same picture: Media Foundation
     /// ignores MP4 edit lists (an H.264 file with B-frames came out one frame
@@ -102,6 +111,7 @@ pub struct HwReader {
 /// The first presentation time of `path`'s first video stream as Tiephoid's
 /// demuxer reports it (smallest time among the first packets: B-frames come
 /// out of order).
+#[cfg(windows)]
 fn first_video_time(path: &Path) -> Option<f64> {
     let mut d = crate::media::open(path).ok()?;
     let v = d.info().video()?.index;
@@ -119,22 +129,38 @@ fn first_video_time(path: &Path) -> Option<f64> {
 
 /// What a reader's decoding thread sends: a frame (or the end, or an error),
 /// or that a seek is done.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 enum Msg {
     Frame(Result<Option<(f64, Frame, Option<Share>)>, String>),
     Seeked(Result<(), String>),
 }
 
-/// A Windows reader decoding ahead on its own thread (a few frames), so the
+/// A reader decoding ahead on its own thread (a few frames), so the
 /// graphics card works on the next frames while the caller uses this one.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 struct Ahead {
     seek: std::sync::mpsc::Sender<f64>,
     rx: std::sync::mpsc::Receiver<Msg>,
     cancel: Arc<AtomicBool>,
+    /// The decoding thread, waited for when the reader closes.
+    #[cfg(target_os = "linux")]
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(windows)]
+/// Linux drivers crash if the program ends while a thread is still inside
+/// them, so closing waits for the picture in work (Windows' readers may take a
+/// second to close, and close on their own thread).
+#[cfg(target_os = "linux")]
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
 impl Ahead {
     fn open(path: &Path, w: usize, h: usize, cancel: Arc<AtomicBool>, share: bool) -> Result<Ahead, String> {
         let (seek_tx, seek_rx) = std::sync::mpsc::channel::<f64>();
@@ -142,11 +168,11 @@ impl Ahead {
         let (open_tx, open_rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let path = path.to_path_buf();
         let cancel_w = cancel.clone();
-        std::thread::Builder::new()
+        let _thread = std::thread::Builder::new()
             .name("tiephoid-hwdec".into())
             .spawn(move || {
                 // Opened here: the reader lives on this thread (its COM apartment).
-                let mut reader = match win::Reader::open(&path, share) {
+                let mut reader = match sys::Reader::open(&path, share) {
                     Ok(r) => {
                         let _ = open_tx.send(Ok(()));
                         r
@@ -209,7 +235,13 @@ impl Ahead {
             })
             .map_err(|e| format!("couldn't start a decoding thread: {e}"))?;
         open_rx.recv().map_err(|_| "the decoding thread stopped".to_string())??;
-        Ok(Ahead { seek: seek_tx, rx, cancel })
+        Ok(Ahead {
+            seek: seek_tx,
+            rx,
+            cancel,
+            #[cfg(target_os = "linux")]
+            thread: Some(_thread),
+        })
     }
 
     fn next(&mut self) -> Result<Option<(f64, Frame, Option<Share>)>, String> {
@@ -285,7 +317,13 @@ impl HwReader {
             }
             Ok(r)
         }
-        #[cfg(not(windows))]
+        // (Tiephoid's own demuxer gives the times: nothing to shift.)
+        #[cfg(target_os = "linux")]
+        {
+            let inner = Ahead::open(path, width, height, cancel.clone(), share)?;
+            Ok(HwReader { inner, shift: 0.0, pending: None, cancel })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (path, width, height);
             let _ = (cancel, share);
@@ -296,12 +334,12 @@ impl HwReader {
     /// Position so the next frames start at (or just before) `t` seconds
     /// (the nearest key frame before it; frames before `t` still come out).
     pub fn seek(&mut self, t: f64) -> Result<(), String> {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             self.pending = None;
             self.inner.seek(t + self.shift)
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = t;
             Err("unavailable".into())
@@ -310,7 +348,7 @@ impl HwReader {
 
     /// The next decoded frame in display order: (presentation time, frame, optional DX↔GL token).
     /// None at the end of the stream.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub fn next(&mut self) -> Result<Option<(f64, Frame, Option<Share>)>, String> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err("hardware reader cancelled".into());
@@ -322,7 +360,7 @@ impl HwReader {
     }
 
     /// The same (no hardware decoding here yet).
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     pub fn next(&mut self) -> Result<Option<(f64, Frame, Option<Share>)>, String> {
         Err("unavailable".into())
     }
@@ -391,11 +429,11 @@ fn split_uv_row(u: &mut [u16], v: &mut [u16], src: &[u8]) {
     }
 }
 
-/// NV12 (Y plane, then interleaved UV) to Tiephoid's 3-plane frame, cropped to w x h.
-fn nv12_to_frame(src: &[u8], pitch: usize, rows: usize, w: usize, h: usize) -> Frame {
+/// NV12 (the Y plane and the interleaved UV plane, rows `pitch` bytes apart)
+/// to Tiephoid's 3-plane frame of w x h.
+pub(super) fn nv12_to_frame(luma: &[u8], chroma: &[u8], pitch: usize, w: usize, h: usize) -> Frame {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     let mut y = vec![0u16; w * h];
-    let uv0 = pitch * rows;
     let (mut u, mut v) = (vec![0u16; cw * ch], vec![0u16; cw * ch]);
     // In bands of chroma rows (two luma rows each) on the workers: a 4K
     // frame is ~12 MB to widen.
@@ -411,10 +449,10 @@ fn nv12_to_frame(src: &[u8], pitch: usize, rows: usize, w: usize, h: usize) -> F
         let (r0, yy, uu, vv) = &mut *g;
         for (i, d) in yy.chunks_mut(w).enumerate() {
             let r = 2 * *r0 + i;
-            widen_y_row(d, &src[r * pitch..r * pitch + w]);
+            widen_y_row(d, &luma[r * pitch..r * pitch + w]);
         }
         for (i, (du, dv)) in uu.chunks_mut(cw).zip(vv.chunks_mut(cw)).enumerate() {
-            let s = &src[uv0 + (*r0 + i) * pitch..uv0 + (*r0 + i) * pitch + 2 * cw];
+            let s = &chroma[(*r0 + i) * pitch..(*r0 + i) * pitch + 2 * cw];
             split_uv_row(du, dv, s);
         }
     });
@@ -792,7 +830,7 @@ mod win {
                     let avail = if p.is_null() || start.is_null() || pitch <= 0 || (p as usize) < (start as usize) { 0 } else { (start as usize + len as usize).saturating_sub(p as usize) };
                     let r = if need > 0 && need <= avail {
                         let data = std::slice::from_raw_parts(p, need);
-                        Ok(super::nv12_to_frame(data, pitch_u, ch, w.min(cw), h.min(ch)))
+                        Ok(super::nv12_to_frame(data, &data[pitch_u * ch..], pitch_u, w.min(cw), h.min(ch)))
                     } else {
                         Err(format!("the decoder's frame buffer is smaller than the frame ({avail} of {need} bytes)"))
                     };
@@ -810,7 +848,7 @@ mod win {
                 let r = if lock(b2d, &mut p, &mut pitch) >= 0 && pitch > 0 && !p.is_null() {
                     let pitch = pitch as usize;
                     let data = std::slice::from_raw_parts(p, pitch * ch * 3 / 2);
-                    let f = super::nv12_to_frame(data, pitch, ch, w.min(cw), h.min(ch));
+                    let f = super::nv12_to_frame(data, &data[pitch * ch..], pitch, w.min(cw), h.min(ch));
                     let unlock: unsafe extern "system" fn(P) -> HRESULT = method(b2d, BUF2D_UNLOCK2D);
                     unlock(b2d);
                     Ok(f)
@@ -827,7 +865,7 @@ mod win {
                     let rows = (cur as usize / pitch * 2 / 3).max(h);
                     let data = std::slice::from_raw_parts(p, cur as usize);
                     let r = if data.len() >= pitch * rows * 3 / 2 {
-                        Ok(super::nv12_to_frame(data, pitch, rows, w.min(cw), h.min(rows)))
+                        Ok(super::nv12_to_frame(data, &data[pitch * rows..], pitch, w.min(cw), h.min(rows)))
                     } else {
                         Err("frame buffer too small".to_string())
                     };
@@ -895,7 +933,7 @@ mod tests {
         for (i, b) in src.iter_mut().enumerate() {
             *b = (i * 17 + 3) as u8;
         }
-        let f = super::nv12_to_frame(&src, pitch, rows, w, h);
+        let f = super::nv12_to_frame(&src, &src[pitch * rows..], pitch, w, h);
         assert_eq!(f.width, w);
         assert_eq!(f.height, h);
         assert_eq!(f.planes[0].data.len(), w * h);

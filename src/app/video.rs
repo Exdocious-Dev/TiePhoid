@@ -591,6 +591,17 @@ enum HwGpu {
     Nv12(crate::platform::dxgl::Nv12Token),
 }
 
+/// Tiephoid's own decoder for a codec (H.264 has `player_worker`; an empty
+/// error: there is none).
+fn own_reader(path: &std::path::Path, stream: usize, codec: Codec) -> Result<Reader, String> {
+    match codec {
+        Codec::Av1 => Ok(Reader::Own(crate::media::av1_source::Av1Source::open(path, stream)?)),
+        Codec::Hevc => Ok(Reader::OwnHevc(crate::media::hevc_source::HevcSource::open(path, stream)?)),
+        Codec::Vp9 => Ok(Reader::OwnVp9(crate::media::vp9_source::Vp9Source::open(path, stream)?)),
+        _ => Err(String::new()),
+    }
+}
+
 /// The graphics card's reader opened again (after it failed).
 fn reopen(path: &std::path::Path, idx: &KeyIndex, cancel: &Arc<std::sync::atomic::AtomicBool>) -> Option<Reader> {
     crate::platform::hwdec::HwReader::open_cancel(path, idx.width, idx.height, cancel.clone())
@@ -635,16 +646,10 @@ fn hw_worker(
     };
     let mut reader = match opened {
         Ok(r) => Reader::Hw(r),
-        Err(_) if idx.codec == Codec::Av1 => {
-            Reader::Own(crate::media::av1_source::Av1Source::open(path, stream)?)
-        }
-        // No HEVC decoder on the graphics card / in Windows: Tiephoid's own.
-        Err(_) if idx.codec == Codec::Hevc => Reader::OwnHevc(crate::media::hevc_source::HevcSource::open(path, stream)?),
-        // No VP9 decoder on the graphics card: Tiephoid's own.
-        Err(_) if idx.codec == Codec::Vp9 => Reader::OwnVp9(crate::media::vp9_source::Vp9Source::open(path, stream)?),
         // No hardware H.264 (turned off, old driver, no GPU): our own decoder.
         Err(_) if idx.codec == Codec::H264 => return player_worker(path, stream, idx, sh, cpu_rgb),
-        Err(e) => return Err(e),
+        // Not on the graphics card (or not in Windows): Tiephoid's own.
+        Err(e) => own_reader(path, stream, idx.codec).map_err(|own| if own.is_empty() { e } else { own })?,
     };
     let lock = || sh.0.lock().unwrap_or_else(|p| p.into_inner());
     let keep = back_frames(idx);
@@ -684,14 +689,24 @@ fn hw_worker(
             let k = idx.key_at(aim.map_or(target, |a| a - step * 0.5)).ok_or("no key frames")?;
             let kt = idx.times[k];
             // A reader that fails here (the graphics card's decoder can, after
-            // a seek) is opened again once rather than stopping the player.
+            // a seek) is opened again once; after that our own decoder takes over.
             if let Err(e) = reader.seek(kt) {
+                let card = matches!(reader, Reader::Hw(_));
                 if e.contains("cancelled") || cancel.load(std::sync::atomic::Ordering::Relaxed) {
                     return Ok(());
                 }
                 log_player(path, &format!("seek to {kt:.2} s: {e}"));
-                reader = reopen(path, idx, &cancel).ok_or(e)?;
-                reader.seek(kt)?;
+                let again = reopen(path, idx, &cancel).and_then(|mut r| r.seek(kt).ok().map(|_| r));
+                reader = match again {
+                    Some(r) => r,
+                    None if card && idx.codec == Codec::H264 => return player_worker(path, stream, idx, sh, cpu_rgb),
+                    None if card => {
+                        let mut r = own_reader(path, stream, idx.codec)?;
+                        r.seek(kt)?;
+                        r
+                    }
+                    None => return Err(e),
+                };
             }
             eof = false;
             last_pts = None;
@@ -728,10 +743,14 @@ fn hw_worker(
                 // Opened again and started over from the target (a few times in a row at most).
                 log_player(path, &format!("reading: {e}"));
                 read_failures += 1;
-                if read_failures > 3 {
-                    return Err(e);
-                }
-                reader = reopen(path, idx, &cancel).ok_or(e)?;
+                let card = matches!(reader, Reader::Hw(_));
+                let again = if read_failures > 3 { None } else { reopen(path, idx, &cancel) };
+                reader = match again {
+                    Some(r) => r,
+                    None if card && idx.codec == Codec::H264 => return player_worker(path, stream, idx, sh, cpu_rgb),
+                    None if card => own_reader(path, stream, idx.codec)?,
+                    None => return Err(e),
+                };
                 running = false;
                 continue;
             }
@@ -1437,6 +1456,37 @@ mod tests {
         // The same after the end of the file was read.
         s.complete_until = f64::INFINITY;
         assert!(must(&mut s, 6.46) && !must(&mut s, 12.7));
+    }
+
+    /// A graphics card that stops decoding halfway: our own decoder carries on.
+    /// Linux with a card: TIEPHOID_VA=1 TIEPHOID_VA_FILES=<H.264 file of 4 s or more>, on its own.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore]
+    fn our_decoder_takes_over_from_a_failing_card() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let path = PathBuf::from(std::env::var("TIEPHOID_VA_FILES").unwrap());
+        let stream = media::probe(&path).unwrap().video().unwrap().index;
+        let idx = Arc::new(build_key_index(&path, stream).unwrap());
+        crate::platform::vadec::FAIL_FROM.store(40, SeqCst);
+        let p = Player::spawn(path, stream, idx.clone(), false, 0.0);
+        for i in 0..100 {
+            let t = i as f64 * 0.04;
+            p.lock().target = t;
+            p.shared.1.notify_all();
+            let start = Instant::now();
+            loop {
+                let s = p.lock();
+                assert!(s.error.is_none(), "player error: {:?}", s.error);
+                if s.frame_for(&idx, t).is_some_and(|f| t - f.0 < 0.05) {
+                    break;
+                }
+                drop(s);
+                assert!(start.elapsed() < Duration::from_secs(10), "no picture for {t} s");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(crate::platform::vadec::FAIL_FROM.load(SeqCst), 0, "the card was never used");
     }
 
     /// Headless check of the H.264 player on the sample (skipped if absent):
