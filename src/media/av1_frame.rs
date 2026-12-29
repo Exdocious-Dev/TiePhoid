@@ -108,6 +108,8 @@ pub struct TileInfo {
     pub mi_row_starts: Vec<u32>,
     pub context_update_tile_id: u32,
     pub tile_size_bytes: u32,
+    /// The tiles were given as a number of equal ones.
+    pub uniform: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -158,6 +160,7 @@ pub struct FrameHeader {
     pub segmentation_enabled: bool,
     pub segmentation_update_map: bool,
     pub segmentation_temporal_update: bool,
+    pub segmentation_update_data: bool,
     pub feature_enabled: [[bool; 8]; 8],
     pub feature_data: [[i32; 8]; 8],
     pub seg_id_pre_skip: bool,
@@ -173,6 +176,7 @@ pub struct FrameHeader {
     pub loop_filter_level: [u32; 4],
     pub loop_filter_sharpness: u32,
     pub loop_filter_delta_enabled: bool,
+    pub loop_filter_delta_update: bool,
     pub lf_ref_deltas: [i32; 8],
     pub lf_mode_deltas: [i32; 2],
     pub cdef_damping: u32,
@@ -341,8 +345,8 @@ impl HeaderParser {
                             if o.kind == ObuType::Frame {
                                 r.byte_align();
                                 let off = r.bit_pos() / 8;
-                                match self.tile_group(&o.payload[off..], &h) {
-                                    Ok((n, _)) => rep.tiles += n,
+                                match tile_group(&o.payload[off..], &h) {
+                                    Ok((t, _)) => rep.tiles += t.len(),
                                     Err(e) => rep.errors.push(e),
                                 }
                             } else if !check_trailing(o.payload, r.bit_pos()) {
@@ -364,9 +368,9 @@ impl HeaderParser {
                 }
                 ObuType::TileGroup => {
                     if let Some(h) = self.frame.clone() {
-                        match self.tile_group(o.payload, &h) {
-                            Ok((n, last)) => {
-                                rep.tiles += n;
+                        match tile_group(o.payload, &h) {
+                            Ok((t, last)) => {
+                                rep.tiles += t.len();
                                 // The last tile group of a frame ends the frame.
                                 if last {
                                     self.finish_frame(&h);
@@ -381,46 +385,6 @@ impl HeaderParser {
             }
         }
         rep
-    }
-
-    /// 5.11.1 tile_group_obu framing: validates tile sizes against the
-    /// payload. Returns (tiles in this group, is last group of the frame).
-    fn tile_group(&self, p: &[u8], h: &FrameHeader) -> HResult<(usize, bool)> {
-        let num_tiles = h.tile.cols * h.tile.rows;
-        let mut r = BitReader::new(p);
-        let (mut tg_start, mut tg_end) = (0, num_tiles - 1);
-        if num_tiles > 1
-            && r.flag() {
-                let bits = h.tile.cols_log2 + h.tile.rows_log2;
-                tg_start = r.f(bits) as usize;
-                tg_end = r.f(bits) as usize;
-            }
-        r.byte_align();
-        let mut pos = r.bit_pos() / 8;
-        let mut tiles = 0;
-        for tile_num in tg_start..=tg_end {
-            let last = tile_num == tg_end;
-            let size = if last {
-                p.len().checked_sub(pos).ok_or("tile group overrun")?
-            } else {
-                let n = h.tile.tile_size_bytes as usize;
-                if pos + n > p.len() {
-                    return Err("tile size field past end".into());
-                }
-                let mut v = 0usize;
-                for i in 0..n {
-                    v |= (p[pos + i] as usize) << (8 * i);
-                }
-                pos += n;
-                v + 1
-            };
-            if pos + size > p.len() {
-                return Err(format!("tile {tile_num} size {size} exceeds tile group ({} bytes left)", p.len() - pos));
-            }
-            pos += size;
-            tiles += 1;
-        }
-        Ok((tiles, tg_end == num_tiles - 1))
     }
 
     /// Reference update process (7.20).
@@ -805,6 +769,7 @@ impl HeaderParser {
                 }
                 r.flag()
             };
+            h.segmentation_update_data = update_data;
             if update_data {
                 for i in 0..8 {
                     for j in 0..8 {
@@ -882,7 +847,8 @@ impl HeaderParser {
             }
             h.loop_filter_sharpness = r.f(3);
             h.loop_filter_delta_enabled = r.flag();
-            if h.loop_filter_delta_enabled && r.flag() {
+            h.loop_filter_delta_update = h.loop_filter_delta_enabled && r.flag();
+            if h.loop_filter_delta_update {
                 for i in 0..8 {
                     if r.flag() {
                         h.lf_ref_deltas[i] = su(r, 7);
@@ -1138,8 +1104,8 @@ impl HeaderParser {
         let t = &mut h.tile;
         t.mi_col_starts.clear();
         t.mi_row_starts.clear();
-        if r.flag() {
-            // uniform spacing
+        t.uniform = r.flag();
+        if t.uniform {
             t.cols_log2 = min_log2_tile_cols;
             while t.cols_log2 < max_log2_tile_cols && r.flag() {
                 t.cols_log2 += 1;
@@ -1198,6 +1164,41 @@ impl HeaderParser {
             t.tile_size_bytes = 4;
         }
     }
+}
+
+/// 5.11.1 tile_group_obu framing: the number of each tile in payload `p` and
+/// where its data is, and whether this is the frame's last tile group.
+pub fn tile_group(p: &[u8], h: &FrameHeader) -> HResult<(Vec<(usize, std::ops::Range<usize>)>, bool)> {
+    let num_tiles = h.tile.cols * h.tile.rows;
+    let mut r = BitReader::new(p);
+    let (mut tg_start, mut tg_end) = (0, num_tiles.saturating_sub(1));
+    if num_tiles > 1 && r.flag() {
+        let bits = h.tile.cols_log2 + h.tile.rows_log2;
+        tg_start = r.f(bits) as usize;
+        tg_end = r.f(bits) as usize;
+    }
+    if tg_start > tg_end || tg_end >= num_tiles {
+        return Err("tile group out of range".into());
+    }
+    r.byte_align();
+    let mut pos = r.bit_pos() / 8;
+    let mut tiles = Vec::with_capacity(tg_end - tg_start + 1);
+    for tile_num in tg_start..=tg_end {
+        let size = if tile_num == tg_end {
+            p.len().checked_sub(pos).ok_or("tile group overrun")?
+        } else {
+            let n = h.tile.tile_size_bytes as usize;
+            let field = p.get(pos..pos + n).ok_or("tile size field past end")?;
+            pos += n;
+            field.iter().rev().fold(0, |v, b| v << 8 | *b as usize) + 1
+        };
+        if pos + size > p.len() {
+            return Err(format!("tile {tile_num} size {size} exceeds tile group ({} bytes left)", p.len() - pos));
+        }
+        tiles.push((tile_num, pos..pos + size));
+        pos += size;
+    }
+    Ok((tiles, tg_end == num_tiles - 1))
 }
 
 /// trailing_bits(): a single 1 bit followed by zeros to the end of the OBU.

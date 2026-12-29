@@ -26,6 +26,7 @@ pub enum Step {
     Show(i32),
 }
 
+#[cfg(test)]
 impl Step {
     pub fn shown(&self) -> bool {
         match self {

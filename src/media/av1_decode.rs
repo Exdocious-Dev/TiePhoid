@@ -13,6 +13,9 @@ use std::sync::Arc;
 
 #[path = "av1_inter.rs"]
 mod inter;
+#[cfg(any(target_os = "linux", test))]
+#[path = "av1_plan.rs"]
+pub mod plan;
 use inter::{InterBlock, SavedMotionField, NONE, UNWRITTEN};
 
 pub type DResult<T> = Result<T, String>;
@@ -5527,12 +5530,14 @@ impl Av1Decoder {
                     }
                 }
                 ObuType::TileGroup => {
-                    if let Some((_, tgs)) = self.pending.as_mut() {
-                        tgs.push(o.payload.to_vec());
-                    }
-                    // Single tile group per frame is the common case.
-                    if let Some((h, tgs)) = self.pending.take() {
+                    // (A frame's tiles may come in several groups.)
+                    let Some((h, mut tgs)) = self.pending.take() else { continue };
+                    let (_, last) = super::av1_frame::tile_group(o.payload, &h)?;
+                    tgs.push(o.payload.to_vec());
+                    if last {
                         self.finish(h, tgs, &mut out)?;
+                    } else {
+                        self.pending = Some((h, tgs));
                     }
                 }
                 _ => {}

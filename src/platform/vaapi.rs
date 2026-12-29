@@ -32,6 +32,7 @@ pub const HEVC_MAIN: i32 = 17;
 pub const HEVC_MAIN10: i32 = 18;
 pub const VP9_PROFILE0: i32 = 19;
 pub const VP9_PROFILE2: i32 = 21;
+pub const AV1_PROFILE0: i32 = 32;
 
 /// VAProfile values (va.h) of the formats Tiephoid reads, with the name shown.
 const PROFILES: [(i32, &str); 8] = [
@@ -42,7 +43,7 @@ const PROFILES: [(i32, &str); 8] = [
     (HEVC_MAIN10, "HEVC decoder"),
     (VP9_PROFILE0, "VP9 decoder"),
     (VP9_PROFILE2, "VP9 decoder"), // (10-bit)
-    (32, "AV1 decoder"), // VAProfileAV1Profile0
+    (AV1_PROFILE0, "AV1 decoder"), // (8 and 10-bit)
 ];
 /// VAEntrypointVLD: full decoding (bitstream in, pictures out).
 const ENTRYPOINT_VLD: i32 = 1;
@@ -247,9 +248,11 @@ pub fn decoders() -> Vec<(String, String)> {
     out
 }
 
-/// A slice for the card: its parameters and its data.
+/// A slice for the card: its parameters and its data (AV1: a frame's tiles,
+/// `count` equal structures of parameters one after the other).
 pub struct SliceBuffers<'a> {
     pub params: &'a [u8],
+    pub count: usize,
     pub data: &'a [u8],
 }
 
@@ -327,18 +330,18 @@ impl Session {
         let l = &self.card.lib;
         let mut bufs = Vec::with_capacity(params.len() + 2 * slices.len());
         let r = (|| {
-            let mut add = |kind: i32, data: &[u8]| {
+            let mut add = |kind: i32, data: &[u8], count: usize| {
                 let mut id = INVALID_ID;
                 // SAFETY: libva copies `data` (it only reads it) before returning.
-                let r = unsafe { (l.create_buffer)(self.card.dpy, self.context, kind, data.len() as c_uint, 1, data.as_ptr() as *mut c_void, &mut id) };
+                let r = unsafe { (l.create_buffer)(self.card.dpy, self.context, kind, (data.len() / count) as c_uint, count as c_uint, data.as_ptr() as *mut c_void, &mut id) };
                 self.card.check(r, "taking a picture's data").map(|_| bufs.push(id))
             };
             for (kind, data) in params {
-                add(*kind, data)?;
+                add(*kind, data, 1)?;
             }
             for s in slices {
-                add(SLICE_PARAMS, s.params)?;
-                add(SLICE_DATA, s.data)?;
+                add(SLICE_PARAMS, s.params, s.count)?;
+                add(SLICE_DATA, s.data, 1)?;
             }
             // SAFETY: this session's own context, picture and buffers.
             unsafe {

@@ -2361,7 +2361,7 @@ fn resolve_divisor(d: i64) -> (i64, i64) {
 }
 
 /// Setup shear process (7.11.3.6): (warpValid, alpha, beta, gamma, delta).
-fn setup_shear(p: &[i32; 6]) -> (bool, i32, i32, i32, i32) {
+pub(super) fn setup_shear(p: &[i32; 6]) -> (bool, i32, i32, i32, i32) {
     let c16 = |v: i64| v.clamp(-32768, 32767);
     let alpha0 = c16(p[2] as i64 - (1 << WARPEDMODEL_PREC_BITS));
     let beta0 = c16(p[3] as i64);

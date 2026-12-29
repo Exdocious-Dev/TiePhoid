@@ -128,5 +128,5 @@ pub fn submit(s: &Session, pic: &PicPlan, target: usize, surface: &dyn Fn(i32) -
         (seg.luma_dc, seg.luma_ac) = (luma_dc as i16, luma_ac as i16);
         (seg.chroma_dc, seg.chroma_ac) = (chroma_dc as i16, chroma_ac as i16);
     }
-    s.decode(target, &[(vaapi::PICTURE_PARAMS, bytes_of(&pp))], &[SliceBuffers { params: bytes_of(&sp), data: &pic.data }])
+    s.decode(target, &[(vaapi::PICTURE_PARAMS, bytes_of(&pp))], &[SliceBuffers { params: bytes_of(&sp), count: 1, data: &pic.data }])
 }

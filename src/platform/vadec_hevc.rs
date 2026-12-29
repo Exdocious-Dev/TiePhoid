@@ -307,7 +307,7 @@ pub fn submit(s: &Session, pic: &PicPlan, target: usize, surface: &dyn Fn(i32) -
             p
         })
         .collect();
-    let slices: Vec<SliceBuffers> = params.iter().zip(&pic.slices).map(|(p, sl)| SliceBuffers { params: bytes_of(p), data: &sl.nal }).collect();
+    let slices: Vec<SliceBuffers> = params.iter().zip(&pic.slices).map(|(p, sl)| SliceBuffers { params: bytes_of(p), count: 1, data: &sl.nal }).collect();
     let iq = sps.scaling_list.as_ref().map(|s| iq_matrix(pps.scaling_list.as_ref().unwrap_or(s)));
     let mut buffers = vec![(vaapi::PICTURE_PARAMS, bytes_of(&pp))];
     if let Some(iq) = &iq {

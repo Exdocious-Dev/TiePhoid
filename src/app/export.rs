@@ -1915,7 +1915,7 @@ mod tests {
         assert_eq!(card(0, false).next().err().unwrap(), "stopped");
     }
 
-    /// TIEPHOID_VA_FILES=<H.264 / HEVC / VP9 files, ':' between them>, on Linux with a
+    /// TIEPHOID_VA_FILES=<H.264 / HEVC / VP9 / AV1 files, ':' between them>, on Linux with a
     /// graphics card (and TIEPHOID_VA=1): from the start and after seeks to
     /// and fro, the card's pictures and our own decoder's are, to the last
     /// sample, those of the whole file decoded in one go. TIEPHOID_VA_WHOLE=1:
@@ -1932,7 +1932,13 @@ mod tests {
                 let Some((t, f)) = r.next().unwrap() else { break };
                 let mut h = std::collections::hash_map::DefaultHasher::new();
                 f.bit_depth.hash(&mut h);
-                f.planes.iter().for_each(|p| p.data.chunks(p.stride).for_each(|r| r[..p.width].hash(&mut h)));
+                // (The picture itself: our AV1 decoder's planes reach beyond it.)
+                (f.width, f.height).hash(&mut h);
+                for (i, p) in f.planes.iter().enumerate() {
+                    let (sx, sy) = if i > 0 { (f.sub_x as usize, f.sub_y as usize) } else { (0, 0) };
+                    let (w, rows) = ((f.width + sx) >> sx, (f.height + sy) >> sy);
+                    p.data.chunks(p.stride).take(rows).for_each(|r| r[..w].hash(&mut h));
+                }
                 out.push(((t * 1000.0).round() as i64, h.finish()));
             }
             out

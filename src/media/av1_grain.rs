@@ -6,6 +6,7 @@
 
 use super::av1_decode::Frame;
 use super::av1_frame::FilmGrain;
+use std::sync::{Mutex, OnceLock};
 
 /// The pseudo-random generator of 7.18.3.2.
 struct Rng(u16);
@@ -144,7 +145,7 @@ pub fn apply(f: &Frame, fg: &FilmGrain, identity_matrix: bool) -> Frame {
             *v = last.1 as i32;
         }
     }
-    let scale_lut = |plane: usize, index: i32| -> i32 {
+    let scale_at = |plane: usize, index: i32| -> i32 {
         let sh = bd - 8;
         let x = (index >> sh) as usize;
         let rem = index - ((x as i32) << sh);
@@ -155,6 +156,8 @@ pub fn apply(f: &Frame, fg: &FilmGrain, identity_matrix: bool) -> Frame {
             s + round2((e - s) * rem, sh)
         }
     };
+    // (Worked out once for every sample value.)
+    let scale: [Vec<i32>; 3] = std::array::from_fn(|plane| (0..1i32 << bd).map(|v| scale_at(plane, v)).collect());
 
     // ---- noise stripes and the noise image (7.18.3.5)
     let overlap = fg.overlap_flag;
@@ -162,9 +165,9 @@ pub fn apply(f: &Frame, fg: &FilmGrain, identity_matrix: bool) -> Frame {
     let pw = |plane: usize| if plane == 0 { w } else { (w + sx) >> sx };
     let ph = |plane: usize| if plane == 0 { h } else { (h + sy) >> sy };
     // noiseStripe[lumaNum][plane]: (34 >> subY) rows of (plane width + a block) samples.
-    let mut stripe: Vec<[Vec<i32>; 3]> = Vec::with_capacity(stripes);
+    let stripe: Vec<OnceLock<[Vec<i32>; 3]>> = (0..stripes).map(|_| OnceLock::new()).collect();
     let sw = |plane: usize| pw(plane) + 34;
-    for luma_num in 0..stripes {
+    super::pool::run(stripes, &|luma_num| {
         let mut st: [Vec<i32>; 3] = Default::default();
         for (plane, s) in st.iter_mut().enumerate().take(num_planes) {
             let rows = 34 >> if plane > 0 { sy } else { 0 };
@@ -209,25 +212,25 @@ pub fn apply(f: &Frame, fg: &FilmGrain, identity_matrix: bool) -> Frame {
             }
             x += 16;
         }
-        stripe.push(st);
-    }
-    let noise = |plane: usize, x: usize, y: usize| -> i32 {
+        let _ = stripe[luma_num].set(st);
+    });
+    // Row `i` of stripe `luma_num`'s part of the picture, into `to` where it is blended with the stripe above.
+    let noise_row = |plane: usize, luma_num: usize, i: usize, to: &mut Vec<i32>| {
         let psy = if plane > 0 { sy } else { 0 };
-        let luma_num = y >> (5 - psy);
-        let i = y - (luma_num << (5 - psy));
-        let stw = sw(plane);
-        let mut g = stripe[luma_num][plane][i * stw + x];
-        if psy == 0 {
-            if i < 2 && luma_num > 0 && overlap {
-                let old = stripe[luma_num - 1][plane][(i + 32) * stw + x];
-                g = if i == 0 { old * 27 + g * 17 } else { old * 17 + g * 27 };
-                g = round2(g, 5).clamp(gmin, gmax);
+        let (stw, len) = (sw(plane), pw(plane));
+        let row = |n: usize, i: usize| &stripe[n].get().expect("made above")[plane][i * stw..][..len];
+        to.clear();
+        to.extend_from_slice(row(luma_num, i));
+        if overlap && luma_num > 0 && i < 2 >> psy {
+            let (a, b) = match (psy, i) {
+                (0, 0) => (27, 17),
+                (0, _) => (17, 27),
+                _ => (23, 22),
+            };
+            for (g, old) in to.iter_mut().zip(row(luma_num - 1, i + (32 >> psy))) {
+                *g = round2(old * a + *g * b, 5).clamp(gmin, gmax);
             }
-        } else if i < 1 && luma_num > 0 && overlap {
-            let old = stripe[luma_num - 1][plane][(i + 16) * stw + x];
-            g = round2(old * 23 + g * 22, 5).clamp(gmin, gmax);
         }
-        g
     };
 
     // ---- blend with the picture
@@ -240,43 +243,57 @@ pub fn apply(f: &Frame, fg: &FilmGrain, identity_matrix: bool) -> Frame {
     };
     let scaling_shift = fg.grain_scaling_minus_8 as u32 + 8;
     let max = (1i32 << bd) - 1;
-    if !mono {
-        let y_plane = &f.planes[0];
-        for y in 0..ph(1) {
-            for x in 0..pw(1) {
-                let (lx, ly) = (x << sx, y << sy);
-                let lnx = (lx + 1).min(w - 1);
-                let avg = if sx == 1 { round2(y_plane.at(lx, ly) as i32 + y_plane.at(lnx, ly) as i32, 1) } else { y_plane.at(lx, ly) as i32 };
-                for (plane, n_pts, mult, luma_mult, offset) in [(1usize, ncb, fg.cb_mult, fg.cb_luma_mult, fg.cb_offset), (2, ncr, fg.cr_mult, fg.cr_luma_mult, fg.cr_offset)] {
-                    if n_pts == 0 && !csfl {
-                        continue;
+    // Each stripe's rows of the picture are a job of their own.
+    let mut parts: Vec<[&mut [u16]; 3]> = (0..stripes).map(|_| Default::default()).collect();
+    for (plane, p) in out.planes.iter_mut().enumerate().take(num_planes) {
+        let rows = 32 >> if plane > 0 { sy } else { 0 };
+        for (part, data) in parts.iter_mut().zip(p.data.chunks_mut(rows * p.stride)) {
+            part[plane] = data;
+        }
+    }
+    let parts: Vec<Mutex<[&mut [u16]; 3]>> = parts.into_iter().map(Mutex::new).collect();
+    super::pool::run(stripes, &|luma_num| {
+        let mut part = parts[luma_num].lock().unwrap_or_else(|e| e.into_inner());
+        let (mut noise, mut avg) = (Vec::new(), Vec::new());
+        for plane in 0..num_planes {
+            let (n_pts, mult, luma_mult, offset) = match plane {
+                0 => (ny, 0, 0, 0),
+                1 => (ncb, fg.cb_mult, fg.cb_luma_mult, fg.cb_offset),
+                _ => (ncr, fg.cr_mult, fg.cr_luma_mult, fg.cr_offset),
+            };
+            if n_pts == 0 && (plane == 0 || !csfl) {
+                continue;
+            }
+            let (mult, luma_mult, offset) = (mult as i32 - 128, luma_mult as i32 - 128, (offset as i32 - 256) << (bd - 8));
+            let (rows, stride, len) = (32 >> if plane > 0 { sy } else { 0 }, f.planes[plane].stride, pw(plane));
+            let scale = &scale[plane][..];
+            let top = if plane == 0 { max_luma } else { max_chroma };
+            for i in 0..rows.min(ph(plane).saturating_sub(luma_num * rows)) {
+                noise_row(plane, luma_num, i, &mut noise);
+                let row = &mut part[plane][i * stride..][..len];
+                if plane == 0 {
+                    for (v, g) in row.iter_mut().zip(&noise) {
+                        let orig = *v as i32;
+                        *v = (orig + round2(scale[orig.min(max) as usize] * g, scaling_shift)).clamp(min_v, top) as u16;
                     }
-                    let orig = f.planes[plane].at(x, y) as i32;
-                    let merged = if csfl {
-                        avg
-                    } else {
-                        let combined = avg * (luma_mult as i32 - 128) + orig * (mult as i32 - 128);
-                        ((combined >> 6) + ((offset as i32 - 256) << (bd - 8))).clamp(0, max)
-                    };
-                    let n = round2(scale_lut(plane, merged) * noise(plane, x, y), scaling_shift);
-                    let p = &mut out.planes[plane];
-                    let st = p.stride;
-                    p.data[y * st + x] = (orig + n).clamp(min_v, max_chroma) as u16;
+                    continue;
+                }
+                // The luma beside each chroma sample.
+                let luma = &f.planes[0].data[((luma_num * rows + i) << sy) * f.planes[0].stride..][..w];
+                avg.clear();
+                if sx == 1 {
+                    avg.extend(luma.chunks(2).map(|l| round2(l[0] as i32 + l[l.len() - 1] as i32, 1)));
+                } else {
+                    avg.extend(luma.iter().map(|l| *l as i32));
+                }
+                for ((v, g), avg) in row.iter_mut().zip(&noise).zip(&avg) {
+                    let orig = *v as i32;
+                    let merged = if csfl { *avg } else { ((avg * luma_mult + orig * mult) >> 6) + offset };
+                    *v = (orig + round2(scale[merged.clamp(0, max) as usize] * g, scaling_shift)).clamp(min_v, top) as u16;
                 }
             }
         }
-    }
-    if ny > 0 {
-        for y in 0..h {
-            for x in 0..w {
-                let orig = f.planes[0].at(x, y) as i32;
-                let n = round2(scale_lut(0, orig) * noise(0, x, y), scaling_shift);
-                let p = &mut out.planes[0];
-                let st = p.stride;
-                p.data[y * st + x] = (orig + n).clamp(min_v, max_luma) as u16;
-            }
-        }
-    }
+    });
     out
 }
 

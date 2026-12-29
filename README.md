@@ -264,7 +264,7 @@ tiephoid --transcribe speech.tiem file     # one of Tiephoid's own models, not W
 |---|---|
 | `TIEPHOID_NO_GPU=1` | Draw on the CPU |
 | `TIEPHOID_NO_HW=1` | No hardware decoding |
-| `TIEPHOID_VA=1` | Linux: H.264, HEVC and VP9 decoding on the graphics card (being tested) |
+| `TIEPHOID_VA=1` | Linux: H.264, HEVC, VP9 and AV1 decoding on the graphics card (being tested) |
 | `TIEPHOID_PROF=1` | Decode timings |
 | `TIEPHOID_LIGHT=1` | Light preview decode benches |
 | `TIEPHOID_SCALE=2` | UI scale (Linux) |
