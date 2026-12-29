@@ -52,8 +52,8 @@ It is made for people who edit often:
 - **Podcasts, interviews and streams:** several cameras and microphones, silences and filler words cut out, a transcript
 - **Series and small teams:** episodes kept together, on one PC or a shared drive
 
-**New in [1.0.2](changelogs/v1.0.2.md):** smoother playback, transcript lines that keep their speaker's name, and a note
-when a newer version is out (it never updates by itself).
+**New in [1.0.3](changelogs/v1.0.3.md):** right pictures after a jump in more H.264 videos, playback and exports that carry
+on if the graphics card's decoder stops, and AV1 fixes.
 
 ---
 

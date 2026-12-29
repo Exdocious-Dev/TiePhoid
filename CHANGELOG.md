@@ -5,7 +5,7 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 Version numbers read **major.feature.fix**: the first steps for a major change, the second for new features and
 content, the third for fixes to what is already out (1.1.0 is a feature version, 1.1.1 would fix it).
 
-## Unreleased
+## [1.0.3]
 
 - **Fixed:** after a jump, some H.264 videos (open GOP, common in recordings made for small file size) showed wrong pictures for a while.
 - **Fixed:** if the graphics card's decoder fails while playing, it is opened again, and if that doesn't help Tiephoid's own decoder carries on. The picture used to stand still.

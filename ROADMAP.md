@@ -33,6 +33,8 @@ Bigger pieces for after 1.0. They take time and care, and will come step by step
 
 ## Done
 
+- **Playback you can count on** (v1.0.3): right pictures after a jump in open-GOP H.264, playback and exports that carry on
+  when the graphics card's decoder stops, and more kinds of AV1 and HEVC video shown right.
 - **Smoother playback, and transcript lines that keep their speaker** (v1.0.2): every picture of a 60 fps video is shown,
   a line can have a name of its own, the Transcript shows where the playhead is, and Tiephoid says when a newer version
   is out without ever updating by itself.

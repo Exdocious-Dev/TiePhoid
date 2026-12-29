@@ -37,7 +37,7 @@ where Tiephoid can't show a message, and says what to do in one short line or di
 
 - Tiephoid's own decoders do the work on the processor. Decoding H.264, HEVC, VP9 and AV1 on the graphics card (VA-API) is being tested:
   start Tiephoid with `TIEPHOID_VA=1` to try it. It needs `libva2`, `libva-drm2` and the card's VA-API driver, and access to
-  `/dev/dri` (on some systems: your account in the `render` group). Interlaced and 10-bit H.264, HEVC and VP9 other than 4:2:0 in 8 or 10-bit, and VP9 with transparency stay on the processor.
+  `/dev/dri` (on some systems: your account in the `render` group). Interlaced and 10-bit H.264, HEVC, VP9 and AV1 other than 4:2:0 in 8 or 10-bit, and video with transparency stay on the processor.
 - Captions from speech run on the processor (on Windows the graphics card can do it).
 - WMA files can't be read (that still uses Windows).
 
