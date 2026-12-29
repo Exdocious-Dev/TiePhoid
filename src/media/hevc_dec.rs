@@ -166,6 +166,16 @@ pub struct HevcDecoder {
     headers_only: bool,
 }
 
+/// A finished picture waits for its output, or isn't shown (C.5.2.3).
+fn await_output(pending: &mut Vec<(u32, i32, u32)>, fate: &mut std::collections::HashMap<u32, bool>, id: u32, poc: i32, output: bool) {
+    if output {
+        pending.iter_mut().filter(|p| p.1 > poc).for_each(|p| p.2 += 1);
+        pending.push((id, poc, 0));
+    } else {
+        fate.insert(id, false);
+    }
+}
+
 impl HevcDecoder {
     /// Feeds one NAL unit (without start code / length). Returns a picture when
     /// one finishes (the previous picture, once the next one starts).
@@ -280,16 +290,8 @@ impl HevcDecoder {
             c.st.motion_shared = Some(motion.clone());
             let slot = Arc::new(PicSlot::default());
             self.dpb.push(DpbPic { pic: slot.clone(), motion, poc: c.sets.poc, id: c.id, mark: Mark::Short, w4 });
-            // Additional bumping (C.5.2.3): the picture waits for output, or not.
             let id = c.id;
-            if c.output {
-                for p in self.pending.iter_mut().filter(|p| p.1 > c.sets.poc) {
-                    p.2 += 1;
-                }
-                self.pending.push((id, c.sets.poc, 0));
-            } else {
-                self.fate.insert(id, false);
-            }
+            await_output(&mut self.pending, &mut self.fate, id, c.sets.poc, c.output);
             if fin.tx.send((fin.sent, Job { st: c.st, sps: c.sps, pps: c.pps, slot, poc: c.sets.poc, cvs: self.cvs, id })).is_ok() {
                 fin.sent += 1;
             }

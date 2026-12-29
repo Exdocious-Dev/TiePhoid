@@ -30,6 +30,8 @@ pub const H264_MAIN: i32 = 6;
 pub const H264_HIGH: i32 = 7;
 pub const HEVC_MAIN: i32 = 17;
 pub const HEVC_MAIN10: i32 = 18;
+pub const VP9_PROFILE0: i32 = 19;
+pub const VP9_PROFILE2: i32 = 21;
 
 /// VAProfile values (va.h) of the formats Tiephoid reads, with the name shown.
 const PROFILES: [(i32, &str); 8] = [
@@ -38,9 +40,9 @@ const PROFILES: [(i32, &str); 8] = [
     (H264_HIGH, "H.264 decoder"),
     (HEVC_MAIN, "HEVC decoder"),
     (HEVC_MAIN10, "HEVC decoder"),
-    (19, "VP9 decoder"),  // VAProfileVP9Profile0
-    (21, "VP9 decoder"),  // VAProfileVP9Profile2 (10-bit)
-    (32, "AV1 decoder"),  // VAProfileAV1Profile0
+    (VP9_PROFILE0, "VP9 decoder"),
+    (VP9_PROFILE2, "VP9 decoder"), // (10-bit)
+    (32, "AV1 decoder"), // VAProfileAV1Profile0
 ];
 /// VAEntrypointVLD: full decoding (bitstream in, pictures out).
 const ENTRYPOINT_VLD: i32 = 1;

@@ -1470,6 +1470,59 @@ impl FrameSource for HwReader {
     }
 }
 
+/// Tiephoid's own decoder for a video stream.
+fn own_source(path: &std::path::Path, stream: usize, codec: Codec) -> Result<Box<dyn FrameSource>, String> {
+    Ok(match codec {
+        Codec::H264 => Box::new(H264Source::open(path, stream)?),
+        Codec::Hevc => Box::new(media::hevc_source::HevcSource::open(path, stream)?),
+        Codec::Av1 => Box::new(media::av1_source::Av1Source::open(path, stream)?),
+        Codec::Vp9 => Box::new(media::vp9_source::Vp9Source::open(path, stream)?),
+        _ => return Err(format!("no decoder of its own for {}", codec.name())),
+    })
+}
+
+type OpenSource = Box<dyn Fn() -> Result<Box<dyn FrameSource>, String>>;
+
+/// The graphics card's decoder; when it stops on the way (a video that
+/// changes its size, the driver gone), our own carries on from there.
+struct Card {
+    src: Box<dyn FrameSource>,
+    /// None once it has taken over.
+    own: Option<OpenSource>,
+    /// Where reading began, and the last frame given since.
+    from: f64,
+    last: Option<f64>,
+}
+
+impl Card {
+    /// Our own decoder at the place reached; the card's error if there is none.
+    fn take_over(&mut self, error: String) -> Result<(), String> {
+        let Some(own) = self.own.take() else { return Err(error) };
+        self.src = own().map_err(|_| error)?;
+        self.src.seek(self.last.unwrap_or(self.from))
+    }
+}
+
+impl FrameSource for Card {
+    fn seek(&mut self, t: f64) -> Result<(), String> {
+        (self.from, self.last) = (t, None);
+        self.src.seek(t).or_else(|e| self.take_over(e))
+    }
+    fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+        loop {
+            match self.src.next() {
+                // (Our own begins again at the key frame before.)
+                Ok(Some(f)) if self.last.is_some_and(|l| f.0 <= l + 1e-6) => {}
+                Ok(f) => {
+                    self.last = f.as_ref().map(|f| f.0).or(self.last);
+                    return Ok(f);
+                }
+                Err(e) => self.take_over(e)?,
+            }
+        }
+    }
+}
+
 impl Reader {
     fn open(path: &std::path::Path, stream: usize, codec: Codec) -> Result<Reader, String> {
         // The GPU's decoder when there is one (fast), else Tiephoid's own.
@@ -1478,19 +1531,12 @@ impl Reader {
         // A VP9 picture with transparency: Tiephoid's own decoder (graphics cards drop the alpha).
         let opened = if v.alpha && codec == Codec::Vp9 { Err("alpha".to_string()) } else { HwReader::open(path, v.width as usize, v.height as usize) };
         let src: Box<dyn FrameSource> = match opened {
-            Ok(r) => Box::new(r),
-            Err(_) if codec == Codec::H264 => {
-                Box::new(H264Source::open(path, stream)?)
+            Ok(r) => {
+                let path = path.to_path_buf();
+                Box::new(Card { src: Box::new(r), own: Some(Box::new(move || own_source(&path, stream, codec))), from: 0.0, last: None })
             }
-            // No AV1 decoder in the OS: Tiephoid's own.
-            Err(_) if codec == Codec::Av1 => {
-                Box::new(media::av1_source::Av1Source::open(path, stream)?)
-            }
-            // No HEVC decoder in the OS: Tiephoid's own.
-            Err(_) if codec == Codec::Hevc => Box::new(media::hevc_source::HevcSource::open(path, stream)?),
-            // No VP9 decoder on the graphics card: Tiephoid's own.
-            Err(_) if codec == Codec::Vp9 => Box::new(media::vp9_source::Vp9Source::open(path, stream)?),
-            Err(e) => return Err(format!("{}: {e}", path.display())),
+            Err(e) if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9) => return Err(format!("{}: {e}", path.display())),
+            Err(_) => own_source(path, stream, codec)?,
         };
         Ok(Reader { src, cur: None, next: None, eof: false, back: Vec::new(), back_to: f64::NEG_INFINITY })
     }
@@ -1833,7 +1879,43 @@ mod tests {
         }
     }
 
-    /// TIEPHOID_VA_FILES=<H.264 / HEVC files, ':' between them>, on Linux with a
+    /// A card that stops in the middle, or when seeking: the frames go on, each once.
+    #[test]
+    fn an_export_carries_on_when_the_card_stops() {
+        /// A frame every second for 10 s, a key frame every 4; stops after `left` calls.
+        struct Fake { at: i32, left: i32 }
+        impl Fake {
+            fn call(&mut self) -> Result<(), String> {
+                self.left -= 1;
+                if self.left < 0 { Err("stopped".into()) } else { Ok(()) }
+            }
+        }
+        impl FrameSource for Fake {
+            fn seek(&mut self, t: f64) -> Result<(), String> {
+                self.at = t as i32 / 4 * 4;
+                self.call()
+            }
+            fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+                self.call()?;
+                self.at += 1;
+                Ok((self.at <= 10).then(|| (self.at as f64 - 1.0, Frame { planes: Vec::new(), width: 0, height: 0, bit_depth: 8, sub_x: true, sub_y: true })))
+            }
+        }
+        let card = |left, own: bool| {
+            let own: OpenSource = Box::new(move || if own { Ok(Box::new(Fake { at: 0, left: 99 })) } else { Err("none".into()) });
+            Card { src: Box::new(Fake { at: 0, left }), own: Some(own), from: 0.0, last: None }
+        };
+        let rest = |c: &mut Card| std::iter::from_fn(|| c.next().unwrap()).map(|f| f.0 as i32).collect::<Vec<_>>();
+        for left in 0..12 {
+            assert_eq!(rest(&mut card(left, true)), (0..10).collect::<Vec<_>>(), "stopping after {left}");
+            let mut c = card(left, true);
+            c.seek(6.0).unwrap();
+            assert_eq!(rest(&mut c), (4..10).collect::<Vec<_>>(), "after a seek, stopping after {left}");
+        }
+        assert_eq!(card(0, false).next().err().unwrap(), "stopped");
+    }
+
+    /// TIEPHOID_VA_FILES=<H.264 / HEVC / VP9 files, ':' between them>, on Linux with a
     /// graphics card (and TIEPHOID_VA=1): from the start and after seeks to
     /// and fro, the card's pictures and our own decoder's are, to the last
     /// sample, those of the whole file decoded in one go. TIEPHOID_VA_WHOLE=1:
@@ -1863,21 +1945,21 @@ mod tests {
             let after_seeks = |r: &mut dyn FrameSource| -> Vec<Seen> {
                 parts.iter().map(|t| { r.seek(*t).unwrap(); take(r, 25) }).collect()
             };
-            let own = || -> Box<dyn FrameSource> {
-                match v.codec {
-                    Codec::Hevc => Box::new(media::hevc_source::HevcSource::open(p, v.index).unwrap()),
-                    _ => Box::new(H264Source::open(p, v.index).unwrap()),
-                }
-            };
+            let own = || own_source(p, v.index, v.codec).unwrap();
             // (The card first, on its own: WSL's driver crashes under load, with ffmpeg too.)
             let mut hw = HwReader::open(p, v.width as usize, v.height as usize).unwrap();
             if std::env::var_os("TIEPHOID_VA_WHOLE").is_some() {
+                // (As an export reads it: with our own decoder when the card stops on the way.)
+                let (file, stream, codec) = (p.to_path_buf(), v.index, v.codec);
+                let mut hw = Card { src: Box::new(hw), own: Some(Box::new(move || own_source(&file, stream, codec))), from: 0.0, last: None };
                 let (card, ours) = (take(&mut hw, usize::MAX), take(&mut *own(), usize::MAX));
+                if hw.own.is_none() {
+                    eprintln!("our own decoder took over");
+                }
                 drop(hw);
-                // (Pictures an HEVC stream has dropped before they are shown still come from the card.)
                 let wrong: Vec<i64> = ours.iter().filter(|p| !card.contains(p)).map(|p| p.0).collect();
                 eprintln!("whole: {} pictures, {} only from the card, wrong {} {:?}", ours.len(), card.len() - ours.len().min(card.len()), wrong.len(), &wrong[..wrong.len().min(5)]);
-                assert!(wrong.is_empty() && !ours.is_empty() && card.len() >= ours.len());
+                assert!(!ours.is_empty() && card == ours, "other pictures, or in another order");
                 assert!(card.windows(2).all(|w| w[0].0 < w[1].0), "times rise");
                 continue;
             }

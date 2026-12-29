@@ -36,8 +36,9 @@ pub struct SlicePlan {
 pub struct PicPlan {
     pub id: i32,
     pub poc: i32,
-    /// Whether the picture is meant to be seen.
-    pub shown: bool,
+    /// Pictures whose showing is settled by now: shown, or dropped (by a later
+    /// key frame, or never meant to be seen). At the end the rest are shown.
+    pub settled: Vec<(i32, bool)>,
     pub sps: Sps,
     pub pps: Pps,
     pub refs: Vec<Ref>,
@@ -96,6 +97,7 @@ impl Planner {
         let d = &mut self.dec;
         let mut pic: Option<PicPlan> = None;
         let mut sets = super::Sets::default();
+        let mut output = true;
         for nal in split_nals(data, self.nal_len) {
             let Some((t, layer, tid)) = nal_header(nal) else { continue };
             // (Other layers, such as a second eye's view, are no part of the main picture.)
@@ -123,10 +125,10 @@ impl Planner {
                     if d.dpb.len() > 15 {
                         return Err("too many HEVC reference pictures".into());
                     }
-                    sets = s;
+                    (sets, output) = (s, sh.pic_output);
                     let refs = d.dpb.iter().enumerate();
                     let refs = refs.map(|(i, p)| Ref { id: p.id as i32, poc: p.poc, long: p.mark == Mark::Long, before: sets.before.contains(&i), after: sets.after.contains(&i), long_now: sets.long.contains(&i) });
-                    pic = Some(PicPlan { id: d.next_id as i32, poc: sets.poc, shown: sh.pic_output, refs: refs.collect(), slices: Vec::new(), sps, pps });
+                    pic = Some(PicPlan { id: d.next_id as i32, poc: sets.poc, settled: Vec::new(), refs: refs.collect(), slices: Vec::new(), sps, pps });
                 }
             }
             if !d.skipping {
@@ -144,8 +146,12 @@ impl Planner {
             }
             d.prev_sh = Some(sh);
         }
-        if let Some(p) = &pic {
-            d.dpb.push(DpbPic { pic: Default::default(), motion: Default::default(), poc: p.poc, id: p.id as u32, mark: Mark::Short, w4: 0 });
+        if let Some(p) = &mut pic {
+            let id = p.id as u32;
+            d.dpb.push(DpbPic { pic: Default::default(), motion: Default::default(), poc: p.poc, id, mark: Mark::Short, w4: 0 });
+            super::await_output(&mut d.pending, &mut d.fate, id, p.poc, output);
+            d.bump_while_over(false);
+            p.settled = d.fate.drain().map(|(id, shown)| (id as i32, shown)).collect();
         }
         Ok(pic)
     }
@@ -166,7 +172,7 @@ mod tests {
         let mut own = HevcDecoder::default();
         let (nal_len, params) = parse_hvcc(&v.extradata).unwrap();
         params.iter().for_each(|p| assert!(own.decode_nal(p).unwrap().is_none()));
-        let (mut n, mut inter) = (0, 0);
+        let (mut n, mut inter, mut settled) = (0, 0, Vec::new());
         while let Some(p) = dmx.next_packet().unwrap() {
             if p.stream != v.index {
                 continue;
@@ -184,9 +190,13 @@ mod tests {
                 inter += usize::from(!s.lists[0].is_empty());
             }
             assert_eq!(n == 0, a.refs.is_empty());
+            settled.extend(a.settled);
             n += 1;
         }
         assert!(n > 5 && inter > 0);
+        // (All but the last few, each once, and shown.)
+        let ids: std::collections::HashSet<i32> = settled.iter().map(|s| s.0).collect();
+        assert!(settled.iter().all(|s| s.1) && ids.len() == settled.len() && (n - 5..=n).contains(&ids.len()), "{settled:?} of {n}");
     }
 
     #[test]

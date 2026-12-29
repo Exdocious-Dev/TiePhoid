@@ -12,6 +12,11 @@ use super::av1_decode::{Frame, Plane};
 use super::vp9_tables::*;
 use std::sync::Arc;
 
+/// Pictures for a graphics card to decode (this decoder reads their headers).
+#[cfg(any(target_os = "linux", test))]
+#[path = "vp9_plan.rs"]
+pub mod plan;
+
 type Mv = [i32; 2];
 const ZERO_MV: Mv = [0, 0];
 
@@ -417,51 +422,96 @@ impl Pic {
 // frame header
 
 #[derive(Clone, Default)]
-struct Hdr {
-    frame_type: u32,
-    last_frame_type: u32,
-    show_frame: bool,
-    error_res: bool,
-    frame_is_intra: bool,
-    refresh_flags: u8,
-    ref_idx: [usize; 3],
-    sign_bias: [u8; 4],
-    allow_hp: bool,
-    interp_filter: u8,
-    refresh_ctx: bool,
-    parallel: bool,
-    ctx_idx: usize,
-    width: usize,
-    height: usize,
-    bit_depth: u32,
-    ssx: u32,
-    ssy: u32,
-    lf_level: i32,
-    lf_sharpness: i32,
-    lf_delta_enabled: bool,
-    lf_ref_deltas: [i32; 4],
-    lf_mode_deltas: [i32; 2],
-    base_q: i32,
-    dq_y_dc: i32,
-    dq_uv_dc: i32,
-    dq_uv_ac: i32,
-    lossless: bool,
-    seg_enabled: bool,
-    seg_update_map: bool,
-    seg_temporal: bool,
-    seg_tree_probs: [u8; 7],
-    seg_pred_probs: [u8; 3],
-    seg_abs: bool,
-    seg_feat_en: [[bool; 4]; 8],
-    seg_feat: [[i32; 4]; 8],
-    tile_cols_log2: u32,
-    tile_rows_log2: u32,
-    header_size: usize,
-    tx_mode: u8,
-    ref_mode: u8,
-    comp_fixed: i8,
-    comp_var: [i8; 2],
-    use_prev_mvs: bool,
+pub struct Hdr {
+    pub frame_type: u32,
+    pub last_frame_type: u32,
+    pub show_frame: bool,
+    pub error_res: bool,
+    pub frame_is_intra: bool,
+    pub refresh_flags: u8,
+    pub reset_ctx: u32,
+    pub ref_idx: [usize; 3],
+    pub sign_bias: [u8; 4],
+    pub allow_hp: bool,
+    pub interp_filter: u8,
+    pub refresh_ctx: bool,
+    pub parallel: bool,
+    pub ctx_idx: usize,
+    pub width: usize,
+    pub height: usize,
+    pub bit_depth: u32,
+    pub ssx: u32,
+    pub ssy: u32,
+    pub lf_level: i32,
+    pub lf_sharpness: i32,
+    pub lf_delta_enabled: bool,
+    pub lf_ref_deltas: [i32; 4],
+    pub lf_mode_deltas: [i32; 2],
+    pub base_q: i32,
+    pub dq_y_dc: i32,
+    pub dq_uv_dc: i32,
+    pub dq_uv_ac: i32,
+    pub lossless: bool,
+    pub seg_enabled: bool,
+    pub seg_update_map: bool,
+    pub seg_temporal: bool,
+    pub seg_tree_probs: [u8; 7],
+    pub seg_pred_probs: [u8; 3],
+    pub seg_abs: bool,
+    pub seg_feat_en: [[bool; 4]; 8],
+    pub seg_feat: [[i32; 4]; 8],
+    pub tile_cols_log2: u32,
+    pub tile_rows_log2: u32,
+    /// Bytes of the uncompressed header, and of the compressed one after it.
+    pub head_len: usize,
+    pub header_size: usize,
+    pub tx_mode: u8,
+    pub ref_mode: u8,
+    pub comp_fixed: i8,
+    pub comp_var: [i8; 2],
+    pub use_prev_mvs: bool,
+}
+
+impl Hdr {
+    /// (DC, AC) quantizers of a segment's luma and chroma (8.6.1).
+    pub fn quantizers(&self, seg: usize) -> [(i32, i32); 2] {
+        let bd = ((self.bit_depth - 8) >> 1) as usize;
+        let qindex = if self.seg_enabled && self.seg_feat_en[seg][SEG_LVL_ALT_Q] {
+            let d = self.seg_feat[seg][SEG_LVL_ALT_Q];
+            clip3(0, 255, if self.seg_abs { d } else { self.base_q + d })
+        } else {
+            self.base_q
+        };
+        let dc = |b: i32| DC_QLOOKUP[bd][clip3(0, 255, b) as usize];
+        let ac = |b: i32| AC_QLOOKUP[bd][clip3(0, 255, b) as usize];
+        [(dc(qindex + self.dq_y_dc), ac(qindex)), (dc(qindex + self.dq_uv_dc), ac(qindex + self.dq_uv_ac))]
+    }
+
+    /// A segment's loop filter levels by reference and mode (8.8.1).
+    pub fn filter_levels(&self, seg: usize) -> [[u8; 2]; 4] {
+        if self.lf_level == 0 {
+            return [[0; 2]; 4];
+        }
+        let n_shift = self.lf_level >> 5;
+        let mut lvl_seg = self.lf_level;
+        if self.seg_enabled && self.seg_feat_en[seg][SEG_LVL_ALT_L] {
+            let d = self.seg_feat[seg][SEG_LVL_ALT_L];
+            lvl_seg = clip3(0, 63, if self.seg_abs { d } else { d + self.lf_level });
+        }
+        if !self.lf_delta_enabled {
+            return [[lvl_seg as u8; 2]; 4];
+        }
+        let level = |rf: usize, mode: i32| clip3(0, 63, lvl_seg + (self.lf_ref_deltas[rf] << n_shift) + (mode << n_shift)) as u8;
+        // (Intra blocks have no mode of their own here.)
+        std::array::from_fn(|rf| if rf == 0 { [level(0, 0); 2] } else { self.lf_mode_deltas.map(|m| level(rf, m)) })
+    }
+}
+
+/// What a frame's uncompressed header says.
+enum Head {
+    /// Show the picture in this slot again.
+    Show(usize),
+    Frame(Box<Hdr>),
 }
 
 /// The VP9 decoder: frames in, shown pictures out.
@@ -638,8 +688,8 @@ impl Vp9Decoder {
         Ok(())
     }
 
-    /// Decode one frame; returns the picture it shows (if any).
-    fn decode_frame(&mut self, data: &[u8]) -> Result<Option<Arc<Pic>>, String> {
+    /// The uncompressed header (6.2), and what it changes in the decoder.
+    fn read_header(&mut self, data: &[u8]) -> Result<Head, String> {
         let mut br = Bits { d: data, pos: 0 };
         let mut h = Hdr::default();
         if br.f(2) != 2 {
@@ -652,14 +702,13 @@ impl Vp9Decoder {
         if br.b() {
             // show_existing_frame
             let idx = br.f(3) as usize;
-            return Ok(Some(self.refs[idx].clone().ok_or("VP9: missing frame to show")?));
+            return Ok(Head::Show(idx));
         }
         h.last_frame_type = self.last_frame_type;
         h.frame_type = br.f(1);
         self.last_frame_type = h.frame_type;
         h.show_frame = br.b();
         h.error_res = br.b();
-        let mut reset_ctx = 0;
         if h.frame_type == 0 {
             Self::sync_code(&mut br)?;
             self.color_config(&mut br, profile)?;
@@ -670,7 +719,7 @@ impl Vp9Decoder {
         } else {
             let intra_only = if !h.show_frame { br.b() } else { false };
             h.frame_is_intra = intra_only;
-            reset_ctx = if !h.error_res { br.f(2) } else { 0 };
+            h.reset_ctx = if !h.error_res { br.f(2) } else { 0 };
             if intra_only {
                 Self::sync_code(&mut br)?;
                 if profile > 0 {
@@ -731,11 +780,11 @@ impl Vp9Decoder {
             self.lf_ref_deltas = [1, 0, -1, -1];
             self.lf_mode_deltas = [0, 0];
             h.sign_bias = [0; 4];
-            if h.frame_type == 0 || h.error_res || reset_ctx == 3 {
+            if h.frame_type == 0 || h.error_res || h.reset_ctx == 3 {
                 for c in self.ctxs.iter_mut() {
                     *c = Probs::defaults();
                 }
-            } else if reset_ctx == 2 {
+            } else if h.reset_ctx == 2 {
                 self.ctxs[h.ctx_idx] = Probs::defaults();
             }
             h.ctx_idx = 0;
@@ -849,6 +898,17 @@ impl Vp9Decoder {
             }
         }
 
+        h.head_len = start;
+        Ok(Head::Frame(Box::new(h)))
+    }
+
+    /// Decode one frame; returns the picture it shows (if any).
+    fn decode_frame(&mut self, data: &[u8]) -> Result<Option<Arc<Pic>>, String> {
+        let mut h = match self.read_header(data)? {
+            Head::Show(idx) => return Ok(Some(self.refs[idx].clone().ok_or("VP9: missing frame to show")?)),
+            Head::Frame(h) => *h,
+        };
+        let start = h.head_len;
         if cfg!(test) && std::env::var_os("TIEPHOID_VP9_DEBUG").is_some() {
             eprintln!(
                 "frame type {} intra {} show {} {}x{} q {} lf {} sharp {} tiles {}x{} interp {} err {} par {}",
@@ -1293,20 +1353,7 @@ impl<'a> Fd<'a> {
         let stride = h.width.div_ceil(64) * 8;
         let rows = h.height.div_ceil(64) * 8;
         let n = stride * rows;
-        let bd = ((h.bit_depth - 8) >> 1) as usize;
-        let mut quant = [[(0, 0); 2]; 8];
-        for (seg, q) in quant.iter_mut().enumerate() {
-            let qindex = if h.seg_enabled && h.seg_feat_en[seg][SEG_LVL_ALT_Q] {
-                let d = h.seg_feat[seg][SEG_LVL_ALT_Q];
-                clip3(0, 255, if h.seg_abs { d } else { h.base_q + d })
-            } else {
-                h.base_q
-            };
-            let dc = |b: i32| DC_QLOOKUP[bd][clip3(0, 255, b) as usize];
-            let ac = |b: i32| AC_QLOOKUP[bd][clip3(0, 255, b) as usize];
-            q[0] = (dc(qindex + h.dq_y_dc), ac(qindex));
-            q[1] = (dc(qindex + h.dq_uv_dc), ac(qindex + h.dq_uv_ac));
-        }
+        let quant = std::array::from_fn(|seg| h.quantizers(seg));
         Fd {
             h,
             p,
@@ -2975,27 +3022,7 @@ impl<'a> Fd<'a> {
             return;
         }
         // 8.8.1
-        let mut lvl = [[[0u8; 2]; 4]; 8];
-        let n_shift = h.lf_level >> 5;
-        for (seg, l) in lvl.iter_mut().enumerate() {
-            let mut lvl_seg = h.lf_level;
-            if h.seg_enabled && h.seg_feat_en[seg][SEG_LVL_ALT_L] {
-                let d = h.seg_feat[seg][SEG_LVL_ALT_L];
-                lvl_seg = clip3(0, 63, if h.seg_abs { d } else { d + h.lf_level });
-            }
-            if !h.lf_delta_enabled {
-                *l = [[lvl_seg as u8; 2]; 4];
-            } else {
-                let intra = lvl_seg + (h.lf_ref_deltas[0] << n_shift);
-                l[0][0] = clip3(0, 63, intra) as u8;
-                for rf in 1..4 {
-                    for mode in 0..2 {
-                        let inter = lvl_seg + (h.lf_ref_deltas[rf] << n_shift) + (h.lf_mode_deltas[mode] << n_shift);
-                        l[rf][mode] = clip3(0, 63, inter) as u8;
-                    }
-                }
-            }
-        }
+        let lvl: [_; 8] = std::array::from_fn(|seg| h.filter_levels(seg));
         // The planes don't touch each other: luma on one thread, chroma on
         // another, each in superblock raster order.
         let mut planes = std::mem::take(&mut self.pic.planes);

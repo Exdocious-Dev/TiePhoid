@@ -4,23 +4,28 @@
 //! headers understood by Tiephoid's own code, the card decodes the pictures,
 //! and they come out in display order.
 //!
-//! H.264 (8-bit 4:2:0, progressive) and HEVC (Main, Main 10). For everything else `open` gives
-//! an error and Tiephoid's own decoder is used.
+//! H.264 (8-bit 4:2:0, progressive), HEVC (Main, Main 10) and VP9 (profiles 0
+//! and 2, 8 and 10-bit). For everything else `open` gives an error and
+//! Tiephoid's own decoder is used.
 
 use super::vaapi::{self, bytes_of, Session, SliceBuffers};
 use crate::media::av1_decode::Frame;
 use crate::media::h264::plan as h264;
 use crate::media::h264::plan::{PicPlan, Ref};
 use crate::media::hevc_dec::plan as hevc;
+use crate::media::vp9::plan as vp9;
 use crate::media::{Codec, Demuxer, Packet};
 use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 
 #[path = "vadec_hevc.rs"]
 mod hevc_card;
+#[path = "vadec_vp9.rs"]
+mod vp9_card;
 
 /// Packets looked at ahead: a picture may be shown once no packet still to
-/// come has an earlier time. H.264 and HEVC reorder at most 16 pictures.
+/// come has an earlier time. H.264 and HEVC reorder at most 16 pictures
+/// (VP9 none).
 const LOOK_AHEAD: usize = 17;
 /// Pictures given to the card before the first is waited for.
 const IN_WORK: usize = 3;
@@ -147,6 +152,7 @@ const _: () = {
 enum Planner {
     H264(Box<h264::Planner>),
     Hevc(Box<hevc::Planner>),
+    Vp9(Box<vp9::Planner>),
 }
 
 /// What it says about one picture.
@@ -160,6 +166,7 @@ impl Planner {
         match codec {
             Codec::H264 => Ok(Planner::H264(Box::new(h264::Planner::new(extra)?))),
             Codec::Hevc => Ok(Planner::Hevc(Box::new(hevc::Planner::new(extra)?))),
+            Codec::Vp9 => Ok(Planner::Vp9(Box::default())),
             _ => Err(format!("{} isn't decoded on the graphics card on Linux yet", codec.name())),
         }
     }
@@ -168,14 +175,17 @@ impl Planner {
         match self {
             Planner::H264(p) => p.reset(),
             Planner::Hevc(p) => p.reset()?,
+            Planner::Vp9(p) => p.reset(),
         }
         Ok(())
     }
 
+    /// The picture in a packet (VP9's may hold several: `Reader::decode_vp9`).
     fn picture(&mut self, data: &[u8]) -> Result<Option<Plan>, String> {
         Ok(match self {
             Planner::H264(p) => p.picture(data)?.map(|p| Plan::H264(Box::new(p))),
             Planner::Hevc(p) => p.picture(data)?.map(|p| Plan::Hevc(Box::new(p))),
+            Planner::Vp9(_) => None,
         })
     }
 }
@@ -230,9 +240,21 @@ impl Plan {
     }
 }
 
+fn vp9_format(p: &vp9::PicPlan) -> Format {
+    // (Whole 8x8 blocks are decoded.)
+    let (w, h) = (p.h.width, p.h.height);
+    let size = (w.next_multiple_of(8), h.next_multiple_of(8));
+    let ten_bit = p.h.bit_depth > 8;
+    let profiles: &[i32] = if ten_bit { &[vaapi::VP9_PROFILE2] } else { &[vaapi::VP9_PROFILE0] };
+    Format { size, ten_bit, profiles, crop: (0, size.0 - w, 0, size.1 - h) }
+}
+
 /// A decoded picture not shown yet: on the card, or already read into memory.
 struct Ready {
+    id: i32,
     pts: f64,
+    /// Whether it is certain to be shown (an HEVC key frame can still drop it).
+    settled: bool,
     at: Place,
 }
 
@@ -273,6 +295,9 @@ impl Reader {
         }
         let dmx = crate::media::open(path).map_err(|e| e.to_string())?;
         let v = dmx.info().video().ok_or("no video stream")?;
+        if v.alpha {
+            return Err("a video with transparency: Tiephoid's own decoder is used".into());
+        }
         let (stream, plan) = (v.index, Planner::new(v.codec, &v.extradata)?);
         let mut r = Reader {
             dmx,
@@ -336,7 +361,7 @@ impl Reader {
             let earliest = (0..self.ready.len()).min_by(|&a, &b| self.ready[a].pts.total_cmp(&self.ready[b].pts));
             if let Some(i) = earliest {
                 let t = self.ready[i].pts;
-                let final_ = self.queue.iter().all(|p| p.pts > t);
+                let final_ = self.ready[i].settled && self.queue.iter().all(|p| p.pts > t) || self.queue.is_empty();
                 if final_ && (self.ready.len() >= IN_WORK || self.queue.is_empty()) {
                     let r = self.ready.remove(i);
                     let f = match r.at {
@@ -363,6 +388,10 @@ impl Reader {
             None if p.key => *self.start.insert(p.pts),
             None => return Ok(()),
         };
+        if let Planner::Vp9(plan) = &mut self.plan {
+            let steps = plan.packet(&p.data)?;
+            return self.decode_vp9(steps, &p);
+        }
         // Pictures shown before the key frame may need ones from before it,
         // which aren't here. They are followed (later pictures count on their
         // numbers) but not decoded or shown. HEVC says itself which those are.
@@ -376,7 +405,7 @@ impl Reader {
         if leading {
             return Ok(());
         }
-        self.prepare(&pic)?;
+        self.prepare(pic.format(), pic.references())?;
         // (HEVC says before each picture what is still needed, H.264 after it.)
         if let Plan::Hevc(pic) = &pic {
             self.refs.retain(|id, _| pic.refs.iter().any(|r| r.id == *id));
@@ -391,23 +420,58 @@ impl Reader {
         }
         self.latest = k;
         self.refs.insert(pic.id(), k);
-        let shown = match &pic {
-            Plan::H264(pic) => {
-                self.refs.retain(|id, _| pic.keep.contains(id));
-                true
+        self.ready.push(Ready { id: pic.id(), pts: p.pts, settled: matches!(pic, Plan::H264(_)), at: Place::Card(k) });
+        match &pic {
+            Plan::H264(pic) => self.refs.retain(|id, _| pic.keep.contains(id)),
+            Plan::Hevc(pic) => {
+                for (id, shown) in &pic.settled {
+                    if *shown {
+                        self.ready.iter_mut().filter(|r| r.id == *id).for_each(|r| r.settled = true);
+                    } else {
+                        self.ready.retain(|r| r.id != *id);
+                    }
+                }
             }
-            Plan::Hevc(pic) => pic.shown,
-        };
-        if shown {
-            self.ready.push(Ready { pts: p.pts, at: Place::Card(k) });
+        }
+        Ok(())
+    }
+
+    /// A VP9 packet's frames: decoded, shown, or both.
+    fn decode_vp9(&mut self, steps: Vec<vp9::Step>, p: &Packet) -> Result<(), String> {
+        let shown = steps.iter().filter(|s| s.shown()).count().max(1);
+        let mut n = 0;
+        for step in steps {
+            let show = step.shown();
+            let (id, k) = match step {
+                vp9::Step::Show(id) => (id, *self.refs.get(&id).ok_or("VP9: missing frame to show")?),
+                vp9::Step::Decode(pic) => {
+                    let format = vp9_format(&pic);
+                    // (A new size without a key frame predicts from pictures of the old one.)
+                    if pic.h.frame_type == 1 && self.made_for.as_ref() != Some(&format) {
+                        return Err("a VP9 video that changes its size on the way: Tiephoid's own decoder is used".into());
+                    }
+                    self.prepare(format, pic.refs.len())?;
+                    let k = self.free_picture()?;
+                    let s = self.session.as_ref().ok_or("no decoder")?;
+                    vp9_card::submit(s, &pic, k, &|id| self.refs.get(&id).map(|k| s.surface(*k)))?;
+                    self.refs.insert(pic.id, k);
+                    self.refs.retain(|id, _| pic.keep.contains(&Some(*id)));
+                    self.latest = k;
+                    (pic.id, k)
+                }
+            };
+            if show {
+                // (A packet normally shows one frame, at the packet's time.)
+                self.ready.push(Ready { id, pts: p.pts + n as f64 * p.dur.max(0.0) / shown as f64, settled: true, at: Place::Card(k) });
+                n += 1;
+            }
         }
         Ok(())
     }
 
     /// A session for this picture's size and profile: the one there is, or a new one.
-    fn prepare(&mut self, pic: &Plan) -> Result<(), String> {
-        let want = pic.format();
-        let need = pic.references() + SPARE;
+    fn prepare(&mut self, want: Format, references: usize) -> Result<(), String> {
+        let need = references + SPARE;
         if self.made_for.as_ref() == Some(&want) && self.session.as_ref().is_some_and(|s| s.pictures() >= need) {
             return Ok(());
         }

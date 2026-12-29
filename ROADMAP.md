@@ -7,7 +7,7 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 1. **Tidying and speed**: VP9 on several cores, quick code clean-ups.
 2. **The last rare H.264 kinds**: lossless 4:2:0 / 4:2:2, 11 to 14-bit, RGB.
 3. **Tracking, finishing touches**: optional Mask.rot for box/ellipse (path masks and titles already turn).
-4. **Linux**: hardware decoding (H.264 and HEVC are being tested; VP9 and AV1 next).
+4. **Linux**: hardware decoding (H.264, HEVC and VP9 are being tested; AV1 next).
 5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
 6. **A signed Windows download**: not signed yet; applying to SignPath Foundation again once the project has more public history.
 
