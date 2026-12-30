@@ -82,7 +82,7 @@ pub fn panel(ui: &mut Ui, ed: &mut Editor, r: Rect, out: &mut Vec<crate::app::me
         let mut on = ed.finish_kinds[k];
         ui.checkbox(crate::ui::id_n("ar-fin", k), cr, name, &mut on);
         ed.finish_kinds[k] = on;
-        ui.tip(cr, if k == 3 { "Ticked: Finish also clears the markers that only mark a place (editor and foul markers). Chapters always stay." } else { "Ticked kinds are finished: closed ones are cut, open ones (suggestions, kept areas) are cleared. Highlights always stay." });
+        ui.tip(cr, if k == 3 { "Ticked: Finish also clears the markers that only mark a place (editor, foul and retake markers). Chapters always stay." } else { "Ticked kinds are finished: closed ones are cut, open ones (suggestions, kept areas) are cleared. Highlights always stay." });
         fy += rh;
     }
     fy -= rh;

@@ -5885,6 +5885,19 @@ mod tests {
                 app.editor.selected = vec![ids[0]];
                 app.editor.multicam_view = true;
             }
+            // TIEPHOID_SHOT_QUIET=1: quiet times marked (Areas > Quiet times); =retake: lines with Find retakes run.
+            if let Ok(v) = std::env::var("TIEPHOID_SHOT_QUIET") {
+                use crate::app::{captions::Caption, editor::areas::MarkKind, panels::PanelId};
+                for (a, b, cut) in [(0.5, 1.4, true), (4.0, 5.0, true), (7.0, 7.8, false)] {
+                    app.editor.add_area(a, b, MarkKind::Quiet, "", cut);
+                }
+                for (a, b, t) in [(1.5, 2.7, "a bit of preamble"), (2.7, 3.9, "a bit of testing"), (5.0, 6.0, "this looks bad lets"), (6.0, 7.0, "redo that to improve it"), (8.0, 9.5, "what the crap is that")] {
+                    app.editor.captions.push(Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() });
+                }
+                app.editor.areas_tab = 1;
+                app.editor.mark_retakes_and_foul();
+                app.dock.show(if v == "retake" { PanelId::Transcript } else { PanelId::Areas });
+            }
             // TIEPHOID_SHOT_SECTIONS=1: fields divided into sections (Field 1 side
             // by side, Field 3 in three stacked).
             if std::env::var_os("TIEPHOID_SHOT_SECTIONS").is_some() {

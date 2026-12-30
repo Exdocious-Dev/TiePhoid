@@ -827,6 +827,18 @@ impl Editor {
         f
     }
 
+    /// Takes every quiet-time mark away, cutting nothing (Quiet times > Clear
+    /// all). One undo step; returns how many there were.
+    pub fn clear_quiet(&mut self) -> usize {
+        let n = self.quiet_counts().0;
+        if n > 0 {
+            self.areas_edit("Clear quiet times");
+            self.areas.retain(|q| q.kind != MarkKind::Quiet);
+            self.area_drag = None;
+        }
+        n
+    }
+
     /// Adds `add` (closed areas) and cuts them for good at once, closing the
     /// gaps on the tracks that follow cuts (no undo step of its own: the
     /// caller records one first).
@@ -1122,6 +1134,10 @@ mod tests {
         e.areas.push(Area { id: 0, start: 2.0, end: 4.0, remove: true, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
         e.areas.push(Area { id: 0, start: 5.0, end: 5.5, remove: false, kind: MarkKind::Quiet, label: String::new(), edited: false, tr: None });
         e.areas.push(Area { id: 0, start: 6.0, end: 7.0, remove: false, kind: MarkKind::Review, label: String::new(), edited: true, tr: None });
+        assert_eq!(e.clear_quiet(), 2);
+        assert_eq!(e.areas.len(), 1, "Clear all: the other areas stay");
+        e.undo();
+        assert_eq!(e.areas.len(), 3);
         let f = e.confirm_quiet();
         assert_eq!((f.cuts, f.dismissed), (1, 1));
         assert_eq!(e.areas.len(), 1, "only the recommendation is left");

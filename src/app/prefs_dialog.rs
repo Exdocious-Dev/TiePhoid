@@ -1751,7 +1751,7 @@ impl PrefsDialog {
         let lists: [(&str, &str, &str); 4] = [
             ("Foul words", "Found by Foul words, Find retakes and Censor. End a word with * for every word starting so (\"fuck*\" also finds \"fucking\").", "Add a foul word (word* for word starts)"),
             ("Never foul", "Ordinary words that start like a foul one (\"cocktail\"): never counted, even when a foul entry matches.", "Add a word that is never foul"),
-            ("Retake phrases", "A line saying one of these (\"let me try that again\") is flagged by Find retakes, with the line before it.", "Add a phrase"),
+            ("Retake phrases", "Find retakes puts a marker where one of these is said (\"let me try that again\"), also when it runs over several lines.", "Add a phrase"),
             ("Filler words", "Cut by Cut fillers (Transcript > Check): \"um\", \"uh\". End a word with * for every word starting so.", "Add a filler word"),
         ];
         for (k, (title, desc, hint)) in lists.iter().enumerate() {

@@ -118,9 +118,10 @@ pub struct Theme {
     /// Multicam / sync groups: sound and picture.
     pub group_audio: u32,
     pub group_video: u32,
-    /// Ruler markers: editor notes, fouls, chapters.
+    /// Ruler markers: editor notes, fouls, retakes, chapters.
     pub marker_editor: u32,
     pub marker_foul: u32,
+    pub marker_retake: u32,
     pub marker_chapter: u32,
 }
 
@@ -203,6 +204,7 @@ pub static NEON_DARK: Theme = Theme {
     group_video: rgb(200, 120, 255),
     marker_editor: rgb(240, 180, 40),
     marker_foul: rgb(235, 70, 70),
+    marker_retake: rgb(40, 205, 225),
     marker_chapter: rgb(90, 200, 120),
 };
 
@@ -281,6 +283,7 @@ pub static NEON_LIGHT: Theme = Theme {
     group_video: rgb(200, 120, 255),
     marker_editor: rgb(240, 180, 40),
     marker_foul: rgb(235, 70, 70),
+    marker_retake: rgb(40, 205, 225),
     marker_chapter: rgb(90, 200, 120),
 };
 

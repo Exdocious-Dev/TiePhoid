@@ -360,7 +360,7 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
                     (9, &confirm_label, &confirm_tip, false),
                     (4, &foul_label, "Go to the next line with a foul word (they're marked red in the list), to keep the video within YouTube's rules", false),
                     (5, "Censor", "Mask foul words in the lines (\"f***\") and mute them on the CC channels (one undo step)", false),
-                    (6, "Find retakes", "Flag lines said again soon after (the earlier take, to cut) and lines with foul words, as suggestions on the timeline (one undo step)", false),
+                    (6, "Find retakes", "A marker on the timeline where you ask for a retake (\"let's redo that\") and at each foul word, also when a phrase runs over several lines. Nothing is cut. The phrases: Preferences > Captions (one undo step)", false),
                     (8, "Cut fillers", "Cut filler words (\"um\", \"uh\") as areas; silences are left to Quiet times (one undo step; the Areas panel can keep any). Exact with captions from speech; from an .srt they're suggestions to look at. The word list: Preferences > Captions", false),
                 ],
             ),
@@ -408,15 +408,8 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         }
         Some(4) => {
             // The next line with a foul word after the selected one (round again at the end).
-            // Foul markers on the timeline at each line with one (one undo step, never twice).
-            let starts: Vec<f64> = foul.iter().map(|i| ed.captions[*i].start).collect();
-            let half = 0.5 / ed.fps.max(1.0);
-            if starts.iter().any(|t| !ed.markers.iter().any(|m| m.kind == super::editor::MarkerKind::Foul && (m.t - t).abs() <= half)) {
-                ed.record_edit("Foul markers");
-                for t in starts {
-                    ed.push_marker(t, "Foul word", super::editor::MarkerKind::Foul);
-                }
-            }
+            // Foul markers on the timeline at each one (one undo step, never twice).
+            ed.mark_foul();
             let after = tv.selected.map_or(-1, |i| i as i64);
             match foul.iter().find(|i| **i as i64 > after).or(foul.first()) {
                 Some(&i) => {
@@ -446,8 +439,8 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
         Some(5) => out.push(Action::Notify(ed.censor())),
         Some(8) => out.push(Action::CutFillers),
         Some(6) => {
-            let (r, f) = ed.flag_retakes_and_foul();
-            out.push(Action::Notify(if r + f == 0 { "No new retakes or foul words found in the captions".into() } else { format!("Flagged {r} retake(s) and {f} line(s) with foul words (blue suggestions on the timeline; Areas panel lists them)") }));
+            let (r, f) = ed.mark_retakes_and_foul();
+            out.push(Action::Notify(if r + f == 0 { "No new retakes or foul words found in the captions".into() } else { format!("Marked {r} retake(s) and {f} foul word(s) on the timeline; nothing is cut. Ctrl+Z takes the markers back") }));
         }
         _ => {}
     }
@@ -613,6 +606,10 @@ fn transcript_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect
             ui.c.fill_rect(Rect::new(rr.x, rr.y + s, 3 * s, rr.h - 2 * s), th.mark_area);
         } else if unsure.contains(&i) {
             ui.c.fill_rect(Rect::new(rr.x, rr.y + s, 3 * s, rr.h - 2 * s), th.mark_quiet);
+        }
+        // A retake asked for in it (its marker's colour, at the right).
+        if ed.markers.iter().any(|m| m.kind == super::editor::MarkerKind::Retake && m.t > c.start - 0.02 && m.t < c.end) {
+            ui.c.fill_rect(Rect::new(rr.right() - 3 * s, rr.y + s, 3 * s, rr.h - 2 * s), th.marker_retake);
         }
         ui.c.hline(rr.x, rr.right(), rr.bottom() - 1, 1, th.border);
         // Top row: time, length, buttons.
@@ -1052,10 +1049,38 @@ fn quiet_tab(ui: &mut Ui, ed: &mut Editor, tv: &mut TranscriptView, r: Rect, out
         y += rh + 6 * s;
     }
     y += 6 * s;
-    // What these settings find, on a made-up example.
-    y += super::quiet::draw_example(ui, Rect::new(r.x, y, r.w, 0), &ed.quiet.settings) + 6 * s;
+    // Under the list, always in view: Clear all (left) and Confirm all (right).
+    let foot = Rect::new(r.x, r.bottom() - rh, r.w, rh);
+    // What these settings find, on a made-up example (left out where the list would have no room).
+    if foot.y - y > 110 * s + 4 * rh {
+        y += super::quiet::draw_example(ui, Rect::new(r.x, y, r.w, 0), &ed.quiet.settings) + 6 * s;
+    }
     // The quiet stretches.
-    let list = Rect::new(r.x, y, r.w, (r.bottom() - y).max(rh * 2));
+    let list = Rect::new(r.x, y, r.w, (foot.y - 6 * s - y).max(0));
+    let (n_marks, n_cut, _) = ed.quiet_counts();
+    let cl = "Clear all";
+    let cr = Rect::new(foot.x, foot.y, ui.measure(cl) + 20 * s, rh);
+    let ok = "Confirm all";
+    let ow = ui.measure(ok) + 24 * s;
+    let or = Rect::new(foot.right() - ow, foot.y, ow, rh);
+    if n_marks == 0 || busy {
+        for (b, t) in [(cr, cl), (or, ok)] {
+            ui.c.fill_round_rect(b, 4 * s, with_alpha(th.button, 110));
+            ui.text_center(b, t, th.text_faint);
+        }
+    } else {
+        ui.tip(cr, "Remove every quiet-time mark; the video stays as it is. Other areas stay. One undo step.");
+        if ui.button(id("tq-clear"), cr, cl) {
+            let n = ed.clear_quiet();
+            out.push(Action::Notify(format!("Cleared {n} quiet time(s); nothing was cut. Ctrl+Z brings them back")));
+        }
+        ui.tip(or, &format!("Cut the {n_cut} quiet time(s) set to Cut out of the video and close the gaps; those set to Keep stay in and lose their mark. Other areas stay. One undo step."));
+        if ui.accent_button(id("tq-confirm"), or, ok) {
+            let f = ed.confirm_quiet();
+            let kept = if f.dismissed > 0 { format!("; {} kept", f.dismissed) } else { String::new() };
+            out.push(Action::Notify(format!("Cut {} quiet time(s), {} shorter{kept}. Ctrl+Z to undo", f.cuts, super::quiet::fmt_secs(f.secs))));
+        }
+    }
     ui.c.fill_rect(list, th.panel_alt);
     let idx: Vec<usize> = ed.areas.iter().enumerate().filter(|(_, a)| a.kind == MarkKind::Quiet).map(|(i, _)| i).collect();
     if idx.is_empty() {

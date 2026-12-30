@@ -848,7 +848,7 @@ pub fn draw_marker_menu(ui: &mut Ui, ed: &mut Editor) {
         ed.marker_menu = None;
         return;
     };
-    let kinds = [MarkerKind::Editor, MarkerKind::Chapter, MarkerKind::Foul];
+    let kinds = [MarkerKind::Editor, MarkerKind::Chapter, MarkerKind::Foul, MarkerKind::Retake];
     let mut items: Vec<(String, bool)> = vec![("Rename...".into(), true), (String::new(), false)];
     for k in kinds {
         let here = k == m.kind;
@@ -862,8 +862,8 @@ pub fn draw_marker_menu(ui: &mut Ui, ed: &mut Editor) {
     }
     match picked {
         Some(0) => ed.name_marker(i, ax, ay),
-        Some(k @ 2..=4) => ed.set_marker_kind(i, kinds[k - 2]),
-        Some(6) => {
+        Some(k @ 2..=5) => ed.set_marker_kind(i, kinds[k - 2]),
+        Some(7) => {
             ed.remove_marker(i);
         }
         _ => {}

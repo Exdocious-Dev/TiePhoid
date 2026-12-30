@@ -13,6 +13,8 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Added:** Apple Lossless (ALAC) sound in M4A, MOV, MP4, MKV and CAF files, and uncompressed CAF files, by Tiephoid's own decoder: every sample exact, on Linux too.
 - **Added:** FLAC sound inside MKV and MP4 videos is read by Tiephoid itself, so it plays on Linux too.
 - **Added:** MPEG-2 and MPEG-1 videos by Tiephoid's own decoder, interlaced ones and 4:2:2 too: `.mpg`, `.vob` (discs that aren't copy-protected), `.m2v`, `.mod` camcorder files, HDV and XDCAM in `.ts`, `.m2ts`, MOV, MP4 and MKV. Wide pictures stored narrow are shown at their right width.
+- **Changed:** Find retakes puts a marker on the words themselves ("let's redo that", and each foul word) instead of areas over whole lines, finds a phrase that runs over several lines, and no longer takes lines that only sound alike for retakes. More retake phrases are known from the start.
+- **Added:** Areas > Quiet times has Clear all and Confirm all under its list, for the quiet times only.
 - **Added:** AVI files: Motion JPEG video with uncompressed, MP3, AC-3 or AAC sound. Cut-off or damaged files open as far as they go.
 - **Added:** uncompressed sound in MOV, MP4 and MKV is read by Tiephoid itself, so it plays on Linux too.
 - **Fixed:** AAC sound in some MOV files (saved by QuickTime and other programs) wasn't read, and such a video couldn't be exported.

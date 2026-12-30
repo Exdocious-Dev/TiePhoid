@@ -374,39 +374,47 @@ pub fn from_vtt(text: &str) -> Vec<Caption> {
 }
 
 impl Editor {
-    /// Flags retakes (the earlier take, as a suggested cut to look at) and
-    /// lines with foul words (to look at) from the captions, as open areas.
-    /// Lines already flagged the same way are skipped. One undo step;
-    /// returns (retakes, foul lines) flagged.
-    pub fn flag_retakes_and_foul(&mut self) -> (usize, usize) {
-        use super::editor::areas::{Area, MarkKind};
-        let retakes = find_retakes(&self.captions);
-        let phrase_lines = retake_phrase_lines(&self.captions, &word_lists().retake);
-        let foul: Vec<usize> = (0..self.captions.len()).filter(|&i| self.captions[i].text.split_whitespace().any(is_foul)).collect();
-        let mut add: Vec<Area> = Vec::new();
-        let fps = self.fps;
-        for (i, j) in &retakes {
-            let c = &self.captions[*i];
-            add.push(Area { id: 0, start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: format!("Retake (said again at {})", super::editor::timecode(self.captions[*j].start, fps)), edited: true, tr: None });
+    /// Markers where a retake is asked for ("let's redo that") and at each
+    /// foul word, on the word itself. Only places to look at: nothing is
+    /// marked to cut. One undo step; returns the new (retakes, foul words).
+    pub fn mark_retakes_and_foul(&mut self) -> (usize, usize) {
+        self.mark_words(true)
+    }
+
+    /// The same for foul words only.
+    pub fn mark_foul(&mut self) -> usize {
+        self.mark_words(false).1
+    }
+
+    fn mark_words(&mut self, retakes: bool) -> (usize, usize) {
+        use super::editor::{areas::MarkKind, MarkerKind};
+        let lists = word_lists();
+        let spoken = spoken_words(&self.captions, &self.words);
+        let mut add: Vec<(f64, String, MarkerKind)> = Vec::new();
+        for of_one in &spoken {
+            if retakes {
+                add.extend(find_phrases(of_one, &lists.retake, &lists.filler).into_iter().map(|(a, b)| {
+                    let said: Vec<&str> = of_one[a..=b].iter().map(|w| w.text.as_str()).collect();
+                    (of_one[a].start, format!("Retake: {}", said.join(" ")), MarkerKind::Retake)
+                }));
+            }
+            add.extend(of_one.iter().filter(|w| is_foul_in(&lists, &w.text)).map(|w| (w.start, "Foul word".to_string(), MarkerKind::Foul)));
         }
-        // The "let me try that again" line itself goes too.
-        for i in &phrase_lines {
-            let c = &self.captions[*i];
-            add.push(Area { id: 0, start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: "Retake (asked for again)".into(), edited: true, tr: None });
+        // Not twice (a line retimed a little keeps its marker).
+        add.retain(|(t, _, k)| !self.markers.iter().any(|m| m.kind == *k && (m.t - t).abs() < 0.2));
+        // The areas earlier versions made of whole lines, still open: markers take their place.
+        let old = |q: &super::editor::areas::Area| retakes && !q.remove && q.kind == MarkKind::Review && (q.label.starts_with("Retake (said again at ") || q.label == "Retake (asked for again)" || q.label == "Foul word");
+        if add.is_empty() && !self.areas.iter().any(old) {
+            return (0, 0);
         }
-        for i in &foul {
-            let c = &self.captions[*i];
-            add.push(Area { id: 0, start: c.start, end: c.end, remove: false, kind: MarkKind::Review, label: "Foul word".into(), edited: true, tr: None });
+        self.record_edit("Mark retakes and foul words");
+        self.areas.retain(|q| !old(q));
+        let count = |e: &Self, k: MarkerKind| e.markers.iter().filter(|m| m.kind == k).count();
+        let before = (count(self, MarkerKind::Retake), count(self, MarkerKind::Foul));
+        for (t, name, kind) in add {
+            self.push_marker(t, &name, kind);
         }
-        // Not twice.
-        add.retain(|q| !self.areas.iter().any(|o| (o.start - q.start).abs() < 1e-3 && (o.end - q.end).abs() < 1e-3 && o.label == q.label));
-        let (n_retake, n_foul) = (add.iter().filter(|q| q.label.starts_with("Retake")).count(), add.iter().filter(|q| q.label == "Foul word").count());
-        if !add.is_empty() {
-            self.areas_edit("Flag retakes and foul words");
-            self.areas.extend(add);
-            self.areas.sort_by(|a, b| a.start.total_cmp(&b.start));
-        }
-        (n_retake, n_foul)
+        (count(self, MarkerKind::Retake) - before.0, count(self, MarkerKind::Foul) - before.1)
     }
 
     /// Cut fillers: filler words ("um") become cut areas (one undo step);
@@ -1238,65 +1246,99 @@ pub const FOUL_STEMS: &[&str] = &[
 ];
 pub const FOUL_EXACT: &[&str] = &["dick", "dicks", "ass", "arse", "piss", "pissed", "damn", "goddamn", "crap", "tit", "tits", "fokol"];
 
-/// True for a foul word (any case, punctuation around it ignored).
-/// Words of a caption, lower case, letters and digits only.
-fn plain_words(text: &str) -> Vec<String> {
-    text.split_whitespace().map(|w| w.chars().filter(|c| c.is_alphanumeric() || *c == '\'').collect::<String>().to_lowercase()).filter(|w| !w.is_empty()).collect()
+/// A word as compared: lower case, letters and digits only ("Let's," = "lets").
+fn plain_word(w: &str) -> String {
+    w.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase()
 }
 
-/// Retakes: lines said again soon after (the next line or the one after,
-/// within 8 s) - the same first three words, or most of the words. Returns
-/// (index of the earlier take, index of the line that says it again).
-pub fn find_retakes(caps: &[Caption]) -> Vec<(usize, usize)> {
-    find_retakes_with(caps, &word_lists().retake)
+/// One spoken word on the timeline.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Spoken {
+    pub start: f64,
+    pub end: f64,
+    /// As written in its line.
+    pub text: String,
 }
 
-/// Lines with a retake phrase ("let me try that again") in them.
-pub fn retake_phrase_lines(caps: &[Caption], phrases: &[String]) -> Vec<usize> {
-    let ph: Vec<String> = phrases.iter().map(|p| plain_words(p).join(" ")).filter(|p| !p.is_empty()).collect();
-    (0..caps.len())
-        .filter(|&i| {
-            let line = format!(" {} ", plain_words(&caps[i].text).join(" "));
-            ph.iter().any(|p| line.contains(&format!(" {p} ")))
-        })
-        .collect()
-}
-
-/// `find_retakes` with these retake phrases: a line with one counts as a
-/// retake of the line before it.
-pub fn find_retakes_with(caps: &[Caption], phrases: &[String]) -> Vec<(usize, usize)> {
-    let mut out = similar_retakes(caps);
-    for i in retake_phrase_lines(caps, phrases) {
-        if i > 0 && !out.iter().any(|(a, _)| *a == i - 1) {
-            out.push((i - 1, i));
-        }
-    }
-    out.sort();
-    out
-}
-
-fn similar_retakes(caps: &[Caption]) -> Vec<(usize, usize)> {
-    let mut out = Vec::new();
-    for i in 0..caps.len() {
-        let a = plain_words(&caps[i].text);
-        if a.len() < 3 {
-            continue;
-        }
-        for j in i + 1..(i + 3).min(caps.len()) {
-            if caps[j].start - caps[i].end > 8.0 {
-                break;
-            }
-            let b = plain_words(&caps[j].text);
-            if b.len() < 3 {
+/// Every word of the captions in the order spoken, a list for each speaker:
+/// what is said runs on from line to line, so a phrase is found wherever its
+/// lines break. The words are the lines' own (put right by hand or not), at
+/// the time the recogniser heard them (`heard`), else shared out over the line.
+pub fn spoken_words(caps: &[Caption], heard: &[crate::media::speech::Word]) -> Vec<Vec<Spoken>> {
+    let mut out: Vec<((u32, String), Vec<Spoken>)> = Vec::new();
+    let mut order: Vec<&Caption> = caps.iter().collect();
+    order.sort_by(|a, b| a.start.total_cmp(&b.start));
+    let mut times: Vec<(f64, f64, String)> = heard.iter().map(|w| (w.start, w.end, plain_word(&w.text))).collect();
+    times.sort_by(|a, b| a.0.total_cmp(&b.0));
+    for c in order {
+        // (A name in front of the text isn't spoken.)
+        let text = if c.who.is_empty() { None } else { c.text.strip_prefix(c.who.as_str()).and_then(|r| r.strip_prefix(':')) }.unwrap_or(&c.text);
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let total = words.iter().map(|w| w.chars().count() + 1).sum::<usize>().max(1) as f64;
+        let from = times.partition_point(|w| w.0 < c.start - 0.25);
+        let to = times.partition_point(|w| w.0 < c.end + 0.05).max(from);
+        let mut near = &times[from..to];
+        let key = (c.heard, speaker_key(&c.who).to_lowercase());
+        let k = out.iter().position(|o| o.0 == key).unwrap_or_else(|| {
+            out.push((key, Vec::new()));
+            out.len() - 1
+        });
+        let mut at = 0usize;
+        for w in words {
+            let share = |n: usize| c.start + (c.end - c.start) * n as f64 / total;
+            let n = w.chars().count() + 1;
+            let (mut a, mut b) = (share(at), share(at + n));
+            at += n;
+            let plain = plain_word(w);
+            if plain.is_empty() {
                 continue;
             }
-            let same_start = a[..3] == b[..3];
-            let common = a.iter().filter(|w| b.contains(w)).count();
-            let mostly = a.len() >= 4 && common * 10 >= a.len() * 7;
-            if same_start || mostly {
-                out.push((i, j));
-                break;
+            // The same word among the next few heard there.
+            if let Some(i) = near.iter().take(6).position(|h| h.2 == plain) {
+                (a, b) = (near[i].0, near[i].1);
+                near = &near[i + 1..];
             }
+            out[k].1.push(Spoken { start: a, end: b, text: w.to_string() });
+        }
+    }
+    out.into_iter().map(|o| o.1).collect()
+}
+
+/// The longest pause inside a phrase dragged out ("let's... redo... that").
+const PHRASE_PAUSE: f64 = 5.0;
+
+/// Where `phrases` are said in one speaker's words: (first word, last word).
+/// Fillers and a word said twice in between don't matter; the longest phrase
+/// that fits is taken, and none is found inside another.
+pub fn find_phrases(words: &[Spoken], phrases: &[String], fillers: &[String]) -> Vec<(usize, usize)> {
+    let phrases: Vec<Vec<String>> = phrases.iter().map(|p| p.split_whitespace().map(plain_word).filter(|w| !w.is_empty()).collect::<Vec<_>>()).filter(|p| !p.is_empty()).collect();
+    let plain: Vec<String> = words.iter().map(|w| plain_word(&w.text)).collect();
+    let fits = |i: usize, p: &[String]| -> Option<usize> {
+        let (mut last, mut k) = (i, 0);
+        for j in i..words.len() {
+            if j > i && words[j].start - words[j - 1].end > PHRASE_PAUSE {
+                return None;
+            }
+            if plain[j] == p[k] {
+                (last, k) = (j, k + 1);
+                if k == p.len() {
+                    return Some(last);
+                }
+            } else if k == 0 || !(plain[j] == plain[last] || matches_entry(fillers, &plain[j])) {
+                return None;
+            }
+        }
+        None
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        match phrases.iter().filter_map(|p| fits(i, p)).max() {
+            Some(last) => {
+                out.push((i, last));
+                i = last + 1;
+            }
+            None => i += 1,
         }
     }
     out
@@ -1305,9 +1347,15 @@ fn similar_retakes(caps: &[Caption]) -> Vec<(usize, usize)> {
 /// Ordinary words that start like a foul one.
 pub const FINE_STEMS: &[&str] = &["cocktail", "cockpit", "peacock", "shitake", "dokter", "kakao", "moerkoffie", "titan", "title", "assess", "asset", "assist", "assum", "assign", "assoc", "assur", "assembl", "fokus"];
 
-/// Phrases that mean "that take was wrong, again": the line with one and the
-/// line before it are flagged as a retake.
-pub const RETAKE_PHRASES: &[&str] = &["let me try that again", "let me redo that", "let me do that again", "let me start over", "let me say that again", "take two", "one more time", "scratch that", "start again", "from the top"];
+/// Phrases that mean "that take was wrong, again": Find retakes puts a marker
+/// where one is said.
+pub const RETAKE_PHRASES: &[&str] = &[
+    "let me try that again", "let me redo that", "let me do that again", "let me start over", "let me say that again", "take two", "one more time", "scratch that", "start again", "from the top",
+    "let me redo", "let's redo", "let's try that again", "let's do that again", "let's say that again", "let's start over", "let's go again",
+];
+
+/// Those added in 1.0.3: a list saved by an earlier version gets them once.
+pub const RETAKE_PHRASES_NEW: &[&str] = &["let me redo", "let's redo", "let's try that again", "let's do that again", "let's say that again", "let's start over", "let's go again"];
 
 /// The word lists in use (Preferences > Captions & Words). Entries are lower
 /// case; one ending in `*` matches every word starting with the rest.
@@ -1372,6 +1420,7 @@ pub fn is_filler_in(lists: &WordLists, word: &str) -> bool {
     !w.is_empty() && matches_entry(&lists.filler, &w)
 }
 
+/// True for a foul word (any case, punctuation around it ignored).
 pub fn is_foul(word: &str) -> bool {
     match WORDS.read() {
         Ok(g) => match &*g {
@@ -2168,11 +2217,6 @@ mod tests {
         assert!(is_foul_in(&l, "fricking"), "a * entry matches word starts");
         assert!(!is_foul_in(&l, "damn"), "removed");
         assert!(!is_foul_in(&l, "shitty") && is_foul_in(&l, "shit"), "never foul wins");
-        let cap = |t: f64, s: &str| Caption { start: t, end: t + 1.5, text: s.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() };
-        let caps = vec![cap(0.0, "So the plan for today is"), cap(2.0, "Sorry, let me try that again."), cap(4.0, "Today we build a house")];
-        assert_eq!(find_retakes_with(&caps, &d.retake), vec![(0, 1)], "the line before the phrase is the retake");
-        assert_eq!(retake_phrase_lines(&caps, &d.retake), vec![1]);
-        assert!(find_retakes_with(&caps, &[]).is_empty(), "no phrases, no retake here");
         assert_eq!(word_entry("  Let me,  REDO "), "let me redo");
     }
 
@@ -2597,25 +2641,47 @@ mod tests {
         assert!(!ed.areas[0].remove);
     }
 
+    /// Retake phrases run over lines (two, three), through fillers and
+    /// pauses, one speaker at a time; similar lines alone are no retake.
     #[test]
-    fn retakes_and_foul_words_become_flags_once() {
+    fn retakes_and_foul_words_become_markers_on_the_word() {
         use super::Caption;
-        let cap = |a: f64, b: f64, t: &str| Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: String::new() };
+        use crate::app::editor::MarkerKind;
+        use crate::media::speech::Word;
+        let said = |who: &str, a: f64, b: f64, t: &str| Caption { start: a, end: b, text: t.into(), top: false, color: 0, check: false, confirmed: false, heard: 0, chan: 0, who: who.into() };
+        let cap = |a: f64, b: f64, t: &str| said("", a, b, t);
+        let marks = |caps: Vec<Caption>, words: Vec<Word>| {
+            let mut ed = super::Editor::default();
+            (ed.captions, ed.words) = (caps, std::sync::Arc::new(words));
+            ed.mark_retakes_and_foul();
+            ed.markers.iter().filter(|m| m.kind == MarkerKind::Retake).map(|m| ((m.t * 100.0).round() / 100.0, m.name.clone())).collect::<Vec<_>>()
+        };
+        // Over two lines, at the time the word was heard.
+        let w = |a: f64, t: &str| Word { start: a, end: a + 0.2, text: t.into(), doubt: false };
+        let two = vec![cap(0.0, 2.0, "this looks bad lets"), cap(2.0, 4.0, "redo that to improve it")];
+        assert_eq!(marks(two.clone(), vec![w(0.1, "this"), w(0.5, "looks"), w(0.9, "bad"), w(1.6, "Let's"), w(2.2, "redo")]), [(1.6, "Retake: lets redo".to_string())]);
+        assert_eq!(marks(two, Vec::new()).len(), 1, "without word times too");
+        // Over three, dragged out, with an "um" and a word said twice.
+        let three = vec![cap(0.0, 1.0, "Let\u{2019}s..."), cap(3.0, 4.0, "um, let's"), cap(6.0, 6.5, "re-do"), cap(7.0, 7.5, "that.")];
+        assert_eq!(marks(three, Vec::new()), [(0.0, "Retake: Let\u{2019}s... um, let's re-do".to_string())]);
+        assert!(marks(vec![cap(0.0, 1.0, "lets"), cap(20.0, 21.0, "redo that")], Vec::new()).is_empty(), "too far apart");
+        // Somebody else's line in between doesn't break it; two people don't make one phrase.
+        assert_eq!(marks(vec![said("Sam", 0.0, 1.0, "Sam: let me"), said("Alex", 0.8, 1.4, "Alex: yes"), said("Sam", 1.5, 2.5, "Sam: try that again")], Vec::new()).len(), 1);
+        assert!(marks(vec![said("Sam", 0.0, 1.0, "lets"), said("Alex", 1.0, 2.0, "redo that")], Vec::new()).is_empty());
+        // Said in much the same words: not a retake.
+        assert!(marks(vec![cap(0.0, 2.0, "a bit of preamble"), cap(2.0, 4.0, "a bit of testing")], Vec::new()).is_empty());
+
+        // Foul words: a marker each; the areas of earlier versions go; once; one undo step.
         let mut ed = super::Editor::default();
-        ed.captions = vec![
-            cap(0.0, 2.0, "So today we are going"),
-            cap(2.5, 4.5, "So today we are going to build a shed"),
-            cap(6.0, 8.0, "That went really well"),
-            cap(9.0, 11.0, "what the fuck was that"),
-            cap(30.0, 32.0, "So today we are going outside"),
-        ];
-        assert_eq!(super::find_retakes(&ed.captions), vec![(0, 1)], "far-off lines don't count");
-        assert_eq!(ed.flag_retakes_and_foul(), (1, 1));
-        assert_eq!(ed.areas.len(), 2);
-        assert!(ed.areas.iter().all(|q| !q.remove), "only suggestions: nothing is cut by itself");
-        assert_eq!(ed.flag_retakes_and_foul(), (0, 0), "not flagged twice");
+        ed.captions = vec![cap(9.0, 11.0, "what the fuck was that shit"), cap(12.0, 13.0, "one more time")];
+        let area = |label: &str| crate::app::editor::areas::Area { id: 0, start: 9.0, end: 11.0, remove: false, kind: crate::app::editor::areas::MarkKind::Review, label: label.into(), edited: true, tr: None };
+        ed.areas = vec![area("Foul word"), area("Look at this")];
+        assert_eq!(ed.mark_retakes_and_foul(), (1, 2));
+        assert_eq!(ed.areas.len(), 1, "your own area stays");
+        assert!(ed.markers.iter().all(|m| m.t > 9.3), "on the words, not at the line's start: {:?}", ed.markers);
+        assert_eq!(ed.mark_retakes_and_foul(), (0, 0), "not twice");
         ed.undo();
-        assert!(ed.areas.is_empty(), "one undo step");
+        assert!(ed.markers.is_empty() && ed.areas.len() == 2, "one undo step");
     }
 
     #[test]

@@ -891,6 +891,8 @@ impl Prefs {
                 || (layout == 3 && !CHANGED_IN_LAYOUT_4.contains(&id) && !CHANGED_IN_LAYOUT_5.contains(&id) && !CHANGED_IN_LAYOUT_6.contains(&id))
                 || (layout < 3 && !(id.starts_with("tool_") || CHANGED_IN_LAYOUT_3.contains(&id)))
         };
+        // A phrase list saved before set 2 (1.0.3) gets the phrases that are new since, once.
+        let old_words = !text.lines().filter_map(|l| l.split_once('=')).any(|(k, _)| k.trim() == "words.set");
         let b = |v: &str| matches!(v, "true" | "on" | "yes" | "1");
         for line in text.lines() {
             let line = line.trim();
@@ -993,7 +995,13 @@ impl Prefs {
                 "timeline.show_socials" => p.shot_timeline = b(v),
                 "words.foul" => p.foul_words = word_list(v),
                 "words.fine" => p.fine_words = word_list(v),
-                "words.retake" => p.retake_phrases = word_list(v),
+                "words.retake" => {
+                    p.retake_phrases = word_list(v);
+                    if old_words && !p.retake_phrases.is_empty() {
+                        let new: Vec<String> = super::captions::RETAKE_PHRASES_NEW.iter().filter(|w| !p.retake_phrases.iter().any(|o| o == *w)).map(|w| w.to_string()).collect();
+                        p.retake_phrases.extend(new);
+                    }
+                }
                 "words.filler" => p.filler_words = word_list(v),
                 // (Cut fillers no longer cuts pauses: an old setting is ignored.)
                 "words.pause" => {}
@@ -1136,6 +1144,7 @@ impl Prefs {
         kv("words.foul", self.foul_words.join(", "));
         kv("words.fine", self.fine_words.join(", "));
         kv("words.retake", self.retake_phrases.join(", "));
+        kv("words.set", "2".into());
         kv("words.filler", self.filler_words.join(", "));
         for p in &self.voice_people {
             kv("voice.person", format!("{}|{}|{}", p.id, p.name, p.language));
@@ -1274,6 +1283,10 @@ mod tests {
         let back = Prefs::from_text(&p.to_text());
         assert_eq!(back, p);
         assert!(back.fine_words.is_empty(), "an emptied list stays empty");
+        // A phrase list from before: the new phrases once, yours kept.
+        let old = Prefs::from_text("words.retake = take two, my own");
+        assert!(old.retake_phrases.starts_with(&["take two".into(), "my own".into()]) && old.retake_phrases.contains(&"let's redo".to_string()));
+        assert_eq!(Prefs::from_text("words.set = 2\nwords.retake = my own").retake_phrases, ["my own"]);
         // An older settings file (no lists): the built-in ones.
         assert_eq!(Prefs::from_text("general.status_bar = true").foul_words, Prefs::default().foul_words);
     }

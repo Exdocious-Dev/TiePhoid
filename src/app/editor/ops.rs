@@ -35,13 +35,15 @@ pub struct Marker {
     pub kind: MarkerKind,
 }
 
-/// Editor and foul markers only mark a place for now (Finish can clear
+/// Editor, foul and retake markers only mark a place for now (Finish can clear
 /// them); chapters stay and become the video's YouTube chapters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MarkerKind {
     #[default]
     Editor,
     Foul,
+    /// A retake was asked for here (Find retakes).
+    Retake,
     Chapter,
 }
 
@@ -50,6 +52,7 @@ impl MarkerKind {
         match self {
             MarkerKind::Editor => "Marker",
             MarkerKind::Foul => "Foul",
+            MarkerKind::Retake => "Retake",
             MarkerKind::Chapter => "Chapter",
         }
     }
@@ -57,12 +60,14 @@ impl MarkerKind {
         match self {
             MarkerKind::Editor => "editor",
             MarkerKind::Foul => "foul",
+            MarkerKind::Retake => "retake",
             MarkerKind::Chapter => "chapter",
         }
     }
     pub fn from_id(s: &str) -> MarkerKind {
         match s {
             "foul" => MarkerKind::Foul,
+            "retake" => MarkerKind::Retake,
             "chapter" => MarkerKind::Chapter,
             _ => MarkerKind::Editor,
         }
@@ -72,7 +77,8 @@ impl MarkerKind {
         match self {
             MarkerKind::Editor => MarkerKind::Chapter,
             MarkerKind::Chapter => MarkerKind::Foul,
-            MarkerKind::Foul => MarkerKind::Editor,
+            MarkerKind::Foul => MarkerKind::Retake,
+            MarkerKind::Retake => MarkerKind::Editor,
         }
     }
     /// Its colour on the ruler.
@@ -80,6 +86,7 @@ impl MarkerKind {
         match self {
             MarkerKind::Editor => crate::ui::theme::current().marker_editor,
             MarkerKind::Foul => crate::ui::theme::current().marker_foul,
+            MarkerKind::Retake => crate::ui::theme::current().marker_retake,
             MarkerKind::Chapter => crate::ui::theme::current().marker_chapter,
         }
     }
