@@ -66,6 +66,8 @@ pub mod whisper;
 #[cfg(windows)]
 pub mod whisper_gpu;
 pub mod video;
+pub mod vp8;
+pub mod vp8_tables;
 pub mod vp9;
 pub mod vp9_source;
 pub mod vp9_tables;

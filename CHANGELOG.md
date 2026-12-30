@@ -8,6 +8,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 ## [1.0.3]
 
 - **Added:** Motion JPEG videos (older cameras, some webcams and capture cards), interlaced ones too, by Tiephoid's own decoder.
+- **Added:** VP8 videos (older WebM files and recorded video calls), transparent ones too, by Tiephoid's own decoder, so they open on every PC and on Linux.
 - **Added:** AVI files: Motion JPEG video with uncompressed, MP3, AC-3 or AAC sound. Cut-off or damaged files open as far as they go.
 - **Added:** uncompressed sound in MOV, MP4 and MKV is read by Tiephoid itself, so it plays on Linux too.
 - **Fixed:** exports and proxies of videos that are full range or in the older SD colours had slightly wrong colours and contrast. Proxies made before keep them until made again.

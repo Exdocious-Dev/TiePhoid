@@ -197,6 +197,7 @@ pub fn import_note(info: &crate::media::MediaInfo, hw_decode: bool) -> Option<St
         Codec::Hevc => ("HEVC", "HEVC decoder"),
         Codec::Av1 => ("AV1", "AV1 decoder"),
         Codec::Vp9 => ("VP9", ""),
+        Codec::Vp8 => ("VP8", ""),
         Codec::ProRes => ("ProRes", ""),
         _ => return None,
     };

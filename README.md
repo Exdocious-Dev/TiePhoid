@@ -63,7 +63,7 @@ on if the graphics card's decoder stops, and AV1 fixes.
 |---|---|
 | **One file, ready to run** | Download `tiephoid.exe` and open it — from a folder or a flash drive. Optional install if you want Start menu and `.tieproj` double-click. |
 | **Nothing locked in** | Projects are plain `.tieproj` files. Never encrypted. Your media stays yours. Open source (GPL-3.0). |
-| **Reads what you shoot** | H.264 (incl. 10-bit and 4:2:2), HEVC, AV1, VP9, MKV/MP4/MOV, camcorder `.ts` / `.mts`, and common sound — decoded by Tiephoid itself, checked against official test streams. |
+| **Reads what you shoot** | H.264 (incl. 10-bit and 4:2:2), HEVC, AV1, VP9, VP8, MKV/MP4/MOV, camcorder `.ts` / `.mts`, and common sound — decoded by Tiephoid itself, checked against official test streams. |
 | **Built for series work** | **Offices** keep episodes, media, sounds, backups and exports together. Shared drives: saves that merge instead of overwrite, who’s on which episode, work orders and notes. |
 | **Quick to a tight cut** | The common tools on the timeline bar with left-hand keys, Quiet times to find the silences, cut areas, speed ramps, and Finish when the cut list is ready. |
 | **Made for shorts too** | Subject tracking with Zoom / vertical 9:16 follow, reframe, compound clips, platform export presets, and a post document with the words for YouTube, TikTok, Instagram and Facebook ready to paste. |
@@ -173,6 +173,7 @@ Every format below is read by Tiephoid’s own code from the published specifica
 | Video | **HEVC / H.265** | Main, Main 10, every range extension (up to 16-bit, 4:2:2 / 4:4:4) |
 | Video | **H.264** | High 10, High 4:2:2, High 4:4:4, interlaced 1080i (field + MBAFF) |
 | Video | **VP9** | Profiles 0–3; transparent WebM |
+| Video | **VP8** | Older WebM; transparent WebM |
 | Video | **Motion JPEG** | Older cameras and webcams; interlaced; 4:2:0 / 4:2:2 / 4:4:4 |
 | Container | **MKV / WebM, MP4 / MOV** | Including fragmented MP4 (phones, OBS) |
 | Container | **AVI** | Motion JPEG video |

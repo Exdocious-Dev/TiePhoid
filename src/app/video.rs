@@ -373,12 +373,12 @@ impl Drop for Player {
 }
 
 /// Streams with frame-exact playback: H.264, AV1 and VP9 (the graphics card's
-/// decoder when there is one, else Tiephoid's own), Motion JPEG (a proxy,
+/// decoder when there is one, else Tiephoid's own), VP8, Motion JPEG (a proxy,
 /// every picture a key frame too, needs none).
 fn has_player(idx: &KeyIndex) -> bool {
     match idx.codec {
         Codec::Mjpeg => !media::tiepx::is_proxy(&idx.path),
-        c => matches!(c, Codec::H264 | Codec::Av1 | Codec::Vp9),
+        c => matches!(c, Codec::H264 | Codec::Av1 | Codec::Vp9 | Codec::Vp8),
     }
 }
 
@@ -604,7 +604,7 @@ fn own_reader(path: &std::path::Path, stream: usize, codec: Codec) -> Result<Rea
     match codec {
         Codec::Av1 => Ok(Reader::Own(crate::media::av1_source::Av1Source::open(path, stream)?)),
         Codec::Hevc => Ok(Reader::OwnHevc(crate::media::hevc_source::HevcSource::open(path, stream)?)),
-        Codec::Vp9 => Ok(Reader::OwnVp9(crate::media::vp9_source::Vp9Source::open(path, stream)?)),
+        Codec::Vp9 | Codec::Vp8 => Ok(Reader::OwnVp9(crate::media::vp9_source::Vp9Source::open(path, stream)?)),
         Codec::Mjpeg => Ok(Reader::OwnMjpeg(crate::media::mjpeg::MjpegSource::open(path, stream)?)),
         _ => Err(String::new()),
     }
@@ -646,8 +646,8 @@ fn hw_worker(
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
     // A VP9 picture with transparency: Tiephoid's own decoder (graphics cards drop the alpha).
-    // Motion JPEG always (Windows' reader gives its colours another range).
-    let own = idx.codec == Codec::Mjpeg || (idx.alpha && idx.codec == Codec::Vp9);
+    // VP8 always, and Motion JPEG (Windows' reader gives its colours another range).
+    let own = matches!(idx.codec, Codec::Mjpeg | Codec::Vp8) || (idx.alpha && idx.codec == Codec::Vp9);
     let opened = if own {
         Err("our own".to_string())
     } else {

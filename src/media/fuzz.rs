@@ -236,7 +236,7 @@ mod tests {
                     continue;
                 }
                 let codec = st.codec;
-                if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Mjpeg | Codec::Aac | Codec::Opus | Codec::Ac3 | Codec::Eac3) {
+                if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Vp8 | Codec::Mjpeg | Codec::Aac | Codec::Opus | Codec::Ac3 | Codec::Eac3) {
                     continue;
                 }
                 let t0 = std::time::Instant::now();
@@ -286,6 +286,12 @@ mod tests {
                         }
                         Codec::Vp9 => {
                             let mut d = crate::media::vp9::Vp9Decoder::new();
+                            for x in &m {
+                                let _ = d.decode(x);
+                            }
+                        }
+                        Codec::Vp8 => {
+                            let mut d = crate::media::vp8::Vp8Decoder::new();
                             for x in &m {
                                 let _ = d.decode(x);
                             }

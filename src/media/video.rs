@@ -528,7 +528,7 @@ pub fn decode_key(idx: &KeyIndex, i: usize) -> Result<VideoFrame> {
         Codec::Hevc => hevc_key(idx, i)?,
         // VP9: Tiephoid's own decoder (a key frame decodes on its own).
         Codec::Vp9 => vp9_key(idx, i)?,
-        Codec::Vp8 => hw_key(idx, i)?,
+        Codec::Vp8 => super::vp8::Vp8Decoder::new().decode(&idx.key_data(i)?).map_err(super::MediaError)?.ok_or_else(|| super::MediaError("key frame produced no picture".into()))?,
         Codec::Mjpeg if super::tiepx::is_proxy(&idx.path) => proxy_frame(idx, i)?,
         Codec::Mjpeg => super::mjpeg::decode(&idx.key_data(i)?, super::mjpeg::Shape::new(idx.width, idx.height, &idx.extradata))?,
         _ => {

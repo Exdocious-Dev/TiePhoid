@@ -353,7 +353,7 @@ mod tests {
         assert!(fresh.reads_from_file() && kept.reads_from_file());
         assert_eq!((kept.frames(), &kept.peaks), (fresh.frames(), &fresh.peaks));
         assert_eq!(read(&kept), read(&fresh));
-        for name in ["h264.mp4", "av1.mkv", "hevc.mp4", "vp9.webm"] {
+        for name in ["h264.mp4", "av1.mkv", "hevc.mp4", "vp9.webm", "vp8.webm"] {
             let f = fx.join(name);
             let s = crate::media::probe(&f).unwrap().video().unwrap().index;
             let a = crate::media::video::build_key_index(&f, s).unwrap();
@@ -364,7 +364,7 @@ mod tests {
                 assert_eq!(a.key_data(i).unwrap(), b.key_data(i).unwrap(), "{name} key {i}");
             }
         }
-        assert_eq!(usage().0, 5);
+        assert_eq!(usage().0, 6);
         clear();
         // One read for both: the sound's pass keeps the key frames, exactly
         // as the picture's own pass finds them.

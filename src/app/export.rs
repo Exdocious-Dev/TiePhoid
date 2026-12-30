@@ -1504,7 +1504,7 @@ fn own_source(path: &std::path::Path, stream: usize, codec: Codec) -> Result<Box
         Codec::H264 => Box::new(H264Source::open(path, stream)?),
         Codec::Hevc => Box::new(media::hevc_source::HevcSource::open(path, stream)?),
         Codec::Av1 => Box::new(media::av1_source::Av1Source::open(path, stream)?),
-        Codec::Vp9 => Box::new(media::vp9_source::Vp9Source::open(path, stream)?),
+        Codec::Vp9 | Codec::Vp8 => Box::new(media::vp9_source::Vp9Source::open(path, stream)?),
         Codec::Mjpeg => Box::new(media::mjpeg::MjpegSource::open(path, stream)?),
         _ => return Err(format!("no decoder of its own for {}", codec.name())),
     })
@@ -1558,14 +1558,14 @@ impl Reader {
         let info = media::probe(path).map_err(|e| e.to_string())?;
         let v = info.streams.get(stream).ok_or("no video stream")?;
         // A VP9 picture with transparency: Tiephoid's own decoder (graphics cards drop the alpha).
-        // Motion JPEG: always (Windows' reader gives its colours another range).
-        let opened = if codec == Codec::Mjpeg || (v.alpha && codec == Codec::Vp9) { Err("our own".to_string()) } else { HwReader::open(path, v.width as usize, v.height as usize) };
+        // VP8 always, and Motion JPEG (Windows' reader gives its colours another range).
+        let opened = if matches!(codec, Codec::Mjpeg | Codec::Vp8) || (v.alpha && codec == Codec::Vp9) { Err("our own".to_string()) } else { HwReader::open(path, v.width as usize, v.height as usize) };
         let src: Box<dyn FrameSource> = match opened {
             Ok(r) => {
                 let path = path.to_path_buf();
                 Box::new(Card { src: Box::new(r), own: Some(Box::new(move || own_source(&path, stream, codec))), from: 0.0, last: None })
             }
-            Err(e) if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Mjpeg) => return Err(format!("{}: {e}", path.display())),
+            Err(e) if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Vp8 | Codec::Mjpeg) => return Err(format!("{}: {e}", path.display())),
             Err(_) => own_source(path, stream, codec)?,
         };
         let color = media::video::stream_color(&info, stream).map_err(|e| e.to_string())?;
@@ -2233,7 +2233,7 @@ mod tests {
                 Codec::H264 => Box::new(H264Source::open(&path, v.index).unwrap()),
                 Codec::Hevc => Box::new(media::hevc_source::HevcSource::open(&path, v.index).unwrap()),
                 Codec::Av1 => Box::new(media::av1_source::Av1Source::open(&path, v.index).unwrap()),
-                Codec::Vp9 => Box::new(media::vp9_source::Vp9Source::open(&path, v.index).unwrap()),
+                Codec::Vp9 | Codec::Vp8 => Box::new(media::vp9_source::Vp9Source::open(&path, v.index).unwrap()),
                 c => panic!("{name}: {c:?}"),
             };
             let (w, h) = (v.width as usize, v.height as usize);
