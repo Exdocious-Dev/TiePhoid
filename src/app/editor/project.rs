@@ -370,7 +370,7 @@ fn parse_stream_kind(s: &str) -> StreamKind {
     }
 }
 
-const CODECS: [Codec; 17] = [
+const CODECS: [Codec; 18] = [
     Codec::Av1,
     Codec::H264,
     Codec::Hevc,
@@ -382,6 +382,7 @@ const CODECS: [Codec; 17] = [
     Codec::Opus,
     Codec::Vorbis,
     Codec::Flac,
+    Codec::Alac,
     Codec::Mp3,
     Codec::Ac3,
     Codec::Eac3,

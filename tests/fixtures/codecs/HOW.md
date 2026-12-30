@@ -5,8 +5,8 @@ Tiny files made with ffmpeg (used only as a test tool) from its built-in test pa
 
 - Video, 128x72, 10 frames: `testsrc2` as H.264 (High, B-frames), HEVC, AV1, VP9 and VP8. `expected.txt` holds the
   frame count and an FNV-1a 64 hash of ffmpeg's own decode (yuv420p); Tiephoid's must be identical.
-- Sound, 0.2 s 440 Hz stereo 48 kHz: AAC (in MP4 and MOV), MP3, FLAC, Opus, Vorbis, AC-3, E-AC-3; `<file>.ref.s16` is ffmpeg's
-  decode (16-bit stereo). FLAC must match exactly, the lossy ones within 40 dB.
+- Sound, 0.2 s 440 Hz stereo 48 kHz: AAC (in MP4 and MOV), MP3, FLAC (also in MKV), ALAC (M4A and CAF), Opus, Vorbis, AC-3, E-AC-3; `<file>.ref.s16` is ffmpeg's
+  decode (16-bit stereo). FLAC and ALAC must match exactly, the lossy ones within 40 dB.
 - Motion JPEG with uncompressed sound, 0.4 s: `mjpeg.avi`, `mjpeg.mov` (test `the_fixtures_play`, src/media/mjpeg.rs).
 
 Remake (in this folder):
@@ -19,7 +19,8 @@ ffmpeg $V -c:v libaom-av1 -cpu-used 8 -pix_fmt yuv420p av1.mkv
 ffmpeg $V -c:v libvpx-vp9 -deadline realtime -pix_fmt yuv420p vp9.webm
 ffmpeg $V -c:v libvpx -b:v 300k -auto-alt-ref 1 -lag-in-frames 5 -pix_fmt yuv420p vp8.webm
 A="-f lavfi -i sine=f=440:r=48000:d=0.2,aformat=channel_layouts=stereo"
-ffmpeg $A -c:a aac -b:a 128k aac.m4a   (and aac.mov: its details are one box further in);  ffmpeg $A -c:a libmp3lame -b:a 128k mp3.mp3;  ffmpeg $A -c:a flac flac.flac
+ffmpeg $A -c:a aac -b:a 128k aac.m4a   (and aac.mov: its details are one box further in);  ffmpeg $A -c:a libmp3lame -b:a 128k mp3.mp3;  ffmpeg $A -c:a flac flac.flac   (and flac.mkv)
+ffmpeg $A -c:a alac -sample_fmt s16p alac.m4a;  ffmpeg -i alac.m4a -c copy alac.caf
 ffmpeg $A -c:a libopus -b:a 96k opus.webm;  ffmpeg $A -c:a libvorbis vorbis.webm
 ffmpeg $A -c:a ac3 ac3.mkv;  ffmpeg $A -c:a eac3 eac3.mkv
 ffmpeg $V -f lavfi -i "sine=f=440:r=48000:d=0.4,aformat=channel_layouts=stereo" -c:v mjpeg -pix_fmt yuvj422p -q:v 3 \

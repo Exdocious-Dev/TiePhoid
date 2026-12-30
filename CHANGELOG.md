@@ -10,6 +10,8 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Added:** Motion JPEG videos (older cameras, some webcams and capture cards), interlaced ones too, by Tiephoid's own decoder.
 - **Added:** VP8 videos (older WebM files and recorded video calls), transparent ones too, by Tiephoid's own decoder, so they open on every PC and on Linux.
 - **Added:** HE-AAC sound, versions 1 and 2 (small downloads, web radio, broadcasts) in full quality: only its lower half was heard before, and stereo made from one channel played as mono.
+- **Added:** Apple Lossless (ALAC) sound in M4A, MOV, MP4, MKV and CAF files, and uncompressed CAF files, by Tiephoid's own decoder: every sample exact, on Linux too.
+- **Added:** FLAC sound inside MKV and MP4 videos is read by Tiephoid itself, so it plays on Linux too.
 - **Added:** AVI files: Motion JPEG video with uncompressed, MP3, AC-3 or AAC sound. Cut-off or damaged files open as far as they go.
 - **Added:** uncompressed sound in MOV, MP4 and MKV is read by Tiephoid itself, so it plays on Linux too.
 - **Fixed:** AAC sound in some MOV files (saved by QuickTime and other programs) wasn't read, and such a video couldn't be exported.

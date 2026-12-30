@@ -178,7 +178,7 @@ Every format below is read by Tiephoid’s own code from the published specifica
 | Container | **MKV / WebM, MP4 / MOV** | Including fragmented MP4 (phones, OBS) |
 | Container | **AVI** | Motion JPEG video |
 | Container | **MPEG-TS** (`.ts`, `.m2ts`, `.mts`) | Camcorder / broadcast |
-| Audio | **AAC, HE-AAC (v1 and v2), MP3, MP2, FLAC, WAV, AIFF, uncompressed (PCM), Opus, Vorbis, AC-3, E-AC-3** | |
+| Audio | **AAC, HE-AAC (v1 and v2), MP3, MP2, FLAC, Apple Lossless (ALAC), WAV, AIFF, CAF, uncompressed (PCM), Opus, Vorbis, AC-3, E-AC-3** | |
 | Still | **PNG, JPEG** | Titles and stills |
 
 <sub>WMA still uses Windows for now. The last rare H.264 kinds (11 to 14-bit, RGB) are on the [roadmap](ROADMAP.md).</sub>

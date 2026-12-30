@@ -2332,7 +2332,7 @@ mod tests {
                 failures.push(format!("{name}: {n} frames hash {fnv:016x}, the reference {frames} frames {hash:016x}"));
             }
         }
-        for name in ["flac.flac", "aac.m4a", "aac.mov", "mp3.mp3", "opus.webm", "vorbis.webm", "ac3.mkv", "eac3.mkv"] {
+        for name in ["flac.flac", "flac.mkv", "alac.m4a", "alac.caf", "aac.m4a", "aac.mov", "mp3.mp3", "opus.webm", "vorbis.webm", "ac3.mkv", "eac3.mkv"] {
             let path = dir.join(name);
             let refd: Vec<i16> = std::fs::read(dir.join(format!("{name}.ref.s16"))).unwrap().as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
             let info = media::probe(&path).unwrap();
@@ -2371,8 +2371,8 @@ mod tests {
                 continue;
             };
             let snr = 10.0 * (sig / err.max(1e-9)).log10();
-            // FLAC is lossless: the same samples from the first one on.
-            let exact = name.ends_with(".flac");
+            // FLAC and ALAC are lossless: the same samples from the first one on.
+            let exact = name.starts_with("flac") || name.starts_with("alac");
             let same = exact && got.len() >= refd.len() && got[..refd.len()] == refd[..];
             if (exact && !same) || (!exact && snr < 40.0) {
                 failures.push(format!("{name}: {snr:.1} dB from the reference (offset {d} frames)"));

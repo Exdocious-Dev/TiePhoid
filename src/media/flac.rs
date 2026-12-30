@@ -155,111 +155,118 @@ pub fn decode(d: &[u8]) -> Result<(u32, u16, Vec<f32>)> {
         }
     }
     let mut out: Vec<f32> = Vec::new();
-    let full = (1i64 << (bps.max(1) - 1)) as f32;
     while p + 2 <= d.len() {
-        if !(d[p] == 0xFF && d[p + 1] & 0xFE == 0xF8) {
-            p += 1;
-            continue;
-        }
-        let mut br = BitReader::new(&d[p..]);
-        br.skip(16);
-        let bs_code = br.f(4);
-        let sr_code = br.f(4);
-        let ch_code = br.f(4);
-        let ss_code = br.f(3);
-        br.skip(1);
-        // Frame / sample number, UTF-8 style.
-        let first = br.f(8);
-        let extra = (first as u8).leading_ones().saturating_sub(1);
-        br.skip(8 * extra as usize);
-        let block = match bs_code {
-            1 => 192,
-            2..=5 => 576 << (bs_code - 2),
-            6 => br.f(8) as usize + 1,
-            7 => br.f(16) as usize + 1,
-            8..=15 => 256 << (bs_code - 8),
-            _ => {
-                p += 1;
-                continue;
-            }
-        };
-        match sr_code {
-            12 => {
-                br.skip(8);
-            }
-            13 | 14 => {
-                br.skip(16);
-            }
-            15 => {
-                p += 1;
-                continue;
-            }
-            _ => {}
-        }
-        br.skip(8); // header CRC-8
-        let fbps = match ss_code {
-            1 => 8,
-            2 => 12,
-            4 => 16,
-            5 => 20,
-            6 => 24,
-            7 => 32,
-            _ => bps,
-        };
-        let nch = if ch_code < 8 { ch_code as usize + 1 } else { 2 };
-        if ch_code > 10 || nch != chans as usize {
-            p += 1;
-            continue;
-        }
-        let mut subs = Vec::with_capacity(nch);
-        let mut ok = true;
-        for c in 0..nch {
-            let side = matches!((ch_code, c), (8, 1) | (9, 0) | (10, 1));
-            match subframe(&mut br, block, fbps + side as u32) {
-                Ok(s) if s.len() == block && !br.overrun() => subs.push(s),
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if !ok {
-            p += 1; // false sync or damage: look for the next frame
-            continue;
-        }
-        match ch_code {
-            8 => {
-                for i in 0..block {
-                    subs[1][i] = subs[0][i] - subs[1][i];
-                }
-            }
-            9 => {
-                for i in 0..block {
-                    subs[0][i] += subs[1][i];
-                }
-            }
-            10 => {
-                for i in 0..block {
-                    let (m, s) = (subs[0][i], subs[1][i]);
-                    let m = (m << 1) | (s & 1);
-                    subs[0][i] = (m + s) >> 1;
-                    subs[1][i] = (m - s) >> 1;
-                }
-            }
-            _ => {}
-        }
-        for i in 0..block {
-            for s in &subs {
-                out.push(s[i] as f32 / full);
-            }
-        }
-        br.byte_align();
-        p += br.bit_pos() / 8 + 2; // + CRC-16
+        // (A false start or damage: look for the next frame.)
+        p += frame(&d[p..], chans, bps, &mut out).unwrap_or(1);
     }
     if rate == 0 {
         return err("FLAC: no STREAMINFO");
     }
     Ok((rate, chans, out))
+}
+
+/// Rate, channels and bits from the STREAMINFO block among a file's metadata
+/// (`fLaC` before it or not), as MP4 and MKV keep it.
+pub fn stream_info(d: &[u8]) -> Option<(u32, u16, u32)> {
+    let d = d.strip_prefix(b"fLaC").unwrap_or(d);
+    let si = d.get(4..4 + 18).filter(|_| d[0] & 0x7F == 0)?;
+    let rate = ((si[10] as u32) << 12) | ((si[11] as u32) << 4) | (si[12] as u32 >> 4);
+    let bps = ((((si[12] & 1) as u32) << 4) | (si[13] as u32 >> 4)) + 1;
+    (rate > 0 && bps >= 4).then_some((rate, ((si[12] >> 1) & 7) as u16 + 1, bps))
+}
+
+/// A frame's header: its samples a channel, bits (0: the stream's), channel code.
+fn frame_header(br: &mut BitReader) -> Option<(usize, u32, u32)> {
+    if br.f(16) & 0xFFFE != 0xFFF8 {
+        return None;
+    }
+    let bs_code = br.f(4);
+    let sr_code = br.f(4);
+    let ch_code = br.f(4);
+    let ss_code = br.f(3);
+    br.skip(1);
+    // Frame / sample number, UTF-8 style.
+    let first = br.f(8);
+    let extra = (first as u8).leading_ones().saturating_sub(1);
+    br.skip(8 * extra as usize);
+    let block = match bs_code {
+        1 => 192,
+        2..=5 => 576 << (bs_code - 2),
+        6 => br.f(8) as usize + 1,
+        7 => br.f(16) as usize + 1,
+        8..=15 => 256 << (bs_code - 8),
+        _ => return None,
+    };
+    match sr_code {
+        12 => br.skip(8),
+        13 | 14 => br.skip(16),
+        15 => return None,
+        _ => {}
+    }
+    br.skip(8); // header CRC-8
+    let bits = match ss_code {
+        1 => 8,
+        2 => 12,
+        4 => 16,
+        5 => 20,
+        6 => 24,
+        7 => 32,
+        _ => 0,
+    };
+    Some((block, bits, ch_code))
+}
+
+/// The samples a channel of the frame in a packet.
+pub fn packet_samples(d: &[u8]) -> usize {
+    frame_header(&mut BitReader::new(d)).map_or(0, |h| h.0)
+}
+
+/// The frame `d` begins with, its samples appended to `out`; returns its length in bytes.
+pub fn frame(d: &[u8], chans: u16, bps: u32, out: &mut Vec<f32>) -> Option<usize> {
+    let full = (1i64 << (bps.max(1) - 1)) as f32;
+    let mut br = BitReader::new(d);
+    let (block, bits, ch_code) = frame_header(&mut br)?;
+    let fbps = if bits > 0 { bits } else { bps };
+    let nch = if ch_code < 8 { ch_code as usize + 1 } else { 2 };
+    if ch_code > 10 || nch != chans as usize {
+        return None;
+    }
+    let mut subs = Vec::with_capacity(nch);
+    for c in 0..nch {
+        let side = matches!((ch_code, c), (8, 1) | (9, 0) | (10, 1));
+        match subframe(&mut br, block, fbps + side as u32) {
+            Ok(s) if s.len() == block && !br.overrun() => subs.push(s),
+            _ => return None,
+        }
+    }
+    match ch_code {
+        8 => {
+            for i in 0..block {
+                subs[1][i] = subs[0][i] - subs[1][i];
+            }
+        }
+        9 => {
+            for i in 0..block {
+                subs[0][i] += subs[1][i];
+            }
+        }
+        10 => {
+            for i in 0..block {
+                let (m, s) = (subs[0][i], subs[1][i]);
+                let m = (m << 1) | (s & 1);
+                subs[0][i] = (m + s) >> 1;
+                subs[1][i] = (m - s) >> 1;
+            }
+        }
+        _ => {}
+    }
+    for i in 0..block {
+        for s in &subs {
+            out.push(s[i] as f32 / full);
+        }
+    }
+    br.byte_align();
+    Some(br.bit_pos() / 8 + 2) // + CRC-16
 }
 
 #[cfg(test)]

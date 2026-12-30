@@ -1,7 +1,7 @@
 // Tiephoid - a video editor for creators. Copyright (C) 2026 Exdocious.
 // SPDX-License-Identifier: GPL-3.0-or-later (with the additional terms in NOTICE.md)
-//! Audio-only files: WAV (RIFF) with Tiephoid's own reader; MP3, FLAC, WMA,
-//! ALAC, AIFF, .aac and others through the OS decoders (platform::hwaudio).
+//! Audio-only files: WAV, AIFF, CAF, MP3, FLAC, AC-3 and Ogg with Tiephoid's own
+//! readers; WMA, .aac and others through the OS decoders (platform::hwaudio).
 //! Either way the result is interleaved samples at the file's own rate,
 //! which media::audio turns into a timeline-ready `Pcm`.
 
@@ -145,6 +145,13 @@ pub fn probe(path: &Path) -> Result<MediaInfo> {
         st.channels = w.channels;
         let frame_bytes = (w.bits as usize / 8).max(1) * w.channels.max(1) as usize;
         (Container::Wav, w.len as f64 / frame_bytes as f64 / w.rate.max(1) as f64)
+    } else if let Some(c) = if super::caf::is_caf(&head) { super::caf::open(path)? } else { None } {
+        (st.codec, st.codec_tag) = match &c.sound {
+            super::caf::Sound::Alac(_) => (Codec::Unknown, "Apple Lossless".into()),
+            super::caf::Sound::Pcm(_) => (Codec::Pcm, "CAF".into()),
+        };
+        (st.sample_rate, st.channels) = (c.rate, c.channels);
+        (Container::AudioFile, c.frames as f64 / c.rate as f64)
     } else if let Some((dur, rate, ch)) = flac_probe(&head) {
         // FLAC: from its STREAMINFO (Tiephoid's own decoder plays it everywhere).
         st.codec = Codec::Flac;
@@ -263,6 +270,17 @@ fn parse_wav_header(path: &Path, head: &[u8]) -> Option<Wav> {
 
 /// Decode an audio file: (rate, channels, interleaved f32 samples).
 pub fn decode(path: &Path, progress: &dyn Fn(f64)) -> Result<(u32, u16, Vec<f32>)> {
+    let mut head = [0u8; 8];
+    {
+        use std::io::Read;
+        let _ = std::fs::File::open(path)?.read(&mut head)?;
+    }
+    // CAF: uncompressed and Apple Lossless by Tiephoid itself.
+    if super::caf::is_caf(&head) {
+        if let Some(c) = super::caf::open(path)? {
+            return Ok((c.rate, c.channels, c.decode(path, progress)?));
+        }
+    }
     let d = std::fs::read(path)?;
     if let Some(w) = parse_wav(&d).or_else(|| parse_aiff(&d)) {
         let body = &d[w.data..w.data + w.len];

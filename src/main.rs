@@ -106,6 +106,29 @@ fn decode_audio(args: &[String]) -> i32 {
         let mut dmx = media::open(std::path::Path::new(file))?;
         let info = dmx.info().clone();
         let st = info.streams.get(stream).ok_or_else(|| media::MediaError("no such stream".into()))?;
+        // Lossless ones: every sample as it is.
+        if matches!(st.codec, media::Codec::Alac | media::Codec::Flac) {
+            let alac = media::alac::Config::parse(&st.extradata).filter(|_| st.codec == media::Codec::Alac);
+            let flac = media::flac::stream_info(&st.extradata);
+            let mut dec = alac.map(media::alac::Decoder::new);
+            let (mut pcm, mut frames) = (Vec::new(), 0);
+            let t0 = std::time::Instant::now();
+            while let Some(p) = dmx.next_packet()? {
+                if p.stream == stream {
+                    match (&mut dec, flac) {
+                        (Some(d), _) => d.decode(&p.data, &mut pcm)?,
+                        (None, Some((_, ch, bits))) => {
+                            media::flac::frame(&p.data, ch, bits, &mut pcm).ok_or_else(|| media::MediaError("a damaged frame".into()))?;
+                        }
+                        _ => return Err(media::MediaError("the stream's details are missing".into())),
+                    }
+                    frames += 1;
+                }
+            }
+            let el = t0.elapsed().as_secs_f64();
+            std::fs::write(out, pcm.iter().flat_map(|v: &f32| v.to_le_bytes()).collect::<Vec<u8>>()).map_err(|e| media::MediaError(e.to_string()))?;
+            return Ok((frames, el, st.channels as usize));
+        }
         let mut asc = st.aac.clone().ok_or_else(|| media::MediaError("stream is not AAC".into()))?;
         media::audio::find_he_aac(std::path::Path::new(file), stream, &mut asc);
         let mut dec = media::aac::AacDecoder::new(&asc)?;

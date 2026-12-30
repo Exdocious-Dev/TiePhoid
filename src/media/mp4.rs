@@ -619,6 +619,7 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
                 b"mp4a" => Codec::Aac,
                 b"Opus" => Codec::Opus,
                 b"fLaC" => Codec::Flac,
+                b"alac" => Codec::Alac,
                 b"ac-3" => Codec::Ac3,
                 b"ec-3" => Codec::Eac3,
                 b".mp3" => Codec::Mp3,
@@ -647,6 +648,15 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
                         s.extradata = h;
                     }
                 }
+            }
+            // (Both after a version and flags; in QuickTime files one box further in.)
+            let own = match s.codec {
+                Codec::Flac => find(kids, b"dfLa"),
+                Codec::Alac => find(kids, b"alac").or_else(|| find(kids, b"wave").and_then(|w| find(w, b"alac"))),
+                _ => None,
+            };
+            if let Some(d) = own.and_then(|d| d.get(4..)) {
+                s.extradata = d.to_vec();
             }
             if s.codec == Codec::Aac {
                 // (QuickTime files have it one box further in.)

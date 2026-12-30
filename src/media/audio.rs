@@ -247,6 +247,10 @@ enum Kind {
     Mp3,
     /// Uncompressed.
     Pcm(super::pcm::Format),
+    /// Apple Lossless.
+    Alac(super::alac::Config),
+    /// Channels and bits.
+    Flac(u16, u32),
 }
 
 impl Kind {
@@ -264,6 +268,8 @@ impl Kind {
             Codec::Ac3 | Codec::Eac3 => Some(Kind::Ac3),
             Codec::Mp3 => Some(Kind::Mp3),
             Codec::Pcm => st.pcm.filter(|_| st.sample_rate > 0).map(Kind::Pcm),
+            Codec::Alac => super::alac::Config::parse(&st.extradata).map(Kind::Alac),
+            Codec::Flac => super::flac::stream_info(&st.extradata).filter(|i| i.0 == st.sample_rate).map(|i| Kind::Flac(i.1, i.2)),
             _ => None,
         }
     }
@@ -278,6 +284,8 @@ impl Kind {
             Kind::Ac3 => "ac3",
             Kind::Mp3 => "mp3",
             Kind::Pcm(_) => "pcm",
+            Kind::Alac(_) => "alac",
+            Kind::Flac(..) => "flac",
         }
     }
 
@@ -290,6 +298,8 @@ impl Kind {
             Kind::Ac3 => 1536,
             Kind::Mp3 => 1152,
             Kind::Pcm(_) => super::pcm::PACKET as i64,
+            Kind::Alac(c) => c.frame_length as i64,
+            Kind::Flac(..) => 4096,
         }
     }
 }
@@ -302,6 +312,8 @@ enum Dec {
     Ac3(Box<super::ac3::Ac3Decoder>),
     Mp3(Box<super::mp3::FrameDecoder>),
     Pcm(super::pcm::Format),
+    Alac(Box<super::alac::Decoder>),
+    Flac(u16, u32),
 }
 
 impl Dec {
@@ -313,6 +325,8 @@ impl Dec {
             Kind::Ac3 => Dec::Ac3(Box::default()),
             Kind::Mp3 => Dec::Mp3(Box::default()),
             Kind::Pcm(f) => Dec::Pcm(*f),
+            Kind::Alac(c) => Dec::Alac(Box::new(super::alac::Decoder::new(*c))),
+            Kind::Flac(ch, bits) => Dec::Flac(*ch, *bits),
         })
     }
 
@@ -363,6 +377,14 @@ impl Dec {
                     return Err(false);
                 }
                 raw.chunks_exact(d.channels.max(1)).for_each(|f| push(st, fold(f)));
+            }
+            Dec::Alac(d) => {
+                d.decode(pkt, raw).map_err(|_| false)?;
+                raw.chunks_exact(d.channels()).for_each(|f| push(st, fold(f)));
+            }
+            Dec::Flac(ch, bits) => {
+                super::flac::frame(pkt, *ch, *bits, raw).ok_or(false)?;
+                raw.chunks_exact(*ch as usize).for_each(|f| push(st, fold(f)));
             }
             Dec::Pcm(p) => {
                 p.decode(pkt, raw);
@@ -829,7 +851,8 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
             Kind::Opus(_) => 48000,
             Kind::Vorbis(h) => super::vorbis::Decoder::new(&h.0, &h.1).map(|d| d.rate).unwrap_or(0),
             Kind::Ac3 | Kind::Mp3 => 0,
-            Kind::Pcm(_) => st.sample_rate,
+            Kind::Pcm(_) | Kind::Flac(..) => st.sample_rate,
+            Kind::Alac(c) => c.rate,
         };
         // Read before (and the file unchanged): its overview and where its packets are.
         if rate == 0 || rate == out_rate {
@@ -930,6 +953,8 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 let len = match &g.kind {
                     Kind::Aac(_) => g.frame_len,
                     Kind::Pcm(f) => (p.data.len() / f.frame_bytes()) as i64,
+                    Kind::Alac(c) => c.packet_samples(&p.data) as i64,
+                    Kind::Flac(..) => super::flac::packet_samples(&p.data) as i64,
                     Kind::Opus(_) => super::opus::packet_samples(&p.data) as i64,
                     Kind::Vorbis(_) => match g.vorbis.as_mut() {
                         Some((d, last)) => match d.block_size(&p.data) {
@@ -1337,7 +1362,9 @@ fn fold(f: &[f32]) -> (f32, f32) {
         2 => (f[0], f[1]),
         _ => {
             let c = f.get(2).copied().unwrap_or(0.0) * 0.707;
-            let (ls, rs) = (f.get(4).copied().unwrap_or(0.0), f.get(5).copied().unwrap_or(0.0));
+            // (Five have no LFE before the surrounds, seven a centre one.)
+            let at = [4, 3, 4, 5][f.len() & 3];
+            let (ls, rs) = (f.get(at).copied().unwrap_or(0.0), f.get(at + 1).copied().unwrap_or(0.0));
             ((f[0] + c + 0.707 * ls) * 0.5, (f[1] + c + 0.707 * rs) * 0.5)
         }
     }

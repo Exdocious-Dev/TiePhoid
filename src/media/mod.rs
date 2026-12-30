@@ -11,6 +11,7 @@
 
 pub mod aac;
 pub mod aac_tables;
+pub mod alac;
 pub mod aac_enc;
 pub mod aac_ps;
 pub mod aac_sbr;
@@ -23,6 +24,7 @@ pub mod av1_source;
 pub mod av1_frame;
 pub mod av1_grain;
 pub mod avi;
+pub mod caf;
 pub mod bits;
 #[cfg(any(target_os = "linux", test))]
 pub mod enc_headers;
@@ -181,6 +183,8 @@ pub enum Codec {
     Opus,
     Vorbis,
     Flac,
+    /// Apple Lossless.
+    Alac,
     Mp3,
     Ac3,
     Eac3,
@@ -203,6 +207,7 @@ impl Codec {
             Codec::Opus => "Opus",
             Codec::Vorbis => "Vorbis",
             Codec::Flac => "FLAC",
+            Codec::Alac => "Apple Lossless",
             Codec::Mp3 => "MP3",
             Codec::Ac3 => "AC-3",
             Codec::Eac3 => "E-AC-3",
@@ -306,6 +311,15 @@ impl StreamInfo {
                 };
                 // Alpha in 4444 / 4444 XQ (art-pack transparent .mov).
                 self.alpha = matches!(self.codec_tag.as_bytes(), b"ap4h" | b"ap4x");
+            }
+            Codec::Alac => {
+                // (Its own details: the file's may not fit the rate or the size of the samples.)
+                let c = alac::Config::parse(&self.extradata);
+                if let Some(c) = c {
+                    (self.sample_rate, self.channels) = (c.rate, c.channels as u16);
+                }
+                let bits = c.map_or(String::new(), |c| format!(" {}-bit", c.bits));
+                self.detail = format!("Apple Lossless{bits} {} kHz {}", self.sample_rate as f64 / 1000.0, channel_name(self.channels));
             }
             Codec::Aac => {
                 self.aac = AudioSpecificConfig::parse(&self.extradata);
