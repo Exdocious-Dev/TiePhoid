@@ -12,6 +12,9 @@
 pub mod aac;
 pub mod aac_tables;
 pub mod aac_enc;
+pub mod aac_ps;
+pub mod aac_sbr;
+pub mod aac_sbr_tables;
 pub mod audio;
 pub mod audiofile;
 pub mod av1;
@@ -21,6 +24,8 @@ pub mod av1_frame;
 pub mod av1_grain;
 pub mod avi;
 pub mod bits;
+#[cfg(any(target_os = "linux", test))]
+pub mod enc_headers;
 pub mod flac;
 pub mod h264;
 pub mod h264_enc;
@@ -309,7 +314,13 @@ impl StreamInfo {
                         self.sample_rate = a.sample_rate;
                     }
                     if self.channels == 0 {
-                        self.channels = a.channels as u16;
+                        self.channels = if a.channels == 7 { 8 } else { a.channels as u16 };
+                    }
+                    if a.sbr {
+                        self.sample_rate = a.output_rate();
+                    }
+                    if a.ps {
+                        self.channels = 2;
                     }
                 }
                 let prof = self.aac.as_ref().map(|a| a.profile_name()).unwrap_or("AAC");
@@ -345,6 +356,17 @@ pub struct AudioSpecificConfig {
     pub sample_rate: u32,
     pub channels: u8,
     pub frame_length: u16,
+    /// HE-AAC: the rate and channels above are the core's; spectral band
+    /// replication doubles the rate, parametric stereo makes two of one channel.
+    pub sbr: bool,
+    pub ps: bool,
+    /// The replication without the doubled rate (cores already at the full one).
+    pub sbr_half: bool,
+    /// The replication's header for each element, found in the stream
+    /// (`aac::look_for_sbr`), and the packet they first came by: a decoder
+    /// starting after it has them from the start.
+    pub sbr_headers: Vec<Option<aac_sbr::Header>>,
+    pub sbr_from: usize,
 }
 
 pub const AAC_RATES: [u32; 13] = [96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350];
@@ -355,26 +377,84 @@ impl AudioSpecificConfig {
         if d.len() < 2 {
             return None;
         }
-        let mut aot = r.f(5) as u8;
-        if aot == 31 {
-            aot = 32 + r.f(6) as u8;
+        let kind = |r: &mut bits::BitReader| {
+            let v = r.f(5) as u8;
+            if v == 31 { 32 + r.f(6) as u8 } else { v }
+        };
+        let rate = |r: &mut bits::BitReader| {
+            let idx = r.f(4) as usize;
+            if idx == 15 { Some(r.f(24)) } else { AAC_RATES.get(idx).copied() }
+        };
+        let mut aot = kind(&mut r);
+        let sample_rate = rate(&mut r).filter(|r| *r > 0)?;
+        let mut channels = r.f(4) as u8;
+        // HE-AAC said outright: the extension first, then the core's kind.
+        let (mut sbr, mut ps) = (matches!(aot, 5 | 29), aot == 29);
+        let mut sbr_half = false;
+        if sbr {
+            sbr_half = rate(&mut r)? == sample_rate;
+            aot = kind(&mut r);
         }
-        let idx = r.f(4) as usize;
-        let sample_rate = if idx == 15 { r.f(24) } else { *AAC_RATES.get(idx)? };
-        let channels = r.f(4) as u8;
         // GASpecificConfig: frameLengthFlag
-        let frame_length = if matches!(aot, 1..=4 | 6 | 7 | 17 | 19..=23) && r.flag() { 960 } else { 1024 };
-        Some(AudioSpecificConfig { object_type: aot, sample_rate, channels, frame_length })
+        let general = matches!(aot, 1..=4 | 6 | 7 | 17 | 19..=23);
+        let frame_length = if general && r.flag() { 960 } else { 1024 };
+        if matches!(aot, 1..=4) {
+            if r.flag() {
+                r.skip(14); // coreCoderDelay
+            }
+            r.flag(); // extensionFlag
+            if channels == 0 {
+                channels = Self::count_channels(&mut r);
+            }
+        }
+        // Or said after it, where older players don't look.
+        if !sbr && aot == 2 && r.bits_left() >= 16 && r.f(11) == 0x2B7 && kind(&mut r) == 5 && r.flag() {
+            sbr = true;
+            sbr_half = rate(&mut r)? == sample_rate;
+            ps = r.bits_left() >= 12 && r.f(11) == 0x548 && r.flag();
+        }
+        Some(AudioSpecificConfig { object_type: aot, sample_rate, channels, frame_length, sbr, ps, sbr_half, sbr_headers: Vec::new(), sbr_from: 0 })
+    }
+
+    /// The channels of a program_config_element (4.4.1.1), read to its end.
+    /// (Eight are configuration 7's number.)
+    fn count_channels(r: &mut bits::BitReader) -> u8 {
+        r.skip(10); // tag, kind, rate
+        let groups = [r.f(4), r.f(4), r.f(4)];
+        let (lfe, data, coupled) = (r.f(2), r.f(3), r.f(4));
+        for bits in [4, 4, 3] {
+            if r.flag() {
+                r.skip(bits); // how to mix it down
+            }
+        }
+        let mut n = lfe;
+        for _ in 0..groups.iter().sum() {
+            n += 1 + r.flag() as u32;
+            r.skip(4);
+        }
+        r.skip((4 * lfe + 4 * data + 5 * coupled) as usize);
+        r.byte_align();
+        let comment = r.f(8) as usize;
+        r.skip(8 * comment);
+        if n == 8 { 7 } else { n as u8 }
+    }
+
+    /// The rate it decodes to.
+    pub fn output_rate(&self) -> u32 {
+        self.sample_rate << (self.sbr && !self.sbr_half) as u32
     }
 
     pub fn profile_name(&self) -> &'static str {
+        if self.ps {
+            return "HE-AACv2";
+        } else if self.sbr {
+            return "HE-AAC";
+        }
         match self.object_type {
             1 => "AAC Main",
             2 => "AAC-LC",
             3 => "AAC SSR",
             4 => "AAC LTP",
-            5 => "HE-AAC",
-            29 => "HE-AACv2",
             23 => "AAC-LD",
             39 => "AAC-ELD",
             _ => "AAC",

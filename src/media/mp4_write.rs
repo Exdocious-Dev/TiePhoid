@@ -218,6 +218,15 @@ impl Mp4Mux {
         Ok(())
     }
 
+    /// The configuration record of a video track, where it is only known once
+    /// the first picture is coded (it is written with the index, at the end).
+    #[cfg(target_os = "linux")]
+    pub fn set_config(&mut self, track: usize, record: Vec<u8>) {
+        if let TrackSpec::Video { config, .. } = &mut self.specs[track] {
+            *config = record;
+        }
+    }
+
     /// The first `ticks` of `track` are not shown (an edit list starts it
     /// later): AAC priming, or samples before the cut.
     pub fn skip_start(&mut self, track: usize, ticks: u32) {

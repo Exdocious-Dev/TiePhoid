@@ -303,7 +303,13 @@ mod tests {
                         }
                         Codec::Aac => {
                             if let Some(asc) = st.aac.as_ref() {
-                                if let Ok(mut d) = crate::media::aac::AacDecoder::new(asc) {
+                                let (mut asc, mut n) = (asc.clone(), 0);
+                                crate::media::aac::look_for_sbr(&mut asc, || {
+                                    n += 1;
+                                    m.get(n - 1).cloned()
+                                });
+                                if let Ok(mut d) = crate::media::aac::AacDecoder::new(&asc) {
+                                    d.starts_inside(&asc, 9);
                                     let mut out = Vec::new();
                                     for x in &m {
                                         let _ = d.decode(x, &mut out);

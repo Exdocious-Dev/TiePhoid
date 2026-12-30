@@ -649,7 +649,8 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
                 }
             }
             if s.codec == Codec::Aac {
-                if let Some(esds) = find(kids, b"esds") {
+                // (QuickTime files have it one box further in.)
+                if let Some(esds) = find(kids, b"esds").or_else(|| find(kids, b"wave").and_then(|w| find(w, b"esds"))) {
                     if let Some((oti, dsi)) = parse_esds(esds) {
                         if oti == 0x6B || oti == 0x69 {
                             s.codec = Codec::Mp3;

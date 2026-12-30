@@ -3,7 +3,8 @@
 //! Video export encoding through the operating system (hardware where the
 //! GPU has an encoder, e.g. Intel Arc): H.264 / HEVC / AV1 pictures written to
 //! an MP4 file by Windows Media Foundation's sink writer, called through raw
-//! COM vtables (no crates).
+//! COM vtables (no crates). On Linux the graphics card's encoder is VA-API's
+//! (`vaenc`), into Tiephoid's own MP4 writer.
 //!
 //! The rest of Tiephoid only sees `Mp4Writer`: open, push I420 frames and
 //! interleaved 16-bit stereo audio, finish. Windows encodes and lays down
@@ -68,8 +69,12 @@ impl VideoCodec {
     }
     /// Whether this PC has a hardware encoder for it (H.264 always works: Windows has a software one).
     pub fn available(self) -> bool {
+        self == VideoCodec::H264 || self.on_card()
+    }
+    /// Whether the graphics card encodes it.
+    fn on_card(self) -> bool {
         let want = match self {
-            VideoCodec::H264 => return true,
+            VideoCodec::H264 => "H.264 encoder",
             VideoCodec::Hevc => "HEVC encoder",
             VideoCodec::Av1 => "AV1 encoder",
         };
@@ -99,9 +104,97 @@ impl OwnVideo {
     }
 }
 
+/// The picture through the graphics card's encoder (Linux, VA-API) into
+/// Tiephoid's MP4 writer.
+#[cfg(target_os = "linux")]
+struct CardVideo {
+    enc: super::vaenc::Encoder,
+    mux: crate::media::mp4_write::Mp4Mux,
+    dur: u32,
+    size: (usize, usize),
+}
+
+#[cfg(target_os = "linux")]
+impl CardVideo {
+    fn create(path: &Path, s: &EncodeSettings) -> Result<CardVideo, String> {
+        let start = || super::vaenc::Encoder::new(s.codec, s.width, s.height, (s.fps_num, s.fps_den), s.video_bitrate);
+        // A few pictures first, each waited for, before there is a file: a card
+        // that offers an encoder it can't run says so here, while another can
+        // still take over. (WSL's driver makes HEVC key pictures and fails at
+        // the ones predicted from them.)
+        {
+            let mut t = start()?;
+            let c = vec![128u8; s.width / 2 * (s.height / 2)];
+            for n in 0..3 {
+                let y: Vec<u8> = (0..s.width * s.height).map(|i| 60 + ((i + n) % 64) as u8).collect();
+                t.push(&y, &c, &c)?;
+                t.next()?.ok_or("the graphics card gave no coded picture")?;
+            }
+            t.config()?;
+        }
+        let enc = start()?;
+        use crate::media::mp4_write::VideoKind;
+        let kind = match s.codec {
+            VideoCodec::H264 => VideoKind::H264,
+            VideoCodec::Hevc => VideoKind::Hevc,
+            VideoCodec::Av1 => VideoKind::Av1,
+        };
+        let (mux, dur) = video_file(path, s, kind, Vec::new())?;
+        Ok(CardVideo { enc, mux, dur, size: (s.width, s.height) })
+    }
+
+    fn put(&mut self, c: super::vaenc::Coded) -> Result<(), String> {
+        self.mux.write(0, &c.data, self.dur, 0, c.key).map_err(|e| format!("writing the picture: {e}"))
+    }
+
+    fn video(&mut self, i420: &[u8]) -> Result<(), String> {
+        let (y, u, v) = planes(i420, self.size)?;
+        match self.enc.push(y, u, v)? {
+            Some(c) => self.put(c),
+            None => Ok(()),
+        }
+    }
+
+    fn finish(mut self) -> Result<(), String> {
+        while let Some(c) = self.enc.next()? {
+            self.put(c)?;
+        }
+        self.mux.set_config(0, self.enc.config()?);
+        self.mux.finish().map_err(|e| format!("finishing the file: {e}"))
+    }
+}
+
+/// An I420 picture's three planes.
+fn planes(i420: &[u8], (w, h): (usize, usize)) -> Result<(&[u8], &[u8], &[u8]), String> {
+    let c = w.div_ceil(2) * h.div_ceil(2);
+    if i420.len() < w * h + 2 * c {
+        return Err("a picture of the wrong size".into());
+    }
+    let (y, rest) = i420.split_at(w * h);
+    let (u, v) = rest.split_at(c);
+    Ok((y, u, &v[..c]))
+}
+
+/// The MP4 file for a picture Tiephoid lays down itself, and one frame's
+/// length in its time scale.
+fn video_file(path: &Path, s: &EncodeSettings, kind: crate::media::mp4_write::VideoKind, config: Vec<u8>) -> Result<(crate::media::mp4_write::Mp4Mux, u32), String> {
+    use crate::media::mp4_write::{Mp4Mux, TrackSpec};
+    // A time scale the frame rate divides exactly (e.g. 24000/1001 fps:
+    // 120 000 ticks a second, 5005 a frame), so the picture never drifts
+    // from the sound; at least 90 000 ticks a second.
+    let (num, den) = (s.fps_num.max(1) as u64, s.fps_den.max(1) as u64);
+    let k = 90_000u64.div_ceil(num).max(1);
+    let (timescale, frame_ticks) = if num * k <= u32::MAX as u64 && den * k <= u32::MAX as u64 { ((num * k) as u32, (den * k) as u32) } else { (90_000, (90_000.0 * den as f64 / num as f64).round() as u32) };
+    let spec = TrackSpec::Video { kind, width: s.width as u16, height: s.height as u16, config, timescale };
+    let mux = Mp4Mux::create(path, &[spec]).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((mux, frame_ticks))
+}
+
 pub struct Mp4Writer {
     #[cfg(windows)]
     inner: Option<win::Writer>,
+    #[cfg(target_os = "linux")]
+    card: Option<CardVideo>,
     own: Option<OwnVideo>,
     path: std::path::PathBuf,
     /// Per sound track: Tiephoid's AAC encoder, the frames it made so far
@@ -120,13 +213,17 @@ struct Sound {
 
 impl Mp4Writer {
     /// True when the picture is going through the graphics card's encoder
-    /// (Windows MF), not Tiephoid's own H.264.
+    /// (Windows MF, Linux VA-API), not Tiephoid's own H.264.
     pub fn using_hardware(&self) -> bool {
         #[cfg(windows)]
         {
             self.inner.is_some()
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            self.card.is_some()
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             false
         }
@@ -146,13 +243,21 @@ impl Mp4Writer {
         #[cfg(windows)]
         let card = s.codec != VideoCodec::H264
             || std::env::var_os("TIEPHOID_WIN_SOFT").is_some()
-            || (super::hw_encode_enabled() && super::hardware_codecs().iter().any(|(w, _)| w == "H.264 encoder"));
+            || (super::hw_encode_enabled() && s.codec.on_card());
         #[cfg(windows)]
         if !s.own_encoder && card {
             // Windows writes the picture only; with no H.264 encoder there, our own takes over.
             let video_only = EncodeSettings { audio: false, ..s.clone() };
             match win::Writer::create(path, &video_only) {
                 Ok(w) => return Ok(Mp4Writer { inner: Some(w), own: None, path: path.to_path_buf(), sound, sound_len }),
+                Err(e) if s.codec != VideoCodec::H264 => return Err(e),
+                Err(_) => {}
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if !s.own_encoder && s.codec.on_card() && (s.codec != VideoCodec::H264 || super::hw_encode_enabled()) {
+            match CardVideo::create(path, s) {
+                Ok(c) => return Ok(Mp4Writer { card: Some(c), own: None, path: path.to_path_buf(), sound, sound_len }),
                 Err(e) if s.codec != VideoCodec::H264 => return Err(e),
                 Err(_) => {}
             }
@@ -172,19 +277,12 @@ impl Mp4Writer {
             cabac: true,
             bframes: true,
         });
-        use crate::media::mp4_write::{Mp4Mux, TrackSpec, VideoKind};
-        // A time scale the frame rate divides exactly (e.g. 24000/1001 fps:
-        // 120 000 ticks a second, 5005 a frame), so the picture never drifts
-        // from the sound; at least 90 000 ticks a second.
-        let (num, den) = (s.fps_num.max(1) as u64, s.fps_den.max(1) as u64);
-        let k = 90_000u64.div_ceil(num).max(1);
-        let (timescale, frame_ticks) = if num * k <= u32::MAX as u64 && den * k <= u32::MAX as u64 { ((num * k) as u32, (den * k) as u32) } else { (90_000, (90_000.0 * den as f64 / num as f64).round() as u32) };
-        let spec = TrackSpec::Video { kind: VideoKind::H264, width: s.width as u16, height: s.height as u16, config: enc.avcc(), timescale };
-        let mux = Mp4Mux::create(path, &[spec]).map_err(|e| format!("{}: {e}", path.display()))?;
-        let dur = frame_ticks;
+        let (mux, dur) = video_file(path, s, crate::media::mp4_write::VideoKind::H264, enc.avcc())?;
         Ok(Mp4Writer {
             #[cfg(windows)]
             inner: None,
+            #[cfg(target_os = "linux")]
+            card: None,
             own: Some(OwnVideo { enc, mux, dur, written: 0 }),
             path: path.to_path_buf(),
             sound,
@@ -198,18 +296,17 @@ impl Mp4Writer {
         if let Some(o) = self.own.as_mut() {
             let _ = n; // frames come in order; their times follow from the frame rate
             let (w, h) = (o.enc.width(), o.enc.height());
-            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-            if i420.len() < w * h + 2 * cw * ch {
-                return Err("a picture of the wrong size".into());
-            }
-            let (y, rest) = i420.split_at(w * h);
-            let (u, v) = rest.split_at(cw * ch);
-            let coded = o.enc.push(y, u, &v[..cw * ch]);
+            let (y, u, v) = planes(i420, (w, h))?;
+            let coded = o.enc.push(y, u, v);
             return o.put(coded);
         }
         #[cfg(windows)]
         if let Some(w) = self.inner.as_mut() {
             return w.video(i420, n);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(c) = self.card.as_mut() {
+            return c.video(i420);
         }
         let _ = (i420, n);
         Err("unavailable".into())
@@ -240,6 +337,10 @@ impl Mp4Writer {
         #[cfg(windows)]
         if let Some(w) = self.inner {
             w.finish()?;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(c) = self.card {
+            c.finish()?;
         }
         if self.sound.is_empty() {
             return Ok(());

@@ -61,7 +61,7 @@ fn pes_payload(p: &[u8]) -> Option<(Option<i64>, &[u8])> {
 }
 
 /// NAL units of an Annex B byte stream (start codes removed).
-fn nals(d: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn nals(d: &[u8]) -> Vec<&[u8]> {
     let mut out = Vec::new();
     let mut i = 0;
     let mut start = None;
@@ -87,7 +87,7 @@ fn nals(d: &[u8]) -> Vec<&[u8]> {
 }
 
 /// An avcC record from one SPS and one PPS.
-fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+pub(crate) fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
     let mut v = vec![1, sps.get(1).copied().unwrap_or(100), sps.get(2).copied().unwrap_or(0), sps.get(3).copied().unwrap_or(40), 0xFF, 0xE1];
     v.extend_from_slice(&(sps.len() as u16).to_be_bytes());
     v.extend_from_slice(sps);
@@ -100,7 +100,7 @@ fn avcc(sps: &[u8], pps: &[u8]) -> Vec<u8> {
 /// An hvcC record (ISO/IEC 14496-15 8.3.3) from the parameter sets: the
 /// profile, tier and level from the SPS's profile_tier_level, its chroma
 /// format and bit depths, 4-byte NAL lengths.
-fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn hvcc(vps: &[u8], sps: &[u8], pps: &[u8]) -> Option<Vec<u8>> {
     let r = super::hevc::rbsp(sps.get(2..)?);
     // After the SPS's first byte (VPS id, sub-layers, nesting): 12 bytes of
     // general profile / tier / level.

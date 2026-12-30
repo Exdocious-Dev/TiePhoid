@@ -21,18 +21,18 @@ use super::h264_spec::{CBP_INTER, CBP_INTRA, CHROMA_QP, COEFF_TOKEN, RUN_BEFORE,
 // ---------------------------------------------------------------------------
 // Bits
 
-struct BitWriter {
+pub(crate) struct BitWriter {
     out: Vec<u8>,
     cur: u64,
     n: u32,
 }
 
 impl BitWriter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         BitWriter { out: Vec::new(), cur: 0, n: 0 }
     }
     /// `len` bits of `v`, most significant first.
-    fn u(&mut self, len: u32, v: u32) {
+    pub(crate) fn u(&mut self, len: u32, v: u32) {
         if len == 0 {
             return;
         }
@@ -45,21 +45,21 @@ impl BitWriter {
         self.cur &= (1u64 << self.n) - 1;
     }
     /// Bits written so far.
-    fn bits(&self) -> usize {
+    pub(crate) fn bits(&self) -> usize {
         self.out.len() * 8 + self.n as usize
     }
     /// Everything `o` holds, after what's here.
-    fn append(&mut self, o: &BitWriter) {
+    pub(crate) fn append(&mut self, o: &BitWriter) {
         for b in &o.out {
             self.u(8, *b as u32);
         }
         self.u(o.n, o.cur as u32);
     }
-    fn flag(&mut self, b: bool) {
+    pub(crate) fn flag(&mut self, b: bool) {
         self.u(1, b as u32);
     }
     /// ue(v), Exp-Golomb (9.1).
-    fn ue(&mut self, v: u32) {
+    pub(crate) fn ue(&mut self, v: u32) {
         let x = v as u64 + 1;
         let bits = 64 - x.leading_zeros();
         self.u(bits - 1, 0);
@@ -72,17 +72,17 @@ impl BitWriter {
         }
     }
     /// se(v) (9.1.1).
-    fn se(&mut self, v: i32) {
+    pub(crate) fn se(&mut self, v: i32) {
         self.ue(if v > 0 { (2 * v - 1) as u32 } else { (-2 * v) as u32 });
     }
     /// rbsp_trailing_bits.
-    fn trailing(&mut self) {
+    pub(crate) fn trailing(&mut self) {
         self.u(1, 1);
         if self.n > 0 {
             self.u(8 - self.n, 0);
         }
     }
-    fn into_bytes(mut self) -> Vec<u8> {
+    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
         if self.n > 0 {
             let pad = 8 - self.n;
             self.u(pad, 0);

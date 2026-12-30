@@ -38,11 +38,13 @@ where Tiephoid can't show a message, and says what to do in one short line or di
 - Tiephoid's own decoders do the work on the processor. Decoding H.264, HEVC, VP9 and AV1 on the graphics card (VA-API) is being tested:
   start Tiephoid with `TIEPHOID_VA=1` to try it. It needs `libva2`, `libva-drm2` and the card's VA-API driver, and access to
   `/dev/dri` (on some systems: your account in the `render` group). Interlaced and 10-bit H.264, HEVC, VP9 and AV1 other than 4:2:0 in 8 or 10-bit, and video with transparency stay on the processor.
+- The same switch makes exports on the graphics card, in H.264, HEVC or AV1. Tiephoid tries a few pictures first: a card that
+  can't do it leaves H.264 to Tiephoid's own encoder. HEVC and AV1 exports need a card that encodes them.
 - Captions from speech run on the processor (on Windows the graphics card can do it).
 - WMA files can't be read (that still uses Windows).
 
 ## Still to do
 
-- Decoding on the graphics card: tried on real AMD, Intel and NVIDIA systems, then on by default.
+- Decoding and exporting on the graphics card: tried on real AMD, Intel and NVIDIA systems, then on by default.
 - A native Wayland window, and sound without ALSA.
 - One build that also runs on musl systems and NixOS.

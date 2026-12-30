@@ -36,6 +36,8 @@ mod x11;
 #[cfg(target_os = "linux")]
 mod vaapi;
 #[cfg(target_os = "linux")]
+mod vaenc;
+#[cfg(target_os = "linux")]
 pub(crate) mod vadec;
 #[cfg(all(unix, not(target_os = "macos")))]
 pub use x11::run;
@@ -474,7 +476,7 @@ pub fn user_folders() -> Vec<(&'static str, std::path::PathBuf)> {
 }
 
 /// Hardware video codecs the system offers: (what, name). Windows: Media
-/// Foundation's hardware transforms (Intel, AMD, NVIDIA); elsewhere none yet.
+/// Foundation's hardware transforms (Intel, AMD, NVIDIA); Linux: VA-API.
 pub fn hardware_codecs() -> Vec<(String, String)> {
     #[cfg(windows)]
     {
@@ -487,11 +489,20 @@ pub fn hardware_codecs() -> Vec<(String, String)> {
         .clone()
     }
     // Linux: the graphics card's VA-API decoders (`vadec` says which formats
-    // are decoded through them; Tiephoid's own decoders do the rest).
+    // are decoded through them; Tiephoid's own decoders do the rest), and its
+    // encoders while they are being tested (TIEPHOID_VA=1; listed, they would
+    // be picked for exports by themselves).
     #[cfg(target_os = "linux")]
     {
         static LIST: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
-        LIST.get_or_init(vaapi::decoders).clone()
+        LIST.get_or_init(|| {
+            let mut v = vaapi::decoders();
+            if std::env::var_os("TIEPHOID_VA").is_some() {
+                v.extend(vaapi::encoders());
+            }
+            v
+        })
+        .clone()
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     Vec::new()

@@ -220,6 +220,15 @@ pub struct AacDecoder {
     imdct_long: Imdct,
     imdct_short: Imdct,
     rng: u32,
+    /// HE-AAC: the replication of each element, once it was in a frame.
+    sbr: Option<Vec<super::aac_sbr::Sbr>>,
+    headers: Vec<Option<super::aac_sbr::Header>>,
+    /// It has parametric stereo.
+    stereo: bool,
+    /// The next frame's number in the stream.
+    frame: usize,
+    /// The replication gives the core's own rate.
+    half: bool,
     /// Scratch
     buf: Vec<f32>,
 }
@@ -239,15 +248,21 @@ impl AacDecoder {
             7 => 8,
             c => return err(format!("AAC channel configuration {c} not supported")),
         };
+        let channels = if asc.ps && channels == 1 { 2 } else { channels };
         tables(); // build tables up front
         Ok(AacDecoder {
-            sample_rate: asc.sample_rate,
+            sample_rate: asc.output_rate(),
             channels,
             sf_index,
             states: (0..channels).map(|_| ChannelState { overlap: [0.0; 1024], prev_shape: 0 }).collect(),
             imdct_long: Imdct::new(2048),
             imdct_short: Imdct::new(256),
             rng: 0x1F2E_3D4C,
+            sbr: asc.sbr.then(Vec::new),
+            headers: Vec::new(),
+            stereo: asc.ps,
+            frame: 0,
+            half: asc.sbr_half,
             buf: vec![0.0; 2048],
         })
     }
@@ -262,6 +277,8 @@ impl AacDecoder {
         }
         let mut r = BitReader::new(data);
         let mut decoded: Vec<ChannelData> = Vec::with_capacity(self.channels);
+        // Each element's first channel, and its replication data.
+        let mut elements: Vec<(usize, Vec<u8>)> = Vec::new();
         loop {
             if r.bits_left() < 3 {
                 break;
@@ -273,6 +290,7 @@ impl AacDecoder {
                     r.f(4);
                     let mut c = ChannelData::new();
                     self.read_ics(&mut r, &mut c, false)?;
+                    elements.push((decoded.len(), Vec::new()));
                     decoded.push(c);
                 }
                 1 => {
@@ -302,6 +320,7 @@ impl AacDecoder {
                     if common {
                         self.stereo(&mut l, &mut rch, ms_mask, &ms_used);
                     }
+                    elements.push((decoded.len(), Vec::new()));
                     decoded.push(l);
                     decoded.push(rch);
                 }
@@ -321,18 +340,25 @@ impl AacDecoder {
                 }
                 5 => return err("AAC program config element in stream is not supported"),
                 6 => {
-                    // FIL (incl. SBR/PS extensions, ignored for LC output)
+                    // FIL: nothing, or HE-AAC's replication of the element before
                     let mut cnt = r.f(4) as usize;
                     if cnt == 15 {
                         cnt += r.f(8) as usize - 1;
                     }
-                    r.skip(cnt * 8);
+                    match elements.last_mut().filter(|e| self.sbr.is_some() && cnt > 0 && matches!(r.peek(4), 13 | 14) && e.1.is_empty()) {
+                        Some(e) if r.bits_left() >= cnt * 8 => e.1 = (0..cnt).map(|_| r.f(8) as u8).collect(),
+                        _ => r.skip(cnt * 8),
+                    }
                 }
                 _ => break, // END
             }
         }
         if decoded.is_empty() {
             return err("AAC frame has no audio elements");
+        }
+
+        if self.sbr.is_some() {
+            return self.replicate(decoded, elements, out);
         }
 
         // Filterbank per channel.
@@ -347,6 +373,65 @@ impl AacDecoder {
                 out[base + i * self.channels + ch] = pcm[i] * (1.0 / 32768.0);
             }
         }
+        Ok(())
+    }
+
+    /// Told before the first packet when that isn't the stream's own first:
+    /// HE-AAC's header comes only now and then. (From the stream's start, what
+    /// comes before the first header has the core's sound alone.)
+    /// `frame`: how many came before.
+    pub fn starts_inside(&mut self, asc: &AudioSpecificConfig, frame: usize) {
+        if frame > asc.sbr_from {
+            self.headers = asc.sbr_headers.clone();
+        }
+        self.frame = frame;
+    }
+
+    /// Whether the packets so far had all the next ones build on (`starts_inside`).
+    pub fn settled(&self) -> bool {
+        self.sbr.as_ref().is_none_or(|s| s.iter().all(|s| s.settled(self.stereo)))
+    }
+
+    /// HE-AAC: the core's sound with its high half rebuilt, at twice the rate.
+    fn replicate(&mut self, decoded: Vec<ChannelData>, elements: Vec<(usize, Vec<u8>)>, out: &mut Vec<f32>) -> Result<()> {
+        let n = decoded.len();
+        let mut pcm = vec![[0f32; 1024]; n];
+        for (ch, (mut c, pcm)) in decoded.into_iter().zip(&mut pcm).enumerate().take(self.states.len()) {
+            self.apply_tns(&mut c);
+            self.filterbank(ch, &c, pcm);
+        }
+        let mut sbr = self.sbr.take().unwrap_or_default();
+        let base = out.len();
+        out.resize(base + (2048 >> self.half as usize) * self.channels, 0.0);
+        let mut made = [Vec::new(), Vec::new()];
+        let mut ch = 0;
+        for (e, (first, data)) in elements.iter().enumerate() {
+            let next = elements.get(e + 1).map_or(n, |x| x.0);
+            let count = next - first;
+            let header = self.headers.get(e).copied().flatten();
+            if sbr.len() <= e {
+                sbr.push(super::aac_sbr::Sbr::new(self.sample_rate << self.half as u32, count, header, self.half).starts_at(self.frame));
+            }
+            let s = &mut sbr[e];
+            if s.channels() != count {
+                *s = super::aac_sbr::Sbr::new(self.sample_rate << self.half as u32, count, header, self.half).starts_at(self.frame);
+            }
+            // (Data that can't be read: the frame has the core's sound alone.)
+            let _ = s.read(data);
+            let core: Vec<&[f32]> = pcm[*first..next].iter().map(|p| &p[..]).collect();
+            let given = s.process(&core, &mut made);
+            // One channel where the stream was said to have two: on both sides.
+            let sides = if n == 1 && self.channels == 2 { 2 } else { given };
+            for k in 0..sides.min(self.channels.saturating_sub(ch)) {
+                let from = &made[k.min(given - 1)];
+                for (o, v) in out[base + ch + k..].iter_mut().step_by(self.channels).zip(from) {
+                    *o = v * (1.0 / 32768.0);
+                }
+            }
+            ch += sides;
+        }
+        self.sbr = Some(sbr);
+        self.frame += 1;
         Ok(())
     }
 
@@ -803,6 +888,43 @@ impl AacDecoder {
             st.overlap[i] = buf[1024 + i];
         }
         st.prev_shape = cur;
+    }
+}
+
+/// Whether a stream is HE-AAC, from its first packets: files needn't say so,
+/// or say only half of it. What is found is put into `asc`.
+pub fn look_for_sbr(asc: &mut AudioSpecificConfig, mut packet: impl FnMut() -> Option<Vec<u8>>) {
+    // (Unsaid, it is only done where the core's rate is a low one.)
+    if asc.frame_length != 1024 || (!asc.sbr && asc.sample_rate > 24000) {
+        return;
+    }
+    let probe = AudioSpecificConfig { sbr: true, ..asc.clone() };
+    let Ok(mut d) = AacDecoder::new(&probe) else { return };
+    let mut out = Vec::new();
+    // Headers come about twice a second; stereo data every few frames.
+    let mut more = 256;
+    for n in 0.. {
+        if n == more {
+            break;
+        }
+        let Some(p) = packet() else { break };
+        out.clear();
+        let _ = d.decode(&p, &mut out);
+        let Some(s) = &d.sbr else { break };
+        let headers: Vec<_> = s.iter().map(|s| s.header()).collect();
+        if headers.iter().all(|h| h.is_none()) {
+            continue;
+        }
+        if asc.sbr_headers.is_empty() {
+            (asc.sbr, asc.sbr_from, more) = (true, n, n + 24);
+        }
+        asc.sbr_headers = headers;
+        // (A channel that turns out to be two: a little longer.)
+        let mono = asc.channels == 1;
+        asc.ps |= mono && s.iter().any(|s| s.stereo_from_mono());
+        if (asc.ps || !mono) && asc.sbr_headers.iter().all(|h| h.is_some()) {
+            break;
+        }
     }
 }
 

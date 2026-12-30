@@ -9,8 +9,11 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 
 - **Added:** Motion JPEG videos (older cameras, some webcams and capture cards), interlaced ones too, by Tiephoid's own decoder.
 - **Added:** VP8 videos (older WebM files and recorded video calls), transparent ones too, by Tiephoid's own decoder, so they open on every PC and on Linux.
+- **Added:** HE-AAC sound, versions 1 and 2 (small downloads, web radio, broadcasts) in full quality: only its lower half was heard before, and stereo made from one channel played as mono.
 - **Added:** AVI files: Motion JPEG video with uncompressed, MP3, AC-3 or AAC sound. Cut-off or damaged files open as far as they go.
 - **Added:** uncompressed sound in MOV, MP4 and MKV is read by Tiephoid itself, so it plays on Linux too.
+- **Fixed:** AAC sound in some MOV files (saved by QuickTime and other programs) wasn't read, and such a video couldn't be exported.
+- **Changed:** when a clip's sound can't be read, an export says which and why, not that it is still loading.
 - **Fixed:** exports and proxies of videos that are full range or in the older SD colours had slightly wrong colours and contrast. Proxies made before keep them until made again.
 - **Fixed:** videos of about a second or less lost their first picture with Windows' decoder, and an export of one could begin black.
 - **Changed:** exported videos say which colours they use (BT.709), so other players show them the same.
@@ -22,6 +25,7 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Fixed:** AV1 videos with several quality layers (some recorded video calls) showed the lower-quality pictures between the good ones.
 - **Changed:** AV1 film grain is put on using all processor cores (a 1080p picture with grain decodes in about half the time).
 - **Added:** Linux: H.264, HEVC, VP9 and AV1 (the last three also in 10-bit) decoding on the graphics card (VA-API), still being tested and off unless Tiephoid is started with `TIEPHOID_VA=1`.
+- **Added:** Linux: exports in H.264, HEVC and AV1 made on the graphics card, with the same switch and also still being tested. HEVC hasn't worked on the one card tried; an export is then made in H.264 and says so.
 
 ## [1.0.2]
 

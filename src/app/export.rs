@@ -157,6 +157,13 @@ impl ExportJob {
         let wanted = clips.iter().filter(|c| c.kind == TrackKind::Audio && ed.tracks[c.track].enabled).count();
         let any_solo = ed.tracks.iter().any(|t| t.kind == TrackKind::Audio && t.solo);
         if !any_solo && audio.len() < wanted {
+            // Sound that can't be read never gets ready: say so, not "wait".
+            for c in clips.iter().filter(|c| c.kind == TrackKind::Audio && ed.tracks[c.track].enabled) {
+                if let Some(crate::app::audio::AudioState::Failed(e)) = ed.audio.get(c.media, c.stream) {
+                    let name = ed.media.iter().find(|m| m.id == c.media).and_then(|m| m.info.path.file_name()).map_or(String::new(), |n| n.to_string_lossy().into_owned());
+                    return Err(format!("the sound of {name} can't be read ({e}); delete its sound clip or switch its channel off to export without it"));
+                }
+            }
             return Err("the audio is still loading - try again in a moment".into());
         }
         let mut media = HashMap::new();
@@ -2021,6 +2028,77 @@ mod tests {
         }
     }
 
+    /// TIEPHOID_VAENC_OUT=<folder>, on Linux with a graphics card (and
+    /// TIEPHOID_VA=1): a moving picture encoded on the card in each format and
+    /// size, read back with our own decoders: every picture there, in its
+    /// place, and like the one given. TIEPHOID_VAENC=<WxH@num/den:Mbit/s:pictures,...>.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn what_the_card_encodes_is_what_was_given() {
+        use crate::platform::hwenc::{EncodeSettings, Mp4Writer, VideoCodec};
+        let Ok(dir) = std::env::var("TIEPHOID_VAENC_OUT") else { return };
+        let list = std::env::var("TIEPHOID_VAENC").unwrap_or_else(|_| "640x360@30/1:2:130,1920x1080@60000/1001:12:130,1080x1920@24000/1001:8:60,854x480@25/1:2:60".into());
+        // Smooth waves drifting, a hard-edged square crossing them, fine lines standing still.
+        let picture = |w: usize, h: usize, n: usize| {
+            let mut p = Vec::with_capacity(w * h * 3 / 2);
+            let (bx, by) = (n * 7 % (w - 64), n * 3 % (h - 64));
+            for y in 0..h {
+                for x in 0..w {
+                    let a = ((x + 2 * n) as f32 * 0.03).sin() * ((y + n) as f32 * 0.041).cos();
+                    let line = if y > h * 3 / 4 && (x / 3) % 2 == 0 { 30.0 } else { 0.0 };
+                    let inside = (bx..bx + 64).contains(&x) && (by..by + 64).contains(&y);
+                    p.push(if inside { 210 } else { (110.0 + 60.0 * a + line) as u8 });
+                }
+            }
+            for k in 0..2 {
+                for y in 0..h / 2 {
+                    for x in 0..w / 2 {
+                        p.push((128.0 + 50.0 * ((x + y * k + n) as f32 * 0.02).sin()) as u8);
+                    }
+                }
+            }
+            p
+        };
+        for spec in list.split(',') {
+            let f: Vec<usize> = spec.split(['x', '@', '/', ':']).map(|v| v.parse().unwrap()).collect();
+            let (w, h, num, den, mbit, count) = (f[0], f[1], f[2], f[3], f[4], f[5]);
+            let only = std::env::var("TIEPHOID_CODEC").unwrap_or_default();
+            for codec in VideoCodec::ALL.into_iter().filter(|c| only.is_empty() || c.label().eq_ignore_ascii_case(&only)) {
+                let path = std::path::Path::new(&dir).join(format!("{w}x{h}-{num}-{}.mp4", codec.label()));
+                let s = EncodeSettings { width: w, height: h, fps_num: num as u32, fps_den: den as u32, video_bitrate: mbit as u32 * 1_000_000, audio_bitrate: 128_000, audio: false, codec, own_encoder: false, sound_names: Vec::new() };
+                let mut wr = Mp4Writer::create(&path, &s).unwrap();
+                assert!(wr.using_hardware(), "{spec} {}: not the card", codec.label());
+                let t0 = std::time::Instant::now();
+                for n in 0..count {
+                    wr.video(&picture(w, h, n), n as u64).unwrap();
+                }
+                wr.finish().unwrap();
+                let took = t0.elapsed().as_secs_f64();
+                let info = media::probe(&path).unwrap();
+                let v = info.video().unwrap();
+                assert_eq!((v.width as usize, v.height as usize), (w, h));
+                let mut own = own_source(&path, v.index, v.codec).unwrap();
+                let (mut worst, mut n) = ((f64::MAX, 0), 0);
+                while let Some((t, got)) = own.next().unwrap() {
+                    assert!((t - n as f64 * den as f64 / num as f64).abs() < 0.001, "picture {n} at {t}");
+                    let (a, b) = (got.to_yuv8(), picture(w, h, n));
+                    let mse = a.iter().zip(&b).map(|(x, y)| (*x as f64 - *y as f64).powi(2)).sum::<f64>() / b.len() as f64;
+                    let db = 10.0 * (65025.0 / mse.max(1e-9)).log10();
+                    if std::env::var_os("TIEPHOID_VAENC_EACH").is_some() {
+                        eprint!("{db:.1} ");
+                    }
+                    if db < worst.0 {
+                        worst = (db, n);
+                    }
+                    n += 1;
+                }
+                let rate = std::fs::metadata(&path).unwrap().len() as f64 * 8.0 * num as f64 / den as f64 / count as f64 / 1e6;
+                eprintln!("{spec} {}: {n} pictures, worst {:.1} dB (picture {}), {rate:.1} Mbit/s, {took:.1} s", codec.label(), worst.0, worst.1);
+                assert_eq!(n, count);
+            }
+        }
+    }
+
     /// The graphics card's H.264 decoder gives the same pictures at the same
     /// times as ours (the preview now prefers it). Skipped without the sample.
     #[test]
@@ -2254,7 +2332,7 @@ mod tests {
                 failures.push(format!("{name}: {n} frames hash {fnv:016x}, the reference {frames} frames {hash:016x}"));
             }
         }
-        for name in ["flac.flac", "aac.m4a", "mp3.mp3", "opus.webm", "vorbis.webm", "ac3.mkv", "eac3.mkv"] {
+        for name in ["flac.flac", "aac.m4a", "aac.mov", "mp3.mp3", "opus.webm", "vorbis.webm", "ac3.mkv", "eac3.mkv"] {
             let path = dir.join(name);
             let refd: Vec<i16> = std::fs::read(dir.join(format!("{name}.ref.s16"))).unwrap().as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
             let info = media::probe(&path).unwrap();

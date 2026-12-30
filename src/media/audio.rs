@@ -271,6 +271,7 @@ impl Kind {
     /// Its entries' name in the media cache.
     fn name(&self) -> &'static str {
         match self {
+            Kind::Aac(a) if a.sbr => "heaac",
             Kind::Aac(_) => "aac",
             Kind::Opus(_) => "opus",
             Kind::Vorbis(_) => "vorbis",
@@ -283,7 +284,7 @@ impl Kind {
     /// The usual samples per packet.
     fn nominal(&self) -> i64 {
         match self {
-            Kind::Aac(a) => a.frame_length.max(1) as i64,
+            Kind::Aac(a) => (a.frame_length.max(1) as i64) << (a.sbr && !a.sbr_half) as i64,
             Kind::Opus(_) => 960,
             Kind::Vorbis(_) => 1024,
             Kind::Ac3 => 1536,
@@ -519,6 +520,9 @@ impl Packets {
                     j -= 1;
                 }
             }
+            // HE-AAC's high band is told by differences from frame to frame,
+            // told anew a few times a second.
+            Kind::Aac(ref a) if a.sbr => j = first.saturating_sub(24),
             _ => {}
         }
         j
@@ -557,9 +561,25 @@ fn decode_range(p: &Packets, first: usize, last: usize, keep: bool, mut each: im
     let mut out = Vec::with_capacity(if keep { (last - first) * p.kind.nominal() as usize * 2 } else { 0 });
     let Some(mut dec) = Dec::new(&p.kind) else { return (start, out) };
     let (mut raw, mut st, mut pk) = (Vec::new(), Vec::new(), Vec::new());
-    for k in p.prime_from(first)..first {
-        st.clear();
-        let _ = dec.decode(&p.packet(k), &mut raw, &mut st); // priming only: its output is dropped
+    let mut prime = p.prime_from(first);
+    loop {
+        if let (Dec::Aac(d), Kind::Aac(a), true) = (&mut dec, &p.kind, prime > 0) {
+            d.starts_inside(a, prime);
+        }
+        for k in prime..first {
+            st.clear();
+            let _ = dec.decode(&p.packet(k), &mut raw, &mut st); // priming only: its output is dropped
+        }
+        // (HE-AAC streams that seldom send all their numbers: from further back.)
+        let back = first - prime;
+        if prime == 0 || back >= 384 || matches!(&dec, Dec::Aac(d) if d.settled()) || !matches!(dec, Dec::Aac(_)) {
+            break;
+        }
+        prime = first.saturating_sub(back * 4);
+        dec = match Dec::new(&p.kind) {
+            Some(d) => d,
+            None => return (start, out),
+        };
     }
     for k in first..last {
         st.clear();
@@ -589,6 +609,23 @@ fn decode_range(p: &Packets, first: usize, last: usize, keep: bool, mut each: im
         out.extend_from_slice(&pk);
     }
     (start, out)
+}
+
+/// HE-AAC in an AAC stream, which the file may not say (`aac::look_for_sbr`).
+pub fn find_he_aac(path: &Path, stream: usize, a: &mut AudioSpecificConfig) {
+    let mut dmx = None;
+    super::aac::look_for_sbr(a, || {
+        if dmx.is_none() {
+            dmx = Some(super::open(path).ok()?);
+        }
+        let d = dmx.as_mut()?;
+        loop {
+            let p = d.next_packet().ok()??;
+            if p.stream == stream {
+                return Some(p.data.to_vec());
+            }
+        }
+    });
 }
 
 /// Read an audio stream: compressed packets kept in memory plus the
@@ -774,10 +811,13 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
         // (transport streams and AVI files may split AC-3 / MP3 frames across
         // packets: those are decoded whole).
         let kind = Kind::of(st).filter(|k| !matches!(info.container, super::Container::Ts | super::Container::Avi) || matches!(k, Kind::Aac(_) | Kind::Pcm(_)));
-        let Some(kind) = kind else {
+        let Some(mut kind) = kind else {
             results[i] = Some(decode_whole(path, &info, stream, out_rate, progress[i]));
             continue;
         };
+        if let Kind::Aac(a) = &mut kind {
+            find_he_aac(path, stream, a);
+        }
         let rate = match &kind {
             Kind::Aac(a) => match AacDecoder::new(a) {
                 Ok(d) => d.sample_rate,
@@ -1544,7 +1584,9 @@ mod tests {
             return;
         }
         let t0 = std::time::Instant::now();
-        let pcm = decode_stream(path, stream, 48000, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
+        // (At its own rate, else it is held in memory.)
+        let rate = if std::env::var("TIEPHOID_AUDIO_RATE").is_ok_and(|r| r == "44100") { 44100 } else { 48000 };
+        let pcm = decode_stream(path, stream, rate, &AtomicU32::new(0), &AtomicBool::new(false)).unwrap();
         println!("overview of {:.0} s in {:?}", pcm.duration(), t0.elapsed());
         let Store::Packets(p) = &pcm.store else { panic!("expected streaming store") };
         println!("compressed in memory: {:.1} MB (decoded would be {:.1} MB)", match &p.bytes { Bytes::Memory { data, .. } => data.len(), Bytes::File { .. } => 0 } as f64 / 1e6, pcm.frames() as f64 * 4.0 / 1e6);

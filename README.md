@@ -178,7 +178,7 @@ Every format below is read by Tiephoid’s own code from the published specifica
 | Container | **MKV / WebM, MP4 / MOV** | Including fragmented MP4 (phones, OBS) |
 | Container | **AVI** | Motion JPEG video |
 | Container | **MPEG-TS** (`.ts`, `.m2ts`, `.mts`) | Camcorder / broadcast |
-| Audio | **AAC, MP3, MP2, FLAC, WAV, AIFF, uncompressed (PCM), Opus, Vorbis, AC-3, E-AC-3** | |
+| Audio | **AAC, HE-AAC (v1 and v2), MP3, MP2, FLAC, WAV, AIFF, uncompressed (PCM), Opus, Vorbis, AC-3, E-AC-3** | |
 | Still | **PNG, JPEG** | Titles and stills |
 
 <sub>WMA still uses Windows for now. The last rare H.264 kinds (11 to 14-bit, RGB) are on the [roadmap](ROADMAP.md).</sub>
@@ -267,7 +267,7 @@ tiephoid --transcribe speech.tiem file     # one of Tiephoid's own models, not W
 |---|---|
 | `TIEPHOID_NO_GPU=1` | Draw on the CPU |
 | `TIEPHOID_NO_HW=1` | No hardware decoding |
-| `TIEPHOID_VA=1` | Linux: H.264, HEVC, VP9 and AV1 decoding on the graphics card (being tested) |
+| `TIEPHOID_VA=1` | Linux: H.264, HEVC, VP9 and AV1 decoding, and H.264, HEVC and AV1 export, on the graphics card (being tested) |
 | `TIEPHOID_PROF=1` | Decode timings |
 | `TIEPHOID_LIGHT=1` | Light preview decode benches |
 | `TIEPHOID_SCALE=2` | UI scale (Linux) |

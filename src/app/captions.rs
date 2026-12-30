@@ -2014,6 +2014,13 @@ mod tests {
     /// The tests that make or remove the settings folder's speech.tiem take turns.
     static MODEL_FILE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+    /// (An app started by another test meanwhile moves it to the models folder.)
+    fn no_model() {
+        for d in [crate::app::prefs::config_dir(), crate::app::voice_fit::models_dir()].into_iter().flatten() {
+            let _ = std::fs::remove_file(d.join("speech.tiem"));
+        }
+    }
+
     #[test]
     fn lines_without_spaces_stay_without() {
         let w = |t: &str, s: f64| crate::media::speech::Word { start: s, end: s + 0.2, text: t.into(), doubt: false };
@@ -2037,7 +2044,7 @@ mod tests {
         e.audio.insert_pcm(mic.media, mic.stream, std::sync::Arc::new(Pcm::from_samples(48_000, vec![0i16; 48_000 * 2 * 2])));
         let _turn = MODEL_FILE.lock().unwrap_or_else(|e| e.into_inner());
         // Test config_dir has no speech.tiem.
-        let _ = std::fs::remove_file(crate::app::prefs::config_dir().unwrap().join("speech.tiem"));
+        no_model();
         let err = e.start_speech().unwrap_err();
         assert!(err.contains("speech model") && err.contains("Transcript panel"), "{err}");
         assert!(e.speech.is_none());
@@ -2096,7 +2103,7 @@ mod tests {
     fn speech_features_ask_for_a_voice_model() {
         use crate::app::menu::Action;
         let _turn = MODEL_FILE.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = std::fs::remove_file(crate::app::prefs::config_dir().unwrap().join("speech.tiem"));
+        no_model();
         assert!(model_path().is_none(), "no voice model comes with the program");
         for a in [Action::Transcribe, Action::CutFillers] {
             let mut app = crate::app::Tiephoid::new(Vec::new());

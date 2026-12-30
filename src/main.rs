@@ -106,7 +106,8 @@ fn decode_audio(args: &[String]) -> i32 {
         let mut dmx = media::open(std::path::Path::new(file))?;
         let info = dmx.info().clone();
         let st = info.streams.get(stream).ok_or_else(|| media::MediaError("no such stream".into()))?;
-        let asc = st.aac.clone().ok_or_else(|| media::MediaError("stream is not AAC".into()))?;
+        let mut asc = st.aac.clone().ok_or_else(|| media::MediaError("stream is not AAC".into()))?;
+        media::audio::find_he_aac(std::path::Path::new(file), stream, &mut asc);
         let mut dec = media::aac::AacDecoder::new(&asc)?;
         let mut pcm = Vec::new();
         let mut frames = 0;
