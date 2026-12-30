@@ -34,7 +34,7 @@ Bigger pieces for after 1.0. They take time and care, and will come step by step
 
 ## Done
 
-- **Playback you can count on** (v1.0.3): right pictures after a jump in open-GOP H.264, playback and exports that carry on
+- **More formats, steadier playback** (v1.0.3): right pictures after a jump in open-GOP H.264, playback and exports that carry on
   when the graphics card's decoder stops, and older formats read by Tiephoid itself: MPEG-2, VP8, Motion JPEG, HE-AAC and
   Apple Lossless sound, AVI files.
 - **Smoother playback, and transcript lines that keep their speaker** (v1.0.2): every picture of a 60 fps video is shown,

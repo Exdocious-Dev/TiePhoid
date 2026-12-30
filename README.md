@@ -52,8 +52,8 @@ It is made for people who edit often:
 - **Podcasts, interviews and streams:** several cameras and microphones, silences and filler words cut out, a transcript
 - **Series and small teams:** episodes kept together, on one PC or a shared drive
 
-**New in [1.0.3](changelogs/v1.0.3.md):** right pictures after a jump in more H.264 videos, playback and exports that carry
-on if the graphics card's decoder stops, and AV1 fixes.
+**New in [1.0.3](changelogs/v1.0.3.md):** MPEG-2, VP8, Motion JPEG and AVI files, Apple Lossless and HE-AAC sound, retake markers
+on the exact words, and playback and exports that carry on if the graphics card's decoder stops.
 
 ---
 
