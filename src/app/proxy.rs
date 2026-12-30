@@ -461,6 +461,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A Motion JPEG video's proxy shows the same pictures at the same times,
+    /// in the exports' colours (the video itself is full range).
+    #[test]
+    fn a_motion_jpeg_video_gets_a_proxy() {
+        use crate::app::export::FrameReader;
+        use crate::media::Codec;
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codecs/mjpeg.avi");
+        let info = crate::media::probe(&src).unwrap();
+        let (st, dur) = (&info.streams[0], info.duration);
+        let (go, done) = (AtomicBool::new(false), AtomicU32::new(0));
+        let p = make(&src, 0, Codec::Mjpeg, dur, false, st.height as usize, 0.0, &done, &go).unwrap();
+        let mut a = FrameReader::open(&src, 0, Codec::Mjpeg).unwrap();
+        let mut b = FrameReader::open(&p, 0, Codec::H264).unwrap();
+        let mut n = 0;
+        loop {
+            let t = (n as f64 + 0.5) / st.fps;
+            let (Some(x), Some(y)) = (a.frame_at(t).unwrap(), b.frame_at(t).unwrap()) else { break };
+            assert_eq!((x.width & !1, x.height & !1), (y.width, y.height));
+            let mean = |f: &crate::media::av1_decode::Frame, k: usize| {
+                let p = &f.planes[k];
+                (0..p.height).flat_map(|r| &p.data[r * p.stride..r * p.stride + p.width]).map(|v| *v as f64).sum::<f64>() / (p.width * p.height) as f64
+            };
+            for k in 0..3 {
+                assert!((mean(x, k) - mean(y, k)).abs() < 1.5, "picture {n}, plane {k}: {} and {}", mean(x, k), mean(y, k));
+            }
+            n += 1;
+        }
+        assert!(n as f64 >= dur * st.fps - 1.5, "{n} pictures of {}", dur * st.fps);
+        drop(b);
+        let _ = std::fs::remove_file(&p);
+    }
+
     #[test]
     fn proxy_sizes() {
         assert_eq!(size_for(1920, 1080), (640, 360));

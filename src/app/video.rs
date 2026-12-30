@@ -372,10 +372,14 @@ impl Drop for Player {
     }
 }
 
-/// Codecs with frame-exact playback: H.264, AV1 and VP9 (the graphics card's
-/// decoder when there is one, else Tiephoid's own).
-fn has_player(c: Codec) -> bool {
-    matches!(c, Codec::H264 | Codec::Av1 | Codec::Vp9)
+/// Streams with frame-exact playback: H.264, AV1 and VP9 (the graphics card's
+/// decoder when there is one, else Tiephoid's own), Motion JPEG (a proxy,
+/// every picture a key frame too, needs none).
+fn has_player(idx: &KeyIndex) -> bool {
+    match idx.codec {
+        Codec::Mjpeg => !media::tiepx::is_proxy(&idx.path),
+        c => matches!(c, Codec::H264 | Codec::Av1 | Codec::Vp9),
+    }
 }
 
 fn next_id() -> u64 {
@@ -561,6 +565,7 @@ enum Reader {
     Own(crate::media::av1_source::Av1Source),
     OwnHevc(crate::media::hevc_source::HevcSource),
     OwnVp9(crate::media::vp9_source::Vp9Source),
+    OwnMjpeg(crate::media::mjpeg::MjpegSource),
 }
 
 impl Reader {
@@ -570,6 +575,7 @@ impl Reader {
             Reader::Own(r) => r.seek(t),
             Reader::OwnHevc(r) => r.seek(t),
             Reader::OwnVp9(r) => r.seek(t),
+            Reader::OwnMjpeg(r) => r.seek(t),
         }
     }
     fn next(&mut self) -> Result<Option<(f64, crate::media::av1_decode::Frame, Option<HwGpu>)>, String> {
@@ -581,6 +587,7 @@ impl Reader {
             Reader::Own(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
             Reader::OwnHevc(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
             Reader::OwnVp9(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
+            Reader::OwnMjpeg(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
         }
     }
 }
@@ -598,6 +605,7 @@ fn own_reader(path: &std::path::Path, stream: usize, codec: Codec) -> Result<Rea
         Codec::Av1 => Ok(Reader::Own(crate::media::av1_source::Av1Source::open(path, stream)?)),
         Codec::Hevc => Ok(Reader::OwnHevc(crate::media::hevc_source::HevcSource::open(path, stream)?)),
         Codec::Vp9 => Ok(Reader::OwnVp9(crate::media::vp9_source::Vp9Source::open(path, stream)?)),
+        Codec::Mjpeg => Ok(Reader::OwnMjpeg(crate::media::mjpeg::MjpegSource::open(path, stream)?)),
         _ => Err(String::new()),
     }
 }
@@ -638,9 +646,10 @@ fn hw_worker(
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
     // A VP9 picture with transparency: Tiephoid's own decoder (graphics cards drop the alpha).
-    let own_alpha = idx.alpha && idx.codec == Codec::Vp9;
-    let opened = if own_alpha {
-        Err("alpha".to_string())
+    // Motion JPEG always (Windows' reader gives its colours another range).
+    let own = idx.codec == Codec::Mjpeg || (idx.alpha && idx.codec == Codec::Vp9);
+    let opened = if own {
+        Err("our own".to_string())
     } else {
         crate::platform::hwdec::HwReader::open_cancel(path, idx.width, idx.height, cancel.clone())
     };
@@ -849,6 +858,16 @@ pub const OFFLINE: &str = "Media offline: the file is missing";
 
 /// Proxy frames are cached under the media id with this bit set (and stream 0).
 const PROXY_ID: u64 = 1 << 62;
+
+/// The key frames of `key`'s stream in `path`.
+fn index_for(key: Key, path: &Path) -> Result<Arc<KeyIndex>, String> {
+    let mut i = build_key_index(path, key.1).map_err(|e| e.to_string())?;
+    // (Proxies are in the exports' colours, small ones too.)
+    if key.0 & PROXY_ID != 0 {
+        i.color = media::video::export_color();
+    }
+    Ok(Arc::new(i))
+}
 
 impl Default for VideoCache {
     fn default() -> Self {
@@ -1118,7 +1137,7 @@ impl VideoCache {
                     let tx = self.tx.clone();
                     let path = path.to_path_buf();
                     std::thread::spawn(move || {
-                        let r = std::panic::catch_unwind(|| build_key_index(&path, stream).map(Arc::new).map_err(|e| e.to_string()))
+                        let r = std::panic::catch_unwind(|| index_for(key, &path))
                             .unwrap_or_else(|_| Err("reading the file crashed".to_string()));
                         let _ = tx.send(Msg::Index(key, r));
                     });
@@ -1202,7 +1221,7 @@ impl VideoCache {
                     let tx = self.tx.clone();
                     let path = path.to_path_buf();
                     std::thread::spawn(move || {
-                        let r = std::panic::catch_unwind(|| build_key_index(&path, stream).map(Arc::new).map_err(|e| e.to_string()))
+                        let r = std::panic::catch_unwind(|| index_for(key, &path))
                             .unwrap_or_else(|_| Err("reading the file crashed".to_string()));
                         let _ = tx.send(Msg::Index(key, r));
                     });
@@ -1212,7 +1231,7 @@ impl VideoCache {
         };
         let Some(i) = idx.key_at(t) else { return FrameState::Failed("no key frames".into()) };
         let mut player_note = None;
-        if has_player(idx.codec) {
+        if has_player(&idx) {
             match self.exact_frame(key, path, &idx, t) {
                 Ok(Some(f)) => return f,
                 Ok(None) => {}
@@ -1249,7 +1268,8 @@ impl VideoCache {
             }
             None
         };
-        if has_player(idx.codec) && player_note.is_none() {
+        // (Motion JPEG: the key frame is the exact picture.)
+        if has_player(&idx) && player_note.is_none() && !(idx.codec == Codec::Mjpeg && key_frame.is_some()) {
             // The exact frame is on its way: keep the last exact frame if it
             // belongs to the same GOP, otherwise preview with the key frame.
             let kt = idx.times[i];
@@ -1286,7 +1306,7 @@ impl VideoCache {
             Some(Ok(i)) => i.clone(),
             _ => return None,
         };
-        if !has_player(idx.codec) {
+        if !has_player(&idx) {
             return None;
         }
         let cpu = self.cpu_rgb;
@@ -1316,7 +1336,7 @@ impl VideoCache {
             Some(Some((_, st))) if self.use_proxies && *st == stream => (media | PROXY_ID, 0),
             _ => (media, stream),
         };
-        let player = matches!(self.index.get(&(media, stream)), Some(Ok(i)) if has_player(i.codec));
+        let player = matches!(self.index.get(&(media, stream)), Some(Ok(i)) if has_player(i));
         player && self.players.get(&(media, stream)).map(|p| p.lock().error.is_none()).unwrap_or(true)
     }
 

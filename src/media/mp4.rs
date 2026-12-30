@@ -9,6 +9,7 @@
 //! recording cut short, ends the walk), and a track holds at most
 //! `MAX_SAMPLES` samples.
 
+use super::pcm::{Format, Samples};
 use super::{err, Codec, Container, Demuxer, MediaInfo, Packet, Result, StreamInfo, StreamKind};
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
@@ -406,8 +407,12 @@ fn parse_trak(trak: &[u8], index: usize, streams: &mut Vec<StreamInfo>) -> Resul
     if let (Some(stts), Some(stsz), Some(stsc), Some(co)) = (stts, stsz, stsc, co) {
         need(stsz, 12)?;
         let fixed = be32(stsz, 4);
+        // Uncompressed sound in QuickTime files: the table counts single samples
+        // (their size often as 1); they are read in packets of many.
+        let frame = s.pcm.map_or(0, |p| p.frame_bytes() as u32);
+        let single = frame > 0 && (fixed == 1 || fixed == frame) && stts.len() >= 16 && be32(stts, 12) == 1;
         let count = be32(stsz, 8) as usize;
-        if count > MAX_SAMPLES {
+        if count > MAX_SAMPLES && !single {
             return err("too many samples in an MP4 track");
         }
         if fixed == 0 {
@@ -436,6 +441,18 @@ fn parse_trak(trak: &[u8], index: usize, streams: &mut Vec<StreamInfo>) -> Resul
                     break;
                 }
                 let mut off = chunk_off(chunk - 1);
+                if single {
+                    let mut left = (*per).min(count - si);
+                    while left > 0 && samples.len() < MAX_SAMPLES {
+                        let n = left.min(super::pcm::PACKET as usize);
+                        let size = n as u32 * frame;
+                        samples.push(Sample { offset: off, size, dts: si as i64, cts: 0, key: true });
+                        off = off.wrapping_add(size as u64);
+                        si += n;
+                        left -= n;
+                    }
+                    continue;
+                }
                 for _ in 0..*per {
                     if si >= count {
                         break;
@@ -455,7 +472,7 @@ fn parse_trak(trak: &[u8], index: usize, streams: &mut Vec<StreamInfo>) -> Resul
         let mut i = 0;
         let mut t: i64 = 0;
         // (Counts past the last sample are ignored: no looping over them.)
-        for e in 0..n {
+        for e in 0..if single { 0 } else { n } {
             if i >= samples.len() {
                 break;
             }
@@ -567,6 +584,9 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
                 b"vp08" => Codec::Vp8,
                 // ProRes 422: apco/apcs/apcn/apch; 4444: ap4h/ap4x (art pack).
                 b"apco" | b"apcs" | b"apcn" | b"apch" | b"ap4h" | b"ap4x" => Codec::ProRes,
+                b"jpeg" | b"mjpa" | b"mjpb" | b"MJPG" | b"mjpg" | b"AVDJ" | b"dmb1" => Codec::Mjpeg,
+                // MPEG-4's name for many codecs; its descriptor says which (0x6C: JPEG).
+                b"mp4v" if find(kids, b"esds").and_then(parse_esds).is_some_and(|x| x.0 == 0x6C) => Codec::Mjpeg,
                 _ => Codec::Unknown,
             };
             let cfg = match s.codec {
@@ -574,6 +594,8 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
                 Codec::H264 => find(kids, b"avcC"),
                 Codec::Hevc => find(kids, b"hvcC"),
                 Codec::Vp9 | Codec::Vp8 => find(kids, b"vpcC"),
+                // (Interlaced: which field comes first.)
+                Codec::Mjpeg => find(kids, b"fiel"),
                 _ => None,
             };
             if let Some(c) = cfg {
@@ -600,9 +622,17 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
                 b"ac-3" => Codec::Ac3,
                 b"ec-3" => Codec::Eac3,
                 b".mp3" => Codec::Mp3,
-                b"lpcm" | b"sowt" | b"twos" | b"ipcm" => Codec::Pcm,
+                b"lpcm" | b"sowt" | b"twos" | b"ipcm" | b"fpcm" | b"raw " | b"NONE" | b"in24" | b"in32" | b"fl32" | b"fl64" | b"ulaw" | b"alaw" => Codec::Pcm,
                 _ => Codec::Unknown,
             };
+            if version == 2 && e.len() >= 64 {
+                // QuickTime's newer sound description: rate and channels are further on.
+                s.sample_rate = f64::from_bits(be64(e, 32)).clamp(0.0, 1e6) as u32;
+                s.channels = be32(e, 40).min(u16::MAX as u32) as u16;
+            }
+            if s.codec == Codec::Pcm {
+                s.pcm = pcm_format(fmt, e, version, kids, s.channels);
+            }
             if s.codec == Codec::Opus {
                 // dOps (big-endian) -> the OpusHead form Ogg / Matroska use.
                 if let Some(d) = find(kids, b"dOps") {
@@ -633,6 +663,39 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
             s.codec = Codec::Text;
         }
     }
+}
+
+/// How a sound track's uncompressed samples are written (QuickTime File
+/// Format; ISO/IEC 23003-5 for `ipcm` / `fpcm`).
+fn pcm_format(fmt: &[u8; 4], e: &[u8], version: u16, kids: &[u8], channels: u16) -> Option<Format> {
+    let bits = be16(e, 18);
+    // An "enda" box (inside "wave" as a rule) with 1: little-endian.
+    let enda = find(kids, b"enda").or_else(|| find(kids, b"wave").and_then(|w| find(w, b"enda")));
+    let big = enda.is_none_or(|b| b.len() < 2 || be16(b, 0) == 0);
+    let (samples, bits, big) = match fmt {
+        b"sowt" => (Samples::Signed, bits, false),
+        b"twos" => (Samples::Signed, bits, true),
+        b"NONE" if bits == 16 => (Samples::Signed, 16, true),
+        b"raw " | b"NONE" => (Samples::Unsigned, 8, true),
+        b"in24" => (Samples::Signed, 24, big),
+        b"in32" => (Samples::Signed, 32, big),
+        b"fl32" => (Samples::Float, 32, big),
+        b"fl64" => (Samples::Float, 64, big),
+        b"ulaw" => (Samples::MuLaw, 8, true),
+        b"alaw" => (Samples::ALaw, 8, true),
+        b"lpcm" if version == 2 && e.len() >= 64 => {
+            // Flags: 1 floating point, 2 big-endian, 4 signed.
+            let (bits, flags) = (be32(e, 48).min(255) as u16, be32(e, 52));
+            let kind = if flags & 1 != 0 { Samples::Float } else if flags & 4 != 0 { Samples::Signed } else { Samples::Unsigned };
+            (kind, bits, flags & 2 != 0)
+        }
+        b"ipcm" | b"fpcm" => {
+            let c = find(kids, b"pcmC").filter(|c| c.len() >= 6)?;
+            (if fmt == b"fpcm" { Samples::Float } else { Samples::Signed }, c[5] as u16, c[4] & 1 == 0)
+        }
+        _ => return None,
+    };
+    Format::new(samples, bits, big, channels)
 }
 
 /// Returns (objectTypeIndication, DecoderSpecificInfo).

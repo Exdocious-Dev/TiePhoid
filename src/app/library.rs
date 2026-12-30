@@ -247,6 +247,7 @@ pub(super) fn poster(path: &Path, stream: usize, dur: f64) -> Option<Image> {
         let sum: u64 = img.px.iter().map(|p| ((p >> 16 & 255) + (p >> 8 & 255) + (p & 255)) as u64).sum();
         sum / n > 3 * 24
     };
+    let every_picture = crate::media::probe(path).is_ok_and(|i| i.streams.get(stream).is_some_and(|s| s.codec == crate::media::Codec::Mjpeg));
     let mut first = None;
     for t in [(dur * 0.1).min(10.0), dur * 0.3, dur * 0.5] {
         let Ok(vf) = crate::media::video::poster_frame(path, stream, t) else { continue };
@@ -256,6 +257,11 @@ pub(super) fn poster(path: &Path, stream: usize, dur: f64) -> Option<Image> {
         }
         // Some recorders write black key frames and build the picture in the
         // frames after them: decode a moment further with the GPU's decoder.
+        // (Not Motion JPEG: its key frames are all there is.)
+        if every_picture {
+            first.get_or_insert(img);
+            continue;
+        }
         let (w, h) = (vf.frame.width, vf.frame.height);
         if let Ok(mut r) = crate::platform::hwdec::HwReader::open(path, w, h) {
             if r.seek(t).is_ok() {

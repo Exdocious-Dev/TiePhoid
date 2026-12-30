@@ -245,6 +245,8 @@ enum Kind {
     Ac3,
     /// MPEG audio Layer III / II.
     Mp3,
+    /// Uncompressed.
+    Pcm(super::pcm::Format),
 }
 
 impl Kind {
@@ -261,6 +263,7 @@ impl Kind {
             }
             Codec::Ac3 | Codec::Eac3 => Some(Kind::Ac3),
             Codec::Mp3 => Some(Kind::Mp3),
+            Codec::Pcm => st.pcm.filter(|_| st.sample_rate > 0).map(Kind::Pcm),
             _ => None,
         }
     }
@@ -273,6 +276,7 @@ impl Kind {
             Kind::Vorbis(_) => "vorbis",
             Kind::Ac3 => "ac3",
             Kind::Mp3 => "mp3",
+            Kind::Pcm(_) => "pcm",
         }
     }
 
@@ -284,6 +288,7 @@ impl Kind {
             Kind::Vorbis(_) => 1024,
             Kind::Ac3 => 1536,
             Kind::Mp3 => 1152,
+            Kind::Pcm(_) => super::pcm::PACKET as i64,
         }
     }
 }
@@ -295,6 +300,7 @@ enum Dec {
     Vorbis(Box<super::vorbis::Decoder>),
     Ac3(Box<super::ac3::Ac3Decoder>),
     Mp3(Box<super::mp3::FrameDecoder>),
+    Pcm(super::pcm::Format),
 }
 
 impl Dec {
@@ -305,6 +311,7 @@ impl Dec {
             Kind::Vorbis(h) => Dec::Vorbis(Box::new(super::vorbis::Decoder::new(&h.0, &h.1).ok()?)),
             Kind::Ac3 => Dec::Ac3(Box::default()),
             Kind::Mp3 => Dec::Mp3(Box::default()),
+            Kind::Pcm(f) => Dec::Pcm(*f),
         })
     }
 
@@ -355,6 +362,10 @@ impl Dec {
                     return Err(false);
                 }
                 raw.chunks_exact(d.channels.max(1)).for_each(|f| push(st, fold(f)));
+            }
+            Dec::Pcm(p) => {
+                p.decode(pkt, raw);
+                raw.chunks_exact(p.channels as usize).for_each(|f| push(st, fold(f)));
             }
         }
         Ok(())
@@ -752,7 +763,7 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 continue;
             }
         };
-        if st.codec == Codec::Pcm && st.codec_tag.starts_with("lpcm") {
+        if st.codec == Codec::Pcm && info.container == super::Container::Ts {
             // LPCM from a transport stream (16-bit samples by then): no decoding needed.
             if let Some(p) = own_lpcm(path, stream, st.sample_rate, st.channels, out_rate, progress[i]) {
                 results[i] = Some(Ok(p));
@@ -760,9 +771,9 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
             }
         }
         // Decoded a packet at a time, its packets read from the file when needed
-        // (transport streams may split AC-3 / MP3 frames across packets: those
-        // are decoded whole).
-        let kind = Kind::of(st).filter(|k| info.container != super::Container::Ts || matches!(k, Kind::Aac(_)));
+        // (transport streams and AVI files may split AC-3 / MP3 frames across
+        // packets: those are decoded whole).
+        let kind = Kind::of(st).filter(|k| !matches!(info.container, super::Container::Ts | super::Container::Avi) || matches!(k, Kind::Aac(_) | Kind::Pcm(_)));
         let Some(kind) = kind else {
             results[i] = Some(decode_whole(path, &info, stream, out_rate, progress[i]));
             continue;
@@ -778,6 +789,7 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
             Kind::Opus(_) => 48000,
             Kind::Vorbis(h) => super::vorbis::Decoder::new(&h.0, &h.1).map(|d| d.rate).unwrap_or(0),
             Kind::Ac3 | Kind::Mp3 => 0,
+            Kind::Pcm(_) => st.sample_rate,
         };
         // Read before (and the file unchanged): its overview and where its packets are.
         if rate == 0 || rate == out_rate {
@@ -877,6 +889,7 @@ pub fn decode_streams(path: &Path, streams: &[usize], out_rate: u32, progress: &
                 // The samples it holds, from its headers alone.
                 let len = match &g.kind {
                     Kind::Aac(_) => g.frame_len,
+                    Kind::Pcm(f) => (p.data.len() / f.frame_bytes()) as i64,
                     Kind::Opus(_) => super::opus::packet_samples(&p.data) as i64,
                     Kind::Vorbis(_) => match g.vorbis.as_mut() {
                         Some((d, last)) => match d.block_size(&p.data) {

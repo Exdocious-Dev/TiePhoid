@@ -5,6 +5,15 @@ What's in each version of Tiephoid, newest first. Each version's release notes a
 Version numbers read **major.feature.fix**: the first steps for a major change, the second for new features and
 content, the third for fixes to what is already out (1.1.0 is a feature version, 1.1.1 would fix it).
 
+## Unreleased
+
+- **Added:** Motion JPEG videos (older cameras, some webcams and capture cards), interlaced ones too, by Tiephoid's own decoder.
+- **Added:** AVI files: Motion JPEG video with uncompressed, MP3, AC-3 or AAC sound. Cut-off or damaged files open as far as they go.
+- **Added:** uncompressed sound in MOV, MP4 and MKV is read by Tiephoid itself, so it plays on Linux too.
+- **Fixed:** exports and proxies of videos that are full range or in the older SD colours had slightly wrong colours and contrast. Proxies made before keep them until made again.
+- **Fixed:** videos of about a second or less lost their first picture with Windows' decoder, and an export of one could begin black.
+- **Changed:** exported videos say which colours they use (BT.709), so other players show them the same.
+
 ## [1.0.3]
 
 - **Fixed:** after a jump, some H.264 videos (open GOP, common in recordings made for small file size) showed wrong pictures for a while.

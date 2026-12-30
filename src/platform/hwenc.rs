@@ -280,6 +280,14 @@ mod win {
     const MF_MT_MPEG2_PROFILE: GUID = guid(0xad76a80b, 0x2d5c, 0x4e0b, [0xb3, 0x75, 0x64, 0xe5, 0x20, 0x13, 0x70, 0x36]);
 
 
+    /// What the pictures' colours are, for the file to say: BT.709, limited range.
+    const COLOURS: [(GUID, u32); 4] = [
+        (guid(0xdbfbe4d7, 0x0740, 0x4ee0, [0x81, 0x92, 0x85, 0x0a, 0xb0, 0xe2, 0x19, 0x35]), 2), // MF_MT_VIDEO_PRIMARIES
+        (guid(0x5fb0fce9, 0xbe5c, 0x4935, [0xa8, 0x11, 0xec, 0x83, 0x8f, 0x8e, 0xed, 0x93]), 5), // MF_MT_TRANSFER_FUNCTION
+        (guid(0x3e23d450, 0x2c75, 0x4d25, [0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27]), 1), // MF_MT_YUV_MATRIX
+        (guid(0xc21b8ee5, 0xb956, 0x4071, [0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11]), 2), // MF_MT_VIDEO_NOMINAL_RANGE
+    ];
+
     // IMFAttributes::SetUINT64
     const SET_UINT64: usize = 22;
     // IMFSinkWriter slots.
@@ -382,6 +390,9 @@ mod win {
                 set_u64(out, &MF_MT_FRAME_SIZE, size);
                 set_u64(out, &MF_MT_FRAME_RATE, rate);
                 set_u64(out, &MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1);
+                for (key, v) in &COLOURS {
+                    set_u32(out, key, *v);
+                }
                 match s.codec {
                     super::VideoCodec::H264 => {
                         set_u32(out, &MF_MT_MPEG2_PROFILE, 100); // High
@@ -403,6 +414,9 @@ mod win {
                 set_u64(inp, &MF_MT_FRAME_SIZE, size);
                 set_u64(inp, &MF_MT_FRAME_RATE, rate);
                 set_u64(inp, &MF_MT_PIXEL_ASPECT_RATIO, (1 << 32) | 1);
+                for (key, v) in &COLOURS {
+                    set_u32(inp, key, *v);
+                }
                 let hr = input(w, idx, inp, null_mut());
                 release(inp);
                 check(hr, &format!("feeding pictures to the {name} encoder"))?;

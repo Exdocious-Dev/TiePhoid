@@ -173,9 +173,11 @@ Every format below is read by Tiephoid’s own code from the published specifica
 | Video | **HEVC / H.265** | Main, Main 10, every range extension (up to 16-bit, 4:2:2 / 4:4:4) |
 | Video | **H.264** | High 10, High 4:2:2, High 4:4:4, interlaced 1080i (field + MBAFF) |
 | Video | **VP9** | Profiles 0–3; transparent WebM |
+| Video | **Motion JPEG** | Older cameras and webcams; interlaced; 4:2:0 / 4:2:2 / 4:4:4 |
 | Container | **MKV / WebM, MP4 / MOV** | Including fragmented MP4 (phones, OBS) |
+| Container | **AVI** | Motion JPEG video |
 | Container | **MPEG-TS** (`.ts`, `.m2ts`, `.mts`) | Camcorder / broadcast |
-| Audio | **AAC, MP3, MP2, FLAC, WAV, AIFF, Opus, Vorbis, AC-3, E-AC-3** | |
+| Audio | **AAC, MP3, MP2, FLAC, WAV, AIFF, uncompressed (PCM), Opus, Vorbis, AC-3, E-AC-3** | |
 | Still | **PNG, JPEG** | Titles and stills |
 
 <sub>WMA still uses Windows for now. The last rare H.264 kinds (11 to 14-bit, RGB) are on the [roadmap](ROADMAP.md).</sub>

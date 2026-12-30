@@ -61,12 +61,14 @@ mod tests {
             let p = e.path();
             let name = p.file_name().unwrap().to_string_lossy().to_string();
             let Ok(d) = std::fs::read(&p) else { continue };
-            let kind = if name.ends_with(".mp3") { 0 } else if name.ends_with(".flac") { 1 } else if name.ends_with(".gz") { 2 } else if name.ends_with(".png") { 3 } else if name.ends_with(".jpg") { 4 } else if name.ends_with(".mkv") { 5 } else if name.ends_with(".mp4") { 6 } else { continue };
+            let kind = if name.ends_with(".mp3") { 0 } else if name.ends_with(".flac") { 1 } else if name.ends_with(".gz") { 2 } else if name.ends_with(".png") { 3 } else if name.ends_with(".jpg") { 4 } else if name.ends_with(".mkv") { 5 } else if name.ends_with(".mp4") || name.ends_with(".mov") { 6 } else if name.ends_with(".avi") { 7 } else { continue };
             // The undamaged file must open from memory (else the rounds test nothing).
             if kind >= 5 {
                 let input: crate::media::Input = Box::new(std::io::Cursor::new(d.clone()));
                 let n = if kind == 5 {
                     crate::media::mkv::MkvDemuxer::open_input(input, d.len() as u64, std::path::Path::new(&name)).map(|mut x| (0..50).filter(|_| matches!(crate::media::Demuxer::next_packet(&mut x), Ok(Some(_)))).count())
+                } else if kind == 7 {
+                    crate::media::avi::AviDemuxer::open_input(input, d.len() as u64, std::path::Path::new(&name)).map(|mut x| (0..50).filter(|_| matches!(crate::media::Demuxer::next_packet(&mut x), Ok(Some(_)))).count())
                 } else {
                     crate::media::mp4::Mp4Demuxer::open_input(input, d.len() as u64, std::path::Path::new(&name)).map(|mut x| (0..50).filter(|_| matches!(crate::media::Demuxer::next_packet(&mut x), Ok(Some(_)))).count())
                 };
@@ -89,12 +91,14 @@ mod tests {
                     4 => {
                         let _ = crate::media::jpeg::decode(&m);
                     }
-                    5 | 6 => {
+                    5..=7 => {
                         // Containers, read from memory: open, then read up to 400 packets and seek once.
                         let len = m.len() as u64;
                         let input: crate::media::Input = Box::new(std::io::Cursor::new(m.clone()));
                         let dmx: Option<Box<dyn crate::media::Demuxer>> = if kind == 5 {
                             crate::media::mkv::MkvDemuxer::open_input(input, len, std::path::Path::new(&name)).ok().map(|d| Box::new(d) as Box<dyn crate::media::Demuxer>)
+                        } else if kind == 7 {
+                            crate::media::avi::AviDemuxer::open_input(input, len, std::path::Path::new(&name)).ok().map(|d| Box::new(d) as Box<dyn crate::media::Demuxer>)
                         } else {
                             crate::media::mp4::Mp4Demuxer::open_input(input, len, std::path::Path::new(&name)).ok().map(|d| Box::new(d) as Box<dyn crate::media::Demuxer>)
                         };
@@ -232,7 +236,7 @@ mod tests {
                     continue;
                 }
                 let codec = st.codec;
-                if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Aac | Codec::Opus | Codec::Ac3 | Codec::Eac3) {
+                if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Mjpeg | Codec::Aac | Codec::Opus | Codec::Ac3 | Codec::Eac3) {
                     continue;
                 }
                 let t0 = std::time::Instant::now();
@@ -284,6 +288,11 @@ mod tests {
                             let mut d = crate::media::vp9::Vp9Decoder::new();
                             for x in &m {
                                 let _ = d.decode(x);
+                            }
+                        }
+                        Codec::Mjpeg => {
+                            for x in &m {
+                                let _ = crate::media::mjpeg::decode(x, crate::media::mjpeg::Shape::of(st));
                             }
                         }
                         Codec::Aac => {

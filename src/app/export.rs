@@ -1461,12 +1461,40 @@ impl FrameSource for media::vp9_source::Vp9Source {
     }
 }
 
+impl FrameSource for media::mjpeg::MjpegSource {
+    fn seek(&mut self, t: f64) -> Result<(), String> {
+        media::mjpeg::MjpegSource::seek(self, t)
+    }
+    fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+        media::mjpeg::MjpegSource::next(self)
+    }
+}
+
 impl FrameSource for HwReader {
     fn seek(&mut self, t: f64) -> Result<(), String> {
         HwReader::seek(self, t)
     }
     fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
         Ok(HwReader::next(self)?.map(|(t, f, _)| (t, f)))
+    }
+}
+
+/// Pictures put into the colours exports are written in.
+struct Recoloured {
+    src: Box<dyn FrameSource>,
+    color: media::video::ColorParams,
+}
+
+impl FrameSource for Recoloured {
+    fn seek(&mut self, t: f64) -> Result<(), String> {
+        self.src.seek(t)
+    }
+    fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+        let mut f = self.src.next()?;
+        if let Some((_, f)) = &mut f {
+            media::video::to_export_color(f, &self.color);
+        }
+        Ok(f)
     }
 }
 
@@ -1477,6 +1505,7 @@ fn own_source(path: &std::path::Path, stream: usize, codec: Codec) -> Result<Box
         Codec::Hevc => Box::new(media::hevc_source::HevcSource::open(path, stream)?),
         Codec::Av1 => Box::new(media::av1_source::Av1Source::open(path, stream)?),
         Codec::Vp9 => Box::new(media::vp9_source::Vp9Source::open(path, stream)?),
+        Codec::Mjpeg => Box::new(media::mjpeg::MjpegSource::open(path, stream)?),
         _ => return Err(format!("no decoder of its own for {}", codec.name())),
     })
 }
@@ -1529,15 +1558,18 @@ impl Reader {
         let info = media::probe(path).map_err(|e| e.to_string())?;
         let v = info.streams.get(stream).ok_or("no video stream")?;
         // A VP9 picture with transparency: Tiephoid's own decoder (graphics cards drop the alpha).
-        let opened = if v.alpha && codec == Codec::Vp9 { Err("alpha".to_string()) } else { HwReader::open(path, v.width as usize, v.height as usize) };
+        // Motion JPEG: always (Windows' reader gives its colours another range).
+        let opened = if codec == Codec::Mjpeg || (v.alpha && codec == Codec::Vp9) { Err("our own".to_string()) } else { HwReader::open(path, v.width as usize, v.height as usize) };
         let src: Box<dyn FrameSource> = match opened {
             Ok(r) => {
                 let path = path.to_path_buf();
                 Box::new(Card { src: Box::new(r), own: Some(Box::new(move || own_source(&path, stream, codec))), from: 0.0, last: None })
             }
-            Err(e) if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9) => return Err(format!("{}: {e}", path.display())),
+            Err(e) if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Mjpeg) => return Err(format!("{}: {e}", path.display())),
             Err(_) => own_source(path, stream, codec)?,
         };
+        let color = media::video::stream_color(&info, stream).map_err(|e| e.to_string())?;
+        let src = if color == media::video::export_color() { src } else { Box::new(Recoloured { src, color }) };
         Ok(Reader { src, cur: None, next: None, eof: false, back: Vec::new(), back_to: f64::NEG_INFINITY })
     }
 

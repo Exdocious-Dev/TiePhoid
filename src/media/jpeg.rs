@@ -4,8 +4,10 @@
 //! baseline and extended sequential (Huffman) and progressive (spectral
 //! selection and successive approximation), restart markers, greyscale and
 //! YCbCr with any sampling factors, Adobe CMYK left out. Pixels come out as
-//! 0xFFRRGGBB.
+//! 0xFFRRGGBB, or as a video frame's planes (`frame`, for Motion JPEG).
 
+use super::av1_decode::{Frame, Plane};
+use super::jpeg_enc::Spec;
 use super::{err, Result};
 
 pub struct Jpeg {
@@ -14,14 +16,21 @@ pub struct Jpeg {
     pub px: Vec<u32>,
 }
 
+/// Zigzag position -> place in a block kept by columns (the inverse
+/// transform takes it that way round).
 const ZIGZAG: [usize; 64] = [
-    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+    0, 8, 1, 2, 9, 16, 24, 17, 10, 3, 4, 11, 18, 25, 32, 40, 33, 26, 19, 12, 5, 6, 13, 20, 27, 34, 41, 48, 56, 49, 42, 35, 28, 21, 14, 7, 15, 22, 29, 36, 43, 50, 57, 58, 51, 44, 37, 30, 23, 31, 38, 45, 52, 59, 60, 53, 46, 39, 47, 54, 61, 62, 55, 63,
 ];
 
-#[derive(Clone, Default)]
+/// Codes up to this long are looked up at once.
+const FAST: usize = 9;
+
+#[derive(Clone)]
 struct Huff {
-    /// (code length, code) -> symbol, as a lookup by length: max code of each length and the first index.
-    maxcode: [i32; 18],
+    /// By the next `FAST` bits: code length << 8 | symbol (0: a longer code).
+    fast: [u16; 1 << FAST],
+    /// By length: the largest code (-1: none), the first code and its index.
+    maxcode: [i32; 17],
     valptr: [i32; 17],
     mincode: [i32; 17],
     vals: Vec<u8>,
@@ -29,7 +38,7 @@ struct Huff {
 
 impl Huff {
     fn new(counts: &[u8; 16], vals: Vec<u8>) -> Huff {
-        let mut h = Huff { vals, ..Default::default() };
+        let mut h = Huff { fast: [0; 1 << FAST], maxcode: [-1; 17], valptr: [0; 17], mincode: [0; 17], vals };
         let mut code = 0i32;
         let mut k = 0i32;
         for l in 1..=16 {
@@ -37,93 +46,167 @@ impl Huff {
             if n > 0 {
                 h.valptr[l] = k;
                 h.mincode[l] = code;
+                if l <= FAST {
+                    for i in 0..n {
+                        let Some(&v) = h.vals.get((k + i) as usize) else { break };
+                        let from = ((code + i) as usize) << (FAST - l);
+                        // (A damaged table can name more codes than there are.)
+                        if let Some(t) = h.fast.get_mut(from..from + (1 << (FAST - l))) {
+                            t.fill((l as u16) << 8 | v as u16);
+                        }
+                    }
+                }
                 code += n;
                 k += n;
                 h.maxcode[l] = code - 1;
-            } else {
-                h.maxcode[l] = -1;
             }
             code <<= 1;
         }
-        h.maxcode[17] = i32::MAX;
         h
+    }
+
+    /// The specification's example tables (K.3 to K.6): many cameras leave
+    /// them out of Motion JPEG.
+    fn standard(s: &Spec) -> Huff {
+        Huff::new(&s.bits, s.vals.to_vec())
     }
 }
 
 struct Bits<'a> {
     d: &'a [u8],
     p: usize,
-    acc: u32,
+    /// The next bits, from the top.
+    acc: u64,
     n: u32,
-    /// A marker was hit: zeros are supplied from here.
-    marker: bool,
+    /// A marker or the end was reached: zeros are supplied from here, this many so far.
+    zeros: u32,
+    /// A code that is in no table (damaged data).
+    bad: bool,
 }
 
 impl<'a> Bits<'a> {
-    fn bit(&mut self) -> u32 {
-        if self.n == 0 {
-            let mut b = 0u32;
-            if !self.marker && self.p < self.d.len() {
-                b = self.d[self.p] as u32;
-                if b == 0xFF {
-                    let nx = self.d.get(self.p + 1).copied().unwrap_or(0);
-                    if nx == 0 {
-                        self.p += 2; // stuffed byte
-                    } else {
-                        self.marker = true;
-                        b = 0;
-                    }
-                } else {
-                    self.p += 1;
-                }
-            }
-            self.acc = b;
-            self.n = 8;
-        }
-        self.n -= 1;
-        (self.acc >> self.n) & 1
+    fn new(d: &'a [u8], p: usize) -> Bits<'a> {
+        Bits { d, p, acc: 0, n: 0, zeros: 0, bad: false }
     }
-    fn bits(&mut self, k: u32) -> u32 {
-        let mut v = 0;
-        for _ in 0..k {
-            v = (v << 1) | self.bit();
+
+    /// At least 32 bits ready.
+    #[inline]
+    fn refill(&mut self) {
+        if self.n >= 32 {
+            return;
         }
+        if let Some(b) = self.d.get(self.p..self.p + 4) {
+            let w = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+            // No 0xFF among the four: taken as they are.
+            if (!w).wrapping_sub(0x0101_0101) & w & 0x8080_8080 == 0 {
+                self.acc |= (w as u64) << (32 - self.n);
+                self.n += 32;
+                self.p += 4;
+                return;
+            }
+        }
+        self.refill_slow();
+    }
+
+    #[cold]
+    fn refill_slow(&mut self) {
+        while self.n < 32 {
+            let b = match self.d.get(self.p) {
+                Some(0xFF) if self.d.get(self.p + 1) == Some(&0) => {
+                    self.p += 2; // stuffed byte
+                    0xFF
+                }
+                Some(&b) if b != 0xFF => {
+                    self.p += 1;
+                    b
+                }
+                _ => {
+                    self.zeros += 8;
+                    0
+                }
+            };
+            self.acc |= (b as u64) << (56 - self.n);
+            self.n += 8;
+        }
+    }
+
+    /// Damaged, or read past the end.
+    fn lost(&self) -> bool {
+        self.bad || self.zeros > self.n
+    }
+
+    #[inline]
+    fn bits(&mut self, k: u32) -> u32 {
+        if k == 0 {
+            return 0;
+        }
+        self.refill();
+        let v = (self.acc >> (64 - k)) as u32;
+        self.acc <<= k;
+        self.n -= k;
         v
     }
+
+    fn bit(&mut self) -> u32 {
+        self.bits(1)
+    }
+
     /// A value of `k` bits, sign-extended the JPEG way.
+    #[inline]
     fn receive_extend(&mut self, k: u32) -> i32 {
         if k == 0 {
             return 0;
         }
+        // (A category never goes past 16.)
+        let k = k.min(16);
         let v = self.bits(k) as i32;
         if v < 1 << (k - 1) { v - (1 << k) + 1 } else { v }
     }
-    fn decode(&mut self, h: &Huff) -> Option<u8> {
-        let mut code = self.bit() as i32;
-        let mut l = 1;
-        while l <= 16 && code > h.maxcode[l] {
-            code = (code << 1) | self.bit() as i32;
-            l += 1;
+
+    /// The next symbol (0, and `bad`, for a code in no table).
+    #[inline]
+    fn decode(&mut self, h: &Huff) -> u8 {
+        self.refill();
+        let e = h.fast[(self.acc >> (64 - FAST)) as usize];
+        if e != 0 {
+            let l = (e >> 8) as u32;
+            self.acc <<= l;
+            self.n -= l;
+            return e as u8;
         }
-        if l > 16 {
-            return None;
+        let next = (self.acc >> 48) as i32;
+        for l in 1..=16 {
+            let code = next >> (16 - l);
+            if code <= h.maxcode[l] {
+                self.acc <<= l;
+                self.n -= l as u32;
+                if let Some(&v) = h.vals.get((h.valptr[l] + code - h.mincode[l]) as usize) {
+                    return v;
+                }
+                break;
+            }
         }
-        h.vals.get((h.valptr[l] + code - h.mincode[l]) as usize).copied()
+        self.bad = true;
+        0
     }
-    /// After a restart marker: byte-align and step past it.
-    fn restart(&mut self) {
-        self.n = 0;
-        self.marker = false;
-        while self.p + 1 < self.d.len() && !(self.d[self.p] == 0xFF && (0xD0..=0xD7).contains(&self.d[self.p + 1])) {
+
+    /// To just after the next restart marker; false when there is none left.
+    fn restart(&mut self) -> bool {
+        (self.acc, self.n, self.zeros, self.bad) = (0, 0, 0, false);
+        while let Some(&[a, b]) = self.d.get(self.p..self.p + 2).and_then(|x| x.first_chunk::<2>()) {
+            if a == 0xFF && (0xD0..=0xD7).contains(&b) {
+                self.p += 2;
+                return true;
+            }
+            if a == 0xFF && b != 0 && b != 0xFF {
+                return false; // another marker: the scan is over
+            }
             self.p += 1;
         }
-        if self.p + 1 < self.d.len() {
-            self.p += 2;
-        }
+        false
     }
 }
 
-#[derive(Clone, Default)]
 struct Comp {
     id: u8,
     h: usize,
@@ -134,44 +217,77 @@ struct Comp {
     /// Blocks across / down (whole MCUs).
     bw: usize,
     bh: usize,
+    /// Its samples, `bw * 8` a row (grey where nothing was decoded).
+    plane: Vec<u16>,
+    /// Progressive: every block's coefficients, until the last scan.
     coefs: Vec<i32>,
     dc_pred: i32,
 }
 
-fn idct_block(c: &[i32], q: &[u16; 64], out: &mut [u8; 64]) {
-    // Separable float IDCT (straightforward, exact enough for 8-bit output).
-    static COS: std::sync::OnceLock<[[f32; 8]; 8]> = std::sync::OnceLock::new();
-    let cos = COS.get_or_init(|| {
-        let mut t = [[0f32; 8]; 8];
-        for (x, row) in t.iter_mut().enumerate() {
-            for (u, v) in row.iter_mut().enumerate() {
-                let cu = if u == 0 { std::f32::consts::FRAC_1_SQRT_2 } else { 1.0 };
-                *v = cu * ((2 * x + 1) as f32 * u as f32 * std::f32::consts::PI / 16.0).cos() / 2.0;
-            }
+/// One pass of the inverse transform on eight lines at once, the equation's
+/// even and odd halves (A.3.3).
+#[inline(always)]
+fn idct_pass(m: &[f32; 64]) -> [f32; 64] {
+    // cos(k * pi / 16) / 2
+    const C1: f32 = 0.490_392_64;
+    const C2: f32 = 0.461_939_77;
+    const C3: f32 = 0.415_734_8;
+    const C4: f32 = 0.353_553_4;
+    const C5: f32 = 0.277_785_12;
+    const C6: f32 = 0.191_341_72;
+    const C7: f32 = 0.097_545_16;
+    let mut o = [0f32; 64];
+    for i in 0..8 {
+        let x = |k: usize| m[k * 8 + i];
+        let (a0, a1) = ((x(0) + x(4)) * C4, (x(0) - x(4)) * C4);
+        let (b0, b1) = (x(2) * C2 + x(6) * C6, x(2) * C6 - x(6) * C2);
+        let e = [a0 + b0, a1 + b1, a1 - b1, a0 - b0];
+        let d = [
+            x(1) * C1 + x(3) * C3 + x(5) * C5 + x(7) * C7,
+            x(1) * C3 - x(3) * C7 - x(5) * C1 - x(7) * C5,
+            x(1) * C5 - x(3) * C1 + x(5) * C7 + x(7) * C3,
+            x(1) * C7 - x(3) * C5 + x(5) * C3 - x(7) * C1,
+        ];
+        o[i] = e[0] + d[0];
+        o[8 + i] = e[1] + d[1];
+        o[16 + i] = e[2] + d[2];
+        o[24 + i] = e[3] + d[3];
+        o[32 + i] = e[3] - d[3];
+        o[40 + i] = e[2] - d[2];
+        o[48 + i] = e[1] - d[1];
+        o[56 + i] = e[0] - d[0];
+    }
+    o
+}
+
+/// The samples of one block (its coefficients by columns), written to `out`,
+/// `stride` samples a row.
+fn idct_block(c: &[i32; 64], q: &[f32; 64], dc_only: bool, out: &mut [u16], stride: usize) {
+    // Rounded to whole numbers by adding 1.5 * 2^23 (the low bits are then the number).
+    let sample = |v: f32| ((v + 128.0).clamp(0.0, 255.0) + 12_582_912.0).to_bits() as u16;
+    if dc_only {
+        let v = sample(c[0] as f32 * q[0] / 8.0);
+        for row in out.chunks_mut(stride).take(8) {
+            row[..8].fill(v);
         }
-        t
-    });
+        return;
+    }
     let mut f = [0f32; 64];
     for i in 0..64 {
-        f[i] = (c[i] * q[i] as i32) as f32;
+        f[i] = c[i] as f32 * q[i];
     }
-    let mut tmp = [0f32; 64];
+    let a = idct_pass(&f);
+    let mut t = [0f32; 64];
     for y in 0..8 {
         for x in 0..8 {
-            let mut s = 0.0;
-            for u in 0..8 {
-                s += cos[x][u] * f[y * 8 + u];
-            }
-            tmp[y * 8 + x] = s;
+            t[y * 8 + x] = a[x * 8 + y];
         }
     }
-    for x in 0..8 {
-        for y in 0..8 {
-            let mut s = 0.0;
-            for v in 0..8 {
-                s += cos[y][v] * tmp[v * 8 + x];
-            }
-            out[y * 8 + x] = (s + 128.0).round().clamp(0.0, 255.0) as u8;
+    let b = idct_pass(&t);
+    for (row, s) in out.chunks_mut(stride).zip(b.as_chunks::<8>().0) {
+        let row: &mut [u16; 8] = (&mut row[..8]).try_into().unwrap();
+        for x in 0..8 {
+            row[x] = sample(s[x]);
         }
     }
 }
@@ -181,26 +297,73 @@ struct Decoded {
     w: usize,
     h: usize,
     /// Per component: sampling factors (h, v), its plane and the plane's stride.
-    comps: Vec<(usize, usize, Vec<u8>, usize)>,
+    comps: Vec<(usize, usize, Vec<u16>, usize)>,
     hmax: usize,
     vmax: usize,
-    adobe_rgb: bool,
+    rgb: bool,
+    /// Where the picture ends in the data.
+    end: usize,
+}
+
+impl Decoded {
+    /// Component `k` at picture position (x, y).
+    #[inline]
+    fn at(&self, k: usize, x: usize, y: usize) -> u16 {
+        let (ch, cv, pl, pw) = &self.comps[k];
+        pl[(y * cv / self.vmax) * pw + x * ch / self.hmax]
+    }
+
+    /// As a video frame: full-range YCbCr, 4:2:0, 4:2:2 or 4:4:4 (rarer
+    /// layouts and RGB become 4:4:4; grey gets empty colour planes).
+    fn into_frame(mut self) -> Frame {
+        let (w, h) = (self.w, self.h);
+        let ratio = |c: &(usize, usize, Vec<u16>, usize)| (self.hmax as f32 / c.0 as f32, self.vmax as f32 / c.1 as f32);
+        let r: Vec<(f32, f32)> = self.comps.iter().map(ratio).collect();
+        let sub = if self.rgb || r[0] != (1.0, 1.0) || r.last() != r.get(1) {
+            None
+        } else {
+            [(true, true), (true, false), (false, false)].into_iter().find(|s| r[1] == (1.0 + s.0 as u8 as f32, 1.0 + s.1 as u8 as f32))
+        };
+        if self.comps.len() == 1 {
+            let (_, _, y, stride) = self.comps.remove(0);
+            let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+            let grey = Plane { data: vec![128; cw * ch], stride: cw, width: cw, height: ch };
+            return Frame { planes: vec![Plane { data: y, stride, width: w, height: h }, grey.clone(), grey], width: w, height: h, bit_depth: 8, sub_x: true, sub_y: true };
+        }
+        if let Some((sx, sy)) = sub {
+            let (cw, ch) = (if sx { w.div_ceil(2) } else { w }, if sy { h.div_ceil(2) } else { h });
+            let planes = self.comps.into_iter().enumerate().map(|(i, (_, _, data, stride))| if i == 0 { Plane { data, stride, width: w, height: h } } else { Plane { data, stride, width: cw, height: ch } }).collect();
+            return Frame { planes, width: w, height: h, bit_depth: 8, sub_x: sx, sub_y: sy };
+        }
+        let mut p: [Vec<u16>; 3] = std::array::from_fn(|_| Vec::with_capacity(w * h));
+        for y in 0..h {
+            for x in 0..w {
+                let mut s: [u16; 3] = std::array::from_fn(|k| self.at(k, x, y));
+                if self.rgb {
+                    let [r, g, b] = s.map(|v| v as f32);
+                    let c8 = |v: f32| (v + 0.5).clamp(0.0, 255.0) as u16;
+                    s = [c8(0.299 * r + 0.587 * g + 0.114 * b), c8(128.0 - 0.168_736 * r - 0.331_264 * g + 0.5 * b), c8(128.0 + 0.5 * r - 0.418_688 * g - 0.081_312 * b)];
+                }
+                for (p, s) in p.iter_mut().zip(s) {
+                    p.push(s);
+                }
+            }
+        }
+        Frame { planes: p.into_iter().map(|data| Plane { data, stride: w, width: w, height: h }).collect(), width: w, height: h, bit_depth: 8, sub_x: false, sub_y: false }
+    }
 }
 
 pub fn decode(d: &[u8]) -> Result<Jpeg> {
     let dd = decode_planes(d)?;
-    let (w, h, hmax, vmax, adobe_rgb) = (dd.w, dd.h, dd.hmax, dd.vmax, dd.adobe_rgb);
+    let (w, h) = (dd.w, dd.h);
     let mut px = vec![0u32; w * h];
     for y in 0..h {
         for x in 0..w {
-            let s = |k: usize| -> f32 {
-                let (ch, cv, pl, pw) = &dd.comps[k];
-                pl[(y * cv / vmax) * pw + x * ch / hmax] as f32
-            };
+            let s = |k: usize| dd.at(k, x, y) as f32;
             let (r, g, b) = if dd.comps.len() == 1 {
                 let v = s(0);
                 (v, v, v)
-            } else if adobe_rgb {
+            } else if dd.rgb {
                 (s(0), s(1), s(2))
             } else {
                 let (yy, cb, cr) = (s(0), s(1) - 128.0, s(2) - 128.0);
@@ -213,16 +376,11 @@ pub fn decode(d: &[u8]) -> Result<Jpeg> {
     Ok(Jpeg { w, h, px })
 }
 
-/// A YCbCr 4:2:0 JPEG (as Tiephoid's proxies are) as its planes, without
-/// colour conversion: (width, height, [Y, Cb, Cr] each with its stride).
-/// None for other layouts.
-pub fn decode_420(d: &[u8]) -> Result<(usize, usize, Vec<(Vec<u8>, usize)>)> {
+/// A JPEG as a video frame, and where it ends in the data.
+pub fn frame(d: &[u8]) -> Result<(Frame, usize)> {
     let dd = decode_planes(d)?;
-    let ok = dd.comps.len() == 3 && !dd.adobe_rgb && (dd.comps[0].0, dd.comps[0].1) == (2, 2) && dd.comps[1..].iter().all(|c| (c.0, c.1) == (1, 1));
-    if !ok {
-        return err("JPEG: not YCbCr 4:2:0");
-    }
-    Ok((dd.w, dd.h, dd.comps.into_iter().map(|(_, _, pl, pw)| (pl, pw)).collect()))
+    let end = dd.end;
+    Ok((dd.into_frame(), end))
 }
 
 fn decode_planes(d: &[u8]) -> Result<Decoded> {
@@ -230,16 +388,18 @@ fn decode_planes(d: &[u8]) -> Result<Decoded> {
         return err("not a JPEG file");
     }
     let mut p = 2;
-    let mut qt = [[0u16; 64]; 4];
-    let mut dc = vec![Huff::default(); 4];
-    let mut ac = vec![Huff::default(); 4];
+    let mut qt = [[1f32; 64]; 4];
+    let (dcl, dcc, acl, acc) = (Huff::standard(&super::jpeg_enc::DC_LUMA), Huff::standard(&super::jpeg_enc::DC_CHROMA), Huff::standard(&super::jpeg_enc::AC_LUMA), Huff::standard(&super::jpeg_enc::AC_CHROMA));
+    let mut dc = [dcl.clone(), dcc.clone(), dcl, dcc];
+    let mut ac = [acl.clone(), acc.clone(), acl, acc];
     let mut comps: Vec<Comp> = Vec::new();
     let (mut w, mut h) = (0usize, 0usize);
     let mut progressive = false;
     let mut restart = 0usize;
     let (mut hmax, mut vmax) = (1usize, 1usize);
     let (mut mcux, mut mcuy) = (0usize, 0usize);
-    let mut adobe_rgb = false;
+    let mut rgb = false;
+    let mut scans = 0;
     loop {
         // Next marker.
         while p < d.len() && d[p] != 0xFF {
@@ -256,11 +416,20 @@ fn decode_planes(d: &[u8]) -> Result<Decoded> {
         if m == 0xD9 {
             break;
         }
-        if (0xD0..=0xD7).contains(&m) || m == 0x01 {
+        if m == 0xD8 && scans > 0 {
+            p -= 2; // the next picture, this one's end left out
+            break;
+        }
+        if (0xD0..=0xD8).contains(&m) || m <= 0x01 {
             continue;
         }
         let Some(l) = d.get(p..p + 2).map(|b| u16::from_be_bytes([b[0], b[1]]) as usize) else { break };
-        let Some(seg) = d.get(p + 2..p + l) else { return err("JPEG: cut short") };
+        let Some(seg) = d.get(p + 2..p + l) else {
+            if scans > 0 {
+                break; // (junk after the picture)
+            }
+            return err("JPEG: cut short");
+        };
         match m {
             0xDB => {
                 let mut i = 0;
@@ -273,7 +442,7 @@ fn decode_planes(d: &[u8]) -> Result<Decoded> {
                         } else {
                             u16::from_be_bytes([seg.get(i + 2 * k).copied().unwrap_or(0), seg.get(i + 2 * k + 1).copied().unwrap_or(1)])
                         };
-                        qt[tq][ZIGZAG[k]] = v;
+                        qt[tq][ZIGZAG[k]] = v as f32;
                     }
                     i += if pq == 0 { 64 } else { 128 };
                 }
@@ -296,6 +465,9 @@ fn decode_planes(d: &[u8]) -> Result<Decoded> {
                 }
             }
             0xC0..=0xC2 => {
+                if !comps.is_empty() {
+                    return err("JPEG: more than one picture in one");
+                }
                 progressive = m == 0xC2;
                 if seg.len() < 6 || seg[0] != 8 {
                     return err("JPEG: only 8-bit samples");
@@ -306,25 +478,33 @@ fn decode_planes(d: &[u8]) -> Result<Decoded> {
                 if w == 0 || h == 0 || w * h > 100_000_000 || !(n == 1 || n == 3) {
                     return err("JPEG: unsupported size or colour layout");
                 }
-                comps = (0..n)
-                    .map(|k| {
-                        let b = seg.get(6 + 3 * k..9 + 3 * k).unwrap_or(&[1, 0x11, 0]);
-                        Comp { id: b[0], h: ((b[1] >> 4) as usize).clamp(1, 4), v: ((b[1] & 15) as usize).clamp(1, 4), tq: (b[2] & 3) as usize, ..Default::default() }
-                    })
-                    .collect();
-                hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
-                vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
+                let part = |k: usize| seg.get(6 + 3 * k..9 + 3 * k).unwrap_or(&[1, 0x11, 0]);
+                let factors: Vec<(usize, usize)> = (0..n).map(|k| (((part(k)[1] >> 4) as usize).clamp(1, 4), ((part(k)[1] & 15) as usize).clamp(1, 4))).collect();
+                hmax = factors.iter().map(|c| c.0).max().unwrap_or(1);
+                vmax = factors.iter().map(|c| c.1).max().unwrap_or(1);
                 mcux = w.div_ceil(8 * hmax);
                 mcuy = h.div_ceil(8 * vmax);
-                for c in &mut comps {
-                    c.bw = mcux * c.h;
-                    c.bh = mcuy * c.v;
-                    c.coefs = vec![0; c.bw * c.bh * 64];
+                for (k, &(ch, cv)) in factors.iter().enumerate() {
+                    let (bw, bh) = (mcux * ch, mcuy * cv);
+                    comps.push(Comp {
+                        id: part(k)[0],
+                        h: ch,
+                        v: cv,
+                        tq: (part(k)[2] & 3) as usize,
+                        td: 0,
+                        ta: 0,
+                        bw,
+                        bh,
+                        plane: vec![128; bw * bh * 64],
+                        coefs: if progressive { vec![0; bw * bh * 64] } else { Vec::new() },
+                        dc_pred: 0,
+                    });
                 }
+                rgb |= n == 3 && comps.iter().map(|c| c.id).eq(*b"RGB");
             }
             0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => return err("JPEG: lossless / arithmetic-coded files are not supported"),
             0xDD => restart = seg.get(..2).map_or(0, |b| u16::from_be_bytes([b[0], b[1]]) as usize),
-            0xEE => adobe_rgb = seg.len() >= 12 && &seg[..5] == b"Adobe" && seg[11] == 0,
+            0xEE if seg.len() >= 12 && &seg[..5] == b"Adobe" => rgb = seg[11] == 0,
             0xDA => {
                 let ns = seg.first().copied().unwrap_or(0) as usize;
                 if ns == 0 || seg.len() < 4 + 2 * ns || comps.is_empty() {
@@ -342,43 +522,42 @@ fn decode_planes(d: &[u8]) -> Result<Decoded> {
                 let o = 1 + 2 * ns;
                 let (ss, se, ah, al) = (seg[o] as usize, seg[o + 1] as usize, (seg[o + 2] >> 4) as u32, (seg[o + 2] & 15) as u32);
                 p += l;
-                let mut b = Bits { d, p, acc: 0, n: 0, marker: false };
-                scan(&mut b, &mut comps, &sc, &dc, &ac, progressive, (ss, se.min(63), ah, al), restart, (mcux, mcuy), (w, h));
+                let mut b = Bits::new(d, p);
+                scan(&mut b, &mut comps, &sc, (&dc, &ac, &qt), progressive, (ss, se.min(63), ah, al), restart, (mcux, mcuy), (w, h));
+                scans += 1;
+                // On to the marker after the scan's data.
                 p = b.p;
+                while p + 1 < d.len() && !(d[p] == 0xFF && !matches!(d[p + 1], 0 | 0xFF | 0xD0..=0xD7)) {
+                    p += 1;
+                }
                 continue;
             }
             _ => {}
         }
         p += l;
     }
-    if comps.is_empty() {
+    if comps.is_empty() || scans == 0 {
         return err("JPEG: no image");
     }
-    // Pixels: IDCT every block, upsample, colour-convert.
-    let planes: Vec<(Vec<u8>, usize)> = comps
-        .iter()
-        .map(|c| {
-            let pw = c.bw * 8;
-            let mut plane = vec![0u8; pw * c.bh * 8];
-            let mut blk = [0u8; 64];
-            for by in 0..c.bh {
-                for bx in 0..c.bw {
-                    let off = (by * c.bw + bx) * 64;
-                    idct_block(&c.coefs[off..off + 64], &qt[c.tq], &mut blk);
-                    for y in 0..8 {
-                        plane[(by * 8 + y) * pw + bx * 8..(by * 8 + y) * pw + bx * 8 + 8].copy_from_slice(&blk[y * 8..y * 8 + 8]);
-                    }
-                }
+    if progressive {
+        for c in &mut comps {
+            let stride = c.bw * 8;
+            for (i, b) in c.coefs.as_chunks::<64>().0.iter().enumerate() {
+                idct_block(b, &qt[c.tq], false, &mut c.plane[(i / c.bw) * 8 * stride + (i % c.bw) * 8..], stride);
             }
-            (plane, pw)
-        })
-        .collect();
-    Ok(Decoded { w, h, comps: comps.iter().zip(planes).map(|(c, (pl, pw))| (c.h, c.v, pl, pw)).collect(), hmax, vmax, adobe_rgb })
+        }
+    }
+    Ok(Decoded { w, h, comps: comps.into_iter().map(|c| (c.h, c.v, c.plane, c.bw * 8)).collect(), hmax, vmax, rgb, end: p.min(d.len()) })
 }
 
+type Tables<'a> = (&'a [Huff; 4], &'a [Huff; 4], &'a [[f32; 64]; 4]);
+
 /// One scan: the blocks of `sc` (interleaved when more than one, else in
-/// the component's own order), sequential or one progressive pass.
-fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], dc: &[Huff], ac: &[Huff], progressive: bool, pass: (usize, usize, u32, u32), restart: usize, mcus: (usize, usize), size: (usize, usize)) {
+/// the component's own order), sequential (its samples made at once) or one
+/// progressive pass. Damaged data: on at the next restart marker, or the rest
+/// stays as it was.
+#[allow(clippy::too_many_arguments)]
+fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], (dc, ac, qt): Tables, progressive: bool, pass: (usize, usize, u32, u32), restart: usize, mcus: (usize, usize), size: (usize, usize)) {
     let (ss, se, ah, al) = pass;
     for &ci in sc {
         comps[ci].dc_pred = 0;
@@ -389,54 +568,58 @@ fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], dc: &[Huff], ac: &[Huff]
     let single = sc.len() == 1;
     // Non-interleaved: only the blocks covering this component's part of the picture.
     let (hmax, vmax) = (comps.iter().map(|c| c.h).max().unwrap_or(1), comps.iter().map(|c| c.v).max().unwrap_or(1));
-    let single_w = if single { (size.0 * comps[sc[0]].h).div_ceil(hmax).div_ceil(8) } else { 0 };
-    let single_h = if single { (size.1 * comps[sc[0]].v).div_ceil(vmax).div_ceil(8) } else { 0 };
-    let units: usize = if single { single_w * single_h } else { mcus.0 * mcus.1 };
-    for u in 0..units {
+    let (across, down) = match sc {
+        [] => return,
+        [c] => ((size.0 * comps[*c].h).div_ceil(hmax).div_ceil(8), (size.1 * comps[*c].v).div_ceil(vmax).div_ceil(8)),
+        _ => mcus,
+    };
+    // An MCU's blocks: component, and place within the MCU.
+    let mut blocks: Vec<(usize, usize, usize)> = Vec::new();
+    for &ci in sc {
+        let (ch, cv) = if single { (1, 1) } else { (comps[ci].h, comps[ci].v) };
+        blocks.extend((0..cv).flat_map(|y| (0..ch).map(move |x| (ci, x, y))));
+    }
+    let mut lost = false;
+    for u in 0..across * down {
         if restart > 0 {
             if todo == 0 {
-                b.restart();
+                if !b.restart() {
+                    return;
+                }
                 for &ci in sc {
                     comps[ci].dc_pred = 0;
                 }
                 eobrun = 0;
                 todo = restart;
+                lost = false;
             }
             todo -= 1;
         }
-        let blocks: Vec<(usize, usize)> = if single {
-            vec![(sc[0], u)]
-        } else {
-            let (mx, my) = (u % mcus.0, u / mcus.0);
-            let mut v = Vec::new();
-            for &ci in sc {
-                let c = &comps[ci];
-                for yy in 0..c.v {
-                    for xx in 0..c.h {
-                        v.push((ci, (my * c.v + yy) * c.bw + mx * c.h + xx));
-                    }
-                }
+        lost |= b.lost();
+        if lost {
+            if restart > 0 {
+                continue;
             }
-            v
-        };
-        for (ci, bi) in blocks {
-            let bi = if single { (bi / single_w.max(1)) * comps[ci].bw + bi % single_w.max(1) } else { bi };
-            let (td, ta) = (comps[ci].td, comps[ci].ta);
-            let off = bi * 64;
-            if off + 64 > comps[ci].coefs.len() {
+            return;
+        }
+        let (mx, my) = (u % across, u / across);
+        for &(ci, xx, yy) in &blocks {
+            let c = &mut comps[ci];
+            let (bx, by) = if single { (mx, my) } else { (mx * c.h + xx, my * c.v + yy) };
+            let (td, ta) = (c.td, c.ta);
+            if bx >= c.bw || by >= c.bh {
                 continue;
             }
             if !progressive {
                 // Sequential: DC then AC.
-                let t = b.decode(&dc[td]).unwrap_or(0) as u32;
-                let diff = b.receive_extend(t);
-                comps[ci].dc_pred += diff;
-                let dcv = comps[ci].dc_pred;
-                let blk = &mut comps[ci].coefs[off..off + 64];
-                blk[0] = dcv;
+                let t = b.decode(&dc[td]) as u32;
+                c.dc_pred = c.dc_pred.wrapping_add(b.receive_extend(t));
+                let mut blk = [0i32; 64];
+                blk[0] = c.dc_pred;
+                let mut dc_only = true;
                 let mut k = 1;
                 while k < 64 {
-                    let rs = b.decode(&ac[ta]).unwrap_or(0);
+                    let rs = b.decode(&ac[ta]);
                     let (r, s) = ((rs >> 4) as usize, (rs & 15) as u32);
                     if s == 0 {
                         if r == 15 {
@@ -450,24 +633,28 @@ fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], dc: &[Huff], ac: &[Huff]
                         break;
                     }
                     blk[ZIGZAG[k]] = b.receive_extend(s);
+                    dc_only = false;
                     k += 1;
                 }
+                let stride = c.bw * 8;
+                idct_block(&blk, &qt[c.tq], dc_only, &mut c.plane[by * 8 * stride + bx * 8..], stride);
                 continue;
             }
+            let off = (by * c.bw + bx) * 64;
             if ss == 0 {
                 // DC pass.
                 if ah == 0 {
-                    let t = b.decode(&dc[td]).unwrap_or(0) as u32;
+                    let t = b.decode(&dc[td]) as u32;
                     let diff = b.receive_extend(t);
-                    comps[ci].dc_pred += diff;
-                    let v = comps[ci].dc_pred;
-                    comps[ci].coefs[off] = v << al;
+                    c.dc_pred = c.dc_pred.wrapping_add(diff);
+                    let v = c.dc_pred;
+                    c.coefs[off] = v << al;
                 } else if b.bit() == 1 {
-                    comps[ci].coefs[off] |= 1 << al;
+                    c.coefs[off] |= 1 << al;
                 }
                 continue;
             }
-            let blk = &mut comps[ci].coefs[off..off + 64];
+            let blk = &mut c.coefs[off..off + 64];
             if ah == 0 {
                 // AC first pass.
                 if eobrun > 0 {
@@ -476,7 +663,7 @@ fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], dc: &[Huff], ac: &[Huff]
                 }
                 let mut k = ss;
                 while k <= se {
-                    let rs = b.decode(&ac[ta]).unwrap_or(0);
+                    let rs = b.decode(&ac[ta]);
                     let (r, s) = ((rs >> 4) as u32, (rs & 15) as u32);
                     if s == 0 {
                         if r < 15 {
@@ -493,7 +680,7 @@ fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], dc: &[Huff], ac: &[Huff]
                     if k > 63 {
                         break;
                     }
-                    blk[ZIGZAG[k]] = b.receive_extend(s) * (1 << al);
+                    blk[ZIGZAG[k]] = b.receive_extend(s).wrapping_mul(1 << al);
                     k += 1;
                 }
             } else {
@@ -503,7 +690,7 @@ fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], dc: &[Huff], ac: &[Huff]
                 let mut k = ss;
                 if eobrun == 0 {
                     while k <= se {
-                        let rs = b.decode(&ac[ta]).unwrap_or(0);
+                        let rs = b.decode(&ac[ta]);
                         let (mut r, s) = ((rs >> 4) as i32, (rs & 15) as u32);
                         let mut val = 0;
                         if s == 0 {
@@ -521,7 +708,7 @@ fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], dc: &[Huff], ac: &[Huff]
                             let z = ZIGZAG[k];
                             if blk[z] != 0 {
                                 if b.bit() == 1 && (blk[z] & p1) == 0 {
-                                    blk[z] += if blk[z] >= 0 { p1 } else { m1 };
+                                    blk[z] = blk[z].wrapping_add(if blk[z] >= 0 { p1 } else { m1 });
                                 }
                             } else {
                                 if r == 0 {
@@ -541,7 +728,7 @@ fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], dc: &[Huff], ac: &[Huff]
                     while k <= se {
                         let z = ZIGZAG[k];
                         if blk[z] != 0 && b.bit() == 1 && (blk[z] & p1) == 0 {
-                            blk[z] += if blk[z] >= 0 { p1 } else { m1 };
+                            blk[z] = blk[z].wrapping_add(if blk[z] >= 0 { p1 } else { m1 });
                         }
                         k += 1;
                     }
@@ -554,6 +741,25 @@ fn scan(b: &mut Bits, comps: &mut [Comp], sc: &[usize], dc: &[Huff], ac: &[Huff]
 
 #[cfg(test)]
 mod tests {
+    /// A grey picture of one block with no Huffman tables of its own (cameras
+    /// leave the standard ones out): every sample 128 + 72.
+    #[test]
+    fn standard_tables_and_grey() {
+        let mut d = vec![0xFF, 0xD8, 0xFF, 0xDB, 0, 67, 0];
+        d.extend([8; 64]);
+        d.extend([0xFF, 0xC0, 0, 11, 8, 0, 8, 0, 8, 1, 1, 0x11, 0]);
+        // Category 7 (11110), 72 (1001000), end of block (1010).
+        d.extend([0xFF, 0xDA, 0, 8, 1, 1, 0, 0, 63, 0, 0xF4, 0x8A, 0xFF, 0xD9, 9, 9]);
+        let (f, end) = super::frame(&d).unwrap();
+        assert_eq!((f.width, f.height, f.planes.len(), end), (8, 8, 3, d.len() - 2));
+        assert!(f.planes[0].data.iter().all(|v| *v == 200) && f.planes[1].data.iter().all(|v| *v == 128));
+        assert_eq!(super::decode(&d).unwrap().px, [0xFFC8_C8C8; 64]);
+        // Cut short anywhere: an error or grey, never a crash.
+        for n in 0..d.len() {
+            let _ = super::frame(&d[..n]);
+        }
+    }
+
     /// Close to ffmpeg when TIEPHOID_JPEG_REF=<folder> holds <name>.jpg and <name>.rgba pairs.
     #[test]
     fn matches_reference_decoder() {

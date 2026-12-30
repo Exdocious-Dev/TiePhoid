@@ -7,6 +7,7 @@ Tiny files made with ffmpeg (used only as a test tool) from its built-in test pa
   frame count and an FNV-1a 64 hash of ffmpeg's own decode (yuv420p); Tiephoid's must be identical.
 - Sound, 0.2 s 440 Hz stereo 48 kHz: AAC, MP3, FLAC, Opus, Vorbis, AC-3, E-AC-3; `<file>.ref.s16` is ffmpeg's
   decode (16-bit stereo). FLAC must match exactly, the lossy ones within 40 dB.
+- Motion JPEG with uncompressed sound, 0.4 s: `mjpeg.avi`, `mjpeg.mov` (test `the_fixtures_play`, src/media/mjpeg.rs).
 
 Remake (in this folder):
 
@@ -20,6 +21,8 @@ A="-f lavfi -i sine=f=440:r=48000:d=0.2,aformat=channel_layouts=stereo"
 ffmpeg $A -c:a aac -b:a 128k aac.m4a;  ffmpeg $A -c:a libmp3lame -b:a 128k mp3.mp3;  ffmpeg $A -c:a flac flac.flac
 ffmpeg $A -c:a libopus -b:a 96k opus.webm;  ffmpeg $A -c:a libvorbis vorbis.webm
 ffmpeg $A -c:a ac3 ac3.mkv;  ffmpeg $A -c:a eac3 eac3.mkv
+ffmpeg $V -f lavfi -i "sine=f=440:r=48000:d=0.4,aformat=channel_layouts=stereo" -c:v mjpeg -pix_fmt yuvj422p -q:v 3 \
+  -c:a pcm_s16le -fflags +bitexact -flags:v +bitexact mjpeg.avi   (and mjpeg.mov)
 # picture and sound together (the media cache's one-read test):
 ffmpeg $V2 $A2 -c:v libx264 -g 10 -pix_fmt yuv420p -c:a aac -b:a 64k av_aac.mp4   (and av_aac.mkv)
 #   V2/A2 = V/A above with d=2

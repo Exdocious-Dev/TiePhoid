@@ -4,6 +4,7 @@
 //! Xiph / EBML / fixed lacing, unknown-size clusters (live recordings), and
 //! cue-based seeking with a cluster-scan fallback.
 
+use super::pcm::{Format, Samples};
 use super::{err, Codec, Container, Demuxer, MediaInfo, Packet, Result, StreamInfo, StreamKind};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -44,6 +45,7 @@ const ID_BLOCKADDITIONAL: u32 = 0xA5;
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLINGFREQ: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
+const ID_BITDEPTH: u32 = 0x6264;
 const ID_CUES: u32 = 0x1C53BB6B;
 const ID_CUEPOINT: u32 = 0xBB;
 const ID_CUETIME: u32 = 0xB3;
@@ -212,6 +214,7 @@ fn codec_from_id(id: &str) -> (Codec, StreamKind) {
         "V_MPEGH/ISO/HEVC" => Codec::Hevc,
         "V_VP9" => Codec::Vp9,
         "V_VP8" => Codec::Vp8,
+        "V_MJPEG" => Codec::Mjpeg,
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,
         "A_FLAC" => Codec::Flac,
@@ -432,6 +435,7 @@ impl MkvDemuxer {
             s.default = true;
             let mut track_type = 0;
             let mut default_dur = 0u64;
+            let mut bits = 0u16;
             while self.rd.pos < te {
                 let Some((cid, csz)) = self.rd.header()? else { break };
                 match cid {
@@ -463,6 +467,7 @@ impl MkvDemuxer {
                             match aid {
                                 ID_SAMPLINGFREQ => s.sample_rate = self.rd.float(asz)?.round() as u32,
                                 ID_CHANNELS => s.channels = self.rd.uint(asz)? as u16,
+                                ID_BITDEPTH => bits = self.rd.uint(asz)? as u16,
                                 _ => self.rd.skip(asz)?,
                             }
                         }
@@ -487,6 +492,20 @@ impl MkvDemuxer {
             }
             if s.sample_rate == 0 && s.kind == StreamKind::Audio {
                 s.sample_rate = 8000; // Matroska default
+            }
+            s.pcm = match s.codec_tag.as_str() {
+                "A_PCM/INT/LIT" if bits == 8 => Format::new(Samples::Unsigned, 8, false, s.channels),
+                "A_PCM/INT/LIT" => Format::new(Samples::Signed, bits, false, s.channels),
+                "A_PCM/INT/BIG" => Format::new(Samples::Signed, bits, true, s.channels),
+                "A_PCM/FLOAT/IEEE" => Format::new(Samples::Float, bits, false, s.channels),
+                _ => None,
+            };
+            // Kept as in an AVI file: the codec's name is in the private data.
+            if s.codec_tag == "V_MS/VFW/FOURCC" && s.extradata.get(16..20).is_some_and(|c| c.eq_ignore_ascii_case(b"MJPG")) {
+                s.codec = Codec::Mjpeg;
+            }
+            if s.codec == Codec::Mjpeg {
+                s.extradata.clear();
             }
             self.tracks.insert(s.track_id, TrackMap { stream: s.index, default_duration_ns: default_dur });
             self.info.streams.push(s);

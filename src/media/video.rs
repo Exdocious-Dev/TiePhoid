@@ -209,6 +209,8 @@ fn empty_index(info: &super::MediaInfo, stream: usize) -> Result<KeyIndex> {
         Codec::Vp9 => (None, vp9_color(info, stream, st.height)),
         // HEVC (iPhones, cameras) and VP8: unspecified colour as for H.264.
         Codec::Hevc | Codec::Vp8 => (None, ColorParams::from_parts(if st.height < 720 { 6 } else { 1 }, false, 8)),
+        // Motion JPEG: full-range BT.601, as JFIF says.
+        Codec::Mjpeg => (None, ColorParams::from_parts(6, true, 8)),
         c => return err(format!("{} video decoding is not supported yet", c.name())),
     };
     let idx = KeyIndex {
@@ -228,14 +230,14 @@ fn empty_index(info: &super::MediaInfo, stream: usize) -> Result<KeyIndex> {
     Ok(idx)
 }
 
-/// A proxy file's index: every frame is a key frame (JPEG, full-range BT.601).
+/// A proxy file's index: every frame is a key frame (JPEG, in the exports' colours).
 fn proxy_index(path: &Path) -> Result<KeyIndex> {
     let i = super::tiepx::read_info(path).map_err(|e| super::MediaError(e.to_string()))?;
     Ok(KeyIndex {
         codec: Codec::Mjpeg,
         seq: None,
         extradata: Vec::new(),
-        color: ColorParams::from_parts(6, true, 8),
+        color: export_color(),
         width: i.width,
         height: i.height,
         fps: i.fps,
@@ -251,18 +253,11 @@ fn proxy_index(path: &Path) -> Result<KeyIndex> {
 fn proxy_frame(idx: &KeyIndex, i: usize) -> Result<Frame> {
     let (o, l) = *idx.offsets.get(i).ok_or_else(|| super::MediaError("no such frame".into()))?;
     let jpg = super::tiepx::read_frame(&idx.path, o, l).map_err(|e| super::MediaError(e.to_string()))?;
-    let (w, h, planes) = super::jpeg::decode_420(&jpg)?;
-    let dims = [(w, h), (w.div_ceil(2), h.div_ceil(2)), (w.div_ceil(2), h.div_ceil(2))];
-    let planes = planes
-        .into_iter()
-        .zip(dims)
-        .map(|((pl, stride), (pw, ph))| super::av1_decode::Plane { data: pl.into_iter().map(u16::from).collect(), stride, width: pw, height: ph })
-        .collect();
-    Ok(Frame { planes, width: w, height: h, bit_depth: 8, sub_x: true, sub_y: true })
+    Ok(super::jpeg::frame(&jpg)?.0)
 }
 
 /// YUV -> RGB conversion parameters (shared by the CPU path and GPU shader).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ColorParams {
     /// Value subtracted from luma, then luma scale (to 0..1).
     pub y_off: f32,
@@ -306,6 +301,78 @@ impl ColorParams {
             cb_g: (-2.0 * (1.0 - kb) * kb / kg * c_scale) as f32,
             cr_g: (-2.0 * (1.0 - kr) * kr / kg * c_scale) as f32,
             cb_b: (2.0 * (1.0 - kb) * c_scale) as f32,
+        }
+    }
+}
+
+/// The colours exports and proxies are written in: limited-range BT.709.
+pub fn export_color() -> ColorParams {
+    ColorParams::from_parts(1, false, 8)
+}
+
+/// The colours of a video stream's pictures.
+pub fn stream_color(info: &super::MediaInfo, stream: usize) -> Result<ColorParams> {
+    Ok(empty_index(info, stream)?.color)
+}
+
+fn colour_row(p: &super::av1_decode::Plane, y: usize) -> &[u16] {
+    let at = y.min(p.height.max(1) - 1) * p.stride;
+    &p.data[at..at + p.width]
+}
+
+/// A decoded picture's samples from its own colours `c` to `export_color`
+/// (cameras' full range, SD video's BT.601), at its own bit depth.
+pub fn to_export_color(f: &mut Frame, c: &ColorParams) {
+    if *c == export_color() || f.planes.is_empty() || f.planes[0].data.is_empty() {
+        return;
+    }
+    const KR: f32 = 0.2126;
+    const KG: f32 = 0.7152;
+    const KB: f32 = 0.0722;
+    let s = (1u32 << f.bit_depth.saturating_sub(8)) as f32;
+    // (Colours given for 8 bits, samples deeper.)
+    let k = if c.half == 128.0 { s } else { 1.0 };
+    let max = 256.0 * s - 1.0;
+    let half = c.half * k;
+    // Brightness from Y, Cb and Cr; the colour planes from Cb and Cr alone (grey stays grey).
+    let (lu, lv) = (KG * c.cb_g + KB * c.cb_b, KR * c.cr_r + KG * c.cr_g);
+    let y = [c.y_scale / k * 219.0 * s, lu / k * 219.0 * s, lv / k * 219.0 * s];
+    let y0 = 16.0 * s + 0.5 - c.y_off * k * y[0] - half * (y[1] + y[2]);
+    let (cb, cr) = (224.0 * s / k / (2.0 * (1.0 - KB)), 224.0 * s / k / (2.0 * (1.0 - KR)));
+    let m = [[(c.cb_b - lu) * cb, -lv * cb], [-lu * cr, (c.cr_r - lv) * cr]];
+    let (sx, sy) = (f.sub_x as usize, f.sub_y as usize);
+    let (first, rest) = f.planes.split_at_mut(1);
+    let (luma, colour) = (&mut first[0], rest.len() >= 2);
+    const ROWS: usize = 64;
+    let part = |d: &mut [u16], stride: usize, f: &(dyn Fn(usize, &mut [u16]) + Sync)| {
+        let parts: Vec<std::sync::Mutex<&mut [u16]>> = d.chunks_mut(stride * ROWS).map(std::sync::Mutex::new).collect();
+        super::pool::run(parts.len(), &|i| {
+            let mut p = parts[i].lock().unwrap_or_else(|e| e.into_inner());
+            for (k, row) in p.chunks_mut(stride).enumerate() {
+                f(i * ROWS + k, row);
+            }
+        });
+    };
+    {
+        let (u, v) = if colour { (Some(&rest[0]), Some(&rest[1])) } else { (None, None) };
+        let (w, h) = (luma.width, luma.height);
+        part(&mut luma.data, luma.stride, &|r, row| {
+            if r >= h {
+                return;
+            }
+            let (u, v) = (u.map(|p| colour_row(p, r >> sy)), v.map(|p| colour_row(p, r >> sy)));
+            for (x, o) in row[..w].iter_mut().enumerate() {
+                let at = |l: Option<&[u16]>| l.and_then(|l| l.get(x >> sx)).map_or(half, |v| *v as f32);
+                *o = (y0 + *o as f32 * y[0] + at(u) * y[1] + at(v) * y[2]).clamp(0.0, max) as u16;
+            }
+        });
+    }
+    if colour {
+        let (a, b) = rest.split_at_mut(1);
+        for (u, v) in a[0].data.iter_mut().zip(b[0].data.iter_mut()) {
+            let (cu, cv) = (*u as f32 - half, *v as f32 - half);
+            let to = |m: [f32; 2]| (128.0 * s + 0.5 + cu * m[0] + cv * m[1]).clamp(0.0, max) as u16;
+            (*u, *v) = (to(m[0]), to(m[1]));
         }
     }
 }
@@ -462,7 +529,8 @@ pub fn decode_key(idx: &KeyIndex, i: usize) -> Result<VideoFrame> {
         // VP9: Tiephoid's own decoder (a key frame decodes on its own).
         Codec::Vp9 => vp9_key(idx, i)?,
         Codec::Vp8 => hw_key(idx, i)?,
-        Codec::Mjpeg => proxy_frame(idx, i)?,
+        Codec::Mjpeg if super::tiepx::is_proxy(&idx.path) => proxy_frame(idx, i)?,
+        Codec::Mjpeg => super::mjpeg::decode(&idx.key_data(i)?, super::mjpeg::Shape::new(idx.width, idx.height, &idx.extradata))?,
         _ => {
             let seq = idx.seq.clone().ok_or_else(|| super::MediaError("missing sequence header".into()))?;
             let mut d = Av1Decoder::new(seq);
@@ -542,5 +610,41 @@ mod hevc_tests {
         eprintln!("again: {:?}", t1.elapsed());
         let poster = super::poster_frame(p, v, 1.0).unwrap();
         assert_eq!(poster.frame.width, idx.width);
+    }
+}
+
+#[cfg(test)]
+mod colour_tests {
+    use super::*;
+
+    /// Whatever a video's own colours are, its pictures look the same once
+    /// they are in the exports' colours: as RGB, to a rounding step or two.
+    #[test]
+    fn the_exports_colours_look_the_same() {
+        use super::super::av1_decode::Plane;
+        for (matrix, full, depth, sub) in [(6, true, 8, true), (6, false, 8, true), (1, true, 8, false), (9, false, 10, false), (6, true, 10, true)] {
+            let own = ColorParams::from_parts(matrix, full, depth as u32);
+            let s = 1u16 << (depth - 8);
+            // Flat patches of 8 x 8, mild enough to exist in every range.
+            let patch = |k: usize, x: usize, y: usize| match k {
+                0 => 80 + 20 * (x % 5),
+                1 => 108 + 10 * (y % 5),
+                _ => 108 + 10 * ((x / 5 + y) % 5),
+            };
+            let (w, h) = (200, 80);
+            let planes = (0..3)
+                .map(|k| {
+                    let d = if k > 0 && sub { 2 } else { 1 };
+                    let (pw, ph) = (w / d, h / d);
+                    Plane { data: (0..pw * ph).map(|i| patch(k, i % pw * d / 8, i / pw * d / 8) as u16 * s).collect(), stride: pw, width: pw, height: ph }
+                })
+                .collect();
+            let mut f = Frame { planes, width: w, height: h, bit_depth: depth, sub_x: sub, sub_y: sub };
+            let before = to_rgb(&f, &own);
+            to_export_color(&mut f, &own);
+            let after = to_rgb(&f, &ColorParams::from_parts(1, false, depth as u32));
+            let worst = before.px.iter().zip(&after.px).flat_map(|(a, b)| [16, 8, 0].map(|k| ((a >> k & 255) as i32 - (b >> k & 255) as i32).abs())).max().unwrap();
+            assert!(worst <= 3, "matrix {matrix}, full {full}, {depth} bits: {worst}");
+        }
     }
 }

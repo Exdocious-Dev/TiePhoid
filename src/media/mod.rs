@@ -19,6 +19,7 @@ pub mod av1_decode;
 pub mod av1_source;
 pub mod av1_frame;
 pub mod av1_grain;
+pub mod avi;
 pub mod bits;
 pub mod flac;
 pub mod h264;
@@ -34,9 +35,11 @@ pub mod hevc_source;
 pub mod h264_spec;
 pub mod inflate;
 pub mod mdct;
+pub mod mjpeg;
 pub mod mkv;
 pub mod fuzz;
 pub mod mp3;
+pub mod pcm;
 pub mod png;
 pub mod png_enc;
 pub mod pool;
@@ -127,6 +130,8 @@ pub enum Container {
     Mp4,
     /// MPEG transport stream (.ts / .m2ts).
     Ts,
+    /// AVI (older cameras).
+    Avi,
     /// RIFF WAVE (read by Tiephoid).
     Wav,
     /// Any other audio file (decoded by the operating system).
@@ -139,6 +144,7 @@ impl Container {
             Container::Matroska => "Matroska",
             Container::Ts => "MPEG-TS",
             Container::Mp4 => "MP4",
+            Container::Avi => "AVI",
             Container::Wav => "Uncompressed audio",
             Container::AudioFile => "Audio file",
         }
@@ -162,7 +168,7 @@ pub enum Codec {
     Vp8,
     /// Apple ProRes (QuickTime / MP4 sample entries `ap4h`, `ap4x`, `apch`, …).
     ProRes,
-    /// One JPEG per frame (Tiephoid's proxy files).
+    /// One JPEG per frame (older cameras, some webcams; Tiephoid's proxy files).
     Mjpeg,
     Aac,
     Opus,
@@ -224,6 +230,8 @@ pub struct StreamInfo {
     pub detail: String,
     pub av1: Option<av1::SequenceHeader>,
     pub aac: Option<AudioSpecificConfig>,
+    /// Uncompressed sound: how its samples are written.
+    pub pcm: Option<pcm::Format>,
     /// The picture has its own transparency (WebM AlphaMode 1: a second VP9
     /// stream in the blocks' additions).
     pub alpha: bool,
@@ -249,6 +257,7 @@ impl StreamInfo {
             detail: String::new(),
             av1: None,
             aac: None,
+            pcm: None,
             alpha: false,
         }
     }
@@ -479,11 +488,14 @@ pub fn open(path: &Path) -> Result<Box<dyn Demuxer>> {
     if &head[4..8] == b"ftyp" || &head[4..8] == b"moov" || &head[4..8] == b"mdat" || &head[4..8] == b"wide" || &head[4..8] == b"free" {
         return Ok(Box::new(mp4::Mp4Demuxer::open(path)?));
     }
+    if avi::is_avi(&head) {
+        return Ok(Box::new(avi::AviDemuxer::open(path)?));
+    }
     // Transport stream: a sync byte every 188 bytes (or 192 in .m2ts).
     if head[0] == 0x47 || head[4] == 0x47 {
         return Ok(Box::new(ts::TsDemuxer::open(path)?));
     }
-    err("unsupported file format (supported: MKV/WebM, MP4/MOV, MPEG-TS)")
+    err("unsupported file format (supported: MKV/WebM, MP4/MOV, MPEG-TS, AVI)")
 }
 
 /// Read only the headers of a file (video containers, then audio files).
@@ -508,7 +520,7 @@ pub fn is_audio_file(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub const MEDIA_EXTENSIONS: [&str; 9] = ["mkv", "webm", "mp4", "mov", "m4v", "m4a", "ts", "m2ts", "mts"];
+pub const MEDIA_EXTENSIONS: [&str; 10] = ["mkv", "webm", "mp4", "mov", "m4v", "m4a", "ts", "m2ts", "mts", "avi"];
 
 pub fn is_media_file(p: &Path) -> bool {
     p.extension()
