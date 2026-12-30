@@ -7,13 +7,14 @@ What's coming, roughly in order. Tiephoid is written from scratch: every format,
 1. **Tidying and speed**: VP9 on several cores, quick code clean-ups.
 2. **The last rare H.264 kinds**: lossless 4:2:0 / 4:2:2, 11 to 14-bit, RGB.
 3. **Tracking, finishing touches**: optional Mask.rot for box/ellipse (path masks and titles already turn).
-4. **Linux**: hardware decoding (H.264, HEVC, VP9 and AV1 are being tested).
+4. **Linux**: hardware decoding (H.264, HEVC, VP9 and AV1 are being tested), then hardware encoding.
 5. **Working together, tried for real**: two PCs on a shared drive; then seeing others' edits as they happen.
 6. **A signed Windows download**: not signed yet; applying to SignPath Foundation again once the project has more public history.
 
 ## Later
 
-- **Creator art packs**: transparent ProRes 4444 video, glowing and outlined text.
+- **ProRes**: held back until Apple, whose format it is, confirms that its licence terms fit Tiephoid.
+- **Creator art packs**: transparent video, glowing and outlined text.
 - **A faster own encoder**, then HEVC and AV1 ones.
 - **Faster 4K without a graphics card**, and frames straight from the graphics card's decoder to its encoder.
 - E-AC-3 enhanced coupling if people ask for it.
