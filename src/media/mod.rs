@@ -73,6 +73,9 @@ pub mod whisper;
 #[cfg(windows)]
 pub mod whisper_gpu;
 pub mod video;
+pub mod mpeg2;
+pub mod mpeg2_tables;
+pub mod mpeg_ps;
 pub mod vp8;
 pub mod vp8_tables;
 pub mod vp9;
@@ -139,6 +142,8 @@ pub enum Container {
     Mp4,
     /// MPEG transport stream (.ts / .m2ts).
     Ts,
+    /// MPEG program stream (.mpg, a DVD's .vob), or MPEG video alone (.m2v).
+    Ps,
     /// AVI (older cameras).
     Avi,
     /// RIFF WAVE (read by Tiephoid).
@@ -152,6 +157,7 @@ impl Container {
         match self {
             Container::Matroska => "Matroska",
             Container::Ts => "MPEG-TS",
+            Container::Ps => "MPEG-PS",
             Container::Mp4 => "MP4",
             Container::Avi => "AVI",
             Container::Wav => "Uncompressed audio",
@@ -177,6 +183,8 @@ pub enum Codec {
     Vp8,
     /// Apple ProRes (QuickTime / MP4 sample entries `ap4h`, `ap4x`, `apch`, …).
     ProRes,
+    /// MPEG-2 video, and MPEG-1's (DVDs, HDV and XDCAM cameras).
+    Mpeg2,
     /// One JPEG per frame (older cameras, some webcams; Tiephoid's proxy files).
     Mjpeg,
     Aac,
@@ -202,6 +210,7 @@ impl Codec {
             Codec::Vp9 => "VP9",
             Codec::Vp8 => "VP8",
             Codec::ProRes => "ProRes",
+            Codec::Mpeg2 => "MPEG-2",
             Codec::Mjpeg => "Motion JPEG",
             Codec::Aac => "AAC",
             Codec::Opus => "Opus",
@@ -298,6 +307,17 @@ impl StreamInfo {
             }
             Codec::H264 => {
                 self.detail = describe_avcc(&self.extradata);
+            }
+            Codec::Mpeg2 => {
+                // (Its own header: containers may give another size, or none.)
+                let seq = mpeg2::Sequence::find(&self.extradata);
+                if let Some(s) = &seq {
+                    (self.width, self.height) = (s.shown_width() as u32, s.height as u32);
+                    if self.fps <= 0.0 {
+                        self.fps = s.fps;
+                    }
+                }
+                self.detail = seq.map_or("MPEG-2".into(), |s| s.describe());
             }
             Codec::ProRes => {
                 self.detail = match self.codec_tag.as_bytes() {
@@ -560,6 +580,7 @@ pub type Input = Box<dyn ReadSeek>;
 
 pub trait Demuxer {
     fn info(&self) -> &MediaInfo;
+    fn info_mut(&mut self) -> &mut MediaInfo;
     /// Next packet in file order, `None` at end of stream.
     fn next_packet(&mut self) -> Result<Option<Packet>>;
     /// Position so that the next packets start at (or just before) `t` seconds,
@@ -569,6 +590,25 @@ pub trait Demuxer {
 
 /// Open a media file with the matching demuxer (detected by content).
 pub fn open(path: &Path) -> Result<Box<dyn Demuxer>> {
+    let mut d = open_container(path)?;
+    // MPEG-2 in MOV, MP4 and MKV files: what it is may be written only in the stream itself.
+    let bare = |s: &StreamInfo| s.codec == Codec::Mpeg2 && mpeg2::Sequence::find(&s.extradata).is_none();
+    if let Some(i) = d.info().streams.iter().position(bare) {
+        let mut look = open_container(path)?;
+        for _ in 0..1000 {
+            let Some(p) = look.next_packet()? else { break };
+            if p.stream == i && mpeg2::Sequence::find(&p.data).is_some() {
+                let s = &mut d.info_mut().streams[i];
+                s.extradata = mpeg2::sequence_bytes(&p.data);
+                s.finalize();
+                break;
+            }
+        }
+    }
+    Ok(d)
+}
+
+fn open_container(path: &Path) -> Result<Box<dyn Demuxer>> {
     let mut head = [0u8; 12];
     {
         use std::io::Read;
@@ -587,11 +627,14 @@ pub fn open(path: &Path) -> Result<Box<dyn Demuxer>> {
     if avi::is_avi(&head) {
         return Ok(Box::new(avi::AviDemuxer::open(path)?));
     }
+    if mpeg_ps::is_ps(&head) {
+        return Ok(Box::new(mpeg_ps::PsDemuxer::open(path)?));
+    }
     // Transport stream: a sync byte every 188 bytes (or 192 in .m2ts).
     if head[0] == 0x47 || head[4] == 0x47 {
         return Ok(Box::new(ts::TsDemuxer::open(path)?));
     }
-    err("unsupported file format (supported: MKV/WebM, MP4/MOV, MPEG-TS, AVI)")
+    err("unsupported file format (supported: MKV/WebM, MP4/MOV, MPEG-TS, MPEG-PS, AVI)")
 }
 
 /// Read only the headers of a file (video containers, then audio files).
@@ -616,7 +659,7 @@ pub fn is_audio_file(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
-pub const MEDIA_EXTENSIONS: [&str; 10] = ["mkv", "webm", "mp4", "mov", "m4v", "m4a", "ts", "m2ts", "mts", "avi"];
+pub const MEDIA_EXTENSIONS: [&str; 17] = ["mkv", "webm", "mp4", "mov", "m4v", "m4a", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "vob", "mod", "m2v", "m1v", "mpv"];
 
 pub fn is_media_file(p: &Path) -> bool {
     p.extension()

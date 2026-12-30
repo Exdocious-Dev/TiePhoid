@@ -12,11 +12,14 @@ content, the third for fixes to what is already out (1.1.0 is a feature version,
 - **Added:** HE-AAC sound, versions 1 and 2 (small downloads, web radio, broadcasts) in full quality: only its lower half was heard before, and stereo made from one channel played as mono.
 - **Added:** Apple Lossless (ALAC) sound in M4A, MOV, MP4, MKV and CAF files, and uncompressed CAF files, by Tiephoid's own decoder: every sample exact, on Linux too.
 - **Added:** FLAC sound inside MKV and MP4 videos is read by Tiephoid itself, so it plays on Linux too.
+- **Added:** MPEG-2 and MPEG-1 videos by Tiephoid's own decoder, interlaced ones and 4:2:2 too: `.mpg`, `.vob` (discs that aren't copy-protected), `.m2v`, `.mod` camcorder files, HDV and XDCAM in `.ts`, `.m2ts`, MOV, MP4 and MKV. Wide pictures stored narrow are shown at their right width.
 - **Added:** AVI files: Motion JPEG video with uncompressed, MP3, AC-3 or AAC sound. Cut-off or damaged files open as far as they go.
 - **Added:** uncompressed sound in MOV, MP4 and MKV is read by Tiephoid itself, so it plays on Linux too.
 - **Fixed:** AAC sound in some MOV files (saved by QuickTime and other programs) wasn't read, and such a video couldn't be exported.
 - **Changed:** when a clip's sound can't be read, an export says which and why, not that it is still loading.
 - **Fixed:** exports and proxies of videos that are full range or in the older SD colours had slightly wrong colours and contrast. Proxies made before keep them until made again.
+- **Fixed:** a cut `.ts` / `.mts` camcorder clip lost its first pictures (up to the next key frame) in exports with Windows' decoder, and the picture was a frame late against the sound.
+- **Fixed:** a video in which Windows' decoder finds no picture could make an export or the preview wait forever; Tiephoid's own decoder now reads it.
 - **Fixed:** videos of about a second or less lost their first picture with Windows' decoder, and an export of one could begin black.
 - **Changed:** exported videos say which colours they use (BT.709), so other players show them the same.
 - **Fixed:** after a jump, some H.264 videos (open GOP, common in recordings made for small file size) showed wrong pictures for a while.

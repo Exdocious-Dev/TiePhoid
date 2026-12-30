@@ -215,6 +215,7 @@ fn codec_from_id(id: &str) -> (Codec, StreamKind) {
         "V_VP9" => Codec::Vp9,
         "V_VP8" => Codec::Vp8,
         "V_MJPEG" => Codec::Mjpeg,
+        "V_MPEG2" | "V_MPEG1" => Codec::Mpeg2,
         "A_OPUS" => Codec::Opus,
         "A_VORBIS" => Codec::Vorbis,
         "A_FLAC" => Codec::Flac,
@@ -671,6 +672,9 @@ fn split_lace(p: &[u8], lacing: u8) -> Option<Vec<&[u8]>> {
 impl Demuxer for MkvDemuxer {
     fn info(&self) -> &MediaInfo {
         &self.info
+    }
+    fn info_mut(&mut self) -> &mut MediaInfo {
+        &mut self.info
     }
 
     /// A recording cut off part way (a crash, a full disk) plays up to there; a

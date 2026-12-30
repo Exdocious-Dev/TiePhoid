@@ -84,12 +84,12 @@ impl Item {
 pub fn kind_of(p: &Path) -> &'static str {
     let e = p.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     match e.as_str() {
-        "mp3" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "aif" | "aiff" => "music",
+        "mp3" | "flac" | "m4a" | "aac" | "ogg" | "opus" | "wma" | "aif" | "aiff" | "caf" => "music",
         "wav" => "sound",
         "png" | "jpg" | "jpeg" => "picture",
         "tietitle" => "title",
         "tietemplate" => "template",
-        "mp4" | "mov" | "mkv" | "webm" | "ts" | "m2ts" | "mts" | "avi" => "video",
+        "mp4" | "mov" | "mkv" | "webm" | "ts" | "m2ts" | "mts" | "avi" | "mpg" | "mpeg" | "vob" | "mod" | "m2v" | "m1v" | "mpv" => "video",
         _ => "other",
     }
 }

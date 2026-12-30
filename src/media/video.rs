@@ -48,6 +48,10 @@ impl Image {
     }
 }
 
+/// In place of a length: the packet is in pieces in the file (program and
+/// transport streams) and is read by going to its time.
+const BY_TIME: u32 = u32::MAX;
+
 /// Every key frame of one stream (key frames decode independently).
 pub struct KeyIndex {
     pub codec: Codec,
@@ -68,7 +72,7 @@ pub struct KeyIndex {
     /// The file (codecs only the graphics card decodes, like HEVC, read it there).
     pub path: std::path::PathBuf,
     /// Where each frame's data is in the file (read when needed, not kept in
-    /// `data`; a length of 0: it is in `data`).
+    /// `data`; a length of 0: it is in `data`; `BY_TIME`: found by its time).
     pub offsets: Vec<(u64, u32)>,
     /// The picture has its own transparency (decoded by Tiephoid, which reads it).
     pub alpha: bool,
@@ -81,6 +85,18 @@ impl KeyIndex {
             return Ok(std::borrow::Cow::Borrowed(d));
         }
         let (o, l) = self.offsets.get(i).copied().filter(|x| x.1 > 0).ok_or_else(|| super::MediaError("no such key frame".into()))?;
+        if l == BY_TIME {
+            let t = self.times[i];
+            let mut dmx = super::open(&self.path)?;
+            let stream = dmx.info().video().map(|v| v.index);
+            dmx.seek(t)?;
+            while let Some(p) = dmx.next_packet()? {
+                if Some(p.stream) == stream && p.key && p.pts.max(0.0) > t - 1e-3 {
+                    return Ok(std::borrow::Cow::Owned(p.data));
+                }
+            }
+            return err("no such key frame");
+        }
         super::scancache::read_at(&self.path, o, l).map(std::borrow::Cow::Owned).map_err(|e| super::MediaError(format!("{}: {e}", self.path.display())))
     }
 
@@ -115,6 +131,11 @@ pub fn build_key_index(path: &Path, stream: usize) -> Result<KeyIndex> {
             match p.pos {
                 Some(o) if !p.data.is_empty() => {
                     idx.offsets.push((o, p.data.len() as u32));
+                    idx.data.push(Vec::new());
+                }
+                // (A disc's key frames are too many to keep.)
+                None if idx.codec == Codec::Mpeg2 => {
+                    idx.offsets.push((0, BY_TIME));
                     idx.data.push(Vec::new());
                 }
                 _ => {
@@ -209,6 +230,16 @@ fn empty_index(info: &super::MediaInfo, stream: usize) -> Result<KeyIndex> {
         Codec::Vp9 => (None, vp9_color(info, stream, st.height)),
         // HEVC (iPhones, cameras) and VP8: unspecified colour as for H.264.
         Codec::Hevc | Codec::Vp8 => (None, ColorParams::from_parts(if st.height < 720 { 6 } else { 1 }, false, 8)),
+        // MPEG-2: as it says, else BT.601 below HD.
+        Codec::Mpeg2 => {
+            let matrix = match super::mpeg2::Sequence::find(&st.extradata).map_or(0, |s| s.matrix) {
+                1 | 7 => 1,
+                4..=6 => 6,
+                _ if st.height < 720 => 6,
+                _ => 1,
+            };
+            (None, ColorParams::from_parts(matrix, false, 8))
+        }
         // Motion JPEG: full-range BT.601, as JFIF says.
         Codec::Mjpeg => (None, ColorParams::from_parts(6, true, 8)),
         c => return err(format!("{} video decoding is not supported yet", c.name())),
@@ -529,6 +560,12 @@ pub fn decode_key(idx: &KeyIndex, i: usize) -> Result<VideoFrame> {
         // VP9: Tiephoid's own decoder (a key frame decodes on its own).
         Codec::Vp9 => vp9_key(idx, i)?,
         Codec::Vp8 => super::vp8::Vp8Decoder::new().decode(&idx.key_data(i)?).map_err(super::MediaError)?.ok_or_else(|| super::MediaError("key frame produced no picture".into()))?,
+        Codec::Mpeg2 => {
+            let mut d = super::mpeg2::Mpeg2Decoder::new(&idx.extradata);
+            let mut frames = d.decode(&idx.key_data(i)?, 0.0).map_err(super::MediaError)?;
+            frames.extend(d.flush());
+            frames.pop().ok_or_else(|| super::MediaError("key frame produced no picture".into()))?.1
+        }
         Codec::Mjpeg if super::tiepx::is_proxy(&idx.path) => proxy_frame(idx, i)?,
         Codec::Mjpeg => super::mjpeg::decode(&idx.key_data(i)?, super::mjpeg::Shape::new(idx.width, idx.height, &idx.extradata))?,
         _ => {

@@ -270,6 +270,22 @@ fn synth_window() -> [f32; 512] {
     std::array::from_fn(|n| (h[n] * s * if (n / 64) % 2 == 1 { -1.0 } else { 1.0 }) as f32)
 }
 
+/// The frame `d` starts with: (bytes, seconds).
+pub fn frame_size(d: &[u8]) -> Option<(usize, f64)> {
+    let h = header(d)?;
+    Some((h.len, if h.mpeg1 || h.layer == 2 { 1152.0 } else { 576.0 } / h.rate as f64))
+}
+
+/// The first frame in `d` (with another right after it, if `d` goes that
+/// far): (sample rate, channels, layer).
+pub fn find_frame(d: &[u8]) -> Option<(u32, u16, u8)> {
+    (0..d.len()).find_map(|i| {
+        let h = header(&d[i..])?;
+        let next = d.get(i + h.len..).filter(|n| n.len() >= 4);
+        next.is_none_or(|n| header(n).is_some()).then_some((h.rate, if h.mode == 3 { 1 } else { 2 }, h.layer))
+    })
+}
+
 /// True if the data starts (after any ID3 tag) with two consecutive Layer III frames.
 pub fn looks_like_mp3(d: &[u8]) -> bool {
     let mut p = 0;

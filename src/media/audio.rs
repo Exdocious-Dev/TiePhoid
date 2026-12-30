@@ -1226,6 +1226,18 @@ fn decode_file(path: &Path, out_rate: u32, progress: &AtomicU32) -> Result<Pcm> 
     Ok(stereo_pcm(rate, ch, &s, out_rate, progress))
 }
 
+/// Samples that begin at `t` seconds, from 0 on: silence first, or (begun
+/// before the picture) without what comes before it.
+fn placed(t: f64, rate: u32, ch: u16, s: &[f32]) -> Vec<f32> {
+    let n = (t.abs() * rate as f64).round() as usize * ch.max(1) as usize;
+    if t < 0.0 {
+        return s.get(n..).unwrap_or(&[]).to_vec();
+    }
+    let mut all = vec![0f32; n];
+    all.extend_from_slice(s);
+    all
+}
+
 /// LPCM from a transport stream (its packets are 16-bit little-endian
 /// samples), placed from its first time stamp.
 fn own_lpcm(path: &Path, stream: usize, rate: u32, ch: u16, out_rate: u32, progress: &AtomicU32) -> Option<Pcm> {
@@ -1234,14 +1246,12 @@ fn own_lpcm(path: &Path, stream: usize, rate: u32, ch: u16, out_rate: u32, progr
     let mut s: Vec<f32> = Vec::new();
     while let Some(p) = dmx.next_packet().ok()? {
         if p.stream == stream {
-            if first.is_none() {
-                first = Some(p.pts);
-                s.resize((p.pts.max(0.0) * rate as f64) as usize * ch.max(1) as usize, 0.0);
-            }
+            first.get_or_insert(p.pts);
             s.extend(p.data.as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0));
         }
     }
-    (first.is_some() && rate > 0).then(|| stereo_pcm(rate, ch, &s, out_rate, progress))
+    let first = first.filter(|_| rate > 0)?;
+    Some(stereo_pcm(rate, ch, &placed(first, rate, ch, &s), out_rate, progress))
 }
 
 /// An MP3 stream inside a video file (MKV, MP4, transport stream) with
@@ -1264,9 +1274,7 @@ fn own_mp3(path: &Path, stream: usize, out_rate: u32, progress: &AtomicU32) -> O
     }
     let (rate, ch, s) = super::mp3::decode(&bytes[sync..]).ok()?;
     // Silence before its first time stamp, so it lines up with the picture.
-    let lead = (first.unwrap_or(0.0).max(0.0) * rate as f64) as usize * ch.max(1) as usize;
-    let mut all = vec![0f32; lead];
-    all.extend_from_slice(&s);
+    let all = placed(first.unwrap_or(0.0), rate, ch, &s);
     Some(stereo_pcm(rate, ch, &all, out_rate, progress))
 }
 
@@ -1323,9 +1331,7 @@ fn own_ac3(path: &Path, stream: usize, out_rate: u32, progress: &AtomicU32) -> s
         }
     }
     let (rate, ch, s) = super::ac3::decode(&bytes)?;
-    let lead = (first.unwrap_or(0.0).max(0.0) * rate as f64) as usize * ch.max(1) as usize;
-    let mut all = vec![0f32; lead];
-    all.extend_from_slice(&s);
+    let all = placed(first.unwrap_or(0.0), rate, ch, &s);
     Ok(stereo_pcm(rate, ch, &all, out_rate, progress))
 }
 

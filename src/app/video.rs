@@ -373,12 +373,12 @@ impl Drop for Player {
 }
 
 /// Streams with frame-exact playback: H.264, AV1 and VP9 (the graphics card's
-/// decoder when there is one, else Tiephoid's own), VP8, Motion JPEG (a proxy,
+/// decoder when there is one, else Tiephoid's own), VP8, MPEG-2, Motion JPEG (a proxy,
 /// every picture a key frame too, needs none).
 fn has_player(idx: &KeyIndex) -> bool {
     match idx.codec {
         Codec::Mjpeg => !media::tiepx::is_proxy(&idx.path),
-        c => matches!(c, Codec::H264 | Codec::Av1 | Codec::Vp9 | Codec::Vp8),
+        c => matches!(c, Codec::H264 | Codec::Av1 | Codec::Vp9 | Codec::Vp8 | Codec::Mpeg2),
     }
 }
 
@@ -566,6 +566,7 @@ enum Reader {
     OwnHevc(crate::media::hevc_source::HevcSource),
     OwnVp9(crate::media::vp9_source::Vp9Source),
     OwnMjpeg(crate::media::mjpeg::MjpegSource),
+    OwnMpeg2(Box<crate::media::mpeg2::Mpeg2Source>),
 }
 
 impl Reader {
@@ -576,6 +577,7 @@ impl Reader {
             Reader::OwnHevc(r) => r.seek(t),
             Reader::OwnVp9(r) => r.seek(t),
             Reader::OwnMjpeg(r) => r.seek(t),
+            Reader::OwnMpeg2(r) => r.seek(t),
         }
     }
     fn next(&mut self) -> Result<Option<(f64, crate::media::av1_decode::Frame, Option<HwGpu>)>, String> {
@@ -588,6 +590,7 @@ impl Reader {
             Reader::OwnHevc(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
             Reader::OwnVp9(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
             Reader::OwnMjpeg(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
+            Reader::OwnMpeg2(r) => Ok(r.next()?.map(|(t, f)| (t, f, None))),
         }
     }
 }
@@ -606,6 +609,7 @@ fn own_reader(path: &std::path::Path, stream: usize, codec: Codec) -> Result<Rea
         Codec::Hevc => Ok(Reader::OwnHevc(crate::media::hevc_source::HevcSource::open(path, stream)?)),
         Codec::Vp9 | Codec::Vp8 => Ok(Reader::OwnVp9(crate::media::vp9_source::Vp9Source::open(path, stream)?)),
         Codec::Mjpeg => Ok(Reader::OwnMjpeg(crate::media::mjpeg::MjpegSource::open(path, stream)?)),
+        Codec::Mpeg2 => Ok(Reader::OwnMpeg2(Box::new(crate::media::mpeg2::Mpeg2Source::open(path, stream)?))),
         _ => Err(String::new()),
     }
 }
@@ -646,8 +650,8 @@ fn hw_worker(
     cancel: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), String> {
     // A VP9 picture with transparency: Tiephoid's own decoder (graphics cards drop the alpha).
-    // VP8 always, and Motion JPEG (Windows' reader gives its colours another range).
-    let own = matches!(idx.codec, Codec::Mjpeg | Codec::Vp8) || (idx.alpha && idx.codec == Codec::Vp9);
+    // VP8 and MPEG-2 always, and Motion JPEG (Windows' reader gives its colours another range).
+    let own = matches!(idx.codec, Codec::Mjpeg | Codec::Vp8 | Codec::Mpeg2) || (idx.alpha && idx.codec == Codec::Vp9);
     let opened = if own {
         Err("our own".to_string())
     } else {

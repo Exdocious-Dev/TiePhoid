@@ -587,6 +587,10 @@ fn parse_sample_entry(s: &mut StreamInfo, fmt: &[u8; 4], e: &[u8]) {
                 b"jpeg" | b"mjpa" | b"mjpb" | b"MJPG" | b"mjpg" | b"AVDJ" | b"dmb1" => Codec::Mjpeg,
                 // MPEG-4's name for many codecs; its descriptor says which (0x6C: JPEG).
                 b"mp4v" if find(kids, b"esds").and_then(parse_esds).is_some_and(|x| x.0 == 0x6C) => Codec::Mjpeg,
+                // (0x60 to 0x65: MPEG-2's profiles, 0x6A: MPEG-1.)
+                b"mp4v" if find(kids, b"esds").and_then(parse_esds).is_some_and(|x| matches!(x.0, 0x60..=0x65 | 0x6A)) => Codec::Mpeg2,
+                // QuickTime has a name for each camera format: HDV, IMX, XDCAM.
+                b"mp2v" | b"m2v1" | b"mpeg" | b"mpg1" | b"mpg2" | [b'h', b'd', b'v', _] | [b'm', b'x', b'3'..=b'5', b'n' | b'p'] | [b'x', b'd', b'v' | b'h' | b'5', _] => Codec::Mpeg2,
                 _ => Codec::Unknown,
             };
             let cfg = match s.codec {
@@ -758,6 +762,9 @@ fn parse_esds(d: &[u8]) -> Option<(u8, Vec<u8>)> {
 impl Demuxer for Mp4Demuxer {
     fn info(&self) -> &MediaInfo {
         &self.info
+    }
+    fn info_mut(&mut self) -> &mut MediaInfo {
+        &mut self.info
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {

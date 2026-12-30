@@ -438,6 +438,9 @@ impl Demuxer for AviDemuxer {
     fn info(&self) -> &MediaInfo {
         &self.info
     }
+    fn info_mut(&mut self) -> &mut MediaInfo {
+        &mut self.info
+    }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
         // The stream whose next chunk is earliest.

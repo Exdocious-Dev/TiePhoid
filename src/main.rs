@@ -702,6 +702,46 @@ fn decode_video(args: &[String]) -> i32 {
     0
 }
 
+/// `--mpeg2-decode <file> <out.yuv | NUL> [max]`: every MPEG-2 (or MPEG-1)
+/// picture in display order, planar as it is stored (TIEPHOID_TIMES=1: their times).
+fn mpeg2_decode(args: &[String]) -> i32 {
+    let (Some(file), Some(out)) = (args.first(), args.get(1)) else {
+        eprintln!("usage: --mpeg2-decode <file> <out.yuv | NUL> [max frames]");
+        return 2;
+    };
+    let max: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(usize::MAX);
+    let path = std::path::Path::new(file);
+    let run = || -> Result<(), String> {
+        let info = media::probe(path).map_err(|e| e.to_string())?;
+        let v = info.video().ok_or("no video stream")?;
+        println!("{} {}x{} {:.3} fps, {:.3} s", v.detail, v.width, v.height, v.fps, info.duration);
+        let mut src = media::mpeg2::Mpeg2Source::open(path, v.index)?;
+        src.as_stored();
+        let mut to = std::io::BufWriter::new(std::fs::File::create(out).map_err(|e| e.to_string())?);
+        let times = std::env::var_os("TIEPHOID_TIMES").is_some();
+        let (mut n, t0) = (0, std::time::Instant::now());
+        while let Some((t, f)) = src.next()?.filter(|_| n < max) {
+            if times {
+                println!("{t:.4}");
+            }
+            if !out.eq_ignore_ascii_case("nul") {
+                std::io::Write::write_all(&mut to, &f.to_yuv8()).map_err(|e| e.to_string())?;
+            }
+            n += 1;
+        }
+        let secs = t0.elapsed().as_secs_f64();
+        println!("{n} frames in {secs:.2} s ({:.1} ms/frame)", secs * 1000.0 / n.max(1) as f64);
+        Ok(())
+    };
+    match run() {
+        Ok(()) => 0,
+        Err(e) => {
+            println!("error: {e}");
+            1
+        }
+    }
+}
+
 /// `--h264-decode <file> <out.yuv> [max]`: decode every picture of the first
 /// H.264 stream in decoding order and write them to raw I420 in display order
 /// (deeper streams: 16-bit little-endian samples, as yuv420p10le).
@@ -861,6 +901,9 @@ fn hw_decode(args: &[String]) -> i32 {
         match r.next() {
             Ok(Some((pts, f, _))) => {
                 first.get_or_insert(pts);
+                if std::env::var_os("TIEPHOID_TIMES").is_some() {
+                    println!("{pts:.4}");
+                }
                 yuv.extend_from_slice(&f.to_yuv8());
                 n += 1;
             }
@@ -1823,6 +1866,10 @@ fn main() {
     if args.first().map(|a| a == "--h264-decode").unwrap_or(false) {
         attach_console();
         std::process::exit(h264_decode(&args[1..]));
+    }
+    if args.first().map(|a| a == "--mpeg2-decode").unwrap_or(false) {
+        attach_console();
+        std::process::exit(mpeg2_decode(&args[1..]));
     }
     if args.first().map(|a| a == "--decode-video").unwrap_or(false) {
         attach_console();

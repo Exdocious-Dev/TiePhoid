@@ -1468,6 +1468,15 @@ impl FrameSource for media::vp9_source::Vp9Source {
     }
 }
 
+impl FrameSource for media::mpeg2::Mpeg2Source {
+    fn seek(&mut self, t: f64) -> Result<(), String> {
+        media::mpeg2::Mpeg2Source::seek(self, t)
+    }
+    fn next(&mut self) -> Result<Option<(f64, Frame)>, String> {
+        media::mpeg2::Mpeg2Source::next(self)
+    }
+}
+
 impl FrameSource for media::mjpeg::MjpegSource {
     fn seek(&mut self, t: f64) -> Result<(), String> {
         media::mjpeg::MjpegSource::seek(self, t)
@@ -1513,6 +1522,7 @@ fn own_source(path: &std::path::Path, stream: usize, codec: Codec) -> Result<Box
         Codec::Av1 => Box::new(media::av1_source::Av1Source::open(path, stream)?),
         Codec::Vp9 | Codec::Vp8 => Box::new(media::vp9_source::Vp9Source::open(path, stream)?),
         Codec::Mjpeg => Box::new(media::mjpeg::MjpegSource::open(path, stream)?),
+        Codec::Mpeg2 => Box::new(media::mpeg2::Mpeg2Source::open(path, stream)?),
         _ => return Err(format!("no decoder of its own for {}", codec.name())),
     })
 }
@@ -1565,14 +1575,14 @@ impl Reader {
         let info = media::probe(path).map_err(|e| e.to_string())?;
         let v = info.streams.get(stream).ok_or("no video stream")?;
         // A VP9 picture with transparency: Tiephoid's own decoder (graphics cards drop the alpha).
-        // VP8 always, and Motion JPEG (Windows' reader gives its colours another range).
-        let opened = if matches!(codec, Codec::Mjpeg | Codec::Vp8) || (v.alpha && codec == Codec::Vp9) { Err("our own".to_string()) } else { HwReader::open(path, v.width as usize, v.height as usize) };
+        // VP8 and MPEG-2 always, and Motion JPEG (Windows' reader gives its colours another range).
+        let opened = if matches!(codec, Codec::Mjpeg | Codec::Vp8 | Codec::Mpeg2) || (v.alpha && codec == Codec::Vp9) { Err("our own".to_string()) } else { HwReader::open(path, v.width as usize, v.height as usize) };
         let src: Box<dyn FrameSource> = match opened {
             Ok(r) => {
                 let path = path.to_path_buf();
                 Box::new(Card { src: Box::new(r), own: Some(Box::new(move || own_source(&path, stream, codec))), from: 0.0, last: None })
             }
-            Err(e) if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Vp8 | Codec::Mjpeg) => return Err(format!("{}: {e}", path.display())),
+            Err(e) if !matches!(codec, Codec::H264 | Codec::Hevc | Codec::Av1 | Codec::Vp9 | Codec::Vp8 | Codec::Mjpeg | Codec::Mpeg2) => return Err(format!("{}: {e}", path.display())),
             Err(_) => own_source(path, stream, codec)?,
         };
         let color = media::video::stream_color(&info, stream).map_err(|e| e.to_string())?;

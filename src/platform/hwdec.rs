@@ -102,10 +102,18 @@ pub struct HwReader {
     /// ignores MP4 edit lists (an H.264 file with B-frames came out one frame
     /// late), so its times are moved onto the demuxer's (= ffmpeg's).
     shift: f64,
+    /// A transport stream: Windows goes to the key frame *after* the time asked for.
+    #[cfg(windows)]
+    late: bool,
     /// The first frame, read at open to measure `shift`.
     pending: Option<(f64, Frame, Option<Share>)>,
     /// Shared with the player worker: set on Player drop so `next` unblocks.
     cancel: Arc<AtomicBool>,
+}
+
+#[cfg(windows)]
+fn is_transport(path: &Path) -> bool {
+    crate::media::probe(path).is_ok_and(|i| i.container == crate::media::Container::Ts)
 }
 
 /// The first presentation time of `path`'s first video stream as Tiephoid's
@@ -311,14 +319,14 @@ impl HwReader {
         #[cfg(windows)]
         {
             let inner = Ahead::open(path, width, height, cancel.clone(), share)?;
-            let mut r = HwReader { inner, shift: 0.0, pending: None, cancel };
-            if let Ok(Some((t, f, g))) = r.inner.next() {
-                let d = first_video_time(path).map_or(0.0, |ours| t - ours);
-                if d.abs() > 1e-4 && d.abs() < 2.0 {
-                    r.shift = d;
-                }
-                r.pending = Some((t - r.shift, f, g));
+            let mut r = HwReader { inner, shift: 0.0, late: is_transport(path), pending: None, cancel };
+            // (A file it finds no picture in is one for our own decoder.)
+            let (t, f, g) = r.inner.next()?.ok_or("the graphics card's decoder found no picture")?;
+            let d = first_video_time(path).map_or(0.0, |ours| t - ours);
+            if d.abs() > 1e-4 && d.abs() < 2.0 {
+                r.shift = d;
             }
+            r.pending = Some((t - r.shift, f, g));
             Ok(r)
         }
         // (Tiephoid's own demuxer gives the times: nothing to shift.)
@@ -341,12 +349,41 @@ impl HwReader {
         #[cfg(any(windows, target_os = "linux"))]
         {
             self.pending = None;
+            #[cfg(windows)]
+            if self.late {
+                return self.seek_before(t);
+            }
             self.inner.seek(t + self.shift)
         }
         #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = t;
             Err("unavailable".into())
+        }
+    }
+
+    /// `seek` where Windows would begin too late: further back until a frame at
+    /// or before `t` comes (the start of the file at the latest).
+    #[cfg(windows)]
+    fn seek_before(&mut self, t: f64) -> Result<(), String> {
+        let mut back = 0.0;
+        loop {
+            let at = t + self.shift - back;
+            // (Near the end it refuses.)
+            let went = self.inner.seek(at);
+            if at <= 0.0 {
+                return went;
+            }
+            if let Ok(Some((ft, f, g))) = went.and_then(|()| self.inner.next()) {
+                if ft - self.shift <= t + 1e-3 {
+                    self.pending = Some((ft - self.shift, f, g));
+                    return Ok(());
+                }
+            }
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("hardware reader cancelled".into());
+            }
+            back = back * 2.0 + 0.5;
         }
     }
 
@@ -968,6 +1005,23 @@ mod tests {
                 assert!(r.next().unwrap().is_some());
             }
             assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    /// A cut in a transport stream begins at the key frame before it, not
+    /// after (Windows' own reader goes to the next one).
+    #[cfg(windows)]
+    #[test]
+    fn transport_streams_begin_before_the_time_asked_for() {
+        // (Key frames at 0 and 1 s.) tests/fixtures/codecs/HOW.md.
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codecs/h264.ts");
+        let v = crate::media::probe(&p).unwrap().video().unwrap().clone();
+        // (No card, no reader: nothing to check.)
+        let Ok(mut r) = super::HwReader::open(&p, v.width as usize, v.height as usize) else { return };
+        for t in [0.0, 0.3, 0.75, 1.1, 0.5, 1.9] {
+            r.seek(t).unwrap();
+            let first = r.next().unwrap().map(|f| f.0);
+            assert!(first.is_some_and(|f| f <= t + 1e-3 && f > t - 1.05), "{t}: {first:?}");
         }
     }
 

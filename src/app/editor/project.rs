@@ -370,7 +370,7 @@ fn parse_stream_kind(s: &str) -> StreamKind {
     }
 }
 
-const CODECS: [Codec; 18] = [
+const CODECS: [Codec; 19] = [
     Codec::Av1,
     Codec::H264,
     Codec::Hevc,
@@ -378,6 +378,7 @@ const CODECS: [Codec; 18] = [
     Codec::Vp8,
     Codec::ProRes,
     Codec::Mjpeg,
+    Codec::Mpeg2,
     Codec::Aac,
     Codec::Opus,
     Codec::Vorbis,
@@ -402,6 +403,7 @@ fn container_name(c: Container) -> &'static str {
         Container::Wav => "wav",
         Container::AudioFile => "audiofile",
         Container::Ts => "mpegts",
+        Container::Ps => "mpegps",
         Container::Avi => "avi",
     }
 }
@@ -412,6 +414,7 @@ fn parse_container(s: &str) -> Container {
         "wav" => Container::Wav,
         "audiofile" => Container::AudioFile,
         "mpegts" => Container::Ts,
+        "mpegps" => Container::Ps,
         "avi" => Container::Avi,
         _ => Container::Matroska,
     }

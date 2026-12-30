@@ -11,6 +11,7 @@
 //! comes with a 4-byte header and big-endian samples: handed on as 16-bit
 //! little-endian samples, the padding channel of odd layouts left out.
 
+use super::mpeg_ps::Pictures;
 use super::{err, Codec, Container, Demuxer, MediaInfo, Packet, Result, StreamInfo, StreamKind};
 use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom};
@@ -24,6 +25,8 @@ struct Es {
     buf: Vec<u8>,
     /// The time (seconds) its next packet without a time stamp gets.
     next_t: f64,
+    /// MPEG-2 video: cut into pictures here (a PES may hold several, or a part of one).
+    pictures: Pictures,
 }
 
 /// One whole PES: (stream, its time stamp if it has one, its payload).
@@ -224,11 +227,17 @@ impl TsDemuxer {
         self.pending.clear();
         self.eof = false;
         self.wait_key = false;
+        self.forget();
+        Ok(())
+    }
+
+    /// What was gathered of each stream, dropped.
+    fn forget(&mut self) {
         for e in &mut self.es {
             e.buf.clear();
             e.next_t = 0.0;
+            e.pictures.restart(0);
         }
-        Ok(())
     }
 
     /// The next transport packet (188 bytes, the m2ts prefix dropped).
@@ -268,8 +277,11 @@ impl TsDemuxer {
     /// PAT, then the first program's PMT: its streams.
     fn read_tables(&mut self) -> Result<()> {
         let mut pmt_pid = None;
-        for _ in 0..20000 {
-            let Some(p) = self.read_tp() else { break };
+        // (Program maps that came before the table that says which is the first.)
+        let mut early: Vec<(u16, [u8; 188])> = Vec::new();
+        for _ in 0..60000 {
+            let kept = pmt_pid.and_then(|pid| early.iter().position(|e| e.0 == pid)).map(|i| early.swap_remove(i).1);
+            let Some(p) = kept.or_else(|| self.read_tp()) else { break };
             let (pid, pusi, pl) = Self::split(&p);
             if !pusi || pl.is_empty() {
                 continue;
@@ -287,6 +299,8 @@ impl TsDemuxer {
                     }
                     i += 4;
                 }
+            } else if pmt_pid.is_none() && sec.first() == Some(&2) && early.len() < 64 && early.iter().all(|e| e.0 != pid) {
+                early.push((pid, p));
             } else if Some(pid) == pmt_pid && sec.len() >= 12 && sec[0] == 2 {
                 let len = ((((sec[1] & 0x0F) as usize) << 8) | sec[2] as usize).min(sec.len() - 3);
                 let pil = ((((sec[10] & 0x0F) as usize) << 8) | sec[11] as usize).min(len);
@@ -298,6 +312,7 @@ impl TsDemuxer {
                     let codec = match st {
                         0x1B => Some(Codec::H264),
                         0x24 => Some(Codec::Hevc),
+                        0x01 | 0x02 => Some(Codec::Mpeg2),
                         0x0F => Some(Codec::Aac),
                         0x81 => Some(Codec::Ac3),
                         0x87 => Some(Codec::Eac3),
@@ -308,7 +323,7 @@ impl TsDemuxer {
                         _ => None,
                     };
                     if let Some(codec) = codec {
-                        self.es.push(Es { pid: epid, codec, buf: Vec::new(), next_t: 0.0 });
+                        self.es.push(Es { pid: epid, codec, buf: Vec::new(), next_t: 0.0, pictures: Pictures::default() });
                     }
                     i += 5 + il;
                 }
@@ -316,7 +331,7 @@ impl TsDemuxer {
             }
         }
         if self.es.is_empty() {
-            return err("no H.264 / HEVC / AAC / AC-3 / MP2 streams found in the transport stream");
+            return err("no H.264 / HEVC / MPEG-2 / AAC / AC-3 / MP2 streams found in the transport stream");
         }
         Ok(())
     }
@@ -327,7 +342,7 @@ impl TsDemuxer {
         let n = self.es.len();
         let mut infos: Vec<StreamInfo> = (0..n)
             .map(|i| {
-                let kind = if matches!(self.es[i].codec, Codec::H264 | Codec::Hevc) { StreamKind::Video } else { StreamKind::Audio };
+                let kind = if matches!(self.es[i].codec, Codec::H264 | Codec::Hevc | Codec::Mpeg2) { StreamKind::Video } else { StreamKind::Audio };
                 let mut s = StreamInfo::new(i, self.es[i].pid as u64, kind);
                 s.codec = self.es[i].codec;
                 s.codec_tag = format!("ts:{:#x}", self.es[i].pid);
@@ -337,6 +352,8 @@ impl TsDemuxer {
         let mut first: Option<i64> = None;
         let mut done = vec![false; n];
         let mut video_pts: Vec<i64> = Vec::new();
+        // MPEG-2: how many pictures, and how long they are shown.
+        let mut shown = (0u32, 0.0);
         // Read the start (up to ~8 MB): until every stream is known and the
         // video has enough time stamps for its frame rate.
         let mut read = 0usize;
@@ -348,6 +365,11 @@ impl TsDemuxer {
                 first = Some(first.map_or(p, |f: i64| f.min(p)));
             }
             let s = &mut infos[i];
+            // (0x80 is LPCM on Blu-ray, and MPEG-2 video in some American broadcasts.)
+            if s.codec == Codec::Pcm && !done[i] && data.starts_with(&[0, 0, 1]) {
+                (s.codec, s.kind) = (Codec::Mpeg2, StreamKind::Video);
+                self.es[i].codec = s.codec;
+            }
             if s.codec == Codec::Unknown && !done[i] {
                 // Private data: ADTS (AAC) or an AC-3 sync word, by its bytes.
                 s.codec = if !adts_frames(&data).is_empty() {
@@ -391,6 +413,23 @@ impl TsDemuxer {
                                     s.height = (sp.height_mbs * 16 - ct - cb) as u32;
                                 }
                             }
+                            done[i] = true;
+                        }
+                    }
+                }
+                Codec::Mpeg2 => {
+                    if let Some(p) = pts {
+                        video_pts.push(p);
+                    }
+                    let pictures = &mut self.es[i].pictures;
+                    pictures.push(&data, None);
+                    while let Some(p) = pictures.next() {
+                        shown = (shown.0 + 1, shown.1 + p.dur);
+                    }
+                    if !done[i] {
+                        s.extradata = super::mpeg2::sequence_bytes(&data);
+                        if let Some(seq) = super::mpeg2::Sequence::find(&data) {
+                            s.fps = seq.fps;
                             done[i] = true;
                         }
                     }
@@ -455,32 +494,37 @@ impl TsDemuxer {
                 }
             }
         }
-        self.t0 = first.unwrap_or(0);
         // Frame rate from the video's time stamps (display order: sorted).
         video_pts.sort();
+        self.t0 = super::mpeg_ps::start(first, video_pts.first().copied());
         let steps: Vec<i64> = video_pts.windows(2).map(|w| w[1] - w[0]).filter(|d| *d > 0).collect();
         if let Some(&d) = steps.iter().min() {
-            for s in infos.iter_mut().filter(|s| s.kind == StreamKind::Video) {
+            for s in infos.iter_mut().filter(|s| s.kind == StreamKind::Video && s.codec != Codec::Mpeg2) {
                 s.fps = (90000.0 / d as f64 * 1000.0).round() / 1000.0;
             }
+        }
+        if shown.0 > 24 && shown.1 > 0.0 {
+            infos.iter_mut().filter(|s| s.codec == Codec::Mpeg2).for_each(|s| s.fps = super::mp4::snap_fps(shown.0 as f64 / shown.1));
         }
         // The end: the last time stamp in the final ~4 MB.
         let tail = size.saturating_sub(4 << 20);
         let tail = tail - tail % self.psize as u64;
         self.f.seek(SeekFrom::Start(tail))?;
+        // (The last picture is shown for as long as the others.)
+        let shown: Vec<(u16, i64)> = (0..n).filter(|i| infos[*i].kind == StreamKind::Video && infos[*i].fps > 0.0).map(|i| (self.es[i].pid, (90000.0 / infos[i].fps).round() as i64)).collect();
         let mut last = self.t0;
         while let Some(p) = self.read_tp() {
-            let (_, pusi, pl) = Self::split(&p);
+            let (pid, pusi, pl) = Self::split(&p);
             if pusi {
                 if let Some((Some(t), _)) = pes_payload(pl) {
-                    last = last.max(t);
+                    last = last.max(t + shown.iter().find(|s| s.0 == pid).map_or(0, |s| s.1));
                 }
             }
         }
         self.info.duration = ((last - self.t0).rem_euclid(1 << 33)) as f64 / 90000.0;
         // Streams that turned out to be neither: left out (their packets skipped).
         let keep: Vec<usize> = (0..n).filter(|i| infos[*i].codec != Codec::Unknown).collect();
-        self.es = keep.iter().map(|&i| Es { pid: self.es[i].pid, codec: self.es[i].codec, buf: Vec::new(), next_t: 0.0 }).collect();
+        self.es = keep.iter().map(|&i| Es { pid: self.es[i].pid, codec: self.es[i].codec, buf: Vec::new(), next_t: 0.0, pictures: if self.es[i].codec == Codec::Mpeg2 { Pictures::new(&infos[i].extradata) } else { Pictures::default() } }).collect();
         let mut infos: Vec<StreamInfo> = keep.into_iter().map(|i| infos[i].clone()).collect();
         for (k, s) in infos.iter_mut().enumerate() {
             s.index = k;
@@ -521,14 +565,26 @@ impl TsDemuxer {
         }
     }
 
+    /// Stream `i`'s pictures that are whole, handed on.
+    fn pictures(&mut self, i: usize) {
+        while let Some(p) = self.es[i].pictures.next() {
+            self.pending.push_back(Packet { pos: None, alpha: None, stream: i, pts: p.time, dur: p.dur, key: p.key, data: p.data });
+        }
+    }
+
     fn secs(&self, t: i64) -> f64 {
-        ((t - self.t0).rem_euclid(1 << 33)) as f64 / 90000.0
+        // (The clock starts over every 26.5 hours; a time shortly before the start is one.)
+        let d = (t - self.t0).rem_euclid(1 << 33);
+        (if d > (1 << 33) - 90_000 * 60 { d - (1 << 33) } else { d }) as f64 / 90000.0
     }
 }
 
 impl Demuxer for TsDemuxer {
     fn info(&self) -> &MediaInfo {
         &self.info
+    }
+    fn info_mut(&mut self) -> &mut MediaInfo {
+        &mut self.info
     }
 
     fn next_packet(&mut self) -> Result<Option<Packet>> {
@@ -541,8 +597,20 @@ impl Demuxer for TsDemuxer {
             }
             let Some((i, pts, data)) = self.next_raw()? else {
                 self.eof = true;
+                for i in 0..self.es.len() {
+                    if self.es[i].codec == Codec::Mpeg2 {
+                        self.es[i].pictures.finish();
+                        self.pictures(i);
+                    }
+                }
                 continue;
             };
+            if self.es[i].codec == Codec::Mpeg2 {
+                let t = pts.map(|p| self.secs(p));
+                self.es[i].pictures.push(&data, t);
+                self.pictures(i);
+                continue;
+            }
             // A PES without a time stamp follows on from the one before.
             let t = pts.map(|p| self.secs(p)).unwrap_or(self.es[i].next_t);
             let step = match self.info.streams[i].codec {
@@ -630,10 +698,7 @@ impl Demuxer for TsDemuxer {
             self.f.seek(SeekFrom::Start(pos))?;
             self.pending.clear();
             self.eof = false;
-            for e in &mut self.es {
-                e.buf.clear();
-                e.next_t = 0.0;
-            }
+            self.forget();
             if pos == 0 {
                 return Ok(());
             }
@@ -643,9 +708,9 @@ impl Demuxer for TsDemuxer {
             let mut found = None;
             for _ in 0..4000 {
                 let Some((i, pts, data)) = self.next_raw()? else { break };
-                let hevc = self.info.streams[v].codec == Codec::Hevc;
-                let key = |n: &&[u8]| if hevc { n.len() > 1 && (16..=23).contains(&hevc_type(n)) } else { n[0] & 0x1F == 5 };
-                if i == v && nals(&data).iter().any(key) {
+                let codec = self.info.streams[v].codec;
+                let key = |n: &&[u8]| if codec == Codec::Hevc { n.len() > 1 && (16..=23).contains(&hevc_type(n)) } else { n[0] & 0x1F == 5 };
+                if i == v && if codec == Codec::Mpeg2 { super::mpeg2::Mpeg2Decoder::is_key_frame(&data) } else { nals(&data).iter().any(key) } {
                     found = pts.map(|p| self.secs(p));
                     break;
                 }
@@ -656,9 +721,7 @@ impl Demuxer for TsDemuxer {
                     self.f.seek(SeekFrom::Start(start))?;
                     self.wait_key = true;
                     self.pending.clear();
-                    for e in &mut self.es {
-                        e.buf.clear();
-                    }
+                    self.forget();
                     return Ok(());
                 }
                 _ => back = back * 2.0 + 1.0,
