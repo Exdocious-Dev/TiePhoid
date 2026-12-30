@@ -118,7 +118,8 @@ fn first_video_time(path: &Path) -> Option<f64> {
     let mut best: Option<f64> = None;
     let mut seen = 0;
     while seen < 32 {
-        let p = d.next_packet().ok()??;
+        // (A short video ends before that many.)
+        let Ok(Some(p)) = d.next_packet() else { break };
         if p.stream == v {
             best = Some(best.map_or(p.pts, |b: f64| b.min(p.pts)));
             seen += 1;
@@ -311,8 +312,8 @@ impl HwReader {
         {
             let inner = Ahead::open(path, width, height, cancel.clone(), share)?;
             let mut r = HwReader { inner, shift: 0.0, pending: None, cancel };
-            if let (Ok(Some((t, f, g))), Some(ours)) = (r.inner.next(), first_video_time(path)) {
-                let d = t - ours;
+            if let Ok(Some((t, f, g))) = r.inner.next() {
+                let d = first_video_time(path).map_or(0.0, |ours| t - ours);
                 if d.abs() > 1e-4 && d.abs() < 2.0 {
                     r.shift = d;
                 }
@@ -967,6 +968,23 @@ mod tests {
                 assert!(r.next().unwrap().is_some());
             }
             assert!(!cancel.load(std::sync::atomic::Ordering::SeqCst));
+        }
+    }
+
+    /// Videos of a few pictures begin with their first one, at its time
+    /// (Windows counts from elsewhere). Without a decoder: nothing to check.
+    #[test]
+    #[cfg(windows)]
+    fn a_short_video_keeps_its_first_picture() {
+        use super::*;
+        for (name, codec) in [("h264.mp4", crate::media::Codec::H264), ("hevc.mp4", crate::media::Codec::Hevc)] {
+            let p = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codecs").join(name);
+            let info = crate::media::probe(&p).unwrap();
+            assert_eq!(info.streams[0].codec, codec);
+            let Ok(mut r) = HwReader::open(&p, info.streams[0].width as usize, info.streams[0].height as usize) else { continue };
+            let first = first_video_time(&p).unwrap();
+            let got = r.next().unwrap().map(|f| f.0);
+            assert!(got.is_some_and(|t| (t - first).abs() < 1e-3), "{name}: {got:?}, not {first}");
         }
     }
 
